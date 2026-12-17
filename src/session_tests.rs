@@ -579,3 +579,34 @@ async fn quit_while_stopping(interrupt: Heard) {
         "the stop still went out"
     );
 }
+
+#[tokio::test]
+async fn a_lost_robot_aborts_the_job_and_the_model_is_told() {
+    let h = Harness::start(
+        fruit(),
+        vec![
+            (0, calls(&[("c1", "pick", json!({"object": "apple"}))])),
+            (0, calls(&[("c2", "pick", json!({"object": "tangerine"}))])),
+            (0, text("The robot is not answering.")),
+        ],
+    );
+    h.say("bring me an apple").await;
+    h.until("move_ee g1 returned").await;
+    h.robot.lost.store(true, Ordering::SeqCst);
+    h.until("model 3 asked").await;
+
+    let told = h.asked(2);
+    let note = content(told.last().unwrap());
+    assert!(
+        note.contains("job 1 aborted") && note.contains("could not connect"),
+        "{note}"
+    );
+    let seen = h.asked(3);
+    let refused = seen.iter().find(|m| m["tool_call_id"] == "c2").unwrap();
+    assert!(content(refused).contains("lost"), "{refused}");
+    assert!(
+        !h.timeline().iter().any(|l| l.ends_with("while lost")),
+        "{:?}",
+        h.timeline()
+    );
+}

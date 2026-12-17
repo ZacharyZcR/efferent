@@ -808,6 +808,11 @@ impl Robot for DdsRobot {
     async fn image(&self, camera: Camera) -> Result<Vec<u8>, Error> {
         self.perception()?.image(camera).await
     }
+
+    /// Fresh robot state and no fault: the same check the driver makes before it commands anything.
+    async fn alive(&self) -> Result<(), Error> {
+        self.core().ready()
+    }
 }
 
 impl IsaacLauncher {

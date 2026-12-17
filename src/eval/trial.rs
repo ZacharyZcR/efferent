@@ -291,4 +291,8 @@ impl<R: Robot> Robot for Recorder<R> {
     async fn image(&self, camera: Camera) -> Result<Vec<u8>, Error> {
         self.inner.image(camera).await
     }
+
+    async fn alive(&self) -> Result<(), Error> {
+        self.inner.alive().await
+    }
 }

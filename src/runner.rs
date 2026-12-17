@@ -10,6 +10,11 @@
 //!   exited, so a late command from the old job cannot preempt the new one.
 //! - A job may only start in the current epoch: once a model turn has been
 //!   abandoned, nothing it asked for can start.
+//! - A stop the robot did not confirm (the cancel failed or timed out) blocks
+//!   every new motion until `confirm` sees the goal ended or cancels it again.
+//! - When a command fails and the robot does not answer `alive` either, the
+//!   job is aborted: nothing more is sent, and motions stay blocked until the
+//!   robot is back and its last goal is settled.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -50,8 +55,17 @@ pub enum Event {
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(tag = "outcome", rename_all = "lowercase")]
 pub enum Outcome {
-    Done { result: Value },
-    Failed { error: String },
+    Done {
+        result: Value,
+    },
+    Failed {
+        error: String,
+    },
+    /// The robot or simulator stopped answering. Nothing more was sent and
+    /// motions are refused until `confirm` succeeds.
+    Aborted {
+        error: String,
+    },
     Cancelled,
 }
 
@@ -317,6 +331,7 @@ impl<R: Robot> Runner<R> {
         };
         let limit = self.cancel_timeout;
         let refuse = |e: Error| Error::new(format!("{}; still not confirmed: {e}", blocked.why));
+        within(limit, self.robot.alive()).await.map_err(refuse)?;
         if let Some(goal) = &blocked.goal {
             let ended = within(limit, self.robot.goal(goal, Duration::ZERO))
                 .await
@@ -393,11 +408,7 @@ impl<R: Robot> Work<R> {
             match done {
                 Ok(()) => {}
                 Err(_) if self.cancelled() => return Outcome::Cancelled,
-                Err(e) => {
-                    return Outcome::Failed {
-                        error: e.to_string(),
-                    };
-                }
+                Err(e) => return self.failed(e).await,
             }
         }
         if self.cancelled() {
@@ -475,6 +486,26 @@ impl<R: Robot> Work<R> {
         }
     }
 
+    /// A command failed. If the robot is gone too, abort: send nothing more
+    /// (not even a cancel) and block motions, keeping the goal that may still
+    /// run so that `confirm` can settle it later.
+    async fn failed(&self, e: Error) -> Outcome {
+        let Err(lost) = within(self.cancel_timeout, self.robot.alive()).await else {
+            return Outcome::Failed {
+                error: e.to_string(),
+            };
+        };
+        let goal = self.status.lock().unwrap().goal.take();
+        block(
+            &self.blocked,
+            goal,
+            format!("the robot was lost during a motion ({lost})"),
+        );
+        Outcome::Aborted {
+            error: format!("{e}; {lost}"),
+        }
+    }
+
     async fn cancel_own(&self, goal: &str) {
         let hold = cancel_confirmed(&*self.robot, goal, self.cancel_timeout, &self.blocked).await;
         self.status.lock().unwrap().hold = Some(hold);
@@ -533,6 +564,9 @@ pub(crate) mod tests {
         pub find_delay: Duration,
         /// `cancel_goal` fails while set.
         pub refuse_cancel: AtomicBool,
+        /// The robot is gone: every call fails, `alive` too. Commands tried
+        /// meanwhile are logged as "<call> while lost".
+        pub lost: AtomicBool,
     }
 
     impl Fake {
@@ -551,6 +585,16 @@ pub(crate) mod tests {
             self.log.lock().unwrap().clone()
         }
 
+        fn reachable(&self, command: Option<&str>) -> Result<(), Error> {
+            if !self.lost.load(Ordering::SeqCst) {
+                return Ok(());
+            }
+            if let Some(command) = command {
+                self.record(format!("{command} while lost"));
+            }
+            Err(Error::new("robot: could not connect"))
+        }
+
         async fn pass(&self) {
             if let Some(gate) = &self.gate {
                 gate.acquire().await.unwrap().forget();
@@ -560,6 +604,7 @@ pub(crate) mod tests {
 
     impl Robot for Fake {
         async fn move_ee(&self, arm: Arm, pos: [f64; 3], _q: [f64; 4]) -> Result<String, Error> {
+            self.reachable(Some("move_ee"))?;
             let id = format!("g{}", self.goals.lock().unwrap().len() + 1);
             self.record(format!("move_ee {id} {} {pos:?}", arm.name()));
             self.goals
@@ -573,6 +618,7 @@ pub(crate) mod tests {
 
         async fn goal(&self, id: &str, _wait: Duration) -> Result<GoalState, Error> {
             tokio::time::sleep(Duration::from_millis(5)).await;
+            self.reachable(None)?;
             let status = self
                 .goals
                 .lock()
@@ -590,6 +636,7 @@ pub(crate) mod tests {
         }
 
         async fn cancel_goal(&self, id: &str) -> Result<String, Error> {
+            self.reachable(Some("cancel_goal"))?;
             if let Some(gate) = &self.cancel_gate {
                 gate.acquire().await.unwrap().forget();
             }
@@ -605,6 +652,7 @@ pub(crate) mod tests {
         }
 
         async fn grip(&self, arm: Arm, close: bool) -> Result<Value, Error> {
+            self.reachable(Some("grip"))?;
             self.record(format!(
                 "grip {} {}",
                 arm.name(),
@@ -632,6 +680,10 @@ pub(crate) mod tests {
 
         async fn image(&self, _camera: Camera) -> Result<Vec<u8>, Error> {
             Ok(vec![])
+        }
+
+        async fn alive(&self) -> Result<(), Error> {
+            self.reachable(None)
         }
     }
 
@@ -892,6 +944,35 @@ pub(crate) mod tests {
         assert!(!stopped.confirmed, "{}", stopped.hold);
         assert_eq!(ended(&mut rx, job).await, Outcome::Cancelled);
         assert!(runner.start(0, tangerine()).is_err());
+    }
+
+    #[tokio::test]
+    async fn a_lost_robot_aborts_the_job_sends_nothing_more_and_blocks_until_it_is_back() {
+        let (robot, runner, mut rx) = setup(Fake::default());
+        let job = runner.start(0, apple()).unwrap();
+        until(|| at_pregrasp(&robot, &runner)).await;
+        robot.lost.store(true, Ordering::SeqCst);
+        let outcome = ended(&mut rx, job).await;
+        assert!(matches!(outcome, Outcome::Aborted { .. }), "{outcome:?}");
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert!(
+            !robot.commands().iter().any(|l| l.ends_with("while lost")),
+            "nothing sent after the loss: {:?}",
+            robot.commands()
+        );
+        assert!(runner.finish(job));
+        let refused = runner.start(0, tangerine()).unwrap_err().to_string();
+        assert!(refused.contains("lost"), "{refused}");
+        assert!(runner.confirm().await.is_err(), "still gone");
+        robot.lost.store(false, Ordering::SeqCst);
+        runner.confirm().await.unwrap();
+        assert_eq!(
+            robot.goals.lock().unwrap()[0].1,
+            "canceled",
+            "the goal left running was cancelled once the robot was back"
+        );
+        runner.start(0, tangerine()).unwrap();
+        runner.stop().await;
     }
 
     #[tokio::test]

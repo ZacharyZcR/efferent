@@ -601,6 +601,9 @@ impl<R: Robot, M: Model> Session<R, M> {
                 let text = match &outcome {
                     Outcome::Done { result } => format!("done: {result}"),
                     Outcome::Failed { error } => format!("failed: {error}"),
+                    Outcome::Aborted { error } => format!(
+                        "aborted: {error}. Nothing more was sent and the arm state is unknown; motions are refused until the robot answers again. Tell the person."
+                    ),
                     Outcome::Cancelled => "cancelled".into(),
                 };
                 self.ctx.push(json!({"role": "user", "content": format!("[runtime, t={}s] job {job} {}", log.t(), clip(&text, 800))}));

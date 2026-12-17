@@ -97,6 +97,9 @@ pub trait Robot: Send + Sync + 'static {
     fn state(&self) -> impl Future<Output = Result<Value, Error>> + Send;
     /// One JPEG frame.
     fn image(&self, camera: Camera) -> impl Future<Output = Result<Vec<u8>, Error>> + Send;
+    /// Whether the robot (or simulator) is still there and running. Asked
+    /// after a command fails, and before motions resume after a loss.
+    fn alive(&self) -> impl Future<Output = Result<(), Error>> + Send;
 }
 
 /// Launcher tools this driver may call. Nothing that launches, stops or
@@ -108,6 +111,7 @@ pub const ALLOWED_TOOLS: &[&str] = &[
     "set_gripper",
     "scene_get_objects",
     "get_ee_pose",
+    "sim_status",
 ];
 
 /// Launcher tools of the perception client a DDS driver uses in simulation: ground truth and cameras, plus
@@ -295,6 +299,23 @@ impl Robot for IsaacLauncher {
             .map_err(|e| Error::network("camera", &e))?;
         Ok(bytes.to_vec())
     }
+
+    async fn alive(&self) -> Result<(), Error> {
+        sim_running(&self.call("sim_status", json!({"lines": 0}), SHORT).await?)
+    }
+}
+
+/// `sim_status` data: is the simulation running?
+fn sim_running(data: &Value) -> Result<(), Error> {
+    let status = &data["status"];
+    if status["running"] == true && status["phase"] == "running" {
+        return Ok(());
+    }
+    let phase = status["phase"].as_str().unwrap_or("unknown");
+    Err(Error::new(format!(
+        "the simulator is not running (phase {})",
+        clip(phase, 40)
+    )))
 }
 
 pub fn clip(s: &str, max: usize) -> &str {
@@ -307,6 +328,23 @@ pub fn clip(s: &str, max: usize) -> &str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_simulator_counts_as_alive_only_while_running() {
+        let status = |running: bool, phase: &str| json!({"status": {"running": running, "phase": phase}, "summary": "x"});
+        assert!(sim_running(&status(true, "running")).is_ok());
+        for (running, phase) in [(false, "stopped"), (true, "starting"), (false, "running")] {
+            let err = sim_running(&status(running, phase)).unwrap_err();
+            assert!(err.to_string().contains("not running"), "{err}");
+        }
+        assert!(sim_running(&json!({})).is_err());
+    }
+
+    #[tokio::test]
+    async fn an_unreachable_launcher_is_not_alive() {
+        let launcher = IsaacLauncher::new("http://127.0.0.1:1").unwrap();
+        assert!(launcher.alive().await.is_err());
+    }
 
     #[test]
     fn launcher_must_be_loopback() {
