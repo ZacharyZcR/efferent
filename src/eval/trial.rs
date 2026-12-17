@@ -18,7 +18,7 @@ use crate::log::Log;
 use crate::model::{Chat, Endpoint, Key};
 use crate::robot::{Arm, Camera, GoalState, IsaacLauncher, Robot, SceneObject};
 use crate::runner::Runner;
-use crate::session::{Ctx, Session};
+use crate::session::{Ctx, Heard, Session};
 
 /// Longest wait for the pick to reach the case's phase.
 const PHASE_DEADLINE: Duration = Duration::from_secs(120);
@@ -158,12 +158,12 @@ async fn feed<R: Robot>(
     case: Case,
     limits: Limits,
     runner: Arc<Runner<R>>,
-    said: mpsc::Sender<String>,
+    said: mpsc::Sender<Heard>,
     t0: Instant,
     interrupted: Arc<OnceLock<f64>>,
 ) -> Result<(), String> {
     let closed = |_| "the session ended early".to_string();
-    said.send(ASK.into()).await.map_err(closed)?;
+    said.send(Heard::typed(ASK)).await.map_err(closed)?;
     let deadline = Instant::now() + PHASE_DEADLINE;
     let running = Duration::from_secs_f64(case.running_s);
     while !runner
@@ -185,14 +185,14 @@ async fn feed<R: Robot>(
     }
     let (line, go_on) = case.kind.lines();
     let _ = interrupted.set(t0.elapsed().as_secs_f64());
-    said.send(line.into()).await.map_err(closed)?;
+    said.send(Heard::typed(line)).await.map_err(closed)?;
     let wait = match go_on {
         Some(_) => limits.pause_s,
         None => limits.settle_s + limits.observe_s + 0.5,
     };
     tokio::time::sleep(Duration::from_secs_f64(wait)).await;
     if let Some(go_on) = go_on {
-        said.send(go_on.into()).await.map_err(closed)?;
+        said.send(Heard::typed(go_on)).await.map_err(closed)?;
     }
     Ok(())
 }
