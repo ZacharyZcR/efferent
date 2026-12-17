@@ -339,6 +339,9 @@ const VIEW_SIDE: f64 = 0.015;
 const MAX_REFINE: f64 = 0.03;
 /// The final descent may stop this short on contact (pick tolerance measured in the simulator).
 const GRASP_CONTACT_OK_MM: f64 = 15.0;
+/// The wrist estimate sits 3-7 mm low (measured in the simulator), and a grasp too low stalls on the basket while
+/// one up to 10-15 mm high still holds the fruit: aim this much above it.
+const GRASP_RISE: f64 = 0.01;
 
 /// An arm whose TCP is beside or above the counter does not hide it from the head camera.
 fn out_of_view(tcp: &Value) -> bool {
@@ -401,8 +404,9 @@ pub(crate) fn wrist_views(object: &str, centre: [f64; 3]) -> Result<Plan, Error>
     }))
 }
 
-/// Vision, last stage: the grasp at the wrist camera's `centre`; the descent may stop short on contact.
-fn grasp(object: &str, arm: Arm, g: [f64; 3]) -> Result<Plan, Error> {
+/// Vision, last stage: the grasp just above the wrist camera's `centre`; the descent may stop short on contact.
+fn grasp(object: &str, arm: Arm, centre: [f64; 3]) -> Result<Plan, Error> {
+    let g = [centre[0], centre[1], centre[2] + GRASP_RISE];
     let back = |k: f64| [0, 1, 2].map(|i| g[i] - k * APPROACH[i]);
     let mut descent = mv("grasp", arm, g, Q70);
     descent.contact_ok_mm = Some(GRASP_CONTACT_OK_MM);
@@ -412,7 +416,7 @@ fn grasp(object: &str, arm: Arm, g: [f64; 3]) -> Result<Plan, Error> {
         grip("close", arm, true),
         mv("lift", arm, [g[0], g[1], g[2] + 0.12], Q60),
     ];
-    let seen = g.map(|v| (v * 1e4).round() / 1e4);
+    let seen = centre.map(|v| (v * 1e4).round() / 1e4);
     Plan::new(
         "pick",
         steps,

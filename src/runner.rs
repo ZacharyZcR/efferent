@@ -1654,15 +1654,16 @@ pub(crate) mod tests {
         );
         let moves = moves_after_locate(&commands);
         assert_eq!(moves.len(), 3, "approach, grasp, lift: {moves:?}");
-        assert!(moves[1].contains("[0.432, 0.128, 0.704]"), "{moves:?}");
+        // the grasp aims 10 mm above the estimate
+        assert!(moves[1].contains("[0.432, 0.128, 0.714]"), "{moves:?}");
     }
 
     #[tokio::test]
     async fn a_remade_plan_that_fails_its_checks_sends_nothing() {
-        // 35 mm from the head's estimate; 25 mm from it but the grasp below the workspace (z >= 0.62)
+        // 35 mm from the head's estimate; 28 mm from it but the grasp (10 mm above) below the workspace (z >= 0.62)
         for (head, found) in [
             (HEAD, [0.43, 0.165, 0.706]),
-            ([0.43, 0.13, 0.64], [0.43, 0.13, 0.615]),
+            ([0.43, 0.13, 0.635], [0.43, 0.13, 0.607]),
         ] {
             let (outcome, commands) = locate_then(head, Some(found)).await;
             let Outcome::Failed { error } = &outcome else {
