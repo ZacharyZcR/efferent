@@ -110,6 +110,11 @@ pub const ALLOWED_TOOLS: &[&str] = &[
     "get_ee_pose",
 ];
 
+/// Launcher tools of the perception client a DDS driver uses in simulation: ground truth and cameras, plus
+/// `release_arms` so that the launcher stops commanding the arms before the driver takes over. Nothing that
+/// moves anything.
+pub const PERCEPTION_TOOLS: &[&str] = &["scene_get_objects", "release_arms", "sim_status"];
+
 /// Commanded point sits at the finger pad centre (measured, see pick recipe).
 const TCP_OFFSET: f64 = 0.008;
 
@@ -117,10 +122,20 @@ const TCP_OFFSET: f64 = 0.008;
 pub struct IsaacLauncher {
     base: String,
     http: reqwest::Client,
+    tools: &'static [&'static str],
 }
 
 impl IsaacLauncher {
     pub fn new(url: &str) -> Result<Self, Error> {
+        Self::with_tools(url, ALLOWED_TOOLS)
+    }
+
+    /// A client limited to [`PERCEPTION_TOOLS`] and the camera.
+    pub fn perception(url: &str) -> Result<Self, Error> {
+        Self::with_tools(url, PERCEPTION_TOOLS)
+    }
+
+    fn with_tools(url: &str, tools: &'static [&'static str]) -> Result<Self, Error> {
         let parsed = reqwest::Url::parse(url).map_err(|_| Error::new("launcher URL is invalid"))?;
         let host = parsed.host_str().unwrap_or("");
         if parsed.scheme() != "http" || !matches!(host, "127.0.0.1" | "localhost" | "[::1]") {
@@ -137,11 +152,17 @@ impl IsaacLauncher {
         Ok(Self {
             base: url.trim_end_matches('/').to_string(),
             http,
+            tools,
         })
     }
 
-    async fn call(&self, name: &str, args: Value, timeout: Duration) -> Result<Value, Error> {
-        if !ALLOWED_TOOLS.contains(&name) {
+    pub(crate) async fn call(
+        &self,
+        name: &str,
+        args: Value,
+        timeout: Duration,
+    ) -> Result<Value, Error> {
+        if !self.tools.contains(&name) {
             return Err(Error::new(format!("launcher tool {name} is not allowed")));
         }
         let response = self
@@ -316,5 +337,22 @@ mod tests {
             let err = launcher.call(tool, json!({}), SHORT).await.unwrap_err();
             assert!(err.to_string().contains("not allowed"), "{tool}: {err}");
         }
+    }
+
+    #[tokio::test]
+    async fn the_perception_client_cannot_move_anything() {
+        let launcher = IsaacLauncher::perception("http://127.0.0.1:9").unwrap();
+        for tool in [
+            "move_ee",
+            "set_gripper",
+            "cancel_goal",
+            "reset_sim",
+            "drive_base",
+            "set_joint_positions",
+        ] {
+            let err = launcher.call(tool, json!({}), SHORT).await.unwrap_err();
+            assert!(err.to_string().contains("not allowed"), "{tool}: {err}");
+        }
+        assert!(!ALLOWED_TOOLS.contains(&"release_arms"));
     }
 }

@@ -1,0 +1,1051 @@
+//! `DdsRobot`: arm motion over Unitree's low-level DDS interface (rt/lowcmd, rt/lowstate), the same messages
+//! the real robot takes. A fast loop on its own thread sends one command per robot state; motion goals are
+//! joint trajectories in robot time (the state's tick), so a simulator slower than real time does not speed
+//! them up.
+//!
+//! Hold means the fast loop keeps sending the current setpoint, never that it stops sending. A cancelled goal
+//! freezes its arm at the setpoint of that instant, velocity target zero. An aborted goal (follow error, timeout)
+//! holds the measured pose; lost robot state aborts every goal and freezes the setpoints. Another program
+//! writing rt/lowcmd refuses the start, or stops the driver.
+//!
+//! There is no collision avoidance: the arm moves in joint space between IK solutions.
+
+use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+use serde_json::{Value, json};
+
+use super::g1d::{Body, Posture, side};
+use super::msg::{
+    self, DEX1, DEX1_FULL_WIDTH, DEX1_OPEN_Q, LEFT_ARM, LowCmd, MOTORS, RIGHT_ARM, Targets,
+    WAIST_YAW,
+};
+use crate::Error;
+use crate::kin::Pose;
+use crate::log::Log;
+use crate::robot::{Arm, Camera, GoalState, IsaacLauncher, Robot, SceneObject};
+
+/// The robot's state as the driver needs it.
+#[derive(Clone, Copy, Debug)]
+pub struct BodyState {
+    pub q: [f32; MOTORS],
+    pub dq: [f32; MOTORS],
+    /// Robot time [ms] (the simulator: simulated time).
+    pub tick: u32,
+    pub mode_machine: u8,
+    /// Lift height [m] (rt/hispeed_state).
+    pub lift: f64,
+    /// Waist pitch [rad] (rt/waistpitchstate).
+    pub waist_pitch: f64,
+}
+
+/// The DDS link to the robot.
+pub trait Bus: Send + 'static {
+    /// The newest state, waiting up to `timeout` for one newer than the last returned.
+    fn recv(&mut self, timeout: Duration) -> Option<BodyState>;
+    fn send(&mut self, cmd: &LowCmd) -> Result<(), Error>;
+    /// rt/lowcmd messages from other programs since the last call.
+    fn foreign_commands(&mut self) -> u32;
+}
+
+/// Only the simulator in this version: domain 1 on the loopback interface, as unitree_sim_isaaclab runs it. A
+/// real robot (domain 0, its network interface) needs gain ramps and an operator confirmation first.
+pub fn check_simulator(domain: u32, iface: &str) -> Result<(), Error> {
+    if domain == 1 && iface == "lo" {
+        Ok(())
+    } else {
+        Err(Error::new(
+            "the DDS driver only drives the simulator (domain 1 on lo) in this version, not a real robot",
+        ))
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct Config {
+    /// No new state for this long: the state is lost.
+    pub stale: Duration,
+    /// Peak joint speed of a trajectory [rad/s].
+    pub max_speed: f64,
+    /// IK keeps every joint this far inside its limits [rad].
+    pub limit_margin: f64,
+    pub tol_mm: f64,
+    pub tol_deg: f64,
+    /// Within tolerance this long [ms robot time]: succeeded.
+    pub settle_ms: u32,
+    /// After the trajectory ends, at most this long to settle [ms robot time].
+    pub timeout_ms: u32,
+    /// Measured arm joint this far from its setpoint [rad]: aborted.
+    pub max_follow: f64,
+    /// Gripper motion: ramp, then still (motor speed below 0.05/s) this long, at most `grip_timeout_ms`.
+    pub grip_ramp_ms: u32,
+    pub grip_still_ms: u32,
+    pub grip_timeout_ms: u32,
+    /// Look for other rt/lowcmd writers this long before taking over.
+    pub conflict_window: Duration,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            stale: Duration::from_secs(3),
+            max_speed: 0.6,
+            limit_margin: 0.05,
+            tol_mm: 5.0,
+            tol_deg: 2.0,
+            settle_ms: 300,
+            timeout_ms: 10_000,
+            max_follow: 0.5,
+            grip_ramp_ms: 1000,
+            grip_still_ms: 300,
+            grip_timeout_ms: 8000,
+            conflict_window: Duration::from_secs(1),
+        }
+    }
+}
+
+const ARMS: [Arm; 2] = [Arm::Left, Arm::Right];
+const SLOTS: [[usize; 7]; 2] = [LEFT_ARM, RIGHT_ARM];
+/// Below this joint speed [rad/s] an arm counts as still.
+const STILL: f32 = 0.05;
+const KEPT_GOALS: usize = 50;
+
+struct Goal {
+    arm: usize,
+    status: &'static str,
+    message: String,
+    target: Pose,
+    err: Option<(f64, f64)>,
+}
+
+/// A quintic (minimum-jerk) joint trajectory, in robot time.
+#[derive(Clone, Copy)]
+struct Motion {
+    goal: u64,
+    q0: [f64; 7],
+    q1: [f64; 7],
+    t0: u32,
+    duration_ms: f64,
+    settled_since: Option<u32>,
+}
+
+impl Motion {
+    fn at(&self, tick: u32) -> [f64; 7] {
+        let s = (f64::from(tick.wrapping_sub(self.t0)) / self.duration_ms).clamp(0.0, 1.0);
+        let k = s * s * s * (10.0 - 15.0 * s + 6.0 * s * s);
+        std::array::from_fn(|j| self.q0[j] + k * (self.q1[j] - self.q0[j]))
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Grip {
+    from: f64,
+    to: f64,
+    t0: u32,
+    still_since: Option<u32>,
+    done: bool,
+}
+
+/// After a cancel: when did the arm stop moving?
+struct Watch {
+    arm: usize,
+    goal: u64,
+    since: Instant,
+    tick: u32,
+}
+
+/// The driver's state, advanced once per fast-loop cycle by `step`.
+struct Core {
+    body: Arc<Body>,
+    cfg: Config,
+    state: BodyState,
+    fresh: Instant,
+    setpoint: [[f64; 7]; 2],
+    motion: [Option<Motion>; 2],
+    waist_yaw: f64,
+    grip_q: [f64; 2],
+    grip: [Option<Grip>; 2],
+    goals: BTreeMap<u64, Goal>,
+    next_goal: u64,
+    fault: Option<String>,
+    sent: u64,
+    watch: Option<Watch>,
+    events: Vec<(&'static str, Value)>,
+}
+
+fn arm_q(st: &BodyState, arm: usize) -> [f64; 7] {
+    SLOTS[arm].map(|s| f64::from(st.q[s]))
+}
+
+fn posture(st: &BodyState) -> Posture {
+    Posture {
+        lift: st.lift,
+        waist_pitch: st.waist_pitch,
+        waist_yaw: f64::from(st.q[WAIST_YAW]),
+    }
+}
+
+fn goal_id(n: u64) -> String {
+    format!("dds-{n}")
+}
+
+fn parse_id(id: &str) -> Result<u64, Error> {
+    id.strip_prefix("dds-")
+        .and_then(|n| n.parse().ok())
+        .ok_or_else(|| Error::new(format!("unknown goal {id}")))
+}
+
+impl Core {
+    fn new(body: Arc<Body>, cfg: Config, st: BodyState) -> Self {
+        Core {
+            body,
+            cfg,
+            fresh: Instant::now(),
+            setpoint: [arm_q(&st, 0), arm_q(&st, 1)],
+            motion: [None, None],
+            waist_yaw: f64::from(st.q[WAIST_YAW]),
+            grip_q: DEX1.map(|s| f64::from(st.q[s])),
+            grip: [None, None],
+            goals: BTreeMap::new(),
+            next_goal: 1,
+            fault: None,
+            sent: 0,
+            watch: None,
+            events: Vec::new(),
+            state: st,
+        }
+    }
+
+    fn finish(&mut self, id: u64, status: &'static str, message: String) {
+        if let Some(g) = self.goals.get_mut(&id) {
+            g.status = status;
+            g.message = message;
+        }
+    }
+
+    fn tcp_error(&self, arm: usize, target: &Pose) -> (f64, f64) {
+        let q = self.body.q(
+            &posture(&self.state),
+            &[arm_q(&self.state, 0), arm_q(&self.state, 1)],
+        );
+        let (pos, rot) = self.body.tcp(&q, ARMS[arm]).error_to(target);
+        (pos * 1e3, rot.to_degrees())
+    }
+
+    /// End an arm's motion: aborted, holding the measured pose.
+    fn abort(&mut self, arm: usize, message: String) {
+        if let Some(m) = self.motion[arm].take() {
+            self.finish(m.goal, "aborted", message);
+        }
+        self.setpoint[arm] = arm_q(&self.state, arm);
+    }
+
+    /// Another program writes rt/lowcmd: stop commanding, end every goal.
+    fn conflict(&mut self) {
+        if self.fault.is_some() {
+            return;
+        }
+        let why = "another program publishes rt/lowcmd: the DDS driver stopped commanding";
+        for arm in 0..2 {
+            if let Some(m) = self.motion[arm].take() {
+                self.finish(m.goal, "aborted", why.into());
+            }
+        }
+        self.fault = Some(why.into());
+        self.events
+            .push(("dds_conflict", json!({"tick": self.state.tick})));
+    }
+
+    /// One fast-loop cycle: take the new state (if any), advance goals and grippers, build the command.
+    fn step(&mut self, new: Option<BodyState>, now: Instant) -> Option<LowCmd> {
+        if self.fault.is_some() {
+            return None;
+        }
+        match new {
+            Some(st) => {
+                self.state = st;
+                self.fresh = now;
+            }
+            None if now.duration_since(self.fresh) > self.cfg.stale => {
+                // keep the setpoints frozen where they are; nothing new can be measured
+                for arm in 0..2 {
+                    if let Some(m) = self.motion[arm].take() {
+                        self.finish(
+                            m.goal,
+                            "aborted",
+                            "robot state lost: holding the last setpoint".into(),
+                        );
+                        self.events
+                            .push(("dds_stale", json!({"goal": goal_id(m.goal)})));
+                    }
+                }
+            }
+            None => {}
+        }
+        let tick = self.state.tick;
+        for arm in 0..2 {
+            self.advance(arm, tick);
+        }
+        self.advance_grips(tick);
+        self.check_still(now);
+
+        let q = self.body.q(
+            &posture(&self.state),
+            &[arm_q(&self.state, 0), arm_q(&self.state, 1)],
+        );
+        let targets = Targets {
+            arm: self.setpoint,
+            arm_tau: self.body.gravity(&q),
+            waist_yaw: self.waist_yaw,
+            grip_q: self.grip_q,
+        };
+        self.sent += 1;
+        Some(msg::lowcmd(
+            &self.state.q,
+            self.state.mode_machine,
+            &targets,
+        ))
+    }
+
+    fn advance(&mut self, arm: usize, tick: u32) {
+        let Some(mut m) = self.motion[arm] else {
+            return;
+        };
+        self.setpoint[arm] = m.at(tick);
+        let measured = arm_q(&self.state, arm);
+        let (j, follow) = (0..7)
+            .map(|j| (j, (measured[j] - self.setpoint[arm][j]).abs()))
+            .fold((0, 0.0), |a, b| if b.1 > a.1 { b } else { a });
+        if follow > self.cfg.max_follow {
+            return self.abort(
+                arm,
+                format!("follow error {follow:.2} rad at arm joint {j}: holding"),
+            );
+        }
+        let elapsed = f64::from(tick.wrapping_sub(m.t0));
+        if elapsed < m.duration_ms {
+            return;
+        }
+        let target = self.goals[&m.goal].target;
+        let (pos, rot) = self.tcp_error(arm, &target);
+        if let Some(g) = self.goals.get_mut(&m.goal) {
+            g.err = Some((pos, rot));
+        }
+        if pos <= self.cfg.tol_mm && rot <= self.cfg.tol_deg {
+            let since = *m.settled_since.get_or_insert(tick);
+            if tick.wrapping_sub(since) >= self.cfg.settle_ms {
+                self.motion[arm] = None;
+                self.setpoint[arm] = m.q1;
+                return self.finish(m.goal, "succeeded", "reached: holding".into());
+            }
+        } else {
+            m.settled_since = None;
+        }
+        if elapsed > m.duration_ms + f64::from(self.cfg.timeout_ms) {
+            return self.abort(
+                arm,
+                format!("did not settle: {pos:.1} mm / {rot:.1} deg off, holding"),
+            );
+        }
+        self.motion[arm] = Some(m);
+    }
+
+    fn advance_grips(&mut self, tick: u32) {
+        for (g, slot) in DEX1.into_iter().enumerate() {
+            let Some(mut grip) = self.grip[g] else {
+                continue;
+            };
+            if grip.done {
+                continue;
+            }
+            let t = tick.wrapping_sub(grip.t0);
+            let s = (f64::from(t) / f64::from(self.cfg.grip_ramp_ms)).min(1.0);
+            self.grip_q[g] = grip.from + s * (grip.to - grip.from);
+            if s >= 1.0 && self.state.dq[slot].abs() < STILL {
+                let since = *grip.still_since.get_or_insert(tick);
+                grip.done = tick.wrapping_sub(since) >= self.cfg.grip_still_ms;
+            } else {
+                grip.still_since = None;
+            }
+            grip.done |= t > self.cfg.grip_ramp_ms + self.cfg.grip_timeout_ms;
+            self.grip[g] = Some(grip);
+        }
+    }
+
+    fn check_still(&mut self, now: Instant) {
+        let Some(w) = &self.watch else { return };
+        let speed = SLOTS[w.arm]
+            .iter()
+            .map(|&s| self.state.dq[s].abs())
+            .fold(0.0, f32::max);
+        if speed < STILL {
+            self.events.push((
+                "dds_still",
+                json!({"goal": goal_id(w.goal), "after_cancel_ms": now.duration_since(w.since).as_secs_f64() * 1e3,
+                       "robot_ms": self.state.tick.wrapping_sub(w.tick)}),
+            ));
+            self.watch = None;
+        }
+    }
+
+    fn ready(&self) -> Result<(), Error> {
+        if let Some(f) = &self.fault {
+            return Err(Error::new(f.clone()));
+        }
+        if self.fresh.elapsed() > self.cfg.stale {
+            return Err(Error::new("no fresh robot state"));
+        }
+        Ok(())
+    }
+
+    fn move_to(&mut self, arm: Arm, target: Pose) -> Result<String, Error> {
+        self.ready()?;
+        let a = side(arm);
+        let q = self.body.q(&posture(&self.state), &self.setpoint);
+        let q1 = self
+            .body
+            .ik(arm, &q, &target, self.cfg.limit_margin)
+            .map_err(|e| {
+                Error::new(format!(
+                    "pose out of reach (closest {:.0} mm / {:.0} deg): nothing moved",
+                    e.pos_mm, e.rot_deg
+                ))
+            })?;
+        if let Some(old) = self.motion[a].take() {
+            self.finish(old.goal, "preempted", "preempted by a newer goal".into());
+        }
+        let q0 = self.setpoint[a];
+        let longest = (0..7).map(|j| (q1[j] - q0[j]).abs()).fold(0.0, f64::max);
+        // the quintic's peak speed is 1.875 x the mean speed
+        let duration_ms = (1.875 * longest / self.cfg.max_speed * 1e3).max(300.0);
+        let id = self.next_goal;
+        self.next_goal += 1;
+        self.motion[a] = Some(Motion {
+            goal: id,
+            q0,
+            q1,
+            t0: self.state.tick,
+            duration_ms,
+            settled_since: None,
+        });
+        self.goals.insert(
+            id,
+            Goal {
+                arm: a,
+                status: "executing",
+                message: String::new(),
+                target,
+                err: None,
+            },
+        );
+        while self.goals.len() > KEPT_GOALS {
+            self.goals.pop_first();
+        }
+        Ok(goal_id(id))
+    }
+
+    /// Freeze the goal's arm at its current setpoint. Returns the final status and the frame count to wait for.
+    fn cancel(&mut self, id: u64, now: Instant) -> Result<(&'static str, u64), Error> {
+        let g = self
+            .goals
+            .get(&id)
+            .ok_or_else(|| Error::new(format!("unknown goal {}", goal_id(id))))?;
+        let arm = g.arm;
+        if self.motion[arm].is_some_and(|m| m.goal == id) {
+            self.motion[arm] = None; // the setpoint stays where the last frame put it
+            self.finish(id, "canceled", "canceled: the arm holds where it is".into());
+            self.watch = Some(Watch {
+                arm,
+                goal: id,
+                since: now,
+                tick: self.state.tick,
+            });
+            self.events.push((
+                "dds_freeze",
+                json!({"goal": goal_id(id), "tick": self.state.tick}),
+            ));
+        }
+        Ok((self.goals[&id].status, self.sent))
+    }
+
+    fn goal_state(&self, id: u64) -> Result<GoalState, Error> {
+        let g = self
+            .goals
+            .get(&id)
+            .ok_or_else(|| Error::new(format!("unknown goal {}", goal_id(id))))?;
+        Ok(GoalState {
+            status: g.status.to_string(),
+            message: g.message.clone(),
+            pos_err_mm: g.err.map_or(
+                Value::Null,
+                |(mm, _)| json!({ARMS[g.arm].name(): (mm * 100.0).round() / 100.0}),
+            ),
+        })
+    }
+
+    fn start_grip(&mut self, arm: Arm, close: bool) -> Result<(), Error> {
+        self.ready()?;
+        let g = side(arm);
+        let to = if close { 0.0 } else { DEX1_OPEN_Q };
+        self.grip[g] = Some(Grip {
+            from: self.grip_q[g],
+            to,
+            t0: self.state.tick,
+            still_since: None,
+            done: false,
+        });
+        Ok(())
+    }
+
+    fn grip_result(&self, arm: Arm) -> Option<Value> {
+        let g = side(arm);
+        let grip = self.grip[g]?;
+        if !grip.done {
+            return None;
+        }
+        let width = |q: f64| (q / DEX1_OPEN_Q * DEX1_FULL_WIDTH * 1e4).round() / 1e4;
+        let measured = width(f64::from(self.state.q[DEX1[g]]));
+        let commanded = width(grip.to);
+        Some(
+            json!({"commanded_m": commanded, "measured_m": measured, "holding": measured - commanded > 0.003}),
+        )
+    }
+
+    fn pose_state(&self) -> Value {
+        let p = posture(&self.state);
+        let q = self
+            .body
+            .q(&p, &[arm_q(&self.state, 0), arm_q(&self.state, 1)]);
+        let pose = |arm| {
+            let t = self.body.tcp(&q, arm);
+            json!({"pos": t.p.map(|v| (v * 1e5).round() / 1e5), "quat_xyzw": t.quat_xyzw().map(|v| (v * 1e5).round() / 1e5)})
+        };
+        json!({"left": pose(Arm::Left), "right": pose(Arm::Right), "lift": p.lift,
+               "waist_pitch": p.waist_pitch, "waist_yaw": p.waist_yaw, "tick": self.state.tick})
+    }
+}
+
+pub struct DdsRobot {
+    core: Arc<Mutex<Core>>,
+    stop: Arc<AtomicBool>,
+    thread: Option<JoinHandle<()>>,
+    perception: Option<IsaacLauncher>,
+}
+
+impl DdsRobot {
+    /// Take over the arms: wait for the robot's state, make sure nobody else writes rt/lowcmd, hold the measured
+    /// pose. In simulation, release the launcher's arm control first (`IsaacLauncher::perception` + `release`).
+    pub fn start(
+        mut bus: Box<dyn Bus>,
+        body: Body,
+        cfg: Config,
+        perception: Option<IsaacLauncher>,
+        trace: Option<Arc<Log>>,
+    ) -> Result<Self, Error> {
+        let t0 = Instant::now();
+        let mut state = None;
+        while state.is_none() {
+            if t0.elapsed() > Duration::from_secs(5) {
+                return Err(Error::new(
+                    "no rt/lowstate (with lift and waist pitch) within 5 s",
+                ));
+            }
+            state = bus.recv(Duration::from_millis(50));
+        }
+        let t1 = Instant::now();
+        let mut foreign = bus.foreign_commands();
+        while t1.elapsed() < cfg.conflict_window {
+            if let Some(st) = bus.recv(Duration::from_millis(20)) {
+                state = Some(st);
+            }
+            foreign += bus.foreign_commands();
+        }
+        if foreign > 0 {
+            return Err(Error::new(
+                "another program publishes rt/lowcmd (the launcher's move_ee, teleoperation?): not taking over",
+            ));
+        }
+        let core = Arc::new(Mutex::new(Core::new(
+            Arc::new(body),
+            cfg,
+            state.unwrap_or_else(|| unreachable!()),
+        )));
+        let stop = Arc::new(AtomicBool::new(false));
+        let thread = {
+            let (core, stop) = (core.clone(), stop.clone());
+            std::thread::Builder::new()
+                .name("dds-fast-loop".into())
+                .spawn(move || fast_loop(bus, core, stop, trace))
+                .map_err(|e| Error::new(format!("cannot start the fast loop: {e}")))?
+        };
+        Ok(Self {
+            core,
+            stop,
+            thread: Some(thread),
+            perception,
+        })
+    }
+
+    fn core(&self) -> std::sync::MutexGuard<'_, Core> {
+        self.core.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn perception(&self) -> Result<&IsaacLauncher, Error> {
+        self.perception
+            .as_ref()
+            .ok_or_else(|| Error::new("no perception source for the DDS driver"))
+    }
+}
+
+impl Drop for DdsRobot {
+    fn drop(&mut self) {
+        // The last frame held the setpoints; the simulator keeps applying it.
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
+}
+
+fn fast_loop(
+    mut bus: Box<dyn Bus>,
+    core: Arc<Mutex<Core>>,
+    stop: Arc<AtomicBool>,
+    trace: Option<Arc<Log>>,
+) {
+    while !stop.load(Ordering::Relaxed) {
+        let st = bus.recv(Duration::from_millis(10));
+        let foreign = bus.foreign_commands();
+        let (cmd, events) = {
+            let mut c = core.lock().unwrap_or_else(|e| e.into_inner());
+            if foreign > 0 {
+                c.conflict();
+            }
+            let cmd = c.step(st, Instant::now());
+            (cmd, std::mem::take(&mut c.events))
+        };
+        if let Some(cmd) = cmd
+            && let Err(e) = bus.send(&cmd)
+        {
+            let mut c = core.lock().unwrap_or_else(|e| e.into_inner());
+            c.fault = Some(format!("cannot send rt/lowcmd: {e}"));
+        }
+        if let Some(log) = &trace {
+            for (kind, data) in events {
+                log.event(kind, data);
+            }
+        }
+        if cmd.is_none() {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+}
+
+const POLL: Duration = Duration::from_millis(5);
+
+impl Robot for DdsRobot {
+    async fn move_ee(&self, arm: Arm, pos: [f64; 3], quat_xyzw: [f64; 4]) -> Result<String, Error> {
+        // IK takes well under a millisecond for a reachable pose (G1-D URDF), so it runs under the lock.
+        self.core().move_to(arm, Pose::from_xyzw(pos, quat_xyzw))
+    }
+
+    async fn goal(&self, id: &str, wait: Duration) -> Result<GoalState, Error> {
+        let n = parse_id(id)?;
+        let end = Instant::now() + wait;
+        loop {
+            let g = self.core().goal_state(n)?;
+            if g.is_final() || Instant::now() >= end {
+                return Ok(g);
+            }
+            tokio::time::sleep(POLL).await;
+        }
+    }
+
+    async fn cancel_goal(&self, id: &str) -> Result<String, Error> {
+        let (status, frame) = self.core().cancel(parse_id(id)?, Instant::now())?;
+        // Return once the frozen setpoint is on the wire.
+        let end = Instant::now() + Duration::from_millis(200);
+        while self.core().sent <= frame && self.core().fault.is_none() && Instant::now() < end {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        Ok(status.to_string())
+    }
+
+    async fn grip(&self, arm: Arm, close: bool) -> Result<Value, Error> {
+        self.core().start_grip(arm, close)?;
+        loop {
+            {
+                let c = self.core();
+                if let Some(r) = c.grip_result(arm) {
+                    return Ok(r);
+                }
+                c.ready()?;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    async fn find(&self, query: &str) -> Result<Vec<SceneObject>, Error> {
+        self.perception()?.find(query).await
+    }
+
+    async fn state(&self) -> Result<Value, Error> {
+        let c = self.core();
+        c.ready()?;
+        Ok(c.pose_state())
+    }
+
+    async fn image(&self, camera: Camera) -> Result<Vec<u8>, Error> {
+        self.perception()?.image(camera).await
+    }
+}
+
+impl IsaacLauncher {
+    /// Stop the launcher's own arm control (its move_ee session), so that the DDS driver can take over.
+    pub async fn release(&self) -> Result<(), Error> {
+        self.call("release_arms", json!({}), Duration::from_secs(10))
+            .await
+            .map(|_| ())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::dds::g1d::tests::test_body;
+
+    /// A robot whose joints follow the last command (first order), 10 ms of robot time per state.
+    #[derive(Default)]
+    struct World {
+        q: Vec<f32>,
+        dq: Vec<f32>,
+        tick: u32,
+        sent: Vec<LowCmd>,
+        foreign: u32,
+        dead: bool,
+        stuck: Vec<usize>,
+    }
+
+    #[derive(Clone)]
+    struct FakeBus(Arc<Mutex<World>>);
+
+    impl FakeBus {
+        fn new() -> Self {
+            let mut q = vec![0.0f32; MOTORS];
+            q[DEX1[0]] = 5.4;
+            q[DEX1[1]] = 5.4;
+            Self(Arc::new(Mutex::new(World {
+                q,
+                dq: vec![0.0; MOTORS],
+                ..Default::default()
+            })))
+        }
+        fn w(&self) -> std::sync::MutexGuard<'_, World> {
+            self.0.lock().unwrap()
+        }
+    }
+
+    impl Bus for FakeBus {
+        fn recv(&mut self, timeout: Duration) -> Option<BodyState> {
+            std::thread::sleep(Duration::from_millis(1));
+            let mut w = self.w();
+            if w.dead {
+                drop(w);
+                std::thread::sleep(timeout);
+                return None;
+            }
+            w.tick += 10;
+            if let Some(cmd) = w.sent.last().copied() {
+                for s in 0..MOTORS {
+                    let m = cmd.motor_cmd[s];
+                    if m.mode == 1 && !w.stuck.contains(&s) {
+                        let next = w.q[s] + 0.3 * (m.q - w.q[s]);
+                        w.dq[s] = (next - w.q[s]) / 0.01;
+                        w.q[s] = next;
+                    } else {
+                        w.dq[s] = 0.0;
+                    }
+                }
+            }
+            Some(BodyState {
+                q: std::array::from_fn(|i| w.q[i]),
+                dq: std::array::from_fn(|i| w.dq[i]),
+                tick: w.tick,
+                mode_machine: 0,
+                lift: 0.1,
+                waist_pitch: 0.0,
+            })
+        }
+        fn send(&mut self, cmd: &LowCmd) -> Result<(), Error> {
+            assert_eq!(cmd.crc, msg::lowcmd_crc(cmd));
+            self.w().sent.push(*cmd);
+            Ok(())
+        }
+        fn foreign_commands(&mut self) -> u32 {
+            std::mem::take(&mut self.w().foreign)
+        }
+    }
+
+    fn cfg() -> Config {
+        Config {
+            stale: Duration::from_millis(150),
+            conflict_window: Duration::from_millis(30),
+            max_speed: 3.0,
+            ..Config::default()
+        }
+    }
+
+    fn start(bus: &FakeBus) -> DdsRobot {
+        DdsRobot::start(Box::new(bus.clone()), test_body(), cfg(), None, None).unwrap()
+    }
+
+    /// A pose of the left TCP for known arm joint values.
+    fn left_pose(arm: [f64; 7]) -> ([f64; 3], [f64; 4]) {
+        let body = test_body();
+        let q = body.q(
+            &Posture {
+                lift: 0.1,
+                waist_pitch: 0.0,
+                waist_yaw: 0.0,
+            },
+            &[arm, [0.0; 7]],
+        );
+        let t = body.tcp(&q, Arm::Left);
+        (t.p, t.quat_xyzw())
+    }
+
+    const REACH: [f64; 7] = [-0.8, 0.3, 0.2, 1.2, 0.1, -0.3, 0.2];
+
+    async fn wait_final(robot: &DdsRobot, id: &str) -> GoalState {
+        let g = robot.goal(id, Duration::from_secs(10)).await.unwrap();
+        assert!(g.is_final(), "{g:?}");
+        g
+    }
+
+    #[test]
+    fn only_the_simulator() {
+        assert!(check_simulator(1, "lo").is_ok());
+        for (d, i) in [(0, "lo"), (0, "eth0"), (1, "eth0"), (2, "lo")] {
+            assert!(check_simulator(d, i).is_err(), "{d} {i}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_goal_is_reached_and_held_with_gravity_feed_forward() {
+        let bus = FakeBus::new();
+        let robot = start(&bus);
+        let (p, q) = left_pose(REACH);
+        let id = robot.move_ee(Arm::Left, p, q).await.unwrap();
+        let g = wait_final(&robot, &id).await;
+        assert_eq!(g.status, "succeeded", "{g:?}");
+        assert!(g.pos_err_mm["left"].as_f64().unwrap() <= 5.0);
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        let last = *bus.w().sent.last().unwrap();
+        let left: Vec<f32> = LEFT_ARM.iter().map(|&s| last.motor_cmd[s].q).collect();
+        // held: the arm stays commanded at the goal, with a feed-forward against gravity
+        let pose = robot.state().await.unwrap();
+        let pos: Vec<f64> = pose["left"]["pos"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_f64().unwrap())
+            .collect();
+        assert!(
+            (0..3).all(|i| (pos[i] - p[i]).abs() < 0.005),
+            "{pos:?} vs {p:?}"
+        );
+        assert!(last.motor_cmd[LEFT_ARM[0]].tau.abs() > 0.1, "{left:?}");
+        assert!(last.motor_cmd.iter().all(|m| m.dq == 0.0));
+    }
+
+    #[tokio::test]
+    async fn cancel_freezes_the_setpoint_with_zero_velocity() {
+        let bus = FakeBus::new();
+        let robot = DdsRobot::start(
+            Box::new(bus.clone()),
+            test_body(),
+            Config {
+                max_speed: 0.3,
+                ..cfg()
+            },
+            None,
+            None,
+        )
+        .unwrap();
+        let (p, q) = left_pose(REACH);
+        let id = robot.move_ee(Arm::Left, p, q).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        assert_eq!(robot.cancel_goal(&id).await.unwrap(), "canceled");
+        let n = bus.w().sent.len();
+        let frozen = bus.w().sent[n - 1];
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let sent = bus.w().sent.clone();
+        assert!(
+            sent.len() > n + 5,
+            "the driver keeps sending while it holds"
+        );
+        for cmd in &sent[n..] {
+            for &s in &LEFT_ARM {
+                assert_eq!(cmd.motor_cmd[s].q, frozen.motor_cmd[s].q);
+                assert_eq!(cmd.motor_cmd[s].dq, 0.0);
+            }
+        }
+        // frozen on the way, short of the goal
+        assert!((f64::from(frozen.motor_cmd[LEFT_ARM[0]].q) - REACH[0]).abs() > 0.05);
+        assert_eq!(
+            robot.goal(&id, Duration::ZERO).await.unwrap().status,
+            "canceled"
+        );
+        assert_eq!(robot.cancel_goal(&id).await.unwrap(), "canceled");
+    }
+
+    #[tokio::test]
+    async fn a_new_goal_preempts_the_old_one() {
+        let bus = FakeBus::new();
+        let robot = start(&bus);
+        let (p, q) = left_pose(REACH);
+        let first = robot.move_ee(Arm::Left, p, q).await.unwrap();
+        let (p2, q2) = left_pose([-0.4, 0.2, 0.0, 0.8, 0.0, 0.0, 0.0]);
+        let second = robot.move_ee(Arm::Left, p2, q2).await.unwrap();
+        assert_eq!(
+            robot.goal(&first, Duration::ZERO).await.unwrap().status,
+            "preempted"
+        );
+        assert_eq!(wait_final(&robot, &second).await.status, "succeeded");
+    }
+
+    #[tokio::test]
+    async fn an_unreachable_pose_moves_nothing() {
+        let bus = FakeBus::new();
+        let robot = start(&bus);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let before = bus.w().sent.last().unwrap().motor_cmd;
+        let err = robot
+            .move_ee(Arm::Left, [1.5, 0.15, 0.9], [0.0, 0.0, 0.0, 1.0])
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("out of reach"), "{err}");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let after = bus.w().sent.last().unwrap().motor_cmd;
+        for &s in LEFT_ARM.iter().chain(&RIGHT_ARM) {
+            assert_eq!(before[s].q, after[s].q);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_follow_error_aborts_and_holds_the_measured_pose() {
+        let bus = FakeBus::new();
+        bus.w().stuck.push(LEFT_ARM[3]); // the elbow does not move
+        let robot = start(&bus);
+        let (p, q) = left_pose(REACH);
+        let id = robot.move_ee(Arm::Left, p, q).await.unwrap();
+        let g = wait_final(&robot, &id).await;
+        assert_eq!(g.status, "aborted");
+        assert!(g.message.contains("follow error"), "{}", g.message);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let last = *bus.w().sent.last().unwrap();
+        assert_eq!(last.motor_cmd[LEFT_ARM[3]].q, 0.0); // the measured elbow
+    }
+
+    #[tokio::test]
+    async fn lost_state_aborts_and_keeps_holding() {
+        let bus = FakeBus::new();
+        let robot = DdsRobot::start(
+            Box::new(bus.clone()),
+            test_body(),
+            Config {
+                max_speed: 0.3,
+                ..cfg()
+            },
+            None,
+            None,
+        )
+        .unwrap();
+        let (p, q) = left_pose(REACH);
+        let id = robot.move_ee(Arm::Left, p, q).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        bus.w().dead = true;
+        let g = wait_final(&robot, &id).await;
+        assert_eq!(g.status, "aborted");
+        assert!(g.message.contains("state lost"), "{}", g.message);
+        let n = bus.w().sent.len();
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert!(bus.w().sent.len() > n, "still sending the frozen setpoint");
+        assert!(robot.move_ee(Arm::Left, p, q).await.is_err());
+    }
+
+    #[test]
+    fn another_writer_refuses_the_start() {
+        let bus = FakeBus::new();
+        bus.w().foreign = 1;
+        let err = DdsRobot::start(Box::new(bus.clone()), test_body(), cfg(), None, None)
+            .err()
+            .unwrap();
+        assert!(err.to_string().contains("not taking over"), "{err}");
+        assert!(bus.w().sent.is_empty());
+    }
+
+    #[tokio::test]
+    async fn another_writer_while_running_stops_the_driver() {
+        let bus = FakeBus::new();
+        let robot = DdsRobot::start(
+            Box::new(bus.clone()),
+            test_body(),
+            Config {
+                max_speed: 0.3,
+                ..cfg()
+            },
+            None,
+            None,
+        )
+        .unwrap();
+        let (p, q) = left_pose(REACH);
+        let id = robot.move_ee(Arm::Left, p, q).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        bus.w().foreign = 3;
+        let g = wait_final(&robot, &id).await;
+        assert_eq!(g.status, "aborted");
+        assert!(g.message.contains("another program"), "{}", g.message);
+        let n = bus.w().sent.len();
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        assert_eq!(bus.w().sent.len(), n, "no command after a conflict");
+        assert!(robot.move_ee(Arm::Left, p, q).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn grippers_report_the_measured_opening() {
+        let bus = FakeBus::new();
+        let robot = start(&bus);
+        let r = robot.grip(Arm::Right, true).await.unwrap();
+        assert_eq!(
+            r,
+            json!({"commanded_m": 0.0, "measured_m": 0.0, "holding": false})
+        );
+        bus.w().stuck.push(DEX1[0]); // something between the left fingers
+        bus.w().q[DEX1[0]] = 2.7;
+        let r = robot.grip(Arm::Left, true).await.unwrap();
+        assert_eq!(r["holding"], true, "{r}");
+        assert_eq!(r["measured_m"], 0.041);
+        let r = robot.grip(Arm::Right, false).await.unwrap();
+        assert_eq!(r["commanded_m"], 0.082);
+    }
+
+    #[test]
+    fn trajectories_are_minimum_jerk_in_robot_time() {
+        let m = Motion {
+            goal: 1,
+            q0: [0.0; 7],
+            q1: [1.0; 7],
+            t0: u32::MAX - 100,
+            duration_ms: 1000.0,
+            settled_since: None,
+        };
+        assert_eq!(m.at(u32::MAX - 100)[0], 0.0);
+        assert!((m.at(399)[0] - 0.5).abs() < 1e-9); // wraps: 500 ms after t0
+        assert_eq!(m.at(5000)[0], 1.0);
+        // no step at either end
+        assert!(m.at(u32::MAX - 90)[0] < 1e-4);
+    }
+}
