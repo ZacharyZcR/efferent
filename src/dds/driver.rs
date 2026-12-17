@@ -248,7 +248,10 @@ struct Core {
     goals: BTreeMap<u64, Goal>,
     next_goal: u64,
     fault: Option<String>,
+    stepped: u64,
     sent: u64,
+    base_stepped: u64,
+    base_sent: u64,
     watch: Option<Watch>,
     events: Vec<(&'static str, Value)>,
     drive: Option<Drive>,
@@ -296,7 +299,10 @@ impl Core {
             goals: BTreeMap::new(),
             next_goal: 1,
             fault: None,
+            stepped: 0,
             sent: 0,
+            base_stepped: 0,
+            base_sent: 0,
             watch: None,
             events: Vec::new(),
             drive: None,
@@ -587,7 +593,6 @@ impl Core {
             waist_yaw: self.waist_yaw,
             grip_q: self.grip_q,
         };
-        self.sent += 1;
         Some(msg::lowcmd(
             &self.state.q,
             self.state.mode_machine,
@@ -822,19 +827,28 @@ impl Core {
         Ok(goal_id(id))
     }
 
-    /// Freeze the goal's arm or gripper at its current setpoint. Returns the final status and the frame count to wait for.
-    fn cancel(&mut self, id: u64, now: Instant) -> Result<(&'static str, u64), Error> {
+    /// Freeze the goal's arm or gripper at its current setpoint. Returns the final status, whether it is a base
+    /// goal, and the confirmed-sent frame sequence to wait for when an active goal was stopped.
+    fn cancel(
+        &mut self,
+        id: u64,
+        now: Instant,
+    ) -> Result<(&'static str, bool, Option<u64>), Error> {
         let g = self
             .goals
             .get(&id)
             .ok_or_else(|| Error::new(format!("unknown goal {}", goal_id(id))))?;
         let arm = g.arm;
         if arm == BASE {
-            if self.drive.as_ref().is_some_and(|d| d.goal == id) {
+            let wait = if self.drive.as_ref().is_some_and(|d| d.goal == id) {
                 self.end_drive("canceled", "canceled: the base brakes".into());
-            }
-            return Ok((self.goals[&id].status, self.sent));
+                Some(self.base_stepped + 1)
+            } else {
+                None
+            };
+            return Ok((self.goals[&id].status, true, wait));
         }
+        let mut wait = None;
         if self.motion[arm].as_ref().is_some_and(|m| m.goal == id) {
             self.motion[arm] = None; // the setpoint stays where the last frame put it
             self.finish(id, "canceled", "canceled: the arm holds where it is".into());
@@ -848,6 +862,7 @@ impl Core {
                 "dds_freeze",
                 json!({"goal": goal_id(id), "tick": self.state.tick}),
             ));
+            wait = Some(self.stepped + 1);
         } else if self.grip[arm].as_ref().is_some_and(|gr| gr.goal == id) {
             self.grip[arm] = None; // grip_q stays where the last frame put it
             self.finish(
@@ -859,8 +874,9 @@ impl Core {
                 "dds_freeze",
                 json!({"goal": goal_id(id), "tick": self.state.tick, "grip_q": (self.grip_q[arm] * 1e3).round() / 1e3}),
             ));
+            wait = Some(self.stepped + 1);
         }
-        Ok((self.goals[&id].status, self.sent))
+        Ok((self.goals[&id].status, false, wait))
     }
 
     fn goal_state(&self, id: u64) -> Result<GoalState, Error> {
@@ -1080,7 +1096,7 @@ fn fast_loop(
         let st = bus.recv(Duration::from_millis(10));
         let foreign = bus.foreign_commands();
         let foreign_base = bus.foreign_base();
-        let (cmd, twist, events) = {
+        let (cmd, cmd_seq, twist, base_seq, events) = {
             let mut c = core.lock().unwrap_or_else(|e| e.into_inner());
             if foreign > 0 {
                 c.conflict();
@@ -1089,19 +1105,38 @@ fn fast_loop(
                 c.base_conflict(Instant::now());
             }
             let cmd = c.step(st, Instant::now());
-            (cmd, c.twist.take(), std::mem::take(&mut c.events))
+            let twist = c.twist.take();
+            if twist.is_some() {
+                c.base_stepped += 1;
+            }
+            if cmd.is_some() {
+                c.stepped += 1;
+            }
+            (
+                cmd,
+                c.stepped,
+                twist,
+                c.base_stepped,
+                std::mem::take(&mut c.events),
+            )
         };
-        if let Some((lin, ang)) = twist
-            && let Err(e) = bus.send_base(lin, ang)
-        {
-            let mut c = core.lock().unwrap_or_else(|e| e.into_inner());
-            c.end_drive("aborted", format!("cannot send rt/cmd_vel_no_limit: {e}"));
+        if let Some((lin, ang)) = twist {
+            match bus.send_base(lin, ang) {
+                Ok(()) => core.lock().unwrap_or_else(|e| e.into_inner()).base_sent = base_seq,
+                Err(e) => {
+                    let mut c = core.lock().unwrap_or_else(|e| e.into_inner());
+                    c.end_drive("aborted", format!("cannot send rt/cmd_vel_no_limit: {e}"));
+                }
+            }
         }
-        if let Some(cmd) = cmd
-            && let Err(e) = bus.send(&cmd)
-        {
-            let mut c = core.lock().unwrap_or_else(|e| e.into_inner());
-            c.fault = Some(format!("cannot send rt/lowcmd: {e}"));
+        if let Some(cmd) = cmd {
+            match bus.send(&cmd) {
+                Ok(()) => core.lock().unwrap_or_else(|e| e.into_inner()).sent = cmd_seq,
+                Err(e) => {
+                    let mut c = core.lock().unwrap_or_else(|e| e.into_inner());
+                    c.fault = Some(format!("cannot send rt/lowcmd: {e}"));
+                }
+            }
         }
         if let Some(log) = &trace {
             for (kind, data) in events {
@@ -1135,11 +1170,30 @@ impl Robot for DdsRobot {
     }
 
     async fn cancel_goal(&self, id: &str) -> Result<String, Error> {
-        let (status, frame) = self.core().cancel(parse_id(id)?, Instant::now())?;
-        // Return once the frozen setpoint is on the wire.
-        let end = Instant::now() + Duration::from_millis(200);
-        while self.core().sent <= frame && self.core().fault.is_none() && Instant::now() < end {
-            tokio::time::sleep(Duration::from_millis(1)).await;
+        let (status, is_base, wait_seq) = self.core().cancel(parse_id(id)?, Instant::now())?;
+        // Return once a post-cancel frozen/brake frame has actually been written to the bus.
+        if let Some(target) = wait_seq {
+            let end = Instant::now() + Duration::from_millis(200);
+            loop {
+                {
+                    let c = self.core();
+                    if !is_base && let Some(f) = &c.fault {
+                        return Err(Error::new(f.clone()));
+                    }
+                    let sent = if is_base { c.base_sent } else { c.sent };
+                    if sent >= target {
+                        break;
+                    }
+                }
+                if Instant::now() >= end {
+                    return Err(Error::new(
+                        "cancel not confirmed: no hold frame sent within 200 ms",
+                    ));
+                }
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        } else if !is_base && let Some(f) = &self.core().fault {
+            return Err(Error::new(f.clone()));
         }
         Ok(status.to_string())
     }
@@ -1232,6 +1286,7 @@ mod tests {
         base_sent: Vec<(u32, f64, f64)>,
         base_stuck: bool,
         foreign_base: u32,
+        fail_send: bool,
     }
 
     #[derive(Clone)]
@@ -1310,7 +1365,11 @@ mod tests {
         }
         fn send(&mut self, cmd: &LowCmd) -> Result<(), Error> {
             assert_eq!(cmd.crc, msg::lowcmd_crc(cmd));
-            self.w().sent.push(*cmd);
+            let mut w = self.w();
+            if w.fail_send {
+                return Err(Error::new("bus write failed"));
+            }
+            w.sent.push(*cmd);
             Ok(())
         }
         fn foreign_commands(&mut self) -> u32 {
@@ -1871,6 +1930,31 @@ mod tests {
         assert_eq!(
             robot.goal(&id, Duration::ZERO).await.unwrap().status,
             "canceled"
+        );
+    }
+
+    #[tokio::test]
+    async fn cancel_fails_when_hold_frame_cannot_be_sent() {
+        let bus = FakeBus::new();
+        let robot = DdsRobot::start(
+            Box::new(bus.clone()),
+            test_body(),
+            Config {
+                max_speed: 0.3,
+                ..cfg()
+            },
+            None,
+            None,
+        )
+        .unwrap();
+        let (p, q) = left_pose(REACH);
+        let id = robot.move_ee(Arm::Left, p, q).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        bus.w().fail_send = true;
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(
+            robot.cancel_goal(&id).await.is_err(),
+            "cancel_goal must fail when the bus faults and cannot send a hold frame"
         );
     }
 
