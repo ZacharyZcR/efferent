@@ -435,10 +435,63 @@ pub async fn locate_views<D: Detector>(
 
 /// The detector as a child process speaking JSON lines (tools/detector/owlv2.py): started by `sh -c <command>`,
 /// one request at a time. A request that takes longer than `timeout` fails; the process is then not used again.
+/// A request may be dropped half way (its pick was stopped): each request carries an id that the answer echoes,
+/// so the answer to a dropped request is skipped, never taken for a later one.
 pub struct ProcessDetector {
-    io: tokio::sync::Mutex<Option<(ChildStdin, Lines<BufReader<ChildStdout>>)>>,
+    io: tokio::sync::Mutex<Option<Pipe>>,
     child: Mutex<Option<Child>>,
     timeout: Duration,
+}
+
+struct Pipe {
+    stdin: ChildStdin,
+    lines: Lines<BufReader<ChildStdout>>,
+    /// The id of the last request sent.
+    sent: u64,
+    /// A request was dropped while being written: its line is still open.
+    torn: bool,
+    /// Lines ended by us after a torn write: the detector answers each with an error without an id.
+    garbled: u32,
+}
+
+impl Pipe {
+    /// Send `request` as request `id` and read its answer, skipping the answers to dropped requests. Cancel-safe:
+    /// dropped at any point, the next exchange still reads the right answer. Err: the pipe cannot be used again.
+    async fn exchange(&mut self, id: u64, request: &str) -> Result<Value, String> {
+        let io = |e: std::io::Error| e.to_string();
+        if self.torn {
+            self.stdin.write_all(b"\n").await.map_err(io)?;
+            self.torn = false;
+            self.garbled += 1;
+        }
+        self.torn = true;
+        self.stdin.write_all(request.as_bytes()).await.map_err(io)?;
+        self.stdin.write_all(b"\n").await.map_err(io)?;
+        self.torn = false;
+        self.stdin.flush().await.map_err(io)?;
+        loop {
+            // next_line is cancel-safe: a partly read line stays buffered
+            let line = self
+                .lines
+                .next_line()
+                .await
+                .map_err(io)?
+                .ok_or("the process ended")?;
+            let answer: Value =
+                serde_json::from_str(&line).map_err(|_| "an answer is not JSON".to_string())?;
+            match answer["id"].as_u64() {
+                Some(n) if n == id => return Ok(answer),
+                Some(n) if n < id => {} // a dropped request's answer
+                None if self.garbled > 0 && answer["error"].is_string() => self.garbled -= 1,
+                _ => {
+                    return Err(format!(
+                        "an answer for another request: {}",
+                        crate::robot::clip(&line, 80)
+                    ));
+                }
+            }
+        }
+    }
 }
 
 impl ProcessDetector {
@@ -481,46 +534,47 @@ impl ProcessDetector {
             return Err(Error::new("detector: did not report ready"));
         }
         Ok(Self {
-            io: tokio::sync::Mutex::new(Some((stdin, lines))),
+            io: tokio::sync::Mutex::new(Some(Pipe {
+                stdin,
+                lines,
+                sent: 0,
+                torn: false,
+                garbled: 0,
+            })),
             child: Mutex::new(Some(child)),
             timeout,
         })
     }
 
-    async fn ask(&self, request: String) -> Result<Value, Error> {
+    async fn ask(&self, mut request: Value) -> Result<Value, Error> {
         let mut io = self.io.lock().await;
-        let (stdin, lines) = io
+        let pipe = io
             .as_mut()
             .ok_or_else(|| Error::new("detector: the process failed earlier"))?;
-        let exchange = async {
-            stdin.write_all(request.as_bytes()).await?;
-            stdin.write_all(b"\n").await?;
-            stdin.flush().await?;
-            lines.next_line().await
-        };
-        let answer = match tokio::time::timeout(self.timeout, exchange).await {
-            Ok(Ok(Some(line))) => serde_json::from_str::<Value>(&line).ok(),
-            Ok(Ok(None)) => {
-                *io = None;
-                return Err(Error::new("detector: the process ended"));
-            }
-            Ok(Err(e)) => {
-                *io = None;
-                return Err(Error::new(format!("detector: {e}")));
-            }
-            Err(_) => {
-                // a late answer would belong to this request: never read from this process again
-                *io = None;
-                if let Some(mut c) = self.child.lock().unwrap_or_else(|e| e.into_inner()).take() {
-                    let _ = c.start_kill();
+        pipe.sent += 1;
+        let id = pipe.sent;
+        request["id"] = json!(id);
+        let answer =
+            match tokio::time::timeout(self.timeout, pipe.exchange(id, &request.to_string())).await
+            {
+                Ok(Ok(answer)) => answer,
+                Ok(Err(e)) => {
+                    *io = None;
+                    return Err(Error::new(format!("detector: {e}")));
                 }
-                return Err(Error::new(format!(
-                    "detector: no answer within {} s",
-                    self.timeout.as_secs()
-                )));
-            }
-        };
-        let answer = answer.ok_or_else(|| Error::new("detector: the answer is not JSON"))?;
+                Err(_) => {
+                    // a process that hangs is not asked again
+                    *io = None;
+                    if let Some(mut c) = self.child.lock().unwrap_or_else(|e| e.into_inner()).take()
+                    {
+                        let _ = c.start_kill();
+                    }
+                    return Err(Error::new(format!(
+                        "detector: no answer within {} s",
+                        self.timeout.as_secs()
+                    )));
+                }
+            };
         if let Some(e) = answer["error"].as_str() {
             return Err(Error::new(format!(
                 "detector: {}",
@@ -540,7 +594,7 @@ impl Detector for ProcessDetector {
             Query::Text(t) => request["text"] = json!([t]),
             Query::Example(jpeg) => request["example"] = json!(crate::session::base64(jpeg)),
         }
-        let answer = self.ask(request.to_string()).await?;
+        let answer = self.ask(request).await?;
         let boxes = answer["boxes"]
             .as_array()
             .ok_or_else(|| Error::new("detector: the answer has no boxes"))?;
@@ -970,9 +1024,11 @@ mod tests {
         assert_eq!(found(boxes, &Query::Text("apple".into())).len(), 3);
     }
 
+    /// A detector made of a shell script; `$(id)` is the id of the request just read into `$l`.
     async fn fake(script: &str, timeout_ms: u64) -> Result<ProcessDetector, Error> {
+        let id = r#"id() { printf '%s\n' "$l" | sed 's/.*"id":\([0-9]*\).*/\1/'; }; "#;
         ProcessDetector::start(
-            script,
+            &format!("{id}{script}"),
             Duration::from_secs(5),
             Duration::from_millis(timeout_ms),
         )
@@ -991,7 +1047,7 @@ mod tests {
     #[tokio::test]
     async fn the_detector_process_answers_with_boxes() {
         let d = fake(
-            r#"echo '{"ready": true}'; while read l; do echo '{"boxes": [{"label": "apple", "score": 0.8, "box": [1, 2, 3, 4]}]}'; done"#,
+            r#"echo '{"ready": true}'; while read l; do echo '{"id": '$(id)', "boxes": [{"label": "apple", "score": 0.8, "box": [1, 2, 3, 4]}]}'; done"#,
             2000,
         )
         .await
@@ -1013,7 +1069,7 @@ mod tests {
     async fn a_slow_detector_fails_and_is_not_asked_again() {
         // the first answer comes late; the second would come at once
         let d = fake(
-            r#"echo '{"ready": true}'; read l; sleep 1; echo '{"boxes": []}'; read l; echo '{"boxes": []}'"#,
+            r#"echo '{"ready": true}'; read l; sleep 1; echo '{"id": '$(id)', "boxes": []}'; read l; echo '{"id": '$(id)', "boxes": []}'"#,
             200,
         )
         .await
@@ -1034,7 +1090,7 @@ mod tests {
         let e = d.detect(&pixel(), &q).await.unwrap_err();
         assert!(e.to_string().contains("ended"), "{e}");
         let d = fake(
-            r#"echo '{"ready": true}'; read l; echo '{"error": "out of memory"}'"#,
+            r#"echo '{"ready": true}'; read l; echo '{"id": '$(id)', "error": "out of memory"}'"#,
             2000,
         )
         .await
@@ -1043,5 +1099,69 @@ mod tests {
         assert!(e.to_string().contains("out of memory"), "{e}");
         assert!(fake("exit 1", 2000).await.is_err());
         assert!(fake("echo hello", 2000).await.is_err());
+    }
+
+    fn labels(boxes: &[Detection]) -> Vec<&str> {
+        boxes.iter().map(|b| b.label.as_str()).collect()
+    }
+
+    #[tokio::test]
+    async fn the_answer_to_a_dropped_request_is_never_taken_for_the_next() {
+        // answer n is labelled n; the first comes late
+        let d = fake(
+            r#"echo '{"ready": true}'; n=0; while read l; do n=$((n+1)); [ $n = 1 ] && sleep 0.3; echo '{"id": '$(id)', "boxes": [{"label": "'$n'", "score": 0.9, "box": [0, 0, 1, 1]}]}'; done"#,
+            2000,
+        )
+        .await
+        .unwrap();
+        let q = Query::Text("apple".into());
+        let dropped = tokio::time::timeout(Duration::from_millis(50), d.detect(&pixel(), &q)).await;
+        assert!(
+            dropped.is_err(),
+            "the first request should still be waiting"
+        );
+        assert_eq!(labels(&d.detect(&pixel(), &q).await.unwrap()), ["2"]);
+        assert_eq!(labels(&d.detect(&pixel(), &q).await.unwrap()), ["3"]);
+    }
+
+    #[tokio::test]
+    async fn a_request_dropped_half_written_does_not_spoil_the_next() {
+        // the detector reads nothing for 0.3 s: a large request fills the pipe and is dropped mid-write; the
+        // line it leaves (ended by the next request) is answered with an error without an id
+        let d = fake(
+            r#"echo '{"ready": true}'; sleep 0.3; while read l; do case "$l" in *'"height"'*'"height"'*) echo '{"id": null, "error": "not JSON"}';; *'"width"'*) echo '{"id": '$(id)', "boxes": [{"label": "whole", "score": 0.9, "box": [0, 0, 1, 1]}]}';; *) echo '{"id": null, "error": "not JSON"}';; esac; done"#,
+            2000,
+        )
+        .await
+        .unwrap();
+        let q = Query::Text("apple".into());
+        let big = Image {
+            width: 400,
+            height: 400,
+            channels: 3,
+            px: vec![7; 400 * 400 * 3],
+        };
+        let dropped = tokio::time::timeout(Duration::from_millis(50), d.detect(&big, &q)).await;
+        assert!(
+            dropped.is_err(),
+            "the large request should still be being written"
+        );
+        assert_eq!(labels(&d.detect(&pixel(), &q).await.unwrap()), ["whole"]);
+        assert_eq!(labels(&d.detect(&pixel(), &q).await.unwrap()), ["whole"]);
+    }
+
+    #[tokio::test]
+    async fn an_answer_for_no_request_is_an_error() {
+        let d = fake(
+            r#"echo '{"ready": true}'; read l; echo '{"id": 99, "boxes": []}'"#,
+            2000,
+        )
+        .await
+        .unwrap();
+        let q = Query::Text("apple".into());
+        let e = d.detect(&pixel(), &q).await.unwrap_err();
+        assert!(e.to_string().contains("another request"), "{e}");
+        let e = d.detect(&pixel(), &q).await.unwrap_err();
+        assert!(e.to_string().contains("failed earlier"), "{e}");
     }
 }

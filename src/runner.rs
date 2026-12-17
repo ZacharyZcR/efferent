@@ -530,12 +530,18 @@ impl<R: Robot> Work<R> {
                 pos_err_mm: Value::Null,
             });
             match &step.action {
-                Action::Snap { camera } => match self.robot.snap(*camera).await {
-                    Ok(s) => snaps.push(s),
-                    Err(e) => return self.failed(e).await,
-                },
+                Action::Snap { camera } => {
+                    match self.unless_stopped(self.robot.snap(*camera)).await {
+                        None => return Outcome::Cancelled,
+                        Some(Ok(s)) => snaps.push(s),
+                        Some(Err(e)) => return self.failed(e).await,
+                    }
+                }
                 Action::Locate { object } => {
-                    let found = self.robot.locate(object, &snaps).await;
+                    let Some(found) = self.unless_stopped(self.robot.locate(object, &snaps)).await
+                    else {
+                        return Outcome::Cancelled;
+                    };
                     snaps.clear();
                     // the rest of the plan is made from what was seen, then checked as a whole
                     match found.and_then(|centre| plan.resume(centre)) {
@@ -581,6 +587,17 @@ impl<R: Robot> Work<R> {
             result["base"] = drove;
         }
         Outcome::Done { result }
+    }
+
+    /// `work`, unless this job is stopped first: then None at once, and `work` is dropped (a picture or a
+    /// detection nobody waits for; the detector skips its late answer). Nothing moves meanwhile, so there is no
+    /// goal to cancel and the next job can start right away.
+    async fn unless_stopped<T>(&self, work: impl Future<Output = T>) -> Option<T> {
+        tokio::select! {
+            biased;
+            () = self.cancel_notify.notified() => None,
+            done = work => Some(done),
+        }
     }
 
     async fn run_goal(&self, step: &Step) -> Result<Value, Error> {
@@ -788,6 +805,8 @@ pub(crate) mod tests {
         pub report: Mutex<(String, Value)>,
         /// What `locate` finds; `None`: an error.
         pub located: Mutex<Option<[f64; 3]>>,
+        /// How long `locate` takes (a slow detector).
+        pub locate_delay: Duration,
     }
 
     impl Fake {
@@ -995,6 +1014,7 @@ pub(crate) mod tests {
             snaps: &[crate::vision::Snapshot],
         ) -> Result<[f64; 3], Error> {
             self.record(format!("locate {object} in {} pictures", snaps.len()));
+            tokio::time::sleep(self.locate_delay).await;
             self.located
                 .lock()
                 .unwrap()
@@ -1630,6 +1650,39 @@ pub(crate) mod tests {
         let job = runner.start(runner.epoch(), plan).unwrap();
         let outcome = ended(&mut rx, job).await;
         (outcome, robot.commands())
+    }
+
+    #[tokio::test]
+    async fn a_stop_while_the_detector_works_ends_the_job_at_once() {
+        let fake = Fake {
+            auto_succeed_moves: std::sync::atomic::AtomicUsize::new(10),
+            locate_delay: Duration::from_secs(30),
+            ..Fake::default()
+        };
+        *fake.located.lock().unwrap() = Some(HEAD);
+        let (robot, runner, mut rx) = setup(fake);
+        let job = runner
+            .start(runner.epoch(), skill::wrist_views("apple", HEAD).unwrap())
+            .unwrap();
+        until(|| robot.commands().iter().any(|c| c.starts_with("locate"))).await;
+        let t0 = Instant::now();
+        let stopped = runner.stop().await.unwrap();
+        assert_eq!(stopped.phase, "locate");
+        let next = runner.start(runner.epoch(), apple()).unwrap();
+        assert_eq!(ended(&mut rx, job).await, Outcome::Cancelled);
+        loop {
+            if let Event::Started { job: j, .. } = rx.recv().await.unwrap()
+                && j == next
+            {
+                break;
+            }
+        }
+        // the detector would take 30 s
+        assert!(
+            t0.elapsed() < Duration::from_millis(200),
+            "{:?}",
+            t0.elapsed()
+        );
     }
 
     fn moves_after_locate(commands: &[String]) -> Vec<String> {

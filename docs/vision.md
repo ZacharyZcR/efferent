@@ -41,10 +41,10 @@ The detector runs as a separate process so the model can live in Python (or late
 | | |
 |---|---|
 | ready | the process prints `{"ready": true}` once loaded; the runtime waits up to 300 s |
-| request | `{"rgb": <raw RGB, base64>, "width": w, "height": h, "text": ["apple"]}` or `… "example": <JPEG, base64>}` |
-| answer | `{"boxes": [{"label": "apple", "score": 0.69, "box": [x1, y1, x2, y2]}]}` (pixels) or `{"error": "…"}` |
+| request | `{"id": 7, "rgb": <raw RGB, base64>, "width": w, "height": h, "text": ["apple"]}` or `… "example": <JPEG, base64>}` |
+| answer | `{"id": 7, "boxes": [{"label": "apple", "score": 0.69, "box": [x1, y1, x2, y2]}]}` (pixels) or `{"id": 7, "error": "…"}`; `"id": null` if the request line could not be read |
 
-One request at a time. An answer that takes longer than 30 s fails the step, the process is killed and never asked again, so a late answer can never be taken for a later request. A process that exits, or answers with an `error`, also fails the step with that message. Text queries need a score of 0.5, example queries 0.9.
+One request at a time. A pick stopped while it waits for the detector does not wait for the answer: the request is dropped, and its answer, when it comes, is recognised by its id and skipped (a request dropped half written is ended with a newline first; the error it gets back is skipped too). An answer that takes longer than 30 s fails the step, and the process is killed and never asked again. A process that exits, answers with an `error`, or sends a line that is not the awaited answer also fails the step with that message. Text queries need a score of 0.5, example queries 0.9.
 
 `tools/detector/owlv2.py` is the detector we use: OWLv2 ([google/owlv2-base-patch16-ensemble](https://huggingface.co/google/owlv2-base-patch16-ensemble), Apache-2.0, about 0.6 GB). The weights are downloaded from the Hugging Face hub on first start (or pass `--model <path>`); they are not in this repository. It needs `torch`, `transformers` and `pillow`; we ran it with torch 2.11, transformers 5.10.4, tokenizers 0.22.2 and Pillow 12.3 on one GPU. Options: `--model`, `--device`, `--threshold` (0.1).
 

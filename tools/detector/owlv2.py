@@ -1,11 +1,11 @@
 """Open-vocabulary object detector for Efferent's vision mode: OWLv2 (google/owlv2-base-patch16-ensemble).
 
 One JSON object per line on stdin, one answer per line on stdout:
-  request  {"rgb": <pixels, base64>, "width": w, "height": h, "text": ["apple", ...]}   find things by name
-           {"rgb": ..., "width": w, "height": h, "example": <JPEG, base64>}           find things that look like
-                                                                                        the example image
-  answer   {"boxes": [{"label": "apple", "score": 0.69, "box": [x1, y1, x2, y2]}, ...]}  pixels, best first
-           {"error": "..."}
+  request  {"id": 7, "rgb": <pixels, base64>, "width": w, "height": h, "text": ["apple", ...]}   by name
+           {"id": 7, "rgb": ..., "width": w, "height": h, "example": <JPEG, base64>}           like the example
+  answer   {"id": 7, "boxes": [{"label": "apple", "score": 0.69, "box": [x1, y1, x2, y2]}, ...]}  pixels, best first
+           {"id": 7, "error": "..."}   ("id": null if the request line could not be read)
+The id is echoed so that the runtime can skip answers to requests it gave up on.
 Prints {"ready": true} once the model is loaded. Needs torch, transformers, pillow; the weights come from the
 Hugging Face hub (or a local path with --model).
 """
@@ -35,6 +35,7 @@ def main():
     model = Owlv2ForObjectDetection.from_pretrained(args.model).to(args.device).eval()
     print(json.dumps({"ready": True}), flush=True)
     for line in sys.stdin:
+        req = {}
         try:
             req = json.loads(line)
             img = Image.frombytes("RGB", (int(req["width"]), int(req["height"])), base64.b64decode(req["rgb"]))
@@ -57,9 +58,10 @@ def main():
             boxes = [{"label": l, "score": round(float(s), 4), "box": [round(float(v), 2) for v in b]}
                      for l, s, b in zip(labels, r["scores"], r["boxes"])]
             boxes.sort(key=lambda b: -b["score"])
-            print(json.dumps({"boxes": boxes}), flush=True)
+            print(json.dumps({"id": req.get("id"), "boxes": boxes}), flush=True)
         except Exception as e:  # one bad request must not end the process
-            print(json.dumps({"error": f"{type(e).__name__}: {e}"[:300]}), flush=True)
+            print(json.dumps({"id": req.get("id") if isinstance(req, dict) else None,
+                              "error": f"{type(e).__name__}: {e}"[:300]}), flush=True)
 
 
 if __name__ == "__main__":
