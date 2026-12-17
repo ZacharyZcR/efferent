@@ -136,6 +136,8 @@ struct Motion {
     goal: u64,
     /// At least two: the start, then one per step along the line.
     path: Vec<[f64; 7]>,
+    /// When each point of `path` is reached, as a fraction of the motion (0 .. 1, rising).
+    time: Vec<f64>,
     t0: u32,
     duration_ms: f64,
     settled_since: Option<u32>,
@@ -144,9 +146,14 @@ struct Motion {
 impl Motion {
     fn at(&self, tick: u32) -> [f64; 7] {
         let s = (f64::from(tick.wrapping_sub(self.t0)) / self.duration_ms).clamp(0.0, 1.0);
-        let x = s * s * s * (10.0 - 15.0 * s + 6.0 * s * s) * (self.path.len() - 1) as f64;
-        let i = (x.floor() as usize).min(self.path.len() - 2);
-        let (a, b, f) = (self.path[i], self.path[i + 1], x - i as f64);
+        let x = s * s * s * (10.0 - 15.0 * s + 6.0 * s * s);
+        let i = self
+            .time
+            .partition_point(|&t| t <= x)
+            .clamp(1, self.path.len() - 1)
+            - 1;
+        let f = ((x - self.time[i]) / (self.time[i + 1] - self.time[i])).clamp(0.0, 1.0);
+        let (a, b) = (self.path[i], self.path[i + 1]);
         std::array::from_fn(|j| a[j] + f * (b[j] - a[j]))
     }
 
@@ -473,12 +480,14 @@ impl Core {
         let (dist, angle) = start.error_to(&target);
         let steps = ((dist / PATH_STEP.0).max(angle / PATH_STEP.1).ceil() as usize).clamp(1, 400);
         let mut path = vec![q0];
+        let mut along = vec![0.0]; // where each point is on the line [steps]
         let at = |f: f64| start.interpolate(&target, f / steps as f64);
         for k in 1..=steps {
             let prev = path[path.len() - 1];
             let sol = self.reach_on_line(arm, &mut q, &at(k as f64), k, steps)?;
             if joint_step(&prev, &sol) <= MAX_JOINT_STEP {
                 path.push(sol);
+                along.push(k as f64);
                 continue;
             }
             // A steep but continuous stretch (a joint just reached its margin) shrinks when cut finer; a jump to
@@ -488,6 +497,7 @@ impl Core {
             for i in 1..=REFINE {
                 let f = (k - 1) as f64 + i as f64 / REFINE as f64;
                 fine.push(self.reach_on_line(arm, &mut q, &at(f), k, steps)?);
+                along.push(f);
             }
             if !continuous(&prev, &fine) {
                 return Err(Error::new(format!(
@@ -497,20 +507,21 @@ impl Core {
             }
             path.extend(fine);
         }
-        let largest = path
-            .windows(2)
-            .map(|w| joint_step(&w[0], &w[1]))
-            .fold(0.0, f64::max);
         if let Some(old) = self.motion[a].take() {
             self.finish(old.goal, "preempted", "preempted by a newer goal".into());
         }
-        // the quintic's peak rate is 1.875 x its mean rate
+        // Each step takes as long as its slowest limit needs: joint speed, TCP speed, TCP rotation rate.
         let cfg = &self.cfg;
-        let duration_ms = 1.875e3
-            * (dist / cfg.lin_speed)
-                .max(angle / cfg.ang_speed)
-                .max((path.len() - 1) as f64 * largest / cfg.max_speed);
-        let duration_ms = duration_ms.max(300.0);
+        let line_ms = 1e3 * (dist / cfg.lin_speed).max(angle / cfg.ang_speed) / steps as f64;
+        let mut time = vec![0.0];
+        for (w, f) in path.windows(2).zip(along.windows(2)) {
+            let ms = (1e3 * joint_step(&w[0], &w[1]) / cfg.max_speed).max((f[1] - f[0]) * line_ms);
+            time.push(time[time.len() - 1] + ms.max(1e-6));
+        }
+        let total = time[time.len() - 1];
+        time.iter_mut().for_each(|t| *t /= total);
+        // the quintic's peak rate is 1.875 x its mean rate
+        let duration_ms = (1.875 * total).max(300.0);
         let q1 = path[path.len() - 1];
         let id = self.next_goal;
         self.next_goal += 1;
@@ -522,6 +533,7 @@ impl Core {
         self.motion[a] = Some(Motion {
             goal: id,
             path,
+            time,
             t0: self.state.tick,
             duration_ms,
             settled_since: None,
@@ -1281,6 +1293,7 @@ mod tests {
         let m = Motion {
             goal: 1,
             path: vec![[0.0; 7], [0.5; 7], [1.0; 7]],
+            time: vec![0.0, 0.5, 1.0],
             t0: u32::MAX - 100,
             duration_ms: 1000.0,
             settled_since: None,
@@ -1290,5 +1303,11 @@ mod tests {
         assert_eq!(m.at(5000)[0], 1.0);
         // no step at either end
         assert!(m.at(u32::MAX - 90)[0] < 1e-4);
+        // a point reached early in time: halfway in time is past it
+        let m = Motion {
+            time: vec![0.0, 0.25, 1.0],
+            ..m
+        };
+        assert!((m.at(399)[0] - (0.5 + 0.5 * 0.25 / 0.75)).abs() < 1e-9);
     }
 }
