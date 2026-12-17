@@ -152,7 +152,9 @@ struct Blocked {
 type Block = Arc<Mutex<Option<Blocked>>>;
 
 fn block(blocked: &Block, goal: Option<String>, why: String) {
-    *blocked.lock().unwrap() = Some(Blocked { goal, why });
+    let mut slot = blocked.lock().unwrap();
+    let goal = goal.or_else(|| slot.as_mut().and_then(|b| b.goal.take()));
+    *slot = Some(Blocked { goal, why });
 }
 
 pub struct Runner<R> {
@@ -807,6 +809,9 @@ pub(crate) mod tests {
         pub located: Mutex<Option<[f64; 3]>>,
         /// How long `locate` takes (a slow detector).
         pub locate_delay: Duration,
+        /// When set, holds `alive` in flight and sets `alive_called`.
+        pub alive_gate: Option<Semaphore>,
+        pub alive_called: AtomicBool,
     }
 
     impl Fake {
@@ -997,6 +1002,10 @@ pub(crate) mod tests {
         }
 
         async fn alive(&self) -> Result<(), Error> {
+            self.alive_called.store(true, Ordering::SeqCst);
+            if let Some(gate) = &self.alive_gate {
+                gate.acquire().await.unwrap().forget();
+            }
             self.reachable(None)
         }
 
@@ -1731,5 +1740,43 @@ pub(crate) mod tests {
         let (outcome, commands) = locate_then(HEAD, None).await;
         assert!(matches!(outcome, Outcome::Failed { .. }), "{outcome:?}");
         assert!(moves_after_locate(&commands).is_empty(), "{commands:?}");
+    }
+
+    #[tokio::test]
+    async fn failed_alive_preserves_unconfirmed_goal_in_blocked() {
+        let fake = Fake {
+            alive_gate: Some(Semaphore::new(0)),
+            refuse_cancel: AtomicBool::new(true),
+            goal_errors: std::sync::atomic::AtomicUsize::new(1),
+            ..Fake::default()
+        };
+        let (robot, runner, mut rx) = setup(fake);
+        let plan = skill::reach(Arm::Left, [0.4, 0.15, 0.85], [0.0, 0.0, 0.0, 1.0]).unwrap();
+        let job = runner.start(runner.epoch(), plan).unwrap();
+        // Wait until goal("g1") failed and the job entered failed() -> alive().
+        until(|| robot.alive_called.load(Ordering::SeqCst)).await;
+        assert_eq!(robot.goal_status("g1"), "executing");
+
+        // stop() takes "g1" and fails to cancel it -> blocked stores goal = Some("g1").
+        let stopped = runner.stop().await.unwrap();
+        assert!(!stopped.confirmed);
+        assert!(runner.blocked().is_some());
+
+        // Now alive() fails too (robot lost), finishing the old job.
+        robot.lost.store(true, Ordering::SeqCst);
+        robot.alive_gate.as_ref().unwrap().add_permits(1);
+        let _ = ended(&mut rx, job).await;
+        runner.drain().await;
+
+        // Robot comes back online while "g1" is still executing: confirm() must still cancel "g1".
+        robot.lost.store(false, Ordering::SeqCst);
+        robot.refuse_cancel.store(false, Ordering::SeqCst);
+        robot.alive_gate.as_ref().unwrap().add_permits(1);
+        runner.confirm().await.unwrap();
+        assert_eq!(
+            robot.goal_status("g1"),
+            "canceled",
+            "confirm() must not lose the unconfirmed goal when failed() also calls block()"
+        );
     }
 }
