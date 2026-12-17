@@ -161,7 +161,7 @@
     <section class="wrap begin" id="start">
       <div>
         <h2>Get started</h2>
-        <p>Use stable Rust and a running <code>unitree_sim_isaaclab</code> launcher with the robot at the produce counter.</p>
+        <p>Use Rust 1.89 or newer and a running <code>unitree_sim_isaaclab</code> launcher with the robot at the produce counter.</p>
         <p>Task <code>Isaac-Supermarket-Shopping-Assistant-G1D-Dex1-Joint</code></p>
         <p>By default the runtime uses DeepSeek V4.1 Flash and reads <code>deepseek.key</code> from <code>~/.pi/agent/auth.json</code>.</p>
       </div>
@@ -191,7 +191,7 @@ cargo build --release
           <tr><th scope="row">Skills</th><td>Preemptible pick, reach, home and grip. Only pick was exercised in that run.</td></tr>
           <tr><th scope="row">AI driver</th><td>One OpenAI-compatible chat driver implements the Model trait. DeepSeek V4.1 Flash and self-hosted Qwen4-35B-A3B (vLLM) ran the script once each in simulation. Session tests use a scripted model. No realtime speech model driver yet.</td></tr>
           <tr><th scope="row">Isaac launcher</th><td>Default Robot driver since v0.1. HTTP over loopback with an allowlist of tools.</td></tr>
-          <tr><th scope="row">Unitree DDS</th><td>Optional dds driver, simulator only (domain 1, lo). Motion over DDS, perception via launcher. Both runs after the fix picked the tangerine. No collision avoidance. Requires libddsc, tested on the simulator host.</td></tr>
+          <tr><th scope="row">Unitree DDS</th><td>Optional dds driver, simulator only (domain 1, lo). Motion over DDS, perception via launcher. Both runs after the fix picked the tangerine. No collision avoidance. Built and tested weekly and on demand in CI (CycloneDDS 0.10.5 from source).</td></tr>
           <tr><th scope="row">Approval</th><td>Terminal codes, unit-tested. The simulation demo used --no-approval.</td></tr>
           <tr><th scope="row">Offline speech</th><td>Optional speech feature. Chinese on CPU with Silero VAD, Paraformer and MeloTTS. Linux tests and two simulation runs used synthetic WAVs. No live microphone or macOS tests. Text echo filtering only, no acoustic echo cancellation. Windows audio is unsupported.</td></tr>
           <tr><th scope="row">Evaluation</th><td>efferent-eval tests stop, cancel, redirect and resume with fixed Chinese text in Isaac via the launcher. One model, DeepSeek V4.1 Flash.</td></tr>
