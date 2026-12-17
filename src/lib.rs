@@ -1,6 +1,20 @@
 //! Efferent: a runtime between AI models and robots where every motion can be
-//! interrupted. v0.1: one model driver (OpenAI-compatible chat), one robot
-//! driver (Isaac Sim through the `unitree_sim_isaaclab` launcher).
+//! interrupted.
+//!
+//! v0.2 (simulation only; not run on real hardware):
+//! - One OpenAI-compatible chat driver ([`model::Chat`]); no realtime speech
+//!   model driver yet.
+//! - Two simulation robot drivers: the `unitree_sim_isaaclab` launcher over
+//!   loopback HTTP ([`robot::IsaacLauncher`], default) and Unitree DDS
+//!   ([`dds`], optional feature `dds`, domain 1 on `lo` only, no collision
+//!   avoidance), with camera frames from the launcher or teleimager ZMQ
+//!   ([`teleimager`]).
+//! - Preemptible [`skill`] plans (`pick`, `reach`, `home`, `grip`, and
+//!   simulation-only mobile [`base`] `drive` without obstacle detection) with
+//!   `resume` for interrupted arm and gripper tasks, terminal [`approval`]
+//!   codes, camera-based object localisation ([`seeing`], [`vision`]),
+//!   optional offline Chinese `speech` (feature `speech`), and the
+//!   `efferent-eval` interruption harness ([`eval`]).
 
 pub mod approval;
 pub mod base;
