@@ -789,11 +789,18 @@ impl Robot for IsaacLauncher {
         let data = self
             .call("cancel_goal", json!({"goal_id": id}), SHORT)
             .await?;
-        Ok(data["status"]
+        let status = data["status"]
             .as_str()
             .or(data["summary"].as_str())
             .unwrap_or("?")
-            .to_string())
+            .to_string();
+        if !matches!(status.as_str(), "accepted" | "executing") {
+            let mut last = self.arm_goal.lock().unwrap();
+            if last.as_deref() == Some(id) {
+                *last = None;
+            }
+        }
+        Ok(status)
     }
 
     async fn grip(&self, arm: Arm, close: bool) -> Result<String, Error> {
@@ -1225,6 +1232,10 @@ mod tests {
                     }
                     "get_ee_pose" => json!({"ok": true, "data": {"tick_ms": st.tick_ms}}),
                     "move_ee" => json!({"ok": true, "data": {"id": "ee-1"}}),
+                    "cancel_goal" => json!({"ok": true, "data": {"status": "canceled"}}),
+                    "get_goal" if st.arm_status == "unknown" => {
+                        json!({"ok": false, "error": "unknown goal"})
+                    }
                     "get_goal" => json!({"ok": true, "data": {"status": st.arm_status}}),
                     _ => json!({"ok": false, "error": "unknown"}),
                 }
@@ -1580,5 +1591,20 @@ mod tests {
             vec!["base", "stop_activity"],
             "cancel_drive must wait for the in-flight base segment instead of braking before it lands"
         );
+    }
+
+    #[tokio::test]
+    async fn cancelled_arm_goal_does_not_block_drive_if_launcher_forgets_old_id() {
+        let (state, l) = base_launcher().await;
+        let id = l
+            .move_ee(Arm::Left, [0.42, 0.15, 0.87], [0.0, 0.0, 0.0, 1.0])
+            .await
+            .unwrap();
+        assert_eq!(l.cancel_goal(&id).await.unwrap(), "canceled");
+        // Simulate the launcher forgetting the old cancelled goal id (e.g. table eviction or restart).
+        state.lock().unwrap().arm_status = "unknown".into();
+        l.drive(-0.1, 0.0)
+            .await
+            .expect("drive should succeed after arm goal was already cancelled");
     }
 }
