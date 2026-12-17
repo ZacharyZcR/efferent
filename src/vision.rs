@@ -803,3 +803,245 @@ pub fn base64_decode(s: &str) -> Result<Vec<u8>, Error> {
     }
     Ok(out)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn close(a: Vec3, b: Vec3, tol: f64) -> bool {
+        (0..3).all(|i| (a[i] - b[i]).abs() < tol)
+    }
+
+    fn camera(p: Vec3, r: [[f64; 3]; 3]) -> View {
+        View {
+            k: [273.0, 273.0, 320.0, 240.0],
+            dist: [-0.28, 0.08, 0.001, -0.0005, -0.01],
+            pose: Pose { p, r },
+            x_offset: 0,
+            width: 640,
+            height: 480,
+        }
+    }
+
+    // optical frame looking along base +x, image x along base -y, image y along base -z
+    const FORWARD: [[f64; 3]; 3] = [[0.0, 0.0, 1.0], [-1.0, 0.0, 0.0], [0.0, -1.0, 0.0]];
+
+    #[test]
+    fn a_pixel_ray_goes_back_through_the_point_despite_distortion() {
+        let v = camera([0.05, 0.03, 0.85], FORWARD);
+        let p = [0.45, 0.18, 0.72];
+        let (o, d) = v.ray(v.project(p));
+        let along = dot(sub(p, o), d);
+        let foot = [0, 1, 2].map(|i| o[i] + along * d[i]);
+        assert!(close(foot, p, 1e-6), "{foot:?}");
+    }
+
+    #[test]
+    fn two_views_triangulate_a_known_point() {
+        let left = camera([0.05, 0.03, 0.85], FORWARD);
+        let right = camera([0.05, -0.03, 0.85], FORWARD);
+        let p = [0.43, 0.13, 0.706];
+        let rays = [left.ray(left.project(p)), right.ray(right.project(p))];
+        let (found, gap) = triangulate(&rays).unwrap();
+        assert!(close(found, p, 1e-6), "{found:?}");
+        assert!(gap < 1e-6);
+        // a pixel off in one view: the rays no longer meet
+        let [u, w] = right.project(p);
+        let (_, gap) = triangulate(&[rays[0], right.ray([u, w + 3.0])]).unwrap();
+        assert!(gap > 1e-3, "{gap}");
+        assert!(triangulate(&[rays[0], rays[0]]).is_err());
+    }
+
+    fn texture(width: usize, height: usize, shift: f64) -> Image {
+        let f = |x: f64, y: f64| {
+            128.0 + 60.0 * (x * 0.31).sin() * (y * 0.23).cos() + 40.0 * ((x + 2.0 * y) * 0.17).sin()
+        };
+        let px = (0..height)
+            .flat_map(|y| (0..width).map(move |x| f(x as f64 + shift, y as f64) as u8))
+            .collect();
+        Image {
+            width,
+            height,
+            channels: 1,
+            px,
+        }
+    }
+
+    #[test]
+    fn ncc_finds_a_patch_shifted_by_a_fraction_of_a_pixel() {
+        let left = texture(160, 80, 0.0);
+        // right(x) = left(x + 12.4): the patch at x = 60 is at 47.6
+        let right = texture(160, 80, 12.4);
+        let ([x, y], score) = ncc_match(&left, &right, [60, 20, 30, 30], 40, 5, 4).unwrap();
+        assert!((x - 47.6).abs() < 0.2, "{x}");
+        assert!((y - 20.0).abs() < 0.2, "{y}");
+        assert!(score > 0.95, "{score}");
+        // a flat patch matches nothing
+        let flat = Image {
+            px: vec![90; 160 * 80],
+            ..left.clone()
+        };
+        assert!(ncc_match(&flat, &right, [60, 20, 30, 30], 40, 5, 4).is_none());
+    }
+
+    fn calibration(rvec: Vec3, tvec: Vec3) -> String {
+        let pinhole = json!({
+            "camera_model": "pinhole",
+            "resolution": {"width": 640, "height": 480},
+            "intrinsic": {"fx": 273.0, "fy": 274.0, "cx": 320.0, "cy": 240.0,
+                          "k1": -0.28, "k2": 0.08, "p1": 0.001, "p2": -0.0005, "k3": -0.01},
+        });
+        json!({
+            "format": "uniclib_calibration",
+            "intrinsics": {"head_left": pinhole, "head_right": pinhole},
+            "extrinsics": {"head_stereo": {"cameras": [
+                {"name": "head_left", "rvec": [0.0, 0.0, 0.0], "tvec": [0.0, 0.0, 0.0]},
+                {"name": "head_right", "rvec": rvec, "tvec": tvec},
+            ]}},
+            "handeye": {"head": {"parent_link": "head_link", "T_link_cam": [
+                [0.0, 0.0, 1.0, 0.08], [-1.0, 0.0, 0.0, 0.03], [0.0, -1.0, 0.0, 0.42], [0.0, 0.0, 0.0, 1.0],
+            ]}},
+        })
+        .to_string()
+    }
+
+    #[test]
+    fn the_head_pair_comes_from_the_calibration_file() {
+        let c = Calibration::parse(&calibration([0.0, 0.0, 0.0], [60.1, 0.0, 0.0])).unwrap();
+        let [l, r] = c.head().unwrap();
+        assert_eq!(l.link, "head_link");
+        assert_eq!(l.k, [273.0, 274.0, 320.0, 240.0]);
+        assert_eq!((l.width, l.height), (640, 480));
+        assert!(close(l.in_link.p, [0.08, 0.03, 0.42], 1e-12));
+        // 60.1 mm along the left eye's x (image right) = base -y here
+        assert!(
+            close(r.in_link.p, [0.08, 0.03 - 0.0601, 0.42], 1e-9),
+            "{:?}",
+            r.in_link.p
+        );
+        assert_eq!(r.in_link.r, l.in_link.r);
+
+        // a quarter turn about the optical axis: rodrigues
+        let c = Calibration::parse(&calibration(
+            [0.0, 0.0, std::f64::consts::FRAC_PI_2],
+            [0.0; 3],
+        ))
+        .unwrap();
+        let [l, r] = c.head().unwrap();
+        let x_of_right = [0, 1, 2].map(|i| r.in_link.r[i][0]);
+        let y_of_left = [0, 1, 2].map(|i| l.in_link.r[i][1]);
+        assert!(close(x_of_right, y_of_left, 1e-12));
+
+        assert!(Calibration::parse(r#"{"format": "something_else"}"#).is_err());
+        let no_right = calibration([0.0; 3], [0.0; 3])
+            .replace("\"name\":\"head_right\"", "\"name\":\"other\"");
+        assert!(Calibration::parse(&no_right).unwrap().head().is_err());
+    }
+
+    #[test]
+    fn base64_round_trips() {
+        assert_eq!(base64_decode("aGVsbG8=").unwrap(), b"hello");
+        let data: Vec<u8> = (0..=255).collect();
+        assert_eq!(base64_decode(&crate::session::base64(&data)).unwrap(), data);
+        assert!(base64_decode("aGV*bG8=").is_err());
+    }
+
+    fn det(score: f64, b: [f64; 4]) -> Detection {
+        Detection {
+            label: String::new(),
+            score,
+            b,
+        }
+    }
+
+    #[test]
+    fn found_keeps_the_whole_object_and_drops_weak_boxes() {
+        let example = Query::Example(Vec::new());
+        let boxes = vec![
+            det(0.97, [110.0, 110.0, 130.0, 130.0]), // a part of the object
+            det(0.95, [100.0, 100.0, 150.0, 150.0]), // the object
+            det(0.93, [300.0, 100.0, 340.0, 140.0]), // a look-alike
+            det(0.6, [400.0, 100.0, 440.0, 140.0]),  // too weak for an example query
+        ];
+        let kept = found(boxes.clone(), &example);
+        let b: Vec<_> = kept.iter().map(|d| d.b[0]).collect();
+        assert_eq!(b, [100.0, 300.0]);
+        // a name query accepts 0.6
+        assert_eq!(found(boxes, &Query::Text("apple".into())).len(), 3);
+    }
+
+    async fn fake(script: &str, timeout_ms: u64) -> Result<ProcessDetector, Error> {
+        ProcessDetector::start(
+            script,
+            Duration::from_secs(5),
+            Duration::from_millis(timeout_ms),
+        )
+        .await
+    }
+
+    fn pixel() -> Image {
+        Image {
+            width: 1,
+            height: 1,
+            channels: 3,
+            px: vec![1, 2, 3],
+        }
+    }
+
+    #[tokio::test]
+    async fn the_detector_process_answers_with_boxes() {
+        let d = fake(
+            r#"echo '{"ready": true}'; while read l; do echo '{"boxes": [{"label": "apple", "score": 0.8, "box": [1, 2, 3, 4]}]}'; done"#,
+            2000,
+        )
+        .await
+        .unwrap();
+        let boxes = d
+            .detect(&pixel(), &Query::Text("apple".into()))
+            .await
+            .unwrap();
+        assert_eq!(
+            boxes,
+            [det(0.8, [1.0, 2.0, 3.0, 4.0])].map(|mut b| {
+                b.label = "apple".into();
+                b
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn a_slow_detector_fails_and_is_not_asked_again() {
+        // the first answer comes late; the second would come at once
+        let d = fake(
+            r#"echo '{"ready": true}'; read l; sleep 1; echo '{"boxes": []}'; read l; echo '{"boxes": []}'"#,
+            200,
+        )
+        .await
+        .unwrap();
+        let q = Query::Text("apple".into());
+        let e = d.detect(&pixel(), &q).await.unwrap_err();
+        assert!(e.to_string().contains("no answer"), "{e}");
+        let e = d.detect(&pixel(), &q).await.unwrap_err();
+        assert!(e.to_string().contains("failed earlier"), "{e}");
+    }
+
+    #[tokio::test]
+    async fn a_dead_or_complaining_detector_is_an_error() {
+        let q = Query::Text("apple".into());
+        let d = fake(r#"echo '{"ready": true}'; read l; exit 0"#, 2000)
+            .await
+            .unwrap();
+        let e = d.detect(&pixel(), &q).await.unwrap_err();
+        assert!(e.to_string().contains("ended"), "{e}");
+        let d = fake(
+            r#"echo '{"ready": true}'; read l; echo '{"error": "out of memory"}'"#,
+            2000,
+        )
+        .await
+        .unwrap();
+        let e = d.detect(&pixel(), &q).await.unwrap_err();
+        assert!(e.to_string().contains("out of memory"), "{e}");
+        assert!(fake("exit 1", 2000).await.is_err());
+        assert!(fake("echo hello", 2000).await.is_err());
+    }
+}
