@@ -11,16 +11,13 @@
 
 use std::future::Future;
 use std::path::Path;
-use std::process::Stdio;
-use std::sync::Mutex;
 use std::time::Duration;
 
 use serde_json::{Value, json};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
-use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 
 use crate::Error;
 use crate::kin::Pose;
+use crate::stdio::JsonlProcess;
 
 type Vec3 = [f64; 3];
 
@@ -462,150 +459,21 @@ pub async fn locate_views<D: Detector>(
 /// A request may be dropped half way (its pick was stopped): each request carries an id that the answer echoes,
 /// so the answer to a dropped request is skipped, never taken for a later one.
 pub struct ProcessDetector {
-    io: tokio::sync::Mutex<Option<Pipe>>,
-    child: Mutex<Option<Child>>,
-    timeout: Duration,
-}
-
-struct Pipe {
-    stdin: ChildStdin,
-    lines: Lines<BufReader<ChildStdout>>,
-    /// The id of the last request sent.
-    sent: u64,
-    /// A request was dropped while being written: its line is still open.
-    torn: bool,
-    /// Lines ended by us after a torn write: the detector answers each with an error without an id.
-    garbled: u32,
-}
-
-impl Pipe {
-    /// Send `request` as request `id` and read its answer, skipping the answers to dropped requests. Cancel-safe:
-    /// dropped at any point, the next exchange still reads the right answer. Err: the pipe cannot be used again.
-    async fn exchange(&mut self, id: u64, request: &str) -> Result<Value, String> {
-        let io = |e: std::io::Error| e.to_string();
-        if self.torn {
-            self.stdin.write_all(b"\n").await.map_err(io)?;
-            self.torn = false;
-            self.garbled += 1;
-        }
-        self.torn = true;
-        self.stdin.write_all(request.as_bytes()).await.map_err(io)?;
-        self.stdin.write_all(b"\n").await.map_err(io)?;
-        self.torn = false;
-        self.stdin.flush().await.map_err(io)?;
-        loop {
-            // next_line is cancel-safe: a partly read line stays buffered
-            let line = self
-                .lines
-                .next_line()
-                .await
-                .map_err(io)?
-                .ok_or("the process ended")?;
-            let answer: Value =
-                serde_json::from_str(&line).map_err(|_| "an answer is not JSON".to_string())?;
-            match answer["id"].as_u64() {
-                Some(n) if n == id => return Ok(answer),
-                Some(n) if n < id => {} // a dropped request's answer
-                None if self.garbled > 0 && answer["error"].is_string() => self.garbled -= 1,
-                _ => {
-                    return Err(format!(
-                        "an answer for another request: {}",
-                        crate::robot::clip(&line, 80)
-                    ));
-                }
-            }
-        }
-    }
+    proc: JsonlProcess,
 }
 
 impl ProcessDetector {
     /// Start the process and wait (up to `startup`) for its `{"ready": true}`.
     pub async fn start(command: &str, startup: Duration, timeout: Duration) -> Result<Self, Error> {
-        let mut child = Command::new("sh")
-            .arg("-c")
-            .arg(command)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .kill_on_drop(true)
-            .spawn()
-            .map_err(|e| Error::new(format!("detector: cannot start: {e}")))?;
-        let stdin = child
-            .stdin
-            .take()
-            .ok_or_else(|| Error::new("detector: no stdin"))?;
-        let mut lines = BufReader::new(
-            child
-                .stdout
-                .take()
-                .ok_or_else(|| Error::new("detector: no stdout"))?,
-        )
-        .lines();
-        let first = tokio::time::timeout(startup, lines.next_line())
-            .await
-            .map_err(|_| {
-                Error::new(format!(
-                    "detector: not ready within {} s",
-                    startup.as_secs()
-                ))
-            })?
-            .map_err(|e| Error::new(format!("detector: {e}")))?
-            .ok_or_else(|| Error::new("detector: the process ended before it was ready"))?;
-        if serde_json::from_str::<Value>(&first)
-            .ok()
-            .and_then(|v| v["ready"].as_bool())
-            != Some(true)
-        {
+        let (proc, greeting) = JsonlProcess::start("detector", command, startup, timeout).await?;
+        if greeting["ready"].as_bool() != Some(true) {
             return Err(Error::new("detector: did not report ready"));
         }
-        Ok(Self {
-            io: tokio::sync::Mutex::new(Some(Pipe {
-                stdin,
-                lines,
-                sent: 0,
-                torn: false,
-                garbled: 0,
-            })),
-            child: Mutex::new(Some(child)),
-            timeout,
-        })
+        Ok(Self { proc })
     }
 
-    async fn ask(&self, mut request: Value) -> Result<Value, Error> {
-        let mut io = self.io.lock().await;
-        let pipe = io
-            .as_mut()
-            .ok_or_else(|| Error::new("detector: the process failed earlier"))?;
-        pipe.sent += 1;
-        let id = pipe.sent;
-        request["id"] = json!(id);
-        let answer =
-            match tokio::time::timeout(self.timeout, pipe.exchange(id, &request.to_string())).await
-            {
-                Ok(Ok(answer)) => answer,
-                Ok(Err(e)) => {
-                    *io = None;
-                    return Err(Error::new(format!("detector: {e}")));
-                }
-                Err(_) => {
-                    // a process that hangs is not asked again
-                    *io = None;
-                    if let Some(mut c) = self.child.lock().unwrap_or_else(|e| e.into_inner()).take()
-                    {
-                        let _ = c.start_kill();
-                    }
-                    return Err(Error::new(format!(
-                        "detector: no answer within {} s",
-                        self.timeout.as_secs()
-                    )));
-                }
-            };
-        if let Some(e) = answer["error"].as_str() {
-            return Err(Error::new(format!(
-                "detector: {}",
-                crate::robot::clip(e, 200)
-            )));
-        }
-        Ok(answer)
+    async fn ask(&self, request: Value) -> Result<Value, Error> {
+        self.proc.ask(request).await
     }
 }
 

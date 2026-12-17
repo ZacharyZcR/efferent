@@ -195,6 +195,7 @@ async fn dispatch<M: Model + Clone>(
         }
         #[cfg(not(feature = "dds"))]
         RobotKind::Dds => Err("--robot dds needs a build with --features dds".into()),
+        RobotKind::Ext => Err("efferent-eval does not support scene reset on --robot ext".into()),
     }
 }
 

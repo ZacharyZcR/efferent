@@ -12,9 +12,13 @@ use crate::model::{Chat, Endpoint, Key};
 pub struct RobotArgs {
     /// `launcher`: arms through the launcher's move_ee. `dds`: arms over Unitree DDS (rt/lowcmd), objects
     /// still read from the launcher (needs a build with --features dds). `sim`: built-in deterministic
-    /// in-process simulator (no GPU or launcher needed).
+    /// in-process simulator (no GPU or launcher needed). `ext`: external driver process speaking stdio
+    /// JSONL v1 (needs --driver-cmd; see docs/driver-protocol.md).
     #[arg(long, value_enum, default_value_t = RobotKind::Launcher)]
     pub robot: RobotKind,
+    /// External driver command for `--robot ext` (launched via `sh -c`), speaking stdio JSONL v1.
+    #[arg(long)]
+    pub driver_cmd: Option<String>,
     /// Where `look` gets its frames with `--robot dds`: `launcher`, or `teleimager:<host>` for Unitree's image
     /// server (ZMQ, config port 60000), as on the real robot.
     #[arg(long, default_value = "launcher", value_parser = camera_source)]
@@ -59,6 +63,7 @@ pub enum RobotKind {
     Launcher,
     Dds,
     Sim,
+    Ext,
 }
 
 impl RobotArgs {
@@ -78,7 +83,20 @@ impl RobotArgs {
             RobotKind::Launcher => "launcher",
             RobotKind::Dds => "dds",
             RobotKind::Sim => "sim",
+            RobotKind::Ext => "ext",
         }
+    }
+
+    /// Launch the external stdio JSONL driver configured by `--driver-cmd`.
+    pub async fn open_ext(&self) -> Result<crate::ext::ExtRobot, String> {
+        let cmd = self
+            .driver_cmd
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .ok_or("--robot ext needs --driver-cmd")?;
+        crate::ext::ExtRobot::start(cmd)
+            .await
+            .map_err(|e| e.to_string())
     }
 
     /// The DDS driver on the simulator, its trace written to `trace`. The launcher releases the arms.

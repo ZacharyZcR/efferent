@@ -1,0 +1,181 @@
+# External Driver Protocol (stdio JSONL, v1)
+
+This document specifies the line-delimited JSON protocol between Efferent (`--robot ext --driver-cmd '<command>'`) and an external robot driver process. It lets non-Rust drivers (Python SDKs, vendor simulators such as URSim, or bridges) implement the same goal, cancellation, hold and lockout invariants as built-in drivers, without opening a network socket.
+
+## 1. Transport and framing
+
+- The runtime launches the driver with `sh -c <driver-cmd>` with piped `stdin` and `stdout`.
+- Every message on `stdin` (runtime → driver) and `stdout` (driver → runtime) is one UTF-8 JSON object terminated by a single `\n` (newline-delimited JSON / JSONL).
+- `stderr` is reserved for human-readable diagnostics and is never parsed by the runtime.
+- The driver must flush `stdout` after every line and must never print non-JSON text to `stdout`.
+
+## 2. Startup handshake (`hello`)
+
+Immediately after startup, before reading `stdin`, the driver writes one `hello` line to `stdout`:
+
+```json
+{
+  "op": "hello",
+  "version": 1,
+  "driver": "fake-arm",
+  "robot": "g1d-fake",
+  "deadman_ms": 500,
+  "capabilities": {
+    "move_ee": true,
+    "grip": true,
+    "drive": true,
+    "find": true,
+    "state": true
+  }
+}
+```
+
+| Field | Type | Required | Meaning |
+|---|---|---|---|
+| `op` | string | yes | Must be `"hello"`. |
+| `version` | integer | yes | Protocol version. Must be `1`; the runtime refuses any other version. |
+| `driver` | string | yes | Short driver name (for logs and error messages). |
+| `robot` | string | no | Target robot or simulator identifier. |
+| `deadman_ms` | integer | yes | Deadman timeout in milliseconds (`100..=10000`). The runtime sends `alive` heartbeats at `deadman_ms / 2`. |
+| `capabilities` | object | no | Advisory map of supported operations; unsupported operations must still return an error when called. |
+
+If the driver exits before sending `hello`, sends invalid JSON, or fails to send `hello` within the startup timeout, the runtime refuses to start.
+
+## 3. Request, response and error format
+
+Every request from the runtime carries a monotonically increasing positive integer `id` (`u64`) and an `op` string:
+
+```json
+{"id": 7, "op": "alive"}
+```
+
+Every response to a valid request echoes the exact same `id`:
+
+- **Success:** `{"id": 7, "ok": true}` (no `"error"` field; fields depend on `op`).
+- **Application error:** `{"id": 7, "error": "<short human message>"}`. The connection stays open and later requests continue normally.
+
+### Cancellation safety and torn writes
+
+The runtime may drop an in-flight request future (for example when a human interrupt cancels a waiting step).
+
+1. **Late replies:** Because every request has a unique monotonic `id`, the runtime discards any reply with `id < expected_id` and never confuses a late reply with the current request's answer.
+2. **Torn writes:** If a request is dropped mid-write, the runtime writes a single `\n` before its next request to close the partial line. When the driver reads a line that is not valid JSON (or has no integer `id`), it **must** reply with an error object **without** an `id` field and continue reading the next line:
+
+   ```json
+   {"error": "invalid json"}
+   ```
+
+   The runtime expects and discards one id-less error per torn write.
+3. **Protocol violation / process death:** Invalid JSON on `stdout`, an answer with an unexpected `id` (`id > expected_id` or missing `id` with no pending torn write), `EOF` on `stdout`, a broken pipe, a request timeout, or child process exit are all treated as **robot lost**: the runtime closes the pipe and fails closed on every subsequent call.
+
+## 4. Operations (v1)
+
+Unsupported operations (for example `grip` or `drive` on a bare industrial arm) must return `{"id": <id>, "error": "unsupported: <reason>"}`.
+
+### `alive`
+
+Liveness check and heartbeat. Also resets the driver's deadman timer.
+
+- Request: `{"id": 1, "op": "alive"}`
+- Reply: `{"id": 1, "ok": true}` or `{"id": 1, "error": "..."}`
+
+### `move_ee`
+
+Start an asynchronous end-effector motion. Must return a goal ID promptly without waiting for arrival.
+
+- Request: `{"id": 2, "op": "move_ee", "arm": "left"|"right", "pos": [x, y, z], "quat_xyzw": [x, y, z, w]}`
+- Reply: `{"id": 2, "goal_id": "<opaque string>"}` or `{"id": 2, "error": "..."}`
+
+### `grip`
+
+Start an asynchronous gripper open/close motion.
+
+- Request: `{"id": 3, "op": "grip", "arm": "left"|"right", "close": true|false}`
+- Reply: `{"id": 3, "goal_id": "<opaque string>"}` or `{"id": 3, "error": "..."}`
+
+### `drive`
+
+Start an asynchronous mobile-base motion (turn in place by `turn_rad`, then translate `forward_m`).
+
+- Request: `{"id": 4, "op": "drive", "forward_m": -0.2, "turn_rad": 0.0}`
+- Reply: `{"id": 4, "goal_id": "<opaque string>"}` or `{"id": 4, "error": "..."}`
+
+### `goal`
+
+Query the status of a goal by ID.
+
+- Request: `{"id": 5, "op": "goal", "goal_id": "<id>", "wait_ms": 0}`
+- Reply:
+  ```json
+  {
+    "id": 5,
+    "status": "executing",
+    "message": "",
+    "pos_err_mm": {"left": 42.1},
+    "result": null
+  }
+  ```
+- Valid `status` values:
+  - Non-final: `"accepted"`, `"executing"`
+  - Final: `"succeeded"`, `"canceled"`, `"aborted"`, `"preempted"`
+- `message` (optional string, default `""`), `pos_err_mm` (optional JSON value, default `null`), `result` (optional JSON value, default `null`).
+- **Fail closed:** An unknown or unreadable `goal_id` must return `{"id": 5, "error": "unknown goal ..."}`.
+- The runtime polls with `wait_ms: 0` so `cancel` and `alive` heartbeats are never blocked behind a long poll on the shared stdio pipe.
+
+### `cancel`
+
+Stop one specific goal and hold the affected actuator where it is.
+
+- Request: `{"id": 6, "op": "cancel", "goal_id": "<id>"}`
+- Reply: `{"id": 6, "status": "canceled"}` (or the goal's already-final status) or `{"id": 6, "error": "..."}`
+- **Confirmed hold rule:** The driver **must not** return a success reply until the device has confirmed that the motion is stopped/holding (or braking to zero velocity). If confirmation fails, times out, or the state is ambiguous, the driver must return `{"id": 6, "error": "..."}` so the runtime locks out new motions until confirmed.
+- **ID isolation:** Cancelling `goal_id` must only affect that goal and must never cancel or disturb another running goal.
+- **Unknown ID:** Must return `{"id": 6, "error": "unknown goal ..."}`.
+
+### `find`
+
+Read-only object query in the robot base frame.
+
+- Request: `{"id": 7, "op": "find", "query": "apple"}`
+- Reply:
+  ```json
+  {
+    "id": 7,
+    "objects": [
+      {"name": "apple_b01_00", "pos_base": [0.4258, 0.1474, 0.6696]}
+    ]
+  }
+  ```
+
+### `state`
+
+Read-only snapshot of robot pose and state.
+
+- Request: `{"id": 8, "op": "state"}`
+- Reply:
+  ```json
+  {
+    "id": 8,
+    "state": {
+      "left": {"pos": [0.42, 0.15, 0.87], "quat_xyzw": [0.0, 0.031, 0.0, 0.9995]},
+      "right": {"pos": [0.42, -0.15, 0.87], "quat_xyzw": [0.0, 0.031, 0.0, 0.9995]}
+    }
+  }
+  ```
+
+## 5. Deadman switch and process-loss rules
+
+The runtime cannot be trusted to stop the robot if the runtime itself hangs or crashes (`SIGKILL`). Safety therefore relies on a driver-side deadman timer:
+
+1. In `hello`, the driver declares `deadman_ms` (e.g. `500` ms).
+2. The runtime runs an independent heartbeat task on its own async runtime that sends `{"op": "alive"}` every `deadman_ms / 2`. If the runtime stalls, deadlocks, panics or is killed, heartbeats stop.
+3. The driver tracks the time since the last valid message received on `stdin`. If `deadman_ms` elapses with no incoming message:
+   - The driver **must** immediately stop and hold all active motions on the device (the same physical stop/brake path used by `cancel`),
+   - Mark any active goals `"aborted"` with reason `"deadman timeout"`, and
+   - Latch into a deadman-tripped state so any later `alive` or motion request returns an error until the driver is restarted.
+4. If `stdin` reaches `EOF` (runtime exited or was killed), the driver **must** immediately stop and hold all active motions **before** exiting.
+5. On the runtime side, process exit, `EOF`, broken pipe, or request timeout marks the driver as lost (`alive()` and every subsequent command return `Err`), which causes `Runner` to abort, send no further commands, and lock out motions.
+
+## 6. Mutual exclusion
+
+If a driver controls mutually exclusive resources (such as arms/grippers and a mobile base), it must reject conflicting starts while the conflicting resource is active or braking, returning `{"id": <id>, "error": "..."}`. Every driver must pass the generic driver conformance suite (`src/conformance.rs`) before driving real hardware.

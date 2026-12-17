@@ -138,8 +138,11 @@ async fn run(
     speech: Speech,
 ) -> Result<(), String> {
     let teleimager = robot.teleimager()?;
-    if robot.robot == RobotKind::Sim && see.objects == Objects::Vision {
-        return Err("--robot sim has no cameras; use --objects truth".into());
+    if matches!(robot.robot, RobotKind::Sim | RobotKind::Ext) && see.objects == Objects::Vision {
+        return Err(format!(
+            "--robot {} has no cameras; use --objects truth",
+            robot.name()
+        ));
     }
     let steps: Option<Vec<ScriptStep>> = match &script {
         Some(path) => {
@@ -226,6 +229,10 @@ async fn run(
         #[cfg(not(feature = "dds"))]
         RobotKind::Dds => Err("--robot dds needs a build with --features dds".into()),
         RobotKind::Sim => go!(SimRobot::supermarket()),
+        RobotKind::Ext => {
+            let r = robot.open_ext().await?;
+            go!(r)
+        }
     };
     println!("log: {}", log_path.display());
     done

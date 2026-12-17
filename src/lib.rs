@@ -22,6 +22,7 @@ pub mod cli;
 pub mod conformance;
 pub mod dds;
 pub mod eval;
+pub mod ext;
 pub mod kin;
 pub mod log;
 pub mod model;
@@ -34,6 +35,7 @@ pub mod sim;
 pub mod skill;
 #[cfg(feature = "speech")]
 pub mod speech;
+pub mod stdio;
 pub mod teleimager;
 pub mod vision;
 
