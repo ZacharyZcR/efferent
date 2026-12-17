@@ -1,8 +1,8 @@
 # Architecture
 
-Efferent is a minimal, model-agnostic, hardware-agnostic agent runner for physical systems: the agent loop and interrupt/steer workflow of a coding agent, paired with the deterministic execution, cancellation, hold and approval guarantees required when commands move physical hardware.
+Efferent aims to be a minimal agent runner for physical systems that is not tied to one model or one robot: the agent loop and interrupt/steer workflow of a coding agent, paired with the deterministic execution, cancellation, hold and approval guarantees required when commands move physical hardware.
 
-It is also designed so that **simulation is a first-class backend** on the same contract as real hardware and industrial SDKs. The same session, runner, skills, approval checks and interruption evaluation (`efferent-eval`) run against simulated and real backends by changing configuration.
+Simulation is meant to be a **first-class backend** on the same contract as real hardware and industrial SDKs: the same session, runner, skills, approval checks and interruption evaluation (`efferent-eval`) should run against a simulator or a real backend by changing configuration. Today only simulators have run; v0.2 drives one robot family (Unitree G1-D) and has not run on real hardware.
 
 > **Design rule:** Abstractions follow the second real user, never imagined hardware. Every section below marks what is **Implemented** today (`v0.2`) versus **Planned**.
 
@@ -86,7 +86,7 @@ This generalisation is intentionally deferred until the second backend exists so
 
 ### First-class simulation layer and conformance suite (Planned)
 Simulation serves two roles on the exact same driver contract:
-1. **Built-in deterministic simulator (Planned):** Pure Rust, no GPU, modelling kinematic arm velocity/acceleration limits, box objects with grasp checks, and a planar base with measured delay and deceleration (`0.14 s`, `1.2 m/s²` from G1-D sysid). Runs the full `efferent-eval` matrix in seconds inside every CI run (versus ~2.5 h on a GPU host in Isaac Sim).
+1. **Built-in deterministic simulator (Planned):** Pure Rust, no GPU, modelling kinematic arm velocity/acceleration limits, box objects with grasp checks, and a planar base with measured delay and deceleration (`0.14 s`, `1.2 m/s²` from G1-D sysid). The goal is to run the full `efferent-eval` matrix inside every CI run, where it now takes about 2.5 h on a GPU host in Isaac Sim.
 2. **High-fidelity physics / vendor simulators:** Isaac Sim (Implemented) and vendor offline simulators such as URSim or MuJoCo (Planned) for vision, contact dynamics and sim-to-real verification.
 
 **Driver conformance suite (Planned):** A backend-independent test suite run identically against the built-in simulator, Isaac, DDS, external drivers and real hardware. It verifies: cancel does not return before hold confirmation; ambiguous state fails closed; robot loss stops all outgoing commands; braking/holding blocks conflicting starts; cancel-by-id never cancels another goal. A driver must pass this suite before it is permitted to drive real hardware.
