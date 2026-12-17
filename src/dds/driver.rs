@@ -450,12 +450,15 @@ impl Core {
             match leg.command(at) {
                 Cmd::Arrived => {
                     d.leg += 1;
-                    (d.stall, d.stretch, d.commanded) = (Stall::default(), None, 0.0);
+                    (d.stall, d.stretch, d.commanded, d.tick) = (Stall::default(), None, 0.0, tick);
                     if let Some(next) = d.legs.get_mut(d.leg) {
                         *next = next.restart(at);
                     }
                 }
-                Cmd::Wait => return Ok((0.0, 0.0)),
+                Cmd::Wait => {
+                    d.tick = tick;
+                    return Ok((0.0, 0.0));
+                }
                 Cmd::Go { lin, ang, .. } => {
                     let dt = f64::from(tick.wrapping_sub(d.tick)) / 1e3;
                     d.tick = tick;
@@ -2006,6 +2009,54 @@ mod tests {
             base_sent(&bus).len(),
             after_conflict,
             "driver kept publishing zero twist during brake after foreign_base"
+        );
+    }
+
+    #[test]
+    fn wait_and_leg_transition_do_not_inflate_commanded_distance() {
+        let mut st = BodyState {
+            q: [0.0; MOTORS],
+            dq: [0.0; MOTORS],
+            tick: 1000,
+            mode_machine: 0,
+            lift: 0.1,
+            waist_pitch: 0.0,
+            odom: Some(Odom::default()),
+        };
+        let now = Instant::now();
+        let mut core = Core::new(Arc::new(test_body()), cfg(), st);
+        core.start_drive(0.2, 0.3, now).unwrap();
+
+        // Step 1: Turn starts with Cmd::Go.
+        st.tick = 1010;
+        core.step(Some(st), now);
+        assert!(core.twist.unwrap().1 > 0.0);
+
+        // Steps over 400 ms robot time: coasting near turn target triggers Cmd::Wait (0, 0).
+        st.odom = Some(Odom {
+            yaw: 0.27,
+            ang: 0.2,
+            ..Odom::default()
+        });
+        for k in 1..=40 {
+            st.tick = 1010 + k * 10;
+            core.step(Some(st), now);
+            assert_eq!(core.twist, Some((0.0, 0.0)));
+        }
+
+        // Turn settles (Cmd::Arrived) and immediately switches to Line (Cmd::Go at 0.1 m/s).
+        st.tick = 1420;
+        st.odom = Some(Odom {
+            yaw: 0.3,
+            ang: 0.0,
+            ..Odom::default()
+        });
+        core.step(Some(st), now);
+        assert!(core.twist.unwrap().0 > 0.0);
+        let commanded = core.drive.as_ref().unwrap().commanded;
+        assert!(
+            commanded <= 0.002,
+            "coasting wait time inflated commanded distance to {commanded:.4} m"
         );
     }
 
