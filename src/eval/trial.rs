@@ -15,7 +15,7 @@ use super::{ASK, Case, Limits, Record};
 use crate::Error;
 use crate::approval::Approver;
 use crate::log::Log;
-use crate::model::{self, Chat, Key};
+use crate::model::{Chat, Endpoint, Key};
 use crate::robot::{Arm, Camera, GoalState, IsaacLauncher, Robot, SceneObject};
 use crate::runner::Runner;
 use crate::session::{Ctx, Session};
@@ -85,8 +85,7 @@ async fn session(bench: &Bench, case: Case, log_path: &Path) -> Result<Evidence,
     let t0 = Instant::now();
     let log = Log::create(log_path).map_err(|e| format!("{}: {e}", log_path.display()))?;
     let key = Key::from_auth_file(&bench.auth, "deepseek").map_err(|e| e.to_string())?;
-    let chat =
-        Chat::new(model::DEEPSEEK_URL, model::DEEPSEEK_MODEL, key).map_err(|e| e.to_string())?;
+    let chat = Chat::new(Endpoint::deepseek(key)).map_err(|e| e.to_string())?;
     let robot = Arc::new(Recorder {
         inner: bench.robot.clone(),
         t0,
