@@ -486,13 +486,14 @@ impl<R: Robot> Work<R> {
         }
     }
 
-    /// A command failed. If the robot is gone too, abort: send nothing more
-    /// (not even a cancel) and block motions, keeping the goal that may still
-    /// run so that `confirm` can settle it later.
+    /// A command failed. If the robot still answers, cancel the goal that may
+    /// still run (an unconfirmed cancel blocks motions). If it is gone too,
+    /// abort: send nothing more (not even a cancel) and block motions,
+    /// keeping the goal so that `confirm` can settle it later.
     async fn failed(&self, e: Error) -> Outcome {
         let Err(lost) = within(self.cancel_timeout, self.robot.alive()).await else {
             return Outcome::Failed {
-                error: e.to_string(),
+                error: self.settle(e).await,
             };
         };
         let goal = self.status.lock().unwrap().goal.take();
@@ -503,6 +504,25 @@ impl<R: Robot> Work<R> {
         );
         Outcome::Aborted {
             error: format!("{e}; {lost}"),
+        }
+    }
+
+    /// Cancel the goal a failed step left behind, if any. Returns the error
+    /// for the model, with the cancel's report when it was not confirmed.
+    async fn settle(&self, e: Error) -> String {
+        let goal = {
+            let mut s = self.status.lock().unwrap();
+            let goal = s.goal.take();
+            s.in_flight |= goal.is_some(); // a stop now waits for this cancel
+            goal
+        };
+        let Some(goal) = goal else {
+            return e.to_string();
+        };
+        self.cancel_own(&goal).await;
+        match self.status.lock().unwrap().hold.clone() {
+            Some((hold, false)) => format!("{e}; {hold}"),
+            _ => format!("{e}; goal {goal} cancelled"),
         }
     }
 
@@ -567,6 +587,8 @@ pub(crate) mod tests {
         /// The robot is gone: every call fails, `alive` too. Commands tried
         /// meanwhile are logged as "<call> while lost".
         pub lost: AtomicBool,
+        /// The next this many `goal` polls fail; the goal keeps running.
+        pub goal_errors: std::sync::atomic::AtomicUsize,
     }
 
     impl Fake {
@@ -619,6 +641,13 @@ pub(crate) mod tests {
         async fn goal(&self, id: &str, _wait: Duration) -> Result<GoalState, Error> {
             tokio::time::sleep(Duration::from_millis(5)).await;
             self.reachable(None)?;
+            if self
+                .goal_errors
+                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+                .is_ok()
+            {
+                return Err(Error::new("get_goal: launcher answered 500 without JSON"));
+            }
             let status = self
                 .goals
                 .lock()
@@ -971,6 +1000,43 @@ pub(crate) mod tests {
             "canceled",
             "the goal left running was cancelled once the robot was back"
         );
+        runner.start(0, tangerine()).unwrap();
+        runner.stop().await;
+    }
+
+    #[tokio::test]
+    async fn a_failed_poll_cancels_the_goal_that_may_still_run() {
+        let (robot, runner, mut rx) = setup(Fake::default());
+        let job = runner.start(0, apple()).unwrap();
+        until(|| at_pregrasp(&robot, &runner)).await;
+        robot.goal_errors.store(1, Ordering::SeqCst);
+        let outcome = ended(&mut rx, job).await;
+        assert!(matches!(outcome, Outcome::Failed { .. }), "{outcome:?}");
+        assert_eq!(robot.commands().last().unwrap(), "cancel_goal g1");
+        assert_eq!(robot.goals.lock().unwrap()[0].1, "canceled");
+        assert!(runner.finish(job));
+        runner.start(0, tangerine()).unwrap();
+        runner.stop().await;
+    }
+
+    #[tokio::test]
+    async fn a_failed_poll_whose_cancel_is_refused_blocks_motion_until_confirmed() {
+        let (robot, runner, mut rx) = setup(Fake::default());
+        let job = runner.start(0, apple()).unwrap();
+        until(|| at_pregrasp(&robot, &runner)).await;
+        robot.refuse_cancel.store(true, Ordering::SeqCst);
+        robot.goal_errors.store(1, Ordering::SeqCst);
+        let outcome = ended(&mut rx, job).await;
+        let Outcome::Failed { error } = &outcome else {
+            panic!("{outcome:?}");
+        };
+        assert!(error.contains("not confirmed"), "{error}");
+        assert!(runner.finish(job));
+        let refused = runner.start(0, tangerine()).unwrap_err().to_string();
+        assert!(refused.contains("not confirmed"), "{refused}");
+        robot.refuse_cancel.store(false, Ordering::SeqCst);
+        runner.confirm().await.unwrap();
+        assert_eq!(robot.goals.lock().unwrap()[0].1, "canceled");
         runner.start(0, tangerine()).unwrap();
         runner.stop().await;
     }
