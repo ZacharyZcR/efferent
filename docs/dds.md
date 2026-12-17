@@ -67,6 +67,19 @@ Hold means the fast loop keeps sending the current setpoint; it never means it s
 
 **There is no collision avoidance.** The TCP moves on a straight line, but nothing checks what the arm or the gripper sweeps through. The skills' workspace box still applies to every target.
 
+## Base
+
+`drive` turns the base in place, then drives straight (at most 0.5 m and 90° per call, 0.1 m/s, 0.3 rad/s; limits and control law in `src/base.rs`, shared with the launcher backend).
+
+- **Twist goes out only while a drive runs**, on `rt/cmd_vel_no_limit`, once per fast-loop cycle, closed loop on `rt/slamware_ros_sdk_server_node/odom`. The speed is proportional to the distance left after the predicted coast (0.14 s delay and 1.2 m/s² braking measured on the real base), so the base slows down near the goal instead of relying on the brake. Arrived within 1.5 cm / 0.02 rad and still.
+- **Every end of a drive brakes**: arrived, cancelled, preempted by a new drive or aborted, the loop sends zero velocity for 0.5 s of robot time, then nothing. A new drive starts after the brake.
+- **Blocked**: when over 1.5 s of robot time the base moved less than 40% of what was commanded, the goal is aborted (`blocked: …`) and the base brakes. Unit-tested only; not provoked in the simulator.
+- **Another `rt/cmd_vel_no_limit` writer** ends the drive without a brake (no fighting another sender) and refuses new drives for 2 s.
+- **Arms and base**: a drive is refused while an arm or gripper goal runs, and arm and gripper goals while the base drives. The arms are held throughout.
+- No odometry, or robot state lost: the drive is aborted and brakes. If the process dies, the simulator stops the base by itself after 0.3 s without a command.
+
+On 2026-12-17 (instance at about 0.3× real time, arms held by this driver): backing 15 cm ended 12.5 mm short, a return of 0.225 m 12.3 mm short, turns of ±0.3 rad 9 mrad short, all within tolerance; cancelled at 0.1 m/s, the base slid 34 mm. Arm TCPs moved at most 0.7 mm during the drives. One run.
+
 ## Measured
 
 On 2026-12-17, in `unitree_sim_isaaclab` (supermarket task, robot at the produce counter, about 0.32× real time), with the runtime on the simulator's machine, DeepSeek V4.1 Flash, and the demo script ([examples/demo.json](../examples/demo.json): "bring me an apple", then 1.5 s into the reach "no, the tangerine, not the apple"). One run of each backend under the same conditions, plus two further DDS runs noted below. Times are wall clock unless marked robot time.
@@ -95,7 +108,8 @@ On 2026-12-17, the same setup (simulator instance on its own GPU, about 0.3× re
 - No real robot. A real G1 needs at least gain ramps at takeover, an operator confirmation and the real network interface; none of that is here.
 - No collision avoidance (above).
 - Only straight lines: a goal that is reachable, but not along a straight line from where the arm is, is refused.
-- The base and the lift are not driven; the waist is held where it is.
+- The lift is not driven; the waist is held where it is.
+- The base has no obstacle detection, and `rt/cmd_vel_no_limit` has none either (below).
 
 ## URDF and license
 

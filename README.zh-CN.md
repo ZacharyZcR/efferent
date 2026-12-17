@@ -141,7 +141,7 @@ cargo build --release --features speech
 | 逐动作批准 | 终端验证码，已做单元测试。仿真演示用 `--no-approval` 关闭了批准。 |
 | 离线语音 | 可选 `speech` 功能。Silero VAD、Paraformer 和 MeloTTS 在 CPU 上处理中文。Linux 测试及两次仿真使用合成 WAV。未测真人麦克风或 macOS。仅按文本过滤回声，无声学回声消除。暂不支持 Windows 音频。 |
 | 打断评测 | `efferent-eval` 通过 launcher 在 Isaac 中用固定中文文本测停止、取消、改目标和恢复。仅用 DeepSeek V4.1 Flash。 |
-| 底盘 | 仅限仿真，无障碍检测，速度 ≤ 0.1 m/s。`drive` 先原地转向再直行（每次 ≤ 0.5 m、≤ 90°），经 launcher 下发，每段速度命令最长 0.5 s 机器人时间；停止或新的 drive 会让它刹车。手臂或夹爪在动时不能开，开动时手臂保持不动。DDS 后端暂不支持。 |
+| 底盘 | 仅限仿真，无障碍检测，速度 ≤ 0.1 m/s。`drive` 先原地转向再直行（每次 ≤ 0.5 m、≤ 90°），两个后端都支持：经 launcher 时每段速度命令最长 0.5 s 机器人时间；走 DDS 时发 `rt/cmd_vel_no_limit`，按里程计闭环。停止或新的 drive 会让它刹车。手臂或夹爪在动时不能开，开动时手臂保持不动。每个后端在仿真中各测过一次。 |
 | 真机 | 计划中。还没在宇树真机上运行过。 |
 
 **Efferent 是研究软件，没有安全认证，不适用于生产线。**

@@ -10,6 +10,9 @@
 //!
 //! There is no collision avoidance: the TCP moves on a straight line, but nothing checks what the arm or the
 //! gripper sweeps through.
+//!
+//! The base: base velocity (rt/cmd_vel_no_limit) is published only while a drive runs, closed loop on the
+//! odometry; every end of a drive sends 0.5 s of zero velocity, then nothing. No obstacle detection.
 
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, Ordering};

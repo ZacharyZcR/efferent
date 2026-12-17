@@ -141,7 +141,7 @@ The download is about 420 MB and SHA-256 checked. This replay also disables appr
 | Approval | Terminal codes, unit-tested. The simulation demo used `--no-approval`. |
 | Offline speech | Optional `speech` feature. Chinese on CPU with Silero VAD, Paraformer and MeloTTS. Linux tests and two simulation runs used synthetic WAVs. No live microphone or macOS tests. Text echo filtering only, no acoustic echo cancellation. Windows audio is unsupported. |
 | Evaluation | `efferent-eval` tests stop, cancel, redirect and resume with fixed Chinese text in Isaac via the launcher. One model, DeepSeek V4.1 Flash. |
-| Mobile base | Simulation only, no obstacle detection, speed ≤ 0.1 m/s. `drive` turns in place, then goes straight (≤ 0.5 m, ≤ 90° per call) through the launcher, in velocity segments of at most 0.5 s robot time; a stop or a new drive brakes it. Not while an arm or gripper moves; the arms hold. Not on the DDS backend yet. |
+| Mobile base | Simulation only, no obstacle detection, speed ≤ 0.1 m/s. `drive` turns in place, then goes straight (≤ 0.5 m, ≤ 90° per call) on both backends: through the launcher in velocity segments of at most 0.5 s robot time, or over DDS (`rt/cmd_vel_no_limit`, closed loop on odometry). A stop or a new drive brakes it. Not while an arm or gripper moves; the arms hold. Tested in one simulator run per backend. |
 | Real hardware | Planned. Efferent has not run on a real Unitree robot. |
 
 **Research software. Efferent has no safety certification and is unsuitable for production lines.**
