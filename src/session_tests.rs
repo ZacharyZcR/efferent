@@ -473,3 +473,109 @@ async fn an_unconfirmed_stop_is_reported_as_such_and_blocks_the_next_motion() {
     assert!(content(refused).contains("not confirmed"), "{refused}");
     assert!(h.at("move_ee g2").is_none(), "{:?}", h.timeline());
 }
+
+#[tokio::test]
+async fn ctrl_c_while_a_spoken_stop_is_pending_wakes_nothing_and_starts_nothing() {
+    quit_while_stopping(Heard::typed("no, the tangerine")).await;
+}
+
+#[tokio::test]
+async fn ctrl_c_while_an_onset_stop_is_pending_wakes_nothing_and_starts_nothing() {
+    quit_while_stopping(Heard::Onset {
+        detected: Instant::now(),
+    })
+    .await;
+}
+
+/// `interrupt` arrives during a motion and its stop hangs in `cancel_goal`;
+/// then Ctrl+C.
+async fn quit_while_stopping(interrupt: Heard) {
+    let fake = Fake {
+        cancel_gate: Some(tokio::sync::Semaphore::new(0)),
+        ..fruit()
+    };
+    let robot = Arc::new(fake);
+    let model = Scripted {
+        robot: robot.clone(),
+        replies: Mutex::new(
+            vec![
+                (0, calls(&[("c1", "pick", json!({"object": "apple"}))])),
+                (0, calls(&[("c2", "pick", json!({"object": "tangerine"}))])),
+            ]
+            .into(),
+        ),
+        asked: Mutex::default(),
+    };
+    let (events_tx, events_rx) = mpsc::unbounded_channel();
+    let runner = Arc::new(Runner::new(robot.clone(), events_tx));
+    static RUN: AtomicUsize = AtomicUsize::new(0);
+    let log = std::env::temp_dir().join(format!(
+        "efferent-quit-{}-{}.jsonl",
+        std::process::id(),
+        RUN.fetch_add(1, Ordering::SeqCst)
+    ));
+    let ctx = Arc::new(Ctx::new(
+        robot.clone(),
+        runner,
+        model,
+        Approver::Off,
+        Log::create(&log).unwrap(),
+    ));
+    let session = Session::new(ctx);
+    let quit = session.quit_handle();
+    let (said, said_rx) = mpsc::channel(16);
+    let running = tokio::spawn(session.run(said_rx, events_rx));
+    let wait = |line: &'static str| {
+        let robot = robot.clone();
+        async move {
+            for _ in 0..400 {
+                if robot.commands().iter().any(|l| l.starts_with(line)) {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            panic!("never saw {line:?}");
+        }
+    };
+
+    said.send(Heard::typed("bring me an apple")).await.unwrap();
+    wait("move_ee g1 returned").await;
+    said.send(interrupt).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(30)).await; // the session waits on the cancel
+    quit.send_replace(true);
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    robot.cancel_gate.as_ref().unwrap().add_permits(10);
+    tokio::time::timeout(Duration::from_secs(2), running)
+        .await
+        .expect("the session ends")
+        .unwrap();
+    let kinds: Vec<String> = std::fs::read_to_string(&log)
+        .unwrap()
+        .lines()
+        .map(|l| {
+            serde_json::from_str::<Value>(l).unwrap()["kind"]
+                .as_str()
+                .unwrap()
+                .to_string()
+        })
+        .collect();
+    let _ = std::fs::remove_file(&log);
+    assert!(
+        !kinds.iter().any(|k| k == "abandon"),
+        "no model turn was even spawned after quit: {kinds:?}"
+    );
+
+    let timeline = robot.commands();
+    assert!(
+        !timeline.iter().any(|l| l == "model 2 asked"),
+        "no model turn after quit: {timeline:?}"
+    );
+    assert!(
+        !timeline.iter().any(|l| l.starts_with("move_ee g2")),
+        "{timeline:?}"
+    );
+    assert!(
+        timeline.iter().any(|l| l == "cancel_goal g1"),
+        "the stop still went out"
+    );
+}

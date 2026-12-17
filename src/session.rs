@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use serde::Deserialize;
 use serde_json::{Value, json};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
 
 use crate::approval::Approver;
@@ -386,6 +386,8 @@ pub struct Session<R, M> {
     last_progress: Option<(u64, &'static str, String)>,
     onset: Option<OnsetHold>,
     onset_timeout: Duration,
+    /// Set on Ctrl+C: the session ends and nothing new starts.
+    quit: watch::Sender<bool>,
 }
 
 /// A hold made on voice onset, waiting for the words.
@@ -406,7 +408,13 @@ impl<R: Robot, M: Model> Session<R, M> {
             last_progress: None,
             onset: None,
             onset_timeout: ONSET_TIMEOUT,
+            quit: watch::channel(false).0,
         }
+    }
+
+    /// Ends the session like Ctrl+C does.
+    pub fn quit_handle(&self) -> watch::Sender<bool> {
+        self.quit.clone()
     }
 
     pub async fn run(
@@ -414,6 +422,15 @@ impl<R: Robot, M: Model> Session<R, M> {
         mut said: mpsc::Receiver<Heard>,
         mut events: mpsc::UnboundedReceiver<Event>,
     ) {
+        let ctrl_c = tokio::spawn({
+            let quit = self.quit.clone();
+            async move {
+                if tokio::signal::ctrl_c().await.is_ok() {
+                    quit.send_replace(true);
+                }
+            }
+        });
+        let mut quit = self.quit.subscribe();
         let mut listening = true;
         loop {
             tokio::select! {
@@ -425,7 +442,7 @@ impl<R: Robot, M: Model> Session<R, M> {
                 () = onset_deadline(&self.onset) => self.no_words("timeout"),
                 Some(event) = events.recv() => self.job_event(event),
                 () = turn_done(&mut self.turn) => self.turn = None,
-                _ = tokio::signal::ctrl_c() => {
+                () = quitting(&mut quit) => {
                     self.ctx.log.event("interrupted", json!({"by": "ctrl-c"}));
                     break;
                 }
@@ -445,6 +462,7 @@ impl<R: Robot, M: Model> Session<R, M> {
                 .event("hold", json!({"by": "session end", "stopped": stopped}));
         }
         self.ctx.runner.drain().await;
+        ctrl_c.abort();
         self.ctx.log.event("end", json!({}));
     }
 
@@ -458,7 +476,9 @@ impl<R: Robot, M: Model> Session<R, M> {
         }
         let abandoned = self.abandon();
         self.ctx.voice(Voice::Hush);
-        let stopped = self.ctx.runner.stop().await;
+        let Some(stopped) = self.stop_unless_quit().await else {
+            return;
+        };
         let held = Instant::now();
         if let Some(stopped) = &stopped {
             self.ctx.log.event(
@@ -527,7 +547,9 @@ impl<R: Robot, M: Model> Session<R, M> {
         self.abandon();
         self.ctx.voice(Voice::Hush);
         // 2. Stop the motion; the robot holds.
-        let mut stopped = self.ctx.runner.stop().await;
+        let Some(mut stopped) = self.stop_unless_quit().await else {
+            return; // quitting: the stop still goes out, nothing new starts
+        };
         let mut note = format!("[person, t={}s] {text}", self.ctx.log.t());
         if let Some(stopped) = &stopped {
             self.ctx.log.event(
@@ -587,6 +609,17 @@ impl<R: Robot, M: Model> Session<R, M> {
         }
     }
 
+    /// Stop the motion, unless quit comes first: then `None`, and the caller
+    /// must not wake the model. The stop itself still goes out (`stop` is
+    /// cancel-safe) and the session end waits for it.
+    async fn stop_unless_quit(&self) -> Option<Option<Stopped>> {
+        let mut quit = self.quit.subscribe();
+        tokio::select! {
+            stopped = self.ctx.runner.stop() => Some(stopped),
+            () = quitting(&mut quit) => None,
+        }
+    }
+
     /// Abort the model turn in flight; nothing it asked for can start now.
     /// Returns whether a turn was still running.
     fn abandon(&mut self) -> bool {
@@ -621,6 +654,11 @@ fn stopped_note(stopped: &Stopped, when: &str) -> String {
             "Your {kind} was stopped {when}, but the robot did not confirm it: the arm may still be moving. No motion can start until the runtime confirms it is safe. Cancelled: {what}."
         )
     }
+}
+
+/// Resolves once quit is set.
+async fn quitting(quit: &mut watch::Receiver<bool>) {
+    let _ = quit.wait_for(|q| *q).await.is_ok();
 }
 
 async fn onset_deadline(onset: &Option<OnsetHold>) {
