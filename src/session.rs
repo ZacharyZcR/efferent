@@ -92,6 +92,7 @@ pub enum Call {
         arm: Arm,
         action: GripAction,
     },
+    Resume {},
     Hold {},
     Say {
         text: String,
@@ -109,7 +110,11 @@ impl Call {
     fn is_motion(&self) -> bool {
         matches!(
             self,
-            Call::Pick { .. } | Call::Reach { .. } | Call::Home { .. } | Call::Grip { .. }
+            Call::Pick { .. }
+                | Call::Reach { .. }
+                | Call::Home { .. }
+                | Call::Grip { .. }
+                | Call::Resume {}
         )
     }
 }
@@ -177,7 +182,7 @@ pub fn tools() -> Value {
         ),
         tool(
             "home",
-            "START bringing one arm back to its rest pose (opens the gripper first, so it drops what it holds).",
+            "START bringing one arm back to its rest pose. Keeps the gripper as it is (holds whatever it is carrying); call grip open first to release an object.",
             json!({"arm": arm}),
             json!(["arm"])
         ),
@@ -186,6 +191,12 @@ pub fn tools() -> Value {
             "START opening or closing a gripper. An event reports the measured opening and whether it holds something.",
             json!({"arm": arm, "action": {"type": "string", "enum": ["open", "close"]}}),
             json!(["arm", "action"])
+        ),
+        tool(
+            "resume",
+            "START resuming the just-interrupted task from the step where it was stopped (for example finishing a close or lift without dropping the object). Valid only when the person asks to continue and no other motion or unrelated speech happened since.",
+            json!({}),
+            json!([])
         ),
         tool(
             "hold",
@@ -351,15 +362,27 @@ async fn motion_call<R: Robot, M: Model>(
     if let Err(e) = ctx.runner.confirm().await {
         return (format!("rejected, nothing moved: {e}"), false);
     }
-    let plan = match call {
-        Call::Pick { object } => skill::pick(&*ctx.robot, &object).await,
+    let (plan, resume_job) = match call {
+        Call::Pick { object } => (skill::pick(&*ctx.robot, &object).await, None),
         Call::Reach {
             arm,
             pos,
             quat_xyzw,
-        } => skill::reach(arm, pos, quat_xyzw),
-        Call::Home { arm } => skill::home(arm),
-        Call::Grip { arm, action } => skill::gripper(arm, matches!(action, GripAction::Close)),
+        } => (skill::reach(arm, pos, quat_xyzw), None),
+        Call::Home { arm } => (skill::home(arm), None),
+        Call::Grip { arm, action } => (
+            skill::gripper(arm, matches!(action, GripAction::Close)),
+            None,
+        ),
+        Call::Resume {} => {
+            if let Err(e) = ctx.robot.state().await {
+                return (format!("not started, nothing moved: {e}"), false);
+            }
+            match ctx.runner.resume_plan() {
+                Ok((job, plan)) => (Ok(plan), Some(job)),
+                Err(e) => (Err(e), None),
+            }
+        }
         _ => unreachable!("not a motion"),
     };
     let plan = match plan {
@@ -368,12 +391,19 @@ async fn motion_call<R: Robot, M: Model>(
     };
     ctx.log.event("plan", json!({"plan": plan}));
     if !ctx.approver.approve(&plan.describe()).await {
+        if resume_job.is_some() {
+            ctx.runner.clear_paused();
+        }
         ctx.log.event("refused", json!({"skill": plan.kind()}));
         return ("refused by the person; nothing moved".into(), false);
     }
     let kind = plan.kind();
     let info = plan.info().clone();
-    match ctx.runner.start(epoch, plan) {
+    let started = match resume_job {
+        Some(paused_job) => ctx.runner.start_resume(epoch, paused_job, plan),
+        None => ctx.runner.start(epoch, plan),
+    };
+    match started {
         Ok(job) => (format!("started {kind} (job {job}): {info}"), true),
         Err(e) => (e.to_string(), false),
     }
@@ -558,6 +588,8 @@ impl<R: Robot, M: Model> Session<R, M> {
             );
         } else if let Some(onset) = onset {
             stopped = onset.stopped;
+        } else {
+            self.ctx.runner.note_speech();
         }
         if let Some(stopped) = &stopped {
             note += &format!(
@@ -651,7 +683,14 @@ fn stopped_note(stopped: &Stopped, when: &str) -> String {
     let kind = stopped.kind;
     let what = json!(stopped);
     if stopped.confirmed {
-        format!("Your {kind} was stopped {when}; the arms hold. Cancelled: {what}.")
+        let mut msg = format!("Your {kind} was stopped {when}; the arms hold. Cancelled: {what}.");
+        if stopped.resumable && !stopped.phase.is_empty() {
+            msg += &format!(
+                " If the person asks to continue, call `resume` to finish from phase '{}' without restarting.",
+                stopped.phase
+            );
+        }
+        msg
     } else {
         format!(
             "Your {kind} was stopped {when}, but the robot did not confirm it: the arm may still be moving. No motion can start until the runtime confirms it is safe. Cancelled: {what}."

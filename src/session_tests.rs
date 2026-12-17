@@ -631,17 +631,22 @@ async fn speaking_during_grip_stops_immediately_and_replans() {
     h.until("grip returned").await;
     let t0 = Instant::now();
     h.say("stop, home the left arm instead").await;
-    h.until("grip left open").await;
+    h.until("move_ee g1 left").await;
     assert!(
         t0.elapsed() < Duration::from_millis(500),
         "replan after interrupting a grip waited {:?}",
         t0.elapsed()
     );
     let cancel = h.at("cancel_goal grip1").expect("grip1 was cancelled");
-    let next = h.at("grip left open").unwrap();
+    let next = h.at("move_ee g1 left").unwrap();
     assert!(
         cancel < next,
         "old grip cancelled before new job starts: {:?}",
+        h.timeline()
+    );
+    assert!(
+        !h.timeline().iter().any(|l| l == "grip left open"),
+        "home must keep the gripper as it is: {:?}",
         h.timeline()
     );
     assert_eq!(
@@ -653,4 +658,246 @@ async fn speaking_during_grip_stops_immediately_and_replans() {
         "no further right-gripper commands after cancel: {:?}",
         h.timeline()
     );
+}
+
+#[tokio::test]
+async fn stop_then_resume_continues_from_interrupted_step() {
+    let h = Harness::start(
+        fruit(),
+        vec![
+            (0, calls(&[("c1", "pick", json!({"object": "apple"}))])),
+            (0, text("Holding.")),
+            (0, calls(&[("c2", "resume", json!({}))])),
+            (0, text("Done.")),
+        ],
+    );
+    h.say("bring me an apple").await;
+    h.until("move_ee g1 returned").await; // paused in `pregrasp`
+    h.say("wait a second").await;
+    h.until("cancel_goal g1").await;
+    h.until("model 2 asked").await;
+    // Let the resumed steps (pregrasp, approach, grasp, lift) complete automatically.
+    h.robot.auto_succeed_moves.store(4, Ordering::SeqCst);
+    h.say("okay, go on").await;
+    h.until("model 4 asked").await;
+
+    let timeline = h.timeline();
+    let cancel = h.at("cancel_goal g1").unwrap();
+    let after = &timeline[cancel + 1..];
+    // Resumed from pregrasp (fresh goal g2), did NOT re-run `open` (grip left open).
+    assert!(
+        after.iter().any(|l| l.starts_with("move_ee g2 left ")),
+        "{after:?}"
+    );
+    assert!(
+        !after.iter().any(|l| l == "grip left open"),
+        "resume from pregrasp must not reopen gripper: {after:?}"
+    );
+    assert!(
+        after.iter().any(|l| l == "grip left close"),
+        "resume must still close and lift: {after:?}"
+    );
+    let seen = h.asked(4);
+    assert!(
+        content(seen.last().unwrap()).contains("job 2 done"),
+        "{:?}",
+        seen.last()
+    );
+}
+
+#[tokio::test]
+async fn resume_after_another_action_is_rejected() {
+    let fake = Fake {
+        auto_succeed_moves: AtomicUsize::new(0),
+        ..fruit()
+    };
+    let h = Harness::start(
+        fake,
+        vec![
+            (0, calls(&[("c1", "pick", json!({"object": "apple"}))])),
+            (0, calls(&[("c2", "home", json!({"arm": "right"}))])),
+            (0, text("Right arm is home.")),
+            (0, calls(&[("c3", "resume", json!({}))])),
+            (0, text("Nothing to resume.")),
+        ],
+    );
+    h.say("bring me an apple").await;
+    h.until("move_ee g1 returned").await;
+    h.robot.auto_succeed_moves.store(1, Ordering::SeqCst); // let home right finish
+    h.say("stop, home the right arm first").await;
+    h.until("model 3 asked").await;
+    h.say("now resume").await;
+    h.until("model 5 asked").await;
+
+    let seen = h.asked(5);
+    let result = seen.iter().find(|m| m["tool_call_id"] == "c3").unwrap();
+    assert!(
+        content(result).contains("no interrupted task to resume"),
+        "{result}"
+    );
+}
+
+#[tokio::test]
+async fn resume_after_unrelated_speech_is_rejected() {
+    let h = Harness::start(
+        fruit(),
+        vec![
+            (0, calls(&[("c1", "pick", json!({"object": "apple"}))])),
+            (0, text("Stopped.")),
+            (0, text("Sure, never mind.")),
+            (0, calls(&[("c2", "resume", json!({}))])),
+            (0, text("Cannot resume anymore.")),
+        ],
+    );
+    h.say("bring me an apple").await;
+    h.until("move_ee g1 returned").await;
+    h.say("wait").await;
+    h.until("model 2 asked").await;
+    // First utterance after pause does not resume.
+    h.say("actually forget it").await;
+    h.until("model 3 asked").await;
+    // Second utterance after pause invalidates the saved paused task.
+    h.say("wait, resume it").await;
+    h.until("model 5 asked").await;
+
+    let seen = h.asked(5);
+    let result = seen.iter().find(|m| m["tool_call_id"] == "c2").unwrap();
+    assert!(
+        content(result).contains("no interrupted task to resume"),
+        "{result}"
+    );
+}
+
+#[tokio::test]
+async fn resume_in_lift_finishes_lift_without_reopening_gripper() {
+    let fake = Fake {
+        // pregrasp (g1), approach (g2), grasp (g3) succeed; lift (g4) stays executing.
+        auto_succeed_moves: AtomicUsize::new(3),
+        ..fruit()
+    };
+    let h = Harness::start(
+        fake,
+        vec![
+            (0, calls(&[("c1", "pick", json!({"object": "apple"}))])),
+            (0, text("Holding mid-lift.")),
+            (0, calls(&[("c2", "resume", json!({}))])),
+            (0, text("Apple lifted.")),
+        ],
+    );
+    h.say("bring me an apple").await;
+    h.until("move_ee g4 returned").await; // paused in `lift`
+    h.say("hold on").await;
+    h.until("cancel_goal g4").await;
+    h.until("model 2 asked").await;
+
+    // Runtime tells the model it can call `resume` from `lift`.
+    let asked2 = h.asked(2);
+    let told = content(asked2.last().unwrap());
+    assert!(
+        told.contains("resume") && told.contains("lift"),
+        "expected resume hint for lift: {told}"
+    );
+
+    h.robot.auto_succeed_moves.store(1, Ordering::SeqCst);
+    h.say("go on").await;
+    h.until("model 4 asked").await;
+
+    let timeline = h.timeline();
+    let cancel = h.at("cancel_goal g4").unwrap();
+    let after = &timeline[cancel + 1..];
+    // Only the lift move (g5, z = 0.67 + 0.036 + 0.12 = 0.826) is sent; no grip open/close.
+    let moves: Vec<&String> = after
+        .iter()
+        .filter(|l| l.starts_with("move_ee ") && !l.ends_with("returned"))
+        .collect();
+    assert_eq!(moves.len(), 1, "only the lift step should run: {after:?}");
+    assert!(
+        moves[0].contains("g5 left") && moves[0].contains("0.826"),
+        "{moves:?}"
+    );
+    assert!(
+        !after.iter().any(|l| l.starts_with("grip ")),
+        "must not open or re-close gripper during lift resume: {after:?}"
+    );
+}
+
+#[tokio::test]
+async fn resume_requires_approval() {
+    let fake = Fake {
+        auto_succeed_moves: AtomicUsize::new(3),
+        ..fruit()
+    };
+    let robot = Arc::new(fake);
+    let model = Scripted {
+        robot: robot.clone(),
+        replies: Mutex::new(
+            vec![
+                (0, calls(&[("c1", "resume", json!({}))])),
+                (0, text("Refused.")),
+            ]
+            .into(),
+        ),
+        asked: Mutex::default(),
+    };
+    let (events_tx, events_rx) = mpsc::unbounded_channel();
+    let runner = Arc::new(Runner::new(robot.clone(), events_tx));
+    // Start and stop a pick at `lift` so `runner` has a resumable paused job.
+    let job = runner
+        .start(
+            0,
+            crate::skill::pick_plan("apple", "apple_b01_00", [0.43, 0.15, 0.67]).unwrap(),
+        )
+        .unwrap();
+    for _ in 0..400 {
+        if robot.commands().iter().any(|l| l == "move_ee g4 returned") {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let stopped = runner.stop().await.unwrap();
+    assert!(stopped.resumable);
+    let _ = job;
+
+    let log = std::env::temp_dir().join(format!(
+        "efferent-resume-approve-{}.jsonl",
+        std::process::id()
+    ));
+    let approver = Approver::Terminal {
+        path: "/dev/null".into(), // not a terminal -> always refuses
+        code: || "1234".into(),
+    };
+    let ctx = Arc::new(Ctx::new(
+        robot.clone(),
+        runner.clone(),
+        model,
+        approver,
+        Log::create(&log).unwrap(),
+    ));
+    let (said, said_rx) = mpsc::channel(16);
+    let session = tokio::spawn(Session::new(ctx.clone()).run(said_rx, events_rx));
+    let before_cmds = robot.commands().len();
+    said.send(Heard::typed("go on")).await.unwrap();
+    for _ in 0..400 {
+        if ctx.model.asked.lock().unwrap().len() >= 2 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let seen = ctx.model.asked.lock().unwrap()[1].clone();
+    let reply = seen.iter().find(|m| m["tool_call_id"] == "c1").unwrap();
+    assert!(content(reply).contains("refused by the person"), "{reply}");
+    assert!(
+        robot.commands()[before_cmds..]
+            .iter()
+            .all(|l| !l.starts_with("move_ee") && !l.starts_with("grip")),
+        "refused resume must send no motion commands: {:?}",
+        &robot.commands()[before_cmds..]
+    );
+    assert!(
+        runner.resume_plan().is_err(),
+        "refused resume clears the paused state"
+    );
+    drop(said);
+    let _ = session.await;
+    let _ = std::fs::remove_file(log);
 }
