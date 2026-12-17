@@ -4,7 +4,7 @@
 
 [中文](README.zh-CN.md)
 
-> **Status: early.** The Rust runtime (v0.1) runs end to end in simulation, through one simulator backend and one model. It has not been run on a real robot. See [Status](#status).
+> **Status: early.** The Rust runtime (v0.1) runs end to end in simulation, through one simulator backend, with two models (DeepSeek V4.1 Flash and a self-hosted Qwen4-35B-A3B). It has not been run on a real robot. See [Status](#status).
 
 ## What it is
 
@@ -73,7 +73,16 @@ cargo build --release
 ./target/release/efferent run --launcher http://127.0.0.1:18090 --script examples/demo.json --no-approval
 ```
 
-The DeepSeek key is read once at start from `~/.pi/agent/auth.json` (`deepseek.key`). Events go to `runs/<UTC time>.jsonl`: `person`, `hold` (with `ms` from the utterance), `start` (`since_utterance_ms`), `progress`, `job`, `stale`, `model`, `tool`, `say`.
+The model is a driver too. By default it is DeepSeek V4.1 Flash, with the key read once at start from `~/.pi/agent/auth.json` (`deepseek.key`). Any OpenAI-compatible chat API with tool calling works the same way:
+
+```sh
+./target/release/efferent run --launcher http://127.0.0.1:18090 \
+  --provider openai --base-url http://127.0.0.1:8000/v1 --model qwen4-35b-a3b
+```
+
+`--key` says where the key comes from: `auth:<entry>` (an entry in `~/.pi/agent/auth.json`), `env:<VAR>`, or `none` (the default for `openai`). `--header 'Name: value'` adds a request header (repeatable), `--extra '<JSON object>'` adds fields to every request body (for example `'{"chat_template_kwargs":{"enable_thinking":false}}'` on vLLM). Keys and headers are never logged.
+
+Events go to `runs/<UTC time>.jsonl`: `person`, `hold` (with `ms` from the utterance), `start` (`since_utterance_ms`), `progress`, `job`, `stale`, `model`, `tool`, `say`.
 
 In interactive mode the person and the approval prompt share one terminal; when a motion asks for approval, answer the prompt before saying something new. A line read as speech can never approve, it withdraws the request.
 
@@ -86,7 +95,7 @@ In interactive mode the person and the approval prompt share one terminal; when 
 | Isaac Sim backend (`unitree_sim_isaaclab`) | Rust v0.1, through its HTTP launcher (loopback only, allowlisted tools) |
 | Rust runtime core (jobs, cancel, hold, progress) | v0.1, a single crate |
 | Driver interface, robot side | A Rust trait with one driver (Isaac launcher) |
-| Driver interface, AI side | One OpenAI-compatible chat driver (DeepSeek); not yet a trait |
+| Driver interface, AI side | A Rust trait (`Model`) with one driver for OpenAI-compatible chat APIs, configured from the command line. The demo script ran in simulation through it with DeepSeek V4.1 Flash and with a self-hosted Qwen4-35B-A3B (vLLM), one run each. Session flow is unit-tested against a scripted model. No realtime speech driver yet |
 | Per-action approval | Implemented (terminal code); unit-tested, not used in the simulator run (`--no-approval`) |
 | Driving the base | Python prototype only; its stop needs its own design |
 | Real Unitree hardware | Planned |

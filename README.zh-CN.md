@@ -4,7 +4,7 @@
 
 [English](README.md)
 
-> **状态：早期。** Rust 运行时（v0.1）已在仿真里端到端跑通，目前只有一个仿真后端和一个模型。还没有在真机上跑过。见[状态](#状态)。
+> **状态：早期。** Rust 运行时（v0.1）已在仿真里端到端跑通，目前只有一个仿真后端，跑过两个模型（DeepSeek V4.1 Flash 和自部署的 Qwen4-35B-A3B）。还没有在真机上跑过。见[状态](#状态)。
 
 ## 它是什么
 
@@ -73,7 +73,16 @@ cargo build --release
 ./target/release/efferent run --launcher http://127.0.0.1:18090 --script examples/demo.json --no-approval
 ```
 
-DeepSeek 的 key 在启动时从 `~/.pi/agent/auth.json`（`deepseek.key`）读一次。事件写到 `runs/<UTC 时间>.jsonl`：`person`、`hold`（`ms` 为距说话的毫秒数）、`start`（`since_utterance_ms`）、`progress`、`job`、`stale`、`model`、`tool`、`say`。
+模型也是驱动。默认是 DeepSeek V4.1 Flash，key 在启动时从 `~/.pi/agent/auth.json`（`deepseek.key`）读一次。任何支持 tool calling 的 OpenAI 兼容 chat 接口都能这样接上：
+
+```sh
+./target/release/efferent run --launcher http://127.0.0.1:18090 \
+  --provider openai --base-url http://127.0.0.1:8000/v1 --model qwen4-35b-a3b
+```
+
+`--key` 指定 key 的来源：`auth:<条目>`（`~/.pi/agent/auth.json` 里的条目）、`env:<变量名>` 或 `none`（`openai` 的默认值）。`--header 'Name: value'` 加请求头（可重复），`--extra '<JSON 对象>'` 往每个请求体里加字段（比如 vLLM 上的 `'{"chat_template_kwargs":{"enable_thinking":false}}'`）。key 和请求头都不写日志。
+
+事件写到 `runs/<UTC 时间>.jsonl`：`person`、`hold`（`ms` 为距说话的毫秒数）、`start`（`since_utterance_ms`）、`progress`、`job`、`stale`、`model`、`tool`、`say`。
 
 交互模式下，人说话和批准提示共用一个终端；动作请求批准时，先回答提示再说新的话。被当作说话读走的一行永远不能批准，只会撤回这次请求。
 
@@ -86,7 +95,7 @@ DeepSeek 的 key 在启动时从 `~/.pi/agent/auth.json`（`deepseek.key`）读�
 | Isaac Sim 后端（`unitree_sim_isaaclab`） | Rust v0.1，经它的 HTTP launcher（只连本机，工具白名单） |
 | Rust 运行时核心（任务、取消、保持、进度） | v0.1，单个 crate |
 | 驱动接口，机器人侧 | 一个 Rust trait，一个驱动（Isaac launcher） |
-| 驱动接口，AI 侧 | 一个 OpenAI 兼容 chat 驱动（DeepSeek）；还不是 trait |
+| 驱动接口，AI 侧 | 一个 Rust trait（`Model`），一个 OpenAI 兼容 chat 驱动，命令行配置。演示剧本经它在仿真里分别用 DeepSeek V4.1 Flash 和自部署的 Qwen4-35B-A3B（vLLM）各跑过一次。会话流程有针对脚本化假模型的单元测试。还没有实时语音驱动 |
 | 逐动作批准 | 已实现（终端验证码）；有单元测试，仿真运行里没用（`--no-approval`） |
 | 底盘移动 | 只有 Python 原型有；它的停止需要单独设计 |
 | 宇树真机 | 计划中 |
