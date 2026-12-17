@@ -339,7 +339,7 @@ const VIEW_SIDE: f64 = 0.015;
 const MAX_REFINE: f64 = 0.03;
 /// The final descent may stop this short on contact (pick tolerance measured in the simulator).
 const GRASP_CONTACT_OK_MM: f64 = 15.0;
-/// The wrist estimate sits 3-7 mm low (measured in the simulator), and a grasp too low stalls on the basket while
+/// The wrist estimate sits 2-9 mm low (measured in the simulator), and a grasp too low stalls on the basket while
 /// one up to 10-15 mm high still holds the fruit: aim this much above it.
 const GRASP_RISE: f64 = 0.01;
 
