@@ -592,3 +592,7 @@ mod tests {
         assert_eq!(steps[1].when_phase.as_deref(), Some("pregrasp"));
     }
 }
+
+#[cfg(test)]
+#[path = "session_tests.rs"]
+mod flow_tests;

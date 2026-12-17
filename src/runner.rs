@@ -428,6 +428,8 @@ pub(crate) mod tests {
         pub cancel_gate: Option<Semaphore>,
         pub goals: Mutex<Vec<(String, String)>>,
         pub objects: Vec<SceneObject>,
+        /// How long `find` takes.
+        pub find_delay: Duration,
     }
 
     impl Fake {
@@ -508,6 +510,7 @@ pub(crate) mod tests {
 
         async fn find(&self, query: &str) -> Result<Vec<SceneObject>, Error> {
             self.record(format!("find {query}"));
+            tokio::time::sleep(self.find_delay).await;
             Ok(self
                 .objects
                 .iter()
