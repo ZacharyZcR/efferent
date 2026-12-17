@@ -121,6 +121,12 @@ tbody tr + tr { border-top: 1px solid var(--edge) }
 .measured table { margin-top: 20px; table-layout: fixed }
 .measured tr > :first-child { width: 41% }
 .measured td { font-variant-numeric: tabular-nums; color: var(--mint) }
+#evaluation h4 { margin: 28px 0 0; font-size: 16px; font-weight: 600; color: var(--paper) }
+#evaluation h4 + table { margin-top: 12px }
+#evaluation tr > :first-child { width: 20% }
+#evaluation tr > :nth-child(2) { width: 16% }
+#evaluation tr > :nth-child(3) { width: 30% }
+#evaluation tr > :nth-child(4) { width: 34% }
 .begin { align-items: start }
 pre { white-space: pre-wrap; background: #101319; border: 1px solid var(--edge); border-radius: 10px; padding: 24px; color: #e0f1f2; margin-block: 12px 28px }
 pre code { font-size: inherit }
@@ -196,6 +202,10 @@ h1:lang(zh-CN) { font-size: clamp(46px, 4.8vw, 70px) }
   table { font-size: 14px }
   thead th { font-size: 13px }
   .measured tr > :first-child { width: 36% }
+  #evaluation tr > :first-child { width: 25% }
+  #evaluation tr > :nth-child(2) { width: 18% }
+  #evaluation tr > :nth-child(3) { width: 27% }
+  #evaluation tr > :nth-child(4) { width: 30% }
   .status th:first-child { width: 31% }
   .status td { font-size: 15px }
   pre { padding: 15px; font-size: 13px }
