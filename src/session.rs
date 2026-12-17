@@ -92,6 +92,10 @@ pub enum Call {
         arm: Arm,
         action: GripAction,
     },
+    Drive {
+        forward_m: f64,
+        turn_deg: f64,
+    },
     Resume {},
     Hold {},
     Say {
@@ -114,6 +118,7 @@ impl Call {
                 | Call::Reach { .. }
                 | Call::Home { .. }
                 | Call::Grip { .. }
+                | Call::Drive { .. }
                 | Call::Resume {}
         )
     }
@@ -193,6 +198,12 @@ pub fn tools() -> Value {
             json!(["arm", "action"])
         ),
         tool(
+            "drive",
+            "START moving the mobile base (simulation only, no obstacle detection): turn in place by turn_deg (positive: left), then drive forward_m straight (negative: backwards). At most 0.5 m and 90 deg per call, at 0.1 m/s. Not while an arm or gripper moves; the arms hold meanwhile. Returns at once; an event reports the result.",
+            json!({"forward_m": {"type": "number"}, "turn_deg": {"type": "number"}}),
+            json!(["forward_m", "turn_deg"])
+        ),
+        tool(
             "resume",
             "START resuming the just-interrupted task from the step where it was stopped (for example finishing a close or lift without dropping the object). Valid only when the person asks to continue and no other motion or unrelated speech happened since.",
             json!({}),
@@ -200,7 +211,7 @@ pub fn tools() -> Value {
         ),
         tool(
             "hold",
-            "Stop the current motion; the arms hold where they are.",
+            "Stop the current motion; the arms hold where they are and the base stops.",
             json!({}),
             json!([])
         ),
@@ -374,6 +385,10 @@ async fn motion_call<R: Robot, M: Model>(
             skill::gripper(arm, matches!(action, GripAction::Close)),
             None,
         ),
+        Call::Drive {
+            forward_m,
+            turn_deg,
+        } => (skill::drive(forward_m, turn_deg.to_radians()), None),
         Call::Resume {} => {
             if let Err(e) = ctx.robot.state().await {
                 return (format!("not started, nothing moved: {e}"), false);
@@ -850,6 +865,16 @@ mod tests {
                 .unwrap_err()
                 .contains("more than one motion")
         );
+        let drive_and_home = [
+            call("1", "drive", r#"{"forward_m":-0.2,"turn_deg":30}"#),
+            call("2", "home", r#"{"arm":"left"}"#),
+        ];
+        assert!(parse_batch(&drive_and_home).is_err());
+        let drive = [call("1", "drive", r#"{"forward_m":-0.2,"turn_deg":30}"#)];
+        assert!(matches!(
+            parse_batch(&drive).unwrap()[0].1,
+            Call::Drive { forward_m, turn_deg } if forward_m == -0.2 && turn_deg == 30.0
+        ));
         let unknown = [call("1", "reset_sim", "{}")];
         assert!(parse_batch(&unknown).is_err());
         let extra = [call("1", "pick", r#"{"object":"apple","approve":true}"#)];
