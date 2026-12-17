@@ -1,0 +1,85 @@
+# DDS backend
+
+`--robot dds` moves the arms over Unitree's low-level DDS interface (`rt/lowcmd`, `rt/lowstate`), the messages the real robot takes, instead of the launcher's `move_ee`. Motion over Unitree DDS; perception still read from the simulator: object positions and camera images still come from the launcher. The skills (pick, reach, home, grip) are the same code for both backends.
+
+This version only drives the simulator (`unitree_sim_isaaclab`, G1-D with Dex1 grippers). It refuses any DDS domain other than 1 and any interface other than `lo`; there is no switch to drive a real robot.
+
+## Build and run
+
+Needs CycloneDDS 0.10 (C) built with its `idlc`, and the G1-D URDF.
+
+```sh
+export CYCLONEDDS_HOME=/path/to/cyclonedds/install   # has bin/idlc, include/, lib/libddsc.so
+cargo build --release --features dds
+./target/release/efferent run --robot dds --urdf /path/to/g1_d_with_dex1_1.urdf \
+    --script examples/demo.json --no-approval
+```
+
+The runtime must run on the simulator's machine (DDS on `lo`); the launcher is reached at `--launcher` as before. Options: `--dds-domain` (1), `--dds-iface` (`lo`), `--urdf`. A trace of the driver (goals with start and end joints, freezes, stillness) goes to `runs/<UTC time>-dds.jsonl` next to the session log.
+
+The feature `dds` is off by default. It has only been built on a machine with libddsc (the simulator host); there is no CI for it yet. Everything that does not touch DDS (message layout and CRC, kinematics, the driver against a simulated bus) is outside the feature and runs in the normal `cargo test`.
+
+`examples/dds_pick.rs` runs one skill without a model, for checking the driver: `cargo run --release --features dds --example dds_pick -- --urdf <urdf> tangerine`.
+
+## What happens at start
+
+1. Domain and interface are checked (simulator only).
+2. The URDF is read; joints, limits, masses and the TCP (Dex1 base + 0.113 m along x) come from it.
+3. The launcher is asked to `release_arms`: it stops publishing its own hold. The DDS backend's launcher client may only call `scene_get_objects`, the camera, `release_arms` and `sim_status`; it can never call `move_ee` or `set_gripper`. The launcher backend's own list does not include `release_arms`.
+4. The driver listens on `rt/lowcmd` for one second. If any other program is publishing there, it refuses to start ("not taking over").
+5. The fast loop starts: one command per robot state (about 88 states/s in the simulator), holding the measured pose.
+
+If another `rt/lowcmd` writer appears while running, the driver stops commanding and every goal reports the conflict, as the launcher does with `CONTROL_CONFLICT`.
+
+## How it moves
+
+- **Every command enables every upper-body motor** (arms, waist yaw, grippers); a motor left out of a command goes limp. Gains are Unitree's (arms kp 80/80/80/80/40/40/40, kd 3/…/1.5). Feed-forward torque holds the arms against gravity (from the URDF's masses), clamped per joint.
+- **A motion is a straight TCP line**, cut into steps of at most 5 mm / 2°; each step is solved by IK starting from the previous one, so the arm stays on one configuration. IK keeps every joint 0.05 rad inside its limits. If a step needs a joint to move more than 0.2 rad, that step is solved again in eight parts; if the parts are not much smaller (a jump to another arm configuration) the goal is refused and nothing moves. A goal that cannot be reached along the line is refused the same way.
+- **Timing is robot time** (the state's tick), so a simulator slower than real time does not speed motions up. Peak speeds: 0.1 m/s along the line, 0.6 rad/s of TCP rotation, 0.6 rad/s per joint, on a minimum-jerk profile.
+- **Settling**: after the trajectory ends, the goal succeeds once the TCP is within 5 mm / 2° for 0.3 s. A small integral term corrects steady offsets (friction in the simulator), at most 0.15 rad per joint. Not within tolerance 5 s after the end: aborted, holding.
+- **Gripper**: Dex1 position ramp over 1 s, done when the motor is still for 0.3 s; holding means the measured opening stays more than 3 mm wider than commanded.
+
+## Hold and stop
+
+Hold means the fast loop keeps sending the current setpoint; it never means it stops sending.
+
+| Event | What the arm does |
+|---|---|
+| Goal cancelled (interrupt) | Freezes at the setpoint of that instant, velocity target zero, no feed-forward of the motion. `cancel_goal` returns once that frame has been sent. |
+| Follow error (a joint more than 0.5 rad from its setpoint) | Goal aborted; holds the measured pose. |
+| Robot state lost for 3 s | Every goal aborted; setpoints frozen; commands keep going out. |
+| Another `rt/lowcmd` writer | Driver stops commanding; goals report the conflict. |
+| Process ends | Commands stop; the simulator keeps applying the last one. |
+
+**There is no collision avoidance.** The TCP moves on a straight line, but nothing checks what the arm or the gripper sweeps through. The skills' workspace box still applies to every target.
+
+## Measured
+
+On 2026-12-17, in `unitree_sim_isaaclab` (supermarket task, robot at the produce counter, about 0.32× real time), with the runtime on the simulator's machine, DeepSeek V4.1 Flash, and the demo script ([examples/demo.json](../examples/demo.json): "bring me an apple", then 1.5 s into the reach "no, the tangerine, not the apple"). One run of each backend under the same conditions, plus two further DDS runs noted below. Times are wall clock unless marked robot time.
+
+| | Launcher backend | DDS backend |
+|---|---|---|
+| Interrupt → hold confirmed | 3 ms | 2 ms (the frozen frame has been sent) |
+| Interrupt → arm joints below 0.05 rad/s | 344 ms (from a passive `rt/lowstate` reader) | under 1 ms: the arm had barely started (below) |
+| Result | Right arm holding the tangerine (68.7 mm), tangerine lifted 0.118 m, apples not touched | Right arm holding the tangerine (68.9 mm), tangerine lifted 0.118 m, apples not touched |
+| TCP error, grasp / after lifting | 1.93 / 0.79 mm | 2.29 / 2.71 mm |
+| New pick started → tangerine lifted | 30.2 s | 58.0 s |
+
+The DDS backend's motions are slower (the speed limits above), so 1.5 s after the reach began its arm had hardly moved; the interrupt-to-still time of the demo says nothing there. Cancelled in the middle of a reach instead (`dds_pick --cancel-after 14`, the arm near its peak speed), the arm was below 0.05 rad/s 358 ms after the frozen frame was sent (110 ms robot time). The launcher's 344 ms above is roughly the same in robot time (about 110 ms).
+
+Before these runs one more DDS run failed: the left arm's lines toward the apple were refused (a wrist joint reaching its limit margin looked like a singularity), and a reach the model asked for afterwards ran into something on the counter and was aborted 72 mm short, holding. The refusal is fixed (the step is solved again in parts); the second is what no collision avoidance means. Earlier, before motions were straight lines, the arm swept a tangerine aside on the way to it.
+
+The demo ran twice on the DDS backend after the fix, both picked the tangerine; the table shows the second.
+
+## What it does not do
+
+- No real robot. A real G1 needs at least gain ramps at takeover, an operator confirmation and the real network interface; none of that is here.
+- No collision avoidance (above).
+- Only straight lines: a goal that is reachable, but not along a straight line from where the arm is, is refused.
+- The base and the lift are not driven; the waist is held where it is.
+
+## URDF and license
+
+The URDF is not part of this repository. The simulator ships it at `assets/urdf/g1_d_description/g1_d_with_dex1_1.urdf` (in `unitree_sim_isaaclab`). The Hugging Face dataset it comes from, `unitreerobotics/unitree_sim_isaaclab_usds`, declares the Apache-2.0 license; we have not checked the license of every file inside it, so pass the file with `--urdf` rather than copying it here.
+
+The kinematics were checked against the launcher: forward kinematics from the joint angles the simulator reports matched the launcher's end-effector poses within 0.5 mm and 0.18° over four recorded poses (`src/dds/testdata/launcher_poses.json`; the test runs when `EFFERENT_G1D_URDF` points at the URDF).
