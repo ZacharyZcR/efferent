@@ -134,6 +134,7 @@ async fn run(cli: Cli) -> Result<(), String> {
         }
         #[cfg(not(feature = "dds"))]
         RobotKind::Dds => Err("--robot dds needs a build with --features dds".into()),
+        RobotKind::Sim => Err("efferent-eval with --robot sim is not wired yet".into()),
     }
 }
 

@@ -14,6 +14,7 @@ use efferent::robot::{IsaacLauncher, Robot};
 use efferent::runner::Runner;
 use efferent::seeing::Seeing;
 use efferent::session::{self, Ctx, Heard, ScriptStep, Session};
+use efferent::sim::SimRobot;
 use efferent::vision::{self, ProcessDetector};
 
 #[cfg(feature = "speech")]
@@ -137,6 +138,9 @@ async fn run(
     speech: Speech,
 ) -> Result<(), String> {
     let teleimager = robot.teleimager()?;
+    if robot.robot == RobotKind::Sim && see.objects == Objects::Vision {
+        return Err("--robot sim has no cameras; use --objects truth".into());
+    }
     let steps: Option<Vec<ScriptStep>> = match &script {
         Some(path) => {
             let text =
@@ -221,6 +225,7 @@ async fn run(
         }
         #[cfg(not(feature = "dds"))]
         RobotKind::Dds => Err("--robot dds needs a build with --features dds".into()),
+        RobotKind::Sim => go!(SimRobot::supermarket()),
     };
     println!("log: {}", log_path.display());
     done

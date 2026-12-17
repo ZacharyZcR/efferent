@@ -11,7 +11,8 @@ use crate::model::{Chat, Endpoint, Key};
 #[derive(Args)]
 pub struct RobotArgs {
     /// `launcher`: arms through the launcher's move_ee. `dds`: arms over Unitree DDS (rt/lowcmd), objects
-    /// still read from the launcher (needs a build with --features dds).
+    /// still read from the launcher (needs a build with --features dds). `sim`: built-in deterministic
+    /// in-process simulator (no GPU or launcher needed).
     #[arg(long, value_enum, default_value_t = RobotKind::Launcher)]
     pub robot: RobotKind,
     /// Where `look` gets its frames with `--robot dds`: `launcher`, or `teleimager:<host>` for Unitree's image
@@ -57,6 +58,7 @@ fn camera_source(s: &str) -> Result<CameraSource, String> {
 pub enum RobotKind {
     Launcher,
     Dds,
+    Sim,
 }
 
 impl RobotArgs {
@@ -75,6 +77,7 @@ impl RobotArgs {
         match self.robot {
             RobotKind::Launcher => "launcher",
             RobotKind::Dds => "dds",
+            RobotKind::Sim => "sim",
         }
     }
 

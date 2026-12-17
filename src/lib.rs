@@ -29,6 +29,7 @@ pub mod robot;
 pub mod runner;
 pub mod seeing;
 pub mod session;
+pub mod sim;
 pub mod skill;
 #[cfg(feature = "speech")]
 pub mod speech;
