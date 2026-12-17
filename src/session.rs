@@ -365,7 +365,7 @@ async fn motion_call<R: Robot, M: Model>(
     };
     ctx.log.event("plan", json!({"plan": plan}));
     if !ctx.approver.approve(&plan.describe()).await {
-        ctx.log.event("refused", json!({"kind": plan.kind()}));
+        ctx.log.event("refused", json!({"skill": plan.kind()}));
         return ("refused by the person; nothing moved".into(), false);
     }
     let kind = plan.kind();
@@ -554,7 +554,7 @@ impl<R: Robot, M: Model> Session<R, M> {
                 let since = self.spoke.map(ms);
                 log.event(
                     "start",
-                    json!({"job": job, "kind": kind, "since_utterance_ms": since}),
+                    json!({"job": job, "skill": kind, "since_utterance_ms": since}),
                 );
             }
             Event::Progress {
