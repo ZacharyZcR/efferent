@@ -153,8 +153,6 @@ const KEPT_DRIVES: usize = 16;
 const DRIVE_STEP: Duration = Duration::from_millis(100);
 /// After a segment is sent, wait this long for the launcher's 5 Hz snapshot to show it.
 const SEGMENT_SHOWS: Duration = Duration::from_secs(1);
-/// How long a stop may take to be seen in the snapshot before it counts as unconfirmed.
-const STOP_CONFIRM: Duration = Duration::from_secs(3);
 
 #[derive(Default)]
 struct DriveTable {
@@ -176,7 +174,10 @@ impl DriveTable {
 }
 
 struct DriveGoal {
-    start: Odom,
+    forward_m: f64,
+    turn_rad: f64,
+    /// Planned at the first step with no base command running (an earlier one may still be ending).
+    start: Option<Odom>,
     legs: Vec<Leg>,
     leg: usize,
     stall: Stall,
@@ -204,7 +205,7 @@ impl DriveGoal {
     fn end(&mut self, status: &str, message: String, at: Odom) {
         self.status = status.into();
         self.message = message;
-        self.result = base::report(self.start, at);
+        self.result = base::report(self.start.unwrap_or(at), at);
     }
 }
 
@@ -433,26 +434,13 @@ impl IsaacLauncher {
         .await
     }
 
-    /// Stop the running segment (the launcher sends zero velocity) and wait until the snapshot shows no base
-    /// command running. Returns the odometry then.
+    /// Stop the running segment: once the launcher has acknowledged it, its worker has been told to stop and
+    /// sends zero velocity. (Its 5 Hz snapshot can show the segment for another second or two.) Returns the
+    /// odometry at the stop.
     async fn stop_base(&self) -> Result<Odom, Error> {
-        let t0 = Instant::now();
-        let mut stopped: Option<Instant> = None;
-        loop {
-            if stopped.is_none_or(|t| t.elapsed() >= SEGMENT_SHOWS) {
-                self.base_cmd(json!({"cmd": "stop_activity", "name": "base"}))
-                    .await?;
-                stopped = Some(Instant::now());
-            }
-            tokio::time::sleep(2 * DRIVE_STEP).await;
-            let (at, busy) = self.base_snapshot().await?;
-            if !busy && t0.elapsed() >= 4 * DRIVE_STEP {
-                return Ok(at);
-            }
-            if t0.elapsed() >= STOP_CONFIRM {
-                return Err(Error::new("the base stop was not confirmed"));
-            }
-        }
+        self.base_cmd(json!({"cmd": "stop_activity", "name": "base"}))
+            .await?;
+        Ok(self.base_snapshot().await?.0)
     }
 
     /// One control step of drive `g`: wait while a segment runs, else send the next one or end the goal.
@@ -466,6 +454,10 @@ impl IsaacLauncher {
             return Ok(()); // sent, not in the snapshot yet
         }
         g.sent = None;
+        if g.start.is_none() {
+            g.start = Some(at);
+            g.legs = Leg::plan(at, g.forward_m, g.turn_rad);
+        }
         while let Some(&leg) = g.legs.get(g.leg) {
             if let Some(why) = g.stall.blocked(leg, at) {
                 g.end("aborted", why, at);
@@ -809,19 +801,15 @@ impl Robot for IsaacLauncher {
             let at = self.stop_base().await?;
             old.end("preempted", "preempted by a newer drive".into(), at);
         }
-        let (start, busy) = self.base_snapshot().await?;
-        if busy {
-            return Err(Error::new(
-                "drive: another base command is running in the launcher",
-            ));
-        }
         table.next += 1;
         let seq = table.next;
         table.goals.insert(
             seq,
             DriveGoal {
-                start,
-                legs: Leg::plan(start, forward_m, turn_rad),
+                forward_m,
+                turn_rad,
+                start: None,
+                legs: Vec::new(),
                 leg: 0,
                 stall: Stall::default(),
                 sent: None,
@@ -1376,6 +1364,11 @@ mod tests {
             "preempted"
         );
         assert_eq!(dds(&state).len(), 2, "the old drive sends nothing more");
+        // The launcher may still show the stopped segment: the new drive waits for it to end.
+        state.lock().unwrap().base_busy = true;
+        l.goal(&new, Duration::ZERO).await.unwrap();
+        assert_eq!(dds(&state).len(), 2);
+        state.lock().unwrap().base_busy = false;
         l.goal(&new, Duration::ZERO).await.unwrap();
         let turn = &dds(&state)[2];
         assert_eq!(
