@@ -11,4 +11,27 @@ module unitree_hg { module msg { module dds_ {
 // rt/hispeed_state of the G1-D: y = lift height [m].
 module geometry_msgs { module msg { module dds_ {
   @final struct Point32_ { float x; float y; float z; };
+  // rt/cmd_vel_no_limit of the G1-D base: linear.x [m/s], angular.z [rad/s].
+  @final struct Vector3_ { double x; double y; double z; };
+  @final struct Twist_ { Vector3_ linear; Vector3_ angular; };
+  @final struct Point_ { double x; double y; double z; };
+  @final struct Quaternion_ { double x; double y; double z; double w; };
+  @final struct Pose_ { Point_ position; Quaternion_ orientation; };
+  @final struct PoseWithCovariance_ { Pose_ pose; double covariance[36]; };
+  @final struct TwistWithCovariance_ { Twist_ twist; double covariance[36]; };
+}; }; };
+// rt/slamware_ros_sdk_server_node/odom of the G1-D base.
+module builtin_interfaces { module msg { module dds_ {
+  @final struct Time_ { long sec; unsigned long nanosec; };
+}; }; };
+module std_msgs { module msg { module dds_ {
+  @final struct Header_ { builtin_interfaces::msg::dds_::Time_ stamp; string frame_id; };
+}; }; };
+module nav_msgs { module msg { module dds_ {
+  @final struct Odometry_ {
+    std_msgs::msg::dds_::Header_ header;
+    string child_frame_id;
+    geometry_msgs::msg::dds_::PoseWithCovariance_ pose;
+    geometry_msgs::msg::dds_::TwistWithCovariance_ twist;
+  };
 }; }; };

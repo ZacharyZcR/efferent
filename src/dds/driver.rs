@@ -25,6 +25,7 @@ use super::msg::{
     WAIST_YAW,
 };
 use crate::Error;
+use crate::base::{self, Cmd, Leg, Odom, Stall};
 use crate::kin::Pose;
 use crate::log::Log;
 use crate::robot::{Arm, Camera, GoalState, IsaacLauncher, Robot, SceneObject};
@@ -42,6 +43,8 @@ pub struct BodyState {
     pub lift: f64,
     /// Waist pitch [rad] (rt/waistpitchstate).
     pub waist_pitch: f64,
+    /// Base odometry (rt/slamware_ros_sdk_server_node/odom), when a fresh one is there.
+    pub odom: Option<Odom>,
 }
 
 /// The DDS link to the robot.
@@ -51,6 +54,10 @@ pub trait Bus: Send + 'static {
     fn send(&mut self, cmd: &LowCmd) -> Result<(), Error>;
     /// rt/lowcmd messages from other programs since the last call.
     fn foreign_commands(&mut self) -> u32;
+    /// Publish a base velocity on rt/cmd_vel_no_limit [m/s, rad/s].
+    fn send_base(&mut self, lin: f64, ang: f64) -> Result<(), Error>;
+    /// rt/cmd_vel_no_limit messages from other programs since the last call.
+    fn foreign_base(&mut self) -> u32;
 }
 
 /// Only the simulator in this version: domain 1 on the loopback interface, as unitree_sim_isaaclab runs it. A
@@ -121,6 +128,15 @@ const KEPT_GOALS: usize = 50;
 /// Integral gain of the settling correction [1/s] and its limit [rad].
 const BIAS_GAIN: f64 = 2.0;
 const MAX_BIAS: f64 = 0.15;
+/// `Goal::arm` of a drive goal.
+const BASE: usize = 2;
+/// Zero velocity after every drive [ms robot time], at most `BRAKE_WALL` of wall time.
+const BRAKE_MS: u32 = 500;
+const BRAKE_WALL: Duration = Duration::from_secs(2);
+/// Stall check: what was commanded against what the odometry moved, per stretch of this much robot time [ms].
+const STALL_STRETCH_MS: u32 = 500;
+/// Another program commanded the base this recently: no drive starts.
+const BASE_QUIET: Duration = Duration::from_secs(2);
 
 struct Goal {
     arm: usize,
@@ -180,6 +196,27 @@ struct Grip {
     still_since: Option<u32>,
 }
 
+/// The base driving one `drive` goal: its legs are planned from the odometry when it starts (after any brake).
+struct Drive {
+    goal: u64,
+    forward_m: f64,
+    turn_rad: f64,
+    start: Option<Odom>,
+    legs: Vec<Leg>,
+    leg: usize,
+    stall: Stall,
+    /// The current stall stretch: robot time and odometry when it began, and what was commanded since.
+    stretch: Option<(u32, Odom)>,
+    commanded: f64,
+    tick: u32,
+}
+
+/// Zero base velocity since this tick / instant.
+struct Brake {
+    tick: u32,
+    since: Instant,
+}
+
 /// After a cancel: when did the arm stop moving?
 struct Watch {
     arm: usize,
@@ -209,6 +246,11 @@ struct Core {
     sent: u64,
     watch: Option<Watch>,
     events: Vec<(&'static str, Value)>,
+    drive: Option<Drive>,
+    brake: Option<Brake>,
+    /// The base velocity to publish this cycle; nothing when `None`.
+    twist: Option<(f64, f64)>,
+    foreign_base: Option<Instant>,
 }
 
 fn arm_q(st: &BodyState, arm: usize) -> [f64; 7] {
@@ -252,6 +294,10 @@ impl Core {
             sent: 0,
             watch: None,
             events: Vec::new(),
+            drive: None,
+            brake: None,
+            twist: None,
+            foreign_base: None,
             state: st,
         }
     }
@@ -295,14 +341,196 @@ impl Core {
                 self.finish(g.goal, "aborted", why.into());
             }
         }
+        self.end_drive("aborted", why.into());
         self.fault = Some(why.into());
         self.events
             .push(("dds_conflict", json!({"tick": self.state.tick})));
     }
 
+    /// End the drive, if any, and brake.
+    fn end_drive(&mut self, status: &'static str, message: String) {
+        let Some(d) = self.drive.take() else {
+            return;
+        };
+        let at = self.state.odom.or(d.start);
+        if let Some(g) = self.goals.get_mut(&d.goal) {
+            g.status = status;
+            g.message = message;
+            if let (Some(start), Some(at)) = (d.start, at) {
+                g.result = base::report(start, at);
+            }
+        }
+        self.brake = Some(Brake {
+            tick: self.state.tick,
+            since: Instant::now(),
+        });
+        self.events.push((
+            "dds_base_end",
+            json!({"goal": goal_id(d.goal), "status": status, "tick": self.state.tick}),
+        ));
+    }
+
+    /// Another program commands the base: end the drive without braking (never fight another sender).
+    fn base_conflict(&mut self, now: Instant) {
+        self.foreign_base = Some(now);
+        if self.drive.is_some() {
+            self.end_drive(
+                "aborted",
+                "another program publishes rt/cmd_vel_no_limit: the drive stopped".into(),
+            );
+            self.brake = None;
+        }
+    }
+
+    /// The base part of a cycle: brake, or drive, or publish nothing.
+    fn base_step(&mut self, now: Instant) {
+        self.twist = None;
+        if let Some(b) = &self.brake {
+            if self.state.tick.wrapping_sub(b.tick) < BRAKE_MS
+                && now.duration_since(b.since) < BRAKE_WALL
+            {
+                self.twist = Some((0.0, 0.0));
+                return;
+            }
+            self.brake = None;
+        }
+        let Some(mut d) = self.drive.take() else {
+            return;
+        };
+        let next = self.drive_cmd(&mut d, now);
+        self.drive = Some(d);
+        match next {
+            Ok(twist) => self.twist = Some(twist),
+            Err((status, why)) => {
+                self.end_drive(status, why);
+                self.twist = Some((0.0, 0.0));
+            }
+        }
+    }
+
+    /// The velocity for this cycle, or how the drive ended.
+    fn drive_cmd(&self, d: &mut Drive, now: Instant) -> Result<(f64, f64), (&'static str, String)> {
+        let at = match self.state.odom {
+            Some(at) if now.duration_since(self.fresh) <= self.cfg.stale => at,
+            _ => return Err(("aborted", "base odometry lost".into())),
+        };
+        let tick = self.state.tick;
+        if d.start.is_none() {
+            d.start = Some(at);
+            d.legs = Leg::plan(at, d.forward_m, d.turn_rad);
+            d.tick = tick;
+        }
+        loop {
+            let Some(&leg) = d.legs.get(d.leg) else {
+                return Err(("succeeded", "arrived".into()));
+            };
+            let (t0, from) = *d.stretch.get_or_insert((tick, at));
+            if tick.wrapping_sub(t0) >= STALL_STRETCH_MS {
+                d.stall.push(d.commanded, from);
+                (d.stretch, d.commanded) = (Some((tick, at)), 0.0);
+                if let Some(why) = d.stall.blocked(leg, at) {
+                    return Err(("aborted", why));
+                }
+                if d.stall.count() >= base::MAX_SEGMENTS {
+                    let why = format!("{} did not arrive in time", leg.name());
+                    return Err(("aborted", why));
+                }
+            }
+            match leg.command(at) {
+                Cmd::Arrived => {
+                    d.leg += 1;
+                    (d.stall, d.stretch, d.commanded) = (Stall::default(), None, 0.0);
+                    if let Some(next) = d.legs.get_mut(d.leg) {
+                        *next = next.restart(at);
+                    }
+                }
+                Cmd::Wait => return Ok((0.0, 0.0)),
+                Cmd::Go { lin, ang, .. } => {
+                    let dt = f64::from(tick.wrapping_sub(d.tick)) / 1e3;
+                    d.tick = tick;
+                    d.commanded += (lin.abs() + ang.abs()) * dt;
+                    return Ok((lin, ang));
+                }
+            }
+        }
+    }
+
+    fn start_drive(
+        &mut self,
+        forward_m: f64,
+        turn_rad: f64,
+        now: Instant,
+    ) -> Result<String, Error> {
+        base::check(forward_m, turn_rad).map_err(|why| Error::new(format!("drive: {why}")))?;
+        self.ready()?;
+        if self.motion.iter().any(Option::is_some) || self.grip.iter().any(Option::is_some) {
+            return Err(Error::new(
+                "drive: an arm or gripper is moving; wait for it or stop it first",
+            ));
+        }
+        if self.state.odom.is_none() {
+            return Err(Error::new(
+                "drive: no base odometry (rt/slamware_ros_sdk_server_node/odom)",
+            ));
+        }
+        if self
+            .foreign_base
+            .is_some_and(|t| now.duration_since(t) < BASE_QUIET)
+        {
+            return Err(Error::new(
+                "drive: another program publishes rt/cmd_vel_no_limit",
+            ));
+        }
+        self.end_drive("preempted", "preempted by a newer drive".into());
+        let id = self.next_goal;
+        self.next_goal += 1;
+        self.drive = Some(Drive {
+            goal: id,
+            forward_m,
+            turn_rad,
+            start: None,
+            legs: Vec::new(),
+            leg: 0,
+            stall: Stall::default(),
+            stretch: None,
+            commanded: 0.0,
+            tick: self.state.tick,
+        });
+        self.goals.insert(
+            id,
+            Goal {
+                arm: BASE,
+                status: "executing",
+                message: String::new(),
+                target: None,
+                err: None,
+                result: Value::Null,
+            },
+        );
+        while self.goals.len() > KEPT_GOALS {
+            self.goals.pop_first();
+        }
+        Ok(goal_id(id))
+    }
+
+    /// Arm and gripper goals wait for the base.
+    fn base_idle(&self, what: &str) -> Result<(), Error> {
+        match self.drive {
+            Some(_) => Err(Error::new(format!(
+                "{what}: the base is driving; wait for it or stop it first"
+            ))),
+            None => Ok(()),
+        }
+    }
+
     /// One fast-loop cycle: take the new state (if any), advance goals and grippers, build the command.
     fn step(&mut self, new: Option<BodyState>, now: Instant) -> Option<LowCmd> {
         if self.fault.is_some() {
+            if let Some(st) = new {
+                self.state = st;
+                self.fresh = now;
+            }
+            self.base_step(now);
             return None;
         }
         match new {
@@ -336,6 +564,7 @@ impl Core {
             None => {}
         }
         let tick = self.state.tick;
+        self.base_step(now);
         for arm in 0..2 {
             self.advance(arm, tick);
         }
@@ -502,6 +731,7 @@ impl Core {
 
     fn move_to(&mut self, arm: Arm, target: Pose) -> Result<String, Error> {
         self.ready()?;
+        self.base_idle("move_ee")?;
         let a = side(arm);
         // The new line starts where the old plan is now; the bias carries over, so the command is continuous.
         let q0: [f64; 7] = std::array::from_fn(|j| self.setpoint[a][j] - self.bias[a][j]);
@@ -594,6 +824,12 @@ impl Core {
             .get(&id)
             .ok_or_else(|| Error::new(format!("unknown goal {}", goal_id(id))))?;
         let arm = g.arm;
+        if arm == BASE {
+            if self.drive.as_ref().is_some_and(|d| d.goal == id) {
+                self.end_drive("canceled", "canceled: the base brakes".into());
+            }
+            return Ok((self.goals[&id].status, self.sent));
+        }
         if self.motion[arm].as_ref().is_some_and(|m| m.goal == id) {
             self.motion[arm] = None; // the setpoint stays where the last frame put it
             self.finish(id, "canceled", "canceled: the arm holds where it is".into());
@@ -640,6 +876,7 @@ impl Core {
 
     fn start_grip(&mut self, arm: Arm, close: bool) -> Result<String, Error> {
         self.ready()?;
+        self.base_idle("grip")?;
         let g = side(arm);
         if let Some(old) = self.grip[g].take() {
             self.finish(
@@ -788,14 +1025,24 @@ fn fast_loop(
     while !stop.load(Ordering::Relaxed) {
         let st = bus.recv(Duration::from_millis(10));
         let foreign = bus.foreign_commands();
-        let (cmd, events) = {
+        let foreign_base = bus.foreign_base();
+        let (cmd, twist, events) = {
             let mut c = core.lock().unwrap_or_else(|e| e.into_inner());
             if foreign > 0 {
                 c.conflict();
             }
+            if foreign_base > 0 {
+                c.base_conflict(Instant::now());
+            }
             let cmd = c.step(st, Instant::now());
-            (cmd, std::mem::take(&mut c.events))
+            (cmd, c.twist.take(), std::mem::take(&mut c.events))
         };
+        if let Some((lin, ang)) = twist
+            && let Err(e) = bus.send_base(lin, ang)
+        {
+            let mut c = core.lock().unwrap_or_else(|e| e.into_inner());
+            c.end_drive("aborted", format!("cannot send rt/cmd_vel_no_limit: {e}"));
+        }
         if let Some(cmd) = cmd
             && let Err(e) = bus.send(&cmd)
         {
@@ -847,10 +1094,8 @@ impl Robot for DdsRobot {
         self.core().start_grip(arm, close)
     }
 
-    async fn drive(&self, _forward_m: f64, _turn_rad: f64) -> Result<String, Error> {
-        Err(Error::new(
-            "drive: the DDS backend does not drive the base yet; use --robot launcher",
-        ))
+    async fn drive(&self, forward_m: f64, turn_rad: f64) -> Result<String, Error> {
+        self.core().start_drive(forward_m, turn_rad, Instant::now())
     }
 
     async fn find(&self, query: &str) -> Result<Vec<SceneObject>, Error> {
@@ -920,6 +1165,12 @@ mod tests {
         lag: Vec<(usize, f32)>,
         lift: f64,
         waist_pitch: f64,
+        /// The base follows the last velocity at once while it is fresh (30 ms robot time), like the
+        /// simulator's deadman; `base_stuck`: it does not move.
+        odom: Odom,
+        base_sent: Vec<(u32, f64, f64)>,
+        base_stuck: bool,
+        foreign_base: u32,
     }
 
     #[derive(Clone)]
@@ -962,6 +1213,17 @@ mod tests {
                 return None;
             }
             w.tick += 10;
+            let (lin, ang) = match w.base_sent.last() {
+                Some(&(t, lin, ang)) if w.tick - t <= 30 && !w.base_stuck => (lin, ang),
+                _ => (0.0, 0.0),
+            };
+            let o = &mut w.odom;
+            (o.x, o.y, o.yaw) = (
+                o.x + lin * o.yaw.cos() * 0.01,
+                o.y + lin * o.yaw.sin() * 0.01,
+                o.yaw + ang * 0.01,
+            );
+            (o.lin, o.ang) = (lin, ang);
             if let Some(cmd) = w.sent.last().copied() {
                 for s in 0..MOTORS {
                     let m = cmd.motor_cmd[s];
@@ -982,6 +1244,7 @@ mod tests {
                 mode_machine: 0,
                 lift: w.lift,
                 waist_pitch: w.waist_pitch,
+                odom: Some(w.odom),
             })
         }
         fn send(&mut self, cmd: &LowCmd) -> Result<(), Error> {
@@ -991,6 +1254,15 @@ mod tests {
         }
         fn foreign_commands(&mut self) -> u32 {
             std::mem::take(&mut self.w().foreign)
+        }
+        fn send_base(&mut self, lin: f64, ang: f64) -> Result<(), Error> {
+            let mut w = self.w();
+            let tick = w.tick;
+            w.base_sent.push((tick, lin, ang));
+            Ok(())
+        }
+        fn foreign_base(&mut self) -> u32 {
+            std::mem::take(&mut self.w().foreign_base)
         }
     }
 
@@ -1358,6 +1630,152 @@ mod tests {
         let g = wait_final(&robot, &id).await;
         assert_eq!(g.status, "succeeded");
         assert_eq!(g.result["commanded_m"], 0.082);
+    }
+
+    fn base_sent(bus: &FakeBus) -> Vec<(u32, f64, f64)> {
+        bus.w().base_sent.clone()
+    }
+
+    /// After the last velocity: 0.5 s of zeros, then nothing for a while.
+    async fn brakes_then_goes_quiet(bus: &FakeBus, from: usize) {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let sent = base_sent(bus);
+        let zeros = &sent[from..];
+        assert!(zeros.iter().all(|s| s.1 == 0.0 && s.2 == 0.0), "{zeros:?}");
+        let span = zeros.last().unwrap().0 - zeros[0].0;
+        assert!((BRAKE_MS - 20..=BRAKE_MS + 20).contains(&span), "{span}");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(base_sent(bus).len(), sent.len(), "nothing after the brake");
+    }
+
+    fn first_zero_after(sent: &[(u32, f64, f64)], from: usize) -> usize {
+        from + sent[from..]
+            .iter()
+            .position(|s| s.1 == 0.0 && s.2 == 0.0)
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_drive_publishes_only_while_driving_and_ends_with_a_brake() {
+        let bus = FakeBus::new();
+        let robot = start(&bus);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(base_sent(&bus).is_empty(), "nothing before a drive");
+        let id = robot.drive(-0.2, 0.3).await.unwrap();
+        let g = wait_final(&robot, &id).await;
+        assert_eq!(g.status, "succeeded", "{}", g.message);
+        assert!(
+            (g.result["moved_m"].as_f64().unwrap() - 0.2).abs() < base::POS_TOL,
+            "{}",
+            g.result
+        );
+        assert!(
+            (g.result["turned_rad"].as_f64().unwrap() - 0.3).abs() < base::YAW_TOL,
+            "{}",
+            g.result
+        );
+        let sent = base_sent(&bus);
+        assert!(
+            sent.iter()
+                .all(|s| s.1.abs() <= base::MAX_LIN && s.2.abs() <= base::MAX_ANG)
+        );
+        assert!(sent.iter().any(|s| s.1 < 0.0) && sent.iter().any(|s| s.2 > 0.0));
+        let last_go = sent.iter().rposition(|s| s.1 != 0.0 || s.2 != 0.0).unwrap();
+        brakes_then_goes_quiet(&bus, last_go + 1).await;
+    }
+
+    #[tokio::test]
+    async fn cancelling_a_drive_brakes_and_then_sends_nothing() {
+        let bus = FakeBus::new();
+        let robot = start(&bus);
+        let id = robot.drive(-0.4, 0.0).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let n = base_sent(&bus).len();
+        assert!(n > 0);
+        assert_eq!(robot.cancel_goal(&id).await.unwrap(), "canceled");
+        let first = first_zero_after(&base_sent(&bus), n - 1);
+        assert!(
+            base_sent(&bus)[first..].iter().all(|s| s.1 == 0.0),
+            "after the cancel only zeros"
+        );
+        brakes_then_goes_quiet(&bus, first).await;
+        assert_eq!(
+            robot.goal(&id, Duration::ZERO).await.unwrap().status,
+            "canceled"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_new_drive_brakes_the_old_one_first() {
+        let bus = FakeBus::new();
+        let robot = start(&bus);
+        let old = robot.drive(-0.4, 0.0).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let n = base_sent(&bus).len();
+        let new = robot.drive(0.0, -0.5).await.unwrap();
+        assert_eq!(
+            robot.goal(&old, Duration::ZERO).await.unwrap().status,
+            "preempted"
+        );
+        let g = wait_final(&robot, &new).await;
+        assert_eq!(g.status, "succeeded", "{}", g.message);
+        let sent = base_sent(&bus);
+        let first = first_zero_after(&sent, n - 1);
+        let turn = first + sent[first..].iter().position(|s| s.2 != 0.0).unwrap();
+        assert!(
+            sent[turn].0 - sent[first].0 >= BRAKE_MS - 10,
+            "the brake comes first"
+        );
+        assert!(sent[first..turn].iter().all(|s| s.1 == 0.0 && s.2 == 0.0));
+    }
+
+    #[tokio::test]
+    async fn arms_grippers_and_the_base_wait_for_each_other() {
+        let bus = FakeBus::new();
+        let robot = start(&bus);
+        let (p, q) = left_pose(START);
+        let id = robot.drive(-0.4, 0.0).await.unwrap();
+        let e = robot.move_ee(Arm::Left, p, q).await.unwrap_err();
+        assert!(e.to_string().contains("base is driving"), "{e}");
+        let e = robot.grip(Arm::Left, true).await.unwrap_err();
+        assert!(e.to_string().contains("base is driving"), "{e}");
+        robot.cancel_goal(&id).await.unwrap();
+        let grip = robot.grip(Arm::Left, true).await.unwrap();
+        let e = robot.drive(-0.1, 0.0).await.unwrap_err();
+        assert!(e.to_string().contains("arm or gripper is moving"), "{e}");
+        wait_final(&robot, &grip).await;
+        robot.drive(-0.1, 0.0).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_base_that_does_not_move_is_reported_blocked() {
+        let bus = FakeBus::new();
+        bus.w().base_stuck = true;
+        let robot = start(&bus);
+        let id = robot.drive(-0.4, 0.0).await.unwrap();
+        let g = wait_final(&robot, &id).await;
+        assert_eq!(g.status, "aborted");
+        assert!(g.message.starts_with("blocked"), "{}", g.message);
+        let sent = base_sent(&bus);
+        let first = first_zero_after(&sent, 0);
+        brakes_then_goes_quiet(&bus, first).await;
+    }
+
+    #[tokio::test]
+    async fn another_base_sender_stops_the_drive_without_a_fight() {
+        let bus = FakeBus::new();
+        let robot = start(&bus);
+        let id = robot.drive(-0.4, 0.0).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        bus.w().foreign_base = 1;
+        let g = wait_final(&robot, &id).await;
+        assert_eq!(g.status, "aborted");
+        assert!(g.message.contains("another program"), "{}", g.message);
+        let n = base_sent(&bus).len();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(base_sent(&bus).len(), n, "no brake against another sender");
+        let e = robot.drive(-0.1, 0.0).await.unwrap_err();
+        assert!(e.to_string().contains("another program"), "{e}");
     }
 
     #[tokio::test]

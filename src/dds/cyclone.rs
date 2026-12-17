@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 use super::driver::{BodyState, Bus};
 use super::msg::{LowCmd, LowState, MotorState, lowstate_crc};
 use crate::Error;
+use crate::base::Odom;
 
 type Entity = i32;
 
@@ -17,6 +18,31 @@ struct Point32 {
     y: f32,
     z: f32,
 }
+
+/// geometry_msgs Twist_: linear then angular (x, y, z).
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct Twist {
+    linear: [f64; 3],
+    angular: [f64; 3],
+}
+
+/// nav_msgs Odometry_, nested structs flattened (all members are 8-byte aligned after the header's stamp).
+#[repr(C)]
+struct Odometry {
+    stamp_sec: i32,
+    stamp_nanosec: u32,
+    frame_id: *mut c_char,
+    child_frame_id: *mut c_char,
+    position: [f64; 3],
+    orientation: [f64; 4],
+    pose_covariance: [f64; 36],
+    twist: Twist,
+    twist_covariance: [f64; 36],
+}
+
+/// Odometry older than this is not used [s].
+const ODOM_STALE: Duration = Duration::from_millis(500);
 
 #[repr(C)]
 #[derive(Default)]
@@ -42,6 +68,8 @@ unsafe extern "C" {
     static unitree_hg_msg_dds__LowState__desc: c_void;
     static unitree_hg_msg_dds__MotorState__desc: c_void;
     static geometry_msgs_msg_dds__Point32__desc: c_void;
+    static geometry_msgs_msg_dds__Twist__desc: c_void;
+    static nav_msgs_msg_dds__Odometry__desc: c_void;
     fn dds_create_domain(domain: u32, config: *const c_char) -> Entity;
     fn dds_create_participant(domain: u32, qos: *const c_void, listener: *const c_void) -> Entity;
     fn dds_create_topic(
@@ -71,6 +99,7 @@ unsafe extern "C" {
         maxs: u32,
     ) -> i32;
     fn dds_write(writer: Entity, data: *const c_void) -> i32;
+    fn dds_return_loan(entity: Entity, buf: *mut *mut c_void, bufsz: i32) -> i32;
     fn dds_delete(e: Entity) -> i32;
     fn dds_create_qos() -> *mut c_void;
     fn dds_qset_ignorelocal(qos: *mut c_void, kind: i32);
@@ -106,8 +135,40 @@ fn take<T>(reader: Entity, out: &mut T, mut accept: impl FnMut(&T) -> bool) -> b
     }
 }
 
+/// The newest valid odometry waiting on `reader`. Odometry has strings, so the library loans the samples.
+fn take_odom(reader: Entity) -> Option<Odom> {
+    let mut newest = None;
+    loop {
+        let mut p: *mut c_void = std::ptr::null_mut();
+        let mut si = SampleInfo::default();
+        // SAFETY: a null buffer asks the library to loan one sample; it is returned below.
+        let n = unsafe { dds_take(reader, &mut p, &mut si, 1, 1) };
+        if n <= 0 {
+            return newest;
+        }
+        if si.valid_data {
+            // SAFETY: the loaned sample has the C layout of nav_msgs Odometry_
+            let o = unsafe { &*p.cast::<Odometry>() };
+            let [x, y, z, w] = o.orientation;
+            newest = Some(Odom {
+                x: o.position[0],
+                y: o.position[1],
+                yaw: (2.0 * (w * z + x * y)).atan2(1.0 - 2.0 * (y * y + z * z)),
+                lin: o.twist.linear[0],
+                ang: o.twist.angular[2],
+            });
+        }
+        // SAFETY: returns the loan taken above
+        unsafe { dds_return_loan(reader, &mut p, n) };
+    }
+}
+
 pub struct CycloneBus {
     participant: Entity,
+    odom: Entity,
+    cmd_vel: Entity,
+    cmd_vel_others: Entity,
+    cached_odom: Option<(Odom, Instant)>,
     lowstate: Entity,
     lift: Entity,
     waist_pitch: Entity,
@@ -154,9 +215,24 @@ impl CycloneBus {
             let others = dds_create_qos();
             dds_qset_ignorelocal(others, IGNORELOCAL_PARTICIPANT);
             let lowcmd_others = reader(cmd_topic, others);
+            let vel_topic = topic(&geometry_msgs_msg_dds__Twist__desc, "rt/cmd_vel_no_limit")?;
+            let cmd_vel_others = reader(vel_topic, others);
             dds_delete_qos(others);
             Ok(CycloneBus {
                 participant: pp,
+                odom: reader(
+                    topic(
+                        &nav_msgs_msg_dds__Odometry__desc,
+                        "rt/slamware_ros_sdk_server_node/odom",
+                    )?,
+                    null,
+                )?,
+                cmd_vel: check(
+                    "create writer",
+                    dds_create_writer(pp, vel_topic, null, null),
+                )?,
+                cmd_vel_others: cmd_vel_others?,
+                cached_odom: None,
                 lowstate: reader(
                     topic(&unitree_hg_msg_dds__LowState__desc, "rt/lowstate")?,
                     null,
@@ -202,6 +278,9 @@ impl Bus for CycloneBus {
             if take(self.waist_pitch, &mut m, |_| true) {
                 self.cached_pitch = Some(f64::from(m.q));
             }
+            if let Some(o) = take_odom(self.odom) {
+                self.cached_odom = Some((o, Instant::now()));
+            }
             let mut bad = 0;
             let fresh = take(self.lowstate, &mut self.state, |s| {
                 let ok = lowstate_crc(s) == s.crc;
@@ -219,6 +298,10 @@ impl Bus for CycloneBus {
                     mode_machine: s.mode_machine,
                     lift,
                     waist_pitch,
+                    odom: self
+                        .cached_odom
+                        .filter(|(_, t)| t.elapsed() < ODOM_STALE)
+                        .map(|(o, _)| o),
                 });
             }
             if Instant::now() >= end {
@@ -242,6 +325,32 @@ impl Bus for CycloneBus {
         let mut n = 0;
         let mut c = LowCmd::default();
         take(self.lowcmd_others, &mut c, |_| {
+            n += 1;
+            true
+        });
+        n
+    }
+
+    fn send_base(&mut self, lin: f64, ang: f64) -> Result<(), Error> {
+        let t = Twist {
+            linear: [lin, 0.0, 0.0],
+            angular: [0.0, 0.0, ang],
+        };
+        // SAFETY: `t` has the C layout of geometry_msgs Twist_
+        let rc = unsafe { dds_write(self.cmd_vel, (&t as *const Twist).cast()) };
+        if rc == 0 {
+            Ok(())
+        } else {
+            Err(Error::new(format!(
+                "DDS: write rt/cmd_vel_no_limit failed ({rc})"
+            )))
+        }
+    }
+
+    fn foreign_base(&mut self) -> u32 {
+        let mut n = 0;
+        let mut t = Twist::default();
+        take(self.cmd_vel_others, &mut t, |_| {
             n += 1;
             true
         });

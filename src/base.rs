@@ -201,8 +201,13 @@ pub struct Stall {
 impl Stall {
     pub fn sent(&mut self, cmd: Cmd, at: Odom) {
         if let Cmd::Go { lin, ang, secs } = cmd {
-            self.segments.push(((lin.abs() + ang.abs()) * secs, at));
+            self.push((lin.abs() + ang.abs()) * secs, at);
         }
+    }
+
+    /// A stretch of continuous driving: what was commanded over it, and the odometry when it began.
+    pub fn push(&mut self, commanded: f64, at: Odom) {
+        self.segments.push((commanded, at));
     }
 
     /// Some(why) when the leg is blocked.
