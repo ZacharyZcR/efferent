@@ -414,7 +414,8 @@ fn grasp(object: &str, arm: Arm, centre: [f64; 3]) -> Result<Plan, Error> {
         mv("approach", arm, back(0.04), Q70),
         descent,
         grip("close", arm, true),
-        mv("lift", arm, [g[0], g[1], g[2] + 0.12], Q60),
+        // as high as from the estimate itself: 10 mm more runs the wrist into its limit
+        mv("lift", arm, [g[0], g[1], centre[2] + 0.12], Q60),
     ];
     let seen = centre.map(|v| (v * 1e4).round() / 1e4);
     Plan::new(
