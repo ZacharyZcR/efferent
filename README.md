@@ -84,11 +84,11 @@ See the [evaluation method](docs/eval.md) and separate [on-host DDS measurements
 | Redirect | 37/40 | 22 / 26 | 1288 / 1929 | 18/20 | 21 / 23 | 992 / 1767 |
 | Resume | 40/40 | 22 / 25 | 567 / 919 | 20/20 | 22 / 24 | 326 / 509 |
 
-No trial sent a target of the cancelled plan again (0 stale resends in 240 trials), and no hold went unconfirmed. Full summaries: [DeepSeek](eval/results/2026-12-17-launcher/summary.md), [Qwen4](eval/results/2026-12-17-launcher-qwen4/summary.md).
+DeepSeek V4.1 Flash passed 157/160 trials and Qwen4-35B-A3B passed 78/80. No trial sent a target of the cancelled plan again (0 stale resends in 240 trials), and no hold went unconfirmed. Full summaries: [DeepSeek](eval/results/2026-12-17-launcher/summary.md), [Qwen4](eval/results/2026-12-17-launcher-qwen4/summary.md).
 
 All five failures were redirects in the lift phase, and in each the interrupt itself was handled: the hold was confirmed and nothing stale was sent. What failed came after. With the apple already lifted, the model nearly always opened the left gripper to put it down before picking the tangerine with the right arm. In 5 of the 10 DeepSeek trials and 2 of the 5 Qwen4 trials of this cell, a later right-arm move was then aborted on a wrist-joint following error that the launcher reports as "blocked / collision?", and in the failed ones the tangerine was dropped. No other cell had such an abort. While the right arm held still with the object lifted, its wrist joint was suddenly thrown at the moment the left hand's contact with the apple changed; replaying the commands without a model reproduces it; the physical cause has not been established.
 
-**Switching backends.** A smaller matrix (stop and redirect × pregrasp and grasp × 3) ran with the same binary on the launcher backend and on the DDS backend: 12/12 on each. Hold p50 / p90 was 3 / 4 ms on the launcher and 8 / 10 ms on DDS, where it means the frozen command frame was sent rather than a cancel confirmed by the simulator. These ran on the simulator's host, without the SSH tunnel of the runs above, so the times are not comparable with the table. [Launcher](eval/results/eval-small-launcher-20261217-091342/summary.md) · [DDS](eval/results/eval-small-dds-20261217-092358/summary.md)
+**Switching backends.** A smaller matrix (stop and redirect × pregrasp and grasp × 3) ran with the same binary on the launcher backend and on the DDS backend: 12/12 on each. Hold p50 / p90 was 3 / 4 ms (stop) and 3 / 3 ms (redirect) on the launcher, and 8 / 10 ms on DDS, where it means the frozen command frame was sent rather than a cancel confirmed by the simulator. These ran on the simulator's host, without the SSH tunnel of the runs above, so the times are not comparable with the table. [Launcher](eval/results/eval-small-launcher-20261217-091342/summary.md) · [DDS](eval/results/eval-small-dds-20261217-092358/summary.md)
 
 Limits: simulation only (Isaac Sim through `unitree_sim_isaaclab`); utterances injected as text, without speech recognition; one sentence per kind, in Chinese; three simulators shared the host at about 0.26× real time; the runtime reached the simulator over an SSH tunnel. **Hold confirmed** is the simulator acknowledging the cancel, not the arm being physically still. The models are not deterministic, and with 5 or 10 trials per cell the confidence intervals are wide: read the rates as "how often in these runs", not as precise success probabilities. The two models were run separately and are not ranked.
 
@@ -153,10 +153,10 @@ The download is about 420 MB and SHA-256 checked. This replay also disables appr
 | Part | State |
 | --- | --- |
 | Core & session | Rust v0.1, one crate. Jobs, cancellation, hold and progress. One full-duplex simulation run in the v0.1 demo. |
-| Skills | Preemptible pick, reach, home (keeps gripper state), grip, and resume from the interrupted step. |
-| AI driver | One OpenAI-compatible chat driver implements the Model trait. DeepSeek V4.1 Flash and self-hosted Qwen4-35B-A3B (vLLM) ran the script once each in simulation. Session tests use a scripted model. No realtime speech model driver yet. |
+| Skills | Preemptible pick, reach, home (keeps gripper state), grip, and drive (base, simulation only); `resume` continues interrupted arm or gripper tasks from the interrupted step. |
+| AI driver | One OpenAI-compatible chat driver implements the Model trait. Tested in simulation with DeepSeek V4.1 Flash and self-hosted Qwen4-35B-A3B (vLLM) in scripted demos and the interrupt evaluation. Session tests use a scripted model. No realtime speech model driver yet. |
 | Isaac launcher | Default Robot driver since v0.1. HTTP over loopback with an allowlist of tools. |
-| DDS backend (`--robot dds`, optional feature `dds`) | Motion over Unitree DDS. Camera frames over teleimager's ZMQ streams, the protocol the real robot uses (`--camera teleimager:<host>`, one simulator run), or from the launcher. Object positions from the simulator's ground truth, or vision mode with the camera geometry from the calibration file and the driver's own joint state (apple 3/3, tangerine 3/3 in simulation). Simulator only, refuses anything else. In the two post-fix runs in [the driver report](docs/dds.md#measured), the same pick skill picked the tangerine. No collision avoidance. Built and tested weekly and on demand in CI (CycloneDDS 0.10.5 from source). See [docs/dds.md](docs/dds.md) |
+| DDS backend (`--robot dds`, optional feature `dds`) | Motion over Unitree DDS. Camera frames over teleimager's ZMQ streams, the protocol the real robot uses (`--camera teleimager:<host>`, one simulator run), or from the launcher. Object positions from the simulator's ground truth, or vision mode with the camera geometry from the calibration file and the driver's own joint state (apple 3/3, tangerine 3/3 in simulation). Simulator only (domain 1, `lo`); refuses anything else. In the two post-fix runs in [the driver report](docs/dds.md#measured), the same pick skill picked the tangerine. No collision avoidance. Built and tested weekly and on demand in CI (CycloneDDS 0.10.5 from source). See [docs/dds.md](docs/dds.md) |
 | Vision (`--objects vision`) | Head stereo camera finds the object; two wrist camera views refine it. OWLv2 runs as a separate detector process (`tools/detector/`). Launcher backend in simulation: apple 5/5 and tangerine 5/5 picks, against 5/5 each from ground truth. The simulator's peeled tangerine needs an example image. DDS backend: apple 3/3, tangerine 3/3, about 2.3 times slower. Not run on real camera frames. See [docs/vision.md](docs/vision.md) |
 | Approval | Terminal codes, unit-tested. The simulation demo used `--no-approval`. |
 | Offline speech | Optional `speech` feature. Chinese on CPU with Silero VAD, Paraformer and MeloTTS. Linux tests and two simulation runs used synthetic WAVs. No live microphone or macOS tests. Text echo filtering only, no acoustic echo cancellation. Windows audio is unsupported. |
@@ -172,9 +172,9 @@ The model and speech pauses dominate latency. The driver loop needs bounded jitt
 
 ## Roadmap
 
-1. Run the same skill on a real Unitree robot by changing configuration. DDS arm control currently works in simulation only.
+1. Run the same skill on a real Unitree robot by changing configuration. The DDS backend currently works in simulation only.
 2. Add realtime speech drivers, acoustic echo cancellation and more languages beyond the offline Chinese pipeline.
-3. Reproduce stop, cancel, redirect and resume trials. The evaluator currently uses text in simulation.
+3. Expand interrupt evaluation (stop, cancel, redirect, resume) beyond fixed text in simulation.
 4. Explore industrial interfaces such as OPC UA, PLCs and arm controllers. Work has not started.
 
 ## Related work

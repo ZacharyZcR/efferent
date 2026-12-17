@@ -125,7 +125,7 @@
         <h2>实测数据</h2>
         <p>以下是单次仿真运行记录，均用墙钟计时，不能据此比较性能。手臂运动按仿真速度进行。</p>
         <p><strong>确认保持</strong> 指仿真确认手臂目标已取消，双臂转入保持。此时手臂可能还没静止。</p>
-        <p><a href="https://github.com/ZacharyZcR/efferent/blob/main/docs/eval.md">评测方法 ↗</a></p>
+        <p><a href="https://github.com/ZacharyZcR/efferent/blob/main/docs/eval.md">评测方法 ↗</a> · <a href="https://github.com/ZacharyZcR/efferent/blob/main/docs/dds.md#measured">仿真主机上的 DDS 实测 ↗</a></p>
       </div>
       <div>
         <div class="measured">
@@ -164,7 +164,7 @@
           <p>反复执行拿苹果，在四个阶段之一（pregrasp、approach、grasp、lift）用四句固定中文之一打断：停下、取消、改拿橘子、暂停后继续。每次试验按驱动层实际发出的命令、实测手臂位置和仿真里物体的真值高度判定。</p>
           <h4>DeepSeek V4.1 Flash · 每格 10 次</h4>
           <table>
-            <thead><tr><th scope="col">打断</th><th scope="col">成功</th><th scope="col">确认停住 ms p50 / p90</th><th scope="col">说话 → 新任务 ms p50 / p90</th></tr></thead>
+            <thead><tr><th scope="col">打断</th><th scope="col">成功</th><th scope="col">确认保持 ms p50 / p90</th><th scope="col">说话 → 新任务 ms p50 / p90</th></tr></thead>
             <tbody>
               <tr><th scope="row">停下</th><td>40/40</td><td>21 / 25</td><td>–</td></tr>
               <tr><th scope="row">取消</th><td>40/40</td><td>21 / 26</td><td>–</td></tr>
@@ -174,7 +174,7 @@
           </table>
           <h4>Qwen4-35B-A3B · 每格 5 次</h4>
           <table>
-            <thead><tr><th scope="col">打断</th><th scope="col">成功</th><th scope="col">确认停住 ms p50 / p90</th><th scope="col">说话 → 新任务 ms p50 / p90</th></tr></thead>
+            <thead><tr><th scope="col">打断</th><th scope="col">成功</th><th scope="col">确认保持 ms p50 / p90</th><th scope="col">说话 → 新任务 ms p50 / p90</th></tr></thead>
             <tbody>
               <tr><th scope="row">停下</th><td>20/20</td><td>21 / 23</td><td>–</td></tr>
               <tr><th scope="row">取消</th><td>20/20</td><td>21 / 25</td><td>–</td></tr>
@@ -182,9 +182,9 @@
               <tr><th scope="row">暂停后继续</th><td>20/20</td><td>22 / 24</td><td>326 / 509</td></tr>
             </tbody>
           </table>
-          <p class="note">240 次试验没有一次重发被取消计划的目标，也没有一次停住未被确认。五次失败全是 lift 阶段的改目标，打断本身都处理对了：模型随后先放下已抬起的苹果再去拿橘子，右臂之后的某个动作因手腕跟随误差被中止，launcher 报 “blocked / collision?”（这一格 DeepSeek 10 次中 5 次、Qwen4 5 次中 2 次）。右臂静止举物时，右腕关节在左手与苹果接触变化的时刻被突然甩开；不经模型直接重放也能复现；物理原因尚未查清。</p>
-          <p class="note"><strong>切换后端：</strong>用同一个二进制跑 12 次的子集（停下和改目标 × pregrasp 和 grasp × 3），launcher 后端 12/12，DDS 后端 12/12。这组直接在仿真主机上跑，没有 SSH 隧道，所以确认停住的时间（launcher 3 / 4 ms，DDS 8 / 10 ms，DDS 指冻结帧已发出）不能和上表比较。</p>
-          <p class="note">只在仿真中，文本注入、不含语音识别，主机上同时跑三个仿真、约 0.26 倍实时，运行时经 SSH 隧道连仿真。确认停住指仿真确认取消，不是手臂已静止。模型有随机性，每格 5 或 10 次，置信区间很宽。两个模型分开跑，不比高低。<a href="https://github.com/ZacharyZcR/efferent/blob/main/docs/eval.md">方法 ↗</a> <a href="https://github.com/ZacharyZcR/efferent/tree/main/eval/results">原始数据 ↗</a></p>
+          <p class="note">DeepSeek V4.1 Flash 通过 157/160 次，Qwen4-35B-A3B 通过 78/80 次。240 次试验没有一次重发被取消计划的目标，也没有一次保持未被确认。五次失败全是 lift 阶段的改目标，打断本身都处理对了：苹果已经抬起，模型几乎每次都先张开左手夹爪把它放下再用右手去拿橘子，右臂随后的某个动作因手腕关节跟随误差被中止，launcher 报“blocked / collision?”（这一格 DeepSeek 10 次中 5 次、Qwen4 5 次中 2 次，失败的那几次橘子掉了；其他格子没有这种中止）。右臂静止举物时，右腕关节在左手与苹果接触变化的时刻被突然甩开；不经模型直接重放也能复现；物理原因尚未查清。</p>
+          <p class="note"><strong>切换后端：</strong>用同一个二进制跑 12 次的子集（停下和改目标 × pregrasp 和 grasp × 3），launcher 后端 12/12，DDS 后端 12/12。这组直接在仿真主机上跑，没有 SSH 隧道，所以确认保持的 p50 / p90（launcher 停下 3 / 4 ms、改目标 3 / 3 ms，DDS 均为 8 / 10 ms，DDS 指冻结帧已发出）不能和上表比较。</p>
+          <p class="note">只在仿真中（Isaac Sim，经 <code>unitree_sim_isaaclab</code>），话语以文本注入、不含语音识别，每类一句固定中文，主机上同时跑三个仿真、约 0.26 倍实时，运行时经 SSH 隧道连仿真。确认保持指仿真确认取消，不是手臂物理上已静止。模型有随机性，每格 5 或 10 次，置信区间很宽：比例只表示“这几轮里出现的频率”，不是精确的成功概率。两个模型分开跑，不比高低。<a href="https://github.com/ZacharyZcR/efferent/blob/main/docs/eval.md">方法 ↗</a> <a href="https://github.com/ZacharyZcR/efferent/tree/main/eval/results">原始数据 ↗</a></p>
         </div>
       </div>
     </section>
@@ -223,15 +223,15 @@ cargo build --release
         <thead><tr><th scope="col">组件</th><th scope="col">进展与限制</th></tr></thead>
         <tbody>
           <tr><th scope="row">核心与会话</th><td>Rust v0.1，单个 crate，含任务、取消、保持和进度回报。v0.1 全双工演示在仿真中跑过一次。</td></tr>
-          <tr><th scope="row">技能</th><td>pick、reach、home（保持夹爪现状）、grip 均可抢占，并支持 <code>resume</code> 从断点继续。</td></tr>
-          <tr><th scope="row">AI 驱动</th><td>Model trait 有一个兼容 OpenAI 的 chat 驱动。DeepSeek V4.1 Flash 和自部署的 Qwen4-35B-A3B（vLLM）各跑过一次仿真剧本。会话测试用脚本化模型。尚无实时语音模型驱动。</td></tr>
+          <tr><th scope="row">技能</th><td>pick、reach、home（保持夹爪现状）、grip 与 <code>drive</code>（底盘，仅限仿真）均可抢占；手臂或夹爪任务支持 <code>resume</code> 从断点继续。</td></tr>
+          <tr><th scope="row">AI 驱动</th><td>Model trait 有一个兼容 OpenAI 的 chat 驱动，已在仿真剧本和打断评测中测过 DeepSeek V4.1 Flash 与自部署的 Qwen4-35B-A3B（vLLM）。会话测试用脚本化模型。尚无实时语音模型驱动。</td></tr>
           <tr><th scope="row">Isaac launcher</th><td>v0.1 的默认 Robot 驱动。HTTP 只连本机，工具使用白名单。</td></tr>
-          <tr><th scope="row">宇树 DDS</th><td>可选 <code>dds</code> 驱动（<code>--robot dds</code>）只接受仿真环境（domain 1、lo）。动作走 DDS。相机帧来自 launcher 或 teleimager 的 ZMQ 流（与真机同协议，<code>--camera teleimager:&lt;host&gt;</code>，仿真跑过一次）。物体位置取自仿真真值；也可用视觉模式，相机几何由标定文件和驱动自己的关节状态算出（仿真里苹果 3/3、橘子 3/3）。驱动报告中修复后的两次都拿到了橘子。无碰撞规避。CI 每周及按需构建和测试（从源码编译 CycloneDDS 0.10.5）。</td></tr>
+          <tr><th scope="row">宇树 DDS</th><td>可选 <code>dds</code> 驱动（<code>--robot dds</code>）只接受仿真环境（domain 1、<code>lo</code>）。动作走 DDS。相机帧来自 launcher 或 teleimager 的 ZMQ 流（与真机同协议，<code>--camera teleimager:&lt;host&gt;</code>，仿真跑过一次）。物体位置取自仿真真值；也可用视觉模式，相机几何由标定文件和驱动自己的关节状态算出（仿真里苹果 3/3、橘子 3/3）。驱动报告中修复后的两次都拿到了橘子。无碰撞规避。CI 每周及按需构建和测试（从源码编译 CycloneDDS 0.10.5）。</td></tr>
           <tr><th scope="row">视觉定位</th><td><code>--objects vision</code>：头部双目找到物体，腕部相机两个视角细化位置。OWLv2 作为独立的检测进程运行。仿真 launcher 后端：苹果 5/5、橘子 5/5，同场景用仿真真值各 5/5。仿真里的橘子是剥了皮的，需要给样例图。DDS 后端：苹果 3/3、橘子 3/3，单次抓取约慢 2.3 倍。未在真实相机画面上跑过。</td></tr>
-          <tr><th scope="row">逐动作批准</th><td>终端验证码，已做单元测试。仿真演示用 --no-approval 关闭了批准。</td></tr>
-          <tr><th scope="row">离线语音</th><td>可选 speech 功能。Silero VAD、Paraformer 和 MeloTTS 在 CPU 上处理中文。Linux 测试及两次仿真使用合成 WAV。未测真人麦克风或 macOS。仅按文本过滤回声，无声学回声消除。暂不支持 Windows 音频。</td></tr>
-          <tr><th scope="row">打断评测</th><td>efferent-eval 在 Isaac 中用固定中文文本测停止、取消、改目标和恢复，4 阶段 × 4 类。launcher 后端：DeepSeek V4.1 Flash（160 次）和 Qwen4-35B-A3B（80 次）；DDS 后端：12 次的子集。<a href="#evaluation">结果</a></td></tr>
-          <tr><th scope="row">底盘</th><td>仅 Python 原型支持，底盘停止需要单独设计。</td></tr>
+          <tr><th scope="row">逐动作批准</th><td>终端验证码，已做单元测试。仿真演示用 <code>--no-approval</code> 关闭了批准。</td></tr>
+          <tr><th scope="row">离线语音</th><td>可选 <code>speech</code> 功能。Silero VAD、Paraformer 和 MeloTTS 在 CPU 上处理中文。Linux 测试及两次仿真使用合成 WAV。未测真人麦克风或 macOS。仅按文本过滤回声，无声学回声消除。暂不支持 Windows 音频。</td></tr>
+          <tr><th scope="row">打断评测</th><td><code>efferent-eval</code> 在 Isaac 中用固定中文文本测停止、取消、改目标和恢复，4 阶段 × 4 类。launcher 后端：DeepSeek V4.1 Flash（160 次）和 Qwen4-35B-A3B（80 次）；DDS 后端：12 次的子集。<a href="#evaluation">结果</a></td></tr>
+          <tr><th scope="row">底盘</th><td>仅限仿真，无障碍检测，速度 ≤ 0.1 m/s。<code>drive</code> 先原地转向再直行（每次 ≤ 0.5 m、≤ 90°），两个后端都支持：经 launcher 时每段速度命令最长 0.5 s 机器人时间；走 DDS 时发 <code>rt/cmd_vel_no_limit</code>，按里程计闭环。停止或新的 drive 会让它刹车。手臂或夹爪在动时不能开，开动时手臂保持不动。每个后端在仿真中各测过一次。</td></tr>
           <tr><th scope="row">真机</th><td>计划中。还没在宇树真机上运行过。</td></tr>
         </tbody>
       </table>
@@ -241,9 +241,9 @@ cargo build --release
       <div>
         <h2>路线图</h2>
         <ol>
-          <li>让同一份技能只改配置就能切到宇树真机。DDS 手臂控制目前仅限仿真。</li>
+          <li>让同一份技能只改配置就能切到宇树真机。DDS 后端目前仅限仿真。</li>
           <li>在离线中文语音的基础上，增加实时语音驱动、声学回声消除和更多语言。</li>
-          <li>复现停止、取消、改目标和恢复。已有评测工具，目前只覆盖仿真中的文本注入。</li>
+          <li>扩展停止、取消、改目标和恢复的打断评测；现有评测工具目前仅覆盖仿真中的固定文本。</li>
           <li>探索 OPC UA、PLC 和机械臂控制器等工业接口，尚未开始。</li>
         </ol>
       </div>

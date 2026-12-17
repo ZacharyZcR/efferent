@@ -77,20 +77,20 @@ Isaac Sim 6.2 + Isaac Lab 3.0，宇树 G1-D 搭配 Dex1 夹爪，约 0.33 倍实
 
 `efferent-eval` 反复执行拿苹果，在四个阶段之一（pregrasp、approach、grasp、lift）用四句固定中文之一打断：停下、取消、改拿橘子、暂停后继续。每次试验都按驱动层实际发出的命令、实测的手臂位置和仿真里物体的真值高度判定。指标和判定见 [docs/eval.md](docs/eval.md)，原始数据和逐格表格在 [eval/results/](eval/results/)。
 
-| 打断 | DeepSeek V4.1 Flash，每格 10 次 | 确认停住 ms p50 / p90 | 说话 → 新任务开始 ms p50 / p90 | Qwen4-35B-A3B，每格 5 次 | 确认停住 ms p50 / p90 | 说话 → 新任务开始 ms p50 / p90 |
+| 打断 | DeepSeek V4.1 Flash，每格 10 次 | 确认保持 ms p50 / p90 | 说话 → 新任务开始 ms p50 / p90 | Qwen4-35B-A3B，每格 5 次 | 确认保持 ms p50 / p90 | 说话 → 新任务开始 ms p50 / p90 |
 | --- | --- | --- | --- | --- | --- | --- |
 | 停下 | 40/40 | 21 / 25 | – | 20/20 | 21 / 23 | – |
 | 取消 | 40/40 | 21 / 26 | – | 20/20 | 21 / 25 | – |
 | 改目标 | 37/40 | 22 / 26 | 1288 / 1929 | 18/20 | 21 / 23 | 992 / 1767 |
 | 暂停后继续 | 40/40 | 22 / 25 | 567 / 919 | 20/20 | 22 / 24 | 326 / 509 |
 
-240 次试验里没有一次重发被取消计划的目标，也没有一次停住未被确认。完整汇总：[DeepSeek](eval/results/2026-12-17-launcher/summary.md)、[Qwen4](eval/results/2026-12-17-launcher-qwen4/summary.md)。
+DeepSeek V4.1 Flash 通过 157/160 次，Qwen4-35B-A3B 通过 78/80 次。240 次试验里没有一次重发被取消计划的目标，也没有一次保持未被确认。完整汇总：[DeepSeek](eval/results/2026-12-17-launcher/summary.md)、[Qwen4](eval/results/2026-12-17-launcher-qwen4/summary.md)。
 
-五次失败全是 lift 阶段的改目标，而且每次打断本身都处理对了：停住已确认，没有发出过期目标。出问题的是之后的步骤。苹果已经被抬起，模型几乎每次都先张开左手夹爪把它放下，再用右手去拿橘子。在这一格里，DeepSeek 10 次中有 5 次、Qwen4 5 次中有 2 次，右臂随后的某个动作因为手腕关节跟随误差被中止（launcher 报 "blocked / collision?"），失败的那几次橘子掉了。其他格子没有出现这种中止。右臂静止举物时，右腕关节在左手与苹果接触变化的时刻被突然甩开；不经模型直接重放也能复现；物理原因尚未查清。
+五次失败全是 lift 阶段的改目标，而且每次打断本身都处理对了：保持已确认，没有发出过期目标。出问题的是之后的步骤。苹果已经被抬起，模型几乎每次都先张开左手夹爪把它放下，再用右手去拿橘子。在这一格里，DeepSeek 10 次中有 5 次、Qwen4 5 次中有 2 次，右臂随后的某个动作因为手腕关节跟随误差被中止（launcher 报 "blocked / collision?"），失败的那几次橘子掉了。其他格子没有出现这种中止。右臂静止举物时，右腕关节在左手与苹果接触变化的时刻被突然甩开；不经模型直接重放也能复现；物理原因尚未查清。
 
-**切换后端。** 一个小矩阵（停下和改目标 × pregrasp 和 grasp × 3 次）用同一个二进制分别跑了 launcher 后端和 DDS 后端，都是 12/12。确认停住 p50 / p90 在 launcher 上是 3 / 4 ms，在 DDS 上是 8 / 10 ms；DDS 这里指冻结的命令帧已发出，不是仿真确认了取消。这两组直接在仿真主机上跑，没有上面那样的 SSH 隧道，所以时间不能和上表比较。[launcher](eval/results/eval-small-launcher-20261217-091342/summary.md) · [DDS](eval/results/eval-small-dds-20261217-092358/summary.md)
+**切换后端。** 一个小矩阵（停下和改目标 × pregrasp 和 grasp × 3 次）用同一个二进制分别跑了 launcher 后端和 DDS 后端，都是 12/12。确认保持 p50 / p90 在 launcher 上是 3 / 4 ms（停下）与 3 / 3 ms（改目标），在 DDS 上是 8 / 10 ms；DDS 这里指冻结的命令帧已发出，不是仿真确认了取消。这两组直接在仿真主机上跑，没有上面那样的 SSH 隧道，所以时间不能和上表比较。[launcher](eval/results/eval-small-launcher-20261217-091342/summary.md) · [DDS](eval/results/eval-small-dds-20261217-092358/summary.md)
 
-限定：只在仿真中（Isaac Sim，经 `unitree_sim_isaaclab`）；话语以文本注入，不含语音识别；每类一句固定中文；主机上同时跑三个仿真，约 0.26 倍实时；运行时经 SSH 隧道连仿真。**确认停住**指仿真确认取消，不是手臂物理上已静止。模型输出有随机性，每格 5 或 10 次，置信区间很宽：比例只表示“这几轮里出现的频率”，不是精确的成功概率。两个模型分开跑，不比高低。
+限定：只在仿真中（Isaac Sim，经 `unitree_sim_isaaclab`）；话语以文本注入，不含语音识别；每类一句固定中文；主机上同时跑三个仿真，约 0.26 倍实时；运行时经 SSH 隧道连仿真。**确认保持**指仿真确认取消，不是手臂物理上已静止。模型输出有随机性，每格 5 或 10 次，置信区间很宽：比例只表示“这几轮里出现的频率”，不是精确的成功概率。两个模型分开跑，不比高低。
 
 ## 运行
 
@@ -153,10 +153,10 @@ cargo build --release --features speech
 | 部分 | 状态 |
 | --- | --- |
 | 核心与会话 | Rust v0.1，单个 crate，含任务、取消、保持和进度回报。v0.1 全双工演示在仿真中跑过一次。 |
-| 技能 | pick、reach、home（保持夹爪现状）、grip 均可抢占，并支持 `resume` 从断点继续。 |
-| AI 驱动 | Model trait 有一个兼容 OpenAI 的 chat 驱动。DeepSeek V4.1 Flash 和自部署的 Qwen4-35B-A3B（vLLM）各跑过一次仿真剧本。会话测试用脚本化模型。尚无实时语音模型驱动。 |
+| 技能 | pick、reach、home（保持夹爪现状）、grip 与 drive（底盘，仅限仿真）均可抢占；手臂或夹爪任务支持 `resume` 从断点继续。 |
+| AI 驱动 | Model trait 有一个兼容 OpenAI 的 chat 驱动，已在仿真剧本和打断评测中测过 DeepSeek V4.1 Flash 与自部署的 Qwen4-35B-A3B（vLLM）。会话测试用脚本化模型。尚无实时语音模型驱动。 |
 | Isaac launcher | v0.1 的默认 Robot 驱动。HTTP 只连本机，工具使用白名单。 |
-| 宇树 DDS（`--robot dds`，可选功能 `dds`） | 动作走宇树 DDS。相机帧来自 teleimager 的 ZMQ 流（与真机同协议，`--camera teleimager:<host>`，仿真跑过一次）或 launcher。物体位置取自仿真真值；也可用视觉模式，相机几何由标定文件和驱动自己的关节状态算出（仿真里苹果 3/3、橘子 3/3）。只接受仿真环境。[驱动报告](docs/dds.md#measured)中修复后的两次演示，同一份抓取技能都拿到了橘子。无碰撞规避。CI 每周及按需构建和测试（从源码编译 CycloneDDS 0.10.5）。见 [docs/dds.md](docs/dds.md) |
+| 宇树 DDS（`--robot dds`，可选功能 `dds`） | 动作走宇树 DDS。相机帧来自 teleimager 的 ZMQ 流（与真机同协议，`--camera teleimager:<host>`，仿真跑过一次）或 launcher。物体位置取自仿真真值；也可用视觉模式，相机几何由标定文件和驱动自己的关节状态算出（仿真里苹果 3/3、橘子 3/3）。只接受仿真环境（domain 1、`lo`），其余一律拒绝。[驱动报告](docs/dds.md#measured)中修复后的两次演示，同一份抓取技能都拿到了橘子。无碰撞规避。CI 每周及按需构建和测试（从源码编译 CycloneDDS 0.10.5）。见 [docs/dds.md](docs/dds.md) |
 | 视觉定位（`--objects vision`） | 头部双目找到物体，腕部相机两个视角细化位置。OWLv2 作为独立的检测进程运行（`tools/detector/`）。仿真 launcher 后端：苹果 5/5、橘子 5/5，同场景用仿真真值各 5/5。仿真里的橘子是剥了皮的，需要给样例图。DDS 后端：苹果 3/3、橘子 3/3，单次抓取约慢 2.3 倍。未在真实相机画面上跑过。见 [docs/vision.md](docs/vision.md) |
 | 逐动作批准 | 终端验证码，已做单元测试。仿真演示用 `--no-approval` 关闭了批准。 |
 | 离线语音 | 可选 `speech` 功能。Silero VAD、Paraformer 和 MeloTTS 在 CPU 上处理中文。Linux 测试及两次仿真使用合成 WAV。未测真人麦克风或 macOS。仅按文本过滤回声，无声学回声消除。暂不支持 Windows 音频。 |
@@ -172,9 +172,9 @@ cargo build --release --features speech
 
 ## 路线图
 
-1. 让同一份技能只改配置就能切到宇树真机。DDS 手臂控制目前仅限仿真。
+1. 让同一份技能只改配置就能切到宇树真机。DDS 后端目前仅限仿真。
 2. 在离线中文语音的基础上，增加实时语音驱动、声学回声消除和更多语言。
-3. 复现停止、取消、改目标和恢复。已有评测工具，目前只覆盖仿真中的文本注入。
+3. 扩展停止、取消、改目标和恢复的打断评测；现有评测工具目前仅覆盖仿真中的固定文本。
 4. 探索 OPC UA、PLC 和机械臂控制器等工业接口，尚未开始。
 
 ## 相关工作
