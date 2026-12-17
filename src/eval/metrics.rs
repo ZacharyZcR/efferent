@@ -102,9 +102,7 @@ fn starts(log: &[Value]) -> Vec<Started<'_>> {
         if e["kind"] == "plan" {
             plan = Some(&e["plan"]);
         }
-        // A `start` line is known by its field: the job's own `kind`
-        // ("pick", ...) overwrites the event kind in the session log.
-        if e.get("since_utterance_ms").is_some() {
+        if e["kind"] == "start" {
             out.extend(plan.map(|plan| Started {
                 t: t(e),
                 job: e["job"].as_u64().unwrap_or(0),
@@ -256,7 +254,8 @@ mod tests {
     use serde_json::json;
 
     /// The Rust v0.1 demo run: apple, redirected to the tangerine 1.5 s into
-    /// pregrasp. Progress lines dropped.
+    /// pregrasp. Progress lines dropped; `start` lines in the current format
+    /// (`kind: start`, `skill`).
     const DEMO: &str = include_str!("testdata/demo-redirect.jsonl");
 
     fn demo() -> Vec<Value> {
