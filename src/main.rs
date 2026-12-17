@@ -2,12 +2,12 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use clap::{Parser, Subcommand};
+use clap::{Args, Parser, Subcommand, ValueEnum};
 use tokio::sync::mpsc;
 
 use efferent::approval::Approver;
 use efferent::log::Log;
-use efferent::model::{self, Chat, Key};
+use efferent::model::{Chat, Endpoint, Key, Model};
 use efferent::robot::IsaacLauncher;
 use efferent::runner::Runner;
 use efferent::session::{self, Ctx, ScriptStep, Session};
@@ -35,7 +35,38 @@ enum Command {
         /// The simulator launcher, on this machine (forward a remote one with ssh -L).
         #[arg(long, default_value = "http://127.0.0.1:8090")]
         launcher: String,
+        #[command(flatten)]
+        model: ModelArgs,
     },
+}
+
+#[derive(Args)]
+struct ModelArgs {
+    /// `deepseek`, or `openai` for any OpenAI-compatible chat API (needs --base-url and --model).
+    #[arg(long, value_enum, default_value_t = Provider::Deepseek)]
+    provider: Provider,
+    /// Base URL of the API; `/chat/completions` is appended.
+    #[arg(long)]
+    base_url: Option<String>,
+    /// Model name sent to the API.
+    #[arg(long)]
+    model: Option<String>,
+    /// Where the key comes from: `auth:<entry>` (~/.pi/agent/auth.json), `env:<VAR>` or `none`.
+    /// Default: `auth:deepseek` for deepseek, `none` for openai.
+    #[arg(long)]
+    key: Option<String>,
+    /// Extra request header, `Name: value`. Repeatable.
+    #[arg(long = "header")]
+    headers: Vec<String>,
+    /// JSON object merged into every request body, e.g. '{"reasoning_effort":"low"}'.
+    #[arg(long)]
+    extra: Option<String>,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum Provider {
+    Deepseek,
+    Openai,
 }
 
 #[tokio::main(flavor = "current_thread")]
@@ -44,20 +75,80 @@ async fn main() {
         script,
         no_approval,
         launcher,
+        model,
     } = Cli::parse().command;
-    if let Err(e) = run(script, no_approval, &launcher).await {
+    let chat = match endpoint(model).and_then(|e| Chat::new(e).map_err(|e| e.to_string())) {
+        Ok(chat) => chat,
+        Err(e) => {
+            eprintln!("efferent: {e}");
+            std::process::exit(2);
+        }
+    };
+    if let Err(e) = run(script, no_approval, &launcher, chat).await {
         eprintln!("efferent: {e}");
         std::process::exit(1);
     }
 }
 
-async fn run(script: Option<PathBuf>, no_approval: bool, launcher: &str) -> Result<(), String> {
+fn endpoint(args: ModelArgs) -> Result<Endpoint, String> {
+    let default_key = match args.provider {
+        Provider::Deepseek => "auth:deepseek",
+        Provider::Openai => "none",
+    };
+    let key = key(args.key.as_deref().unwrap_or(default_key))?;
+    let mut endpoint = match args.provider {
+        Provider::Deepseek => Endpoint::deepseek(key.ok_or("deepseek needs a key")?),
+        Provider::Openai => Endpoint::openai("", "", key),
+    };
+    if let Some(base_url) = args.base_url {
+        endpoint.base_url = base_url;
+    }
+    if let Some(model) = args.model {
+        endpoint.model = model;
+    }
+    if endpoint.base_url.is_empty() || endpoint.model.is_empty() {
+        return Err("--provider openai needs --base-url and --model".into());
+    }
+    for header in args.headers {
+        let (name, value) = header
+            .split_once(':')
+            .ok_or("--header needs the form 'Name: value'")?;
+        endpoint
+            .headers
+            .push((name.trim().into(), value.trim().into()));
+    }
+    if let Some(extra) = args.extra {
+        let extra: serde_json::Value =
+            serde_json::from_str(&extra).map_err(|e| format!("--extra: {e}"))?;
+        let serde_json::Value::Object(extra) = extra else {
+            return Err("--extra must be a JSON object".into());
+        };
+        endpoint.extra.extend(extra);
+    }
+    Ok(endpoint)
+}
+
+/// `auth:<entry>`, `env:<VAR>` or `none`. The key itself is never printed.
+fn key(source: &str) -> Result<Option<Key>, String> {
+    let key = match source.split_once(':') {
+        Some(("auth", entry)) => {
+            let home = std::env::var_os("HOME").ok_or("HOME is not set")?;
+            Key::from_auth_file(&PathBuf::from(home).join(".pi/agent/auth.json"), entry)
+        }
+        Some(("env", var)) => Key::from_env(var),
+        None if source == "none" => return Ok(None),
+        _ => return Err("--key must be auth:<entry>, env:<VAR> or none".into()),
+    };
+    key.map(Some).map_err(|e| e.to_string())
+}
+
+async fn run(
+    script: Option<PathBuf>,
+    no_approval: bool,
+    launcher: &str,
+    chat: Chat,
+) -> Result<(), String> {
     let robot = Arc::new(IsaacLauncher::new(launcher).map_err(|e| e.to_string())?);
-    let home = std::env::var_os("HOME").ok_or("HOME is not set")?;
-    let key = Key::from_auth_file(&PathBuf::from(home).join(".pi/agent/auth.json"), "deepseek")
-        .map_err(|e| e.to_string())?;
-    let chat =
-        Chat::new(model::DEEPSEEK_URL, model::DEEPSEEK_MODEL, key).map_err(|e| e.to_string())?;
     let steps: Option<Vec<ScriptStep>> = match &script {
         Some(path) => {
             let text =
@@ -77,7 +168,7 @@ async fn run(script: Option<PathBuf>, no_approval: bool, launcher: &str) -> Resu
     log.event(
         "session",
         serde_json::json!({
-            "launcher": launcher, "model": model::DEEPSEEK_MODEL, "approval": !no_approval,
+            "launcher": launcher, "model": chat.name(), "approval": !no_approval,
             "script": script.as_ref().map(|p| p.display().to_string()),
         }),
     );

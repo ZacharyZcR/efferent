@@ -1,6 +1,10 @@
-//! Model side: an OpenAI-compatible chat completions client with tools.
+//! Model side. A model driver takes the conversation and the tool list and
+//! returns one assistant message; the session drops the future to abandon a
+//! turn. `Chat` is the driver for any OpenAI-compatible chat completions API;
+//! DeepSeek is one configuration of it.
 
 use std::fmt;
+use std::future::Future;
 use std::path::Path;
 use std::time::Duration;
 
@@ -8,9 +12,18 @@ use serde_json::{Value, json};
 
 use crate::Error;
 
-pub const DEEPSEEK_URL: &str = "https://api.deepseek.com/chat/completions";
-/// DeepSeek V4.1 Flash.
-pub const DEEPSEEK_MODEL: &str = "deepseek-flash";
+/// The AI side of the runtime. Messages and the reply use the OpenAI chat
+/// format (`role`, `content`, `tool_calls`, `tool_call_id`).
+pub trait Model: Send + Sync + 'static {
+    /// For the session log.
+    fn name(&self) -> &str;
+    /// One completion. Must be cancel-safe: dropping the future abandons it.
+    fn complete(
+        &self,
+        messages: &[Value],
+        tools: &Value,
+    ) -> impl Future<Output = Result<Value, Error>> + Send;
+}
 
 /// An API key. It is never printed: `Debug` shows a placeholder and errors
 /// never include it.
@@ -34,17 +47,67 @@ impl Key {
             .ok_or_else(missing)?;
         Ok(Key(key.to_string()))
     }
+
+    /// Read a key from an environment variable.
+    pub fn from_env(var: &str) -> Result<Key, Error> {
+        std::env::var(var)
+            .ok()
+            .filter(|k| !k.is_empty())
+            .map(Key)
+            .ok_or_else(|| Error::new(format!("{var} is not set")))
+    }
+}
+
+/// Where and how to reach an OpenAI-compatible chat completions API.
+#[derive(Debug)]
+pub struct Endpoint {
+    /// Base URL; `/chat/completions` is appended.
+    pub base_url: String,
+    pub model: String,
+    /// `None` for servers without auth (a local vLLM).
+    pub key: Option<Key>,
+    /// Extra request headers. Never logged.
+    pub headers: Vec<(String, String)>,
+    /// Merged into every request body (e.g. `reasoning_effort`).
+    pub extra: serde_json::Map<String, Value>,
+    /// Reply fields besides `content` and `tool_calls` that go back into the
+    /// conversation.
+    pub keep: Vec<String>,
+}
+
+impl Endpoint {
+    pub fn openai(base_url: &str, model: &str, key: Option<Key>) -> Endpoint {
+        Endpoint {
+            base_url: base_url.into(),
+            model: model.into(),
+            key,
+            headers: Vec::new(),
+            extra: serde_json::Map::new(),
+            keep: Vec::new(),
+        }
+    }
+
+    /// DeepSeek V4.1 Flash, thinking at low effort. Its reasoning has to go
+    /// back with the tool calls it led to.
+    pub fn deepseek(key: Key) -> Endpoint {
+        let mut endpoint =
+            Endpoint::openai("https://api.deepseek.com", "deepseek-flash", Some(key));
+        endpoint
+            .extra
+            .insert("reasoning_effort".into(), json!("low"));
+        endpoint.keep.push("reasoning_content".into());
+        endpoint
+    }
 }
 
 pub struct Chat {
     http: reqwest::Client,
     url: String,
-    model: String,
-    key: Key,
+    endpoint: Endpoint,
 }
 
 impl Chat {
-    pub fn new(url: &str, model: &str, key: Key) -> Result<Chat, Error> {
+    pub fn new(endpoint: Endpoint) -> Result<Chat, Error> {
         let http = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .connect_timeout(Duration::from_secs(10))
@@ -53,26 +116,38 @@ impl Chat {
             .map_err(|_| Error::new("cannot build the HTTP client"))?;
         Ok(Chat {
             http,
-            url: url.into(),
-            model: model.into(),
-            key,
+            url: format!(
+                "{}/chat/completions",
+                endpoint.base_url.trim_end_matches('/')
+            ),
+            endpoint,
         })
     }
+}
 
-    /// One completion. Returns the assistant message.
-    pub async fn complete(&self, messages: &[Value], tools: &Value) -> Result<Value, Error> {
-        let body = json!({
-            "model": self.model,
+impl Model for Chat {
+    fn name(&self) -> &str {
+        &self.endpoint.model
+    }
+
+    async fn complete(&self, messages: &[Value], tools: &Value) -> Result<Value, Error> {
+        let mut body = json!({
+            "model": self.endpoint.model,
             "messages": messages,
             "tools": tools,
-            "reasoning_effort": "low",
             "max_tokens": 4000,
         });
-        let response = self
-            .http
-            .post(&self.url)
-            .bearer_auth(&self.key.0)
-            .json(&body)
+        body.as_object_mut()
+            .unwrap()
+            .extend(self.endpoint.extra.clone());
+        let mut request = self.http.post(&self.url).json(&body);
+        if let Some(key) = &self.endpoint.key {
+            request = request.bearer_auth(&key.0);
+        }
+        for (name, value) in &self.endpoint.headers {
+            request = request.header(name, value);
+        }
+        let response = request
             .send()
             .await
             .map_err(|e| Error::network("model", &e))?;
@@ -84,19 +159,22 @@ impl Chat {
             .json()
             .await
             .map_err(|_| Error::new("model: reply is not JSON"))?;
-        let message = &reply["choices"][0]["message"];
-        if !message.is_object() {
-            return Err(Error::new("model: reply has no message"));
-        }
-        // Keep only what goes back into the conversation.
-        let mut kept = json!({"role": "assistant", "content": message["content"]});
-        for field in ["tool_calls", "reasoning_content"] {
-            if !message[field].is_null() {
-                kept[field] = message[field].clone();
-            }
-        }
-        Ok(kept)
+        kept(&reply["choices"][0]["message"], &self.endpoint.keep)
     }
+}
+
+/// Keep only what goes back into the conversation.
+fn kept(message: &Value, keep: &[String]) -> Result<Value, Error> {
+    if !message.is_object() {
+        return Err(Error::new("model: reply has no message"));
+    }
+    let mut kept = json!({"role": "assistant", "content": message["content"]});
+    for field in keep.iter().map(String::as_str).chain(["tool_calls"]) {
+        if !message[field].is_null() {
+            kept[field] = message[field].clone();
+        }
+    }
+    Ok(kept)
 }
 
 /// An abandoned turn can leave tool calls without results, which the API
@@ -148,6 +226,21 @@ mod tests {
         let err = Key::from_auth_file(&path, "deepseek").unwrap_err();
         assert!(!err.to_string().contains("sk-other-secret"));
         std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn only_listed_fields_go_back_into_the_conversation() {
+        let message = json!({"role": "assistant", "content": "ok", "reasoning": "r",
+            "reasoning_content": "rc", "refusal": null, "tool_calls": [{"id": "a"}]});
+        let generic = kept(&message, &[]).unwrap();
+        assert_eq!(
+            generic,
+            json!({"role": "assistant", "content": "ok", "tool_calls": [{"id": "a"}]})
+        );
+        let deepseek = kept(&message, &Endpoint::deepseek(Key("k".into())).keep).unwrap();
+        assert_eq!(deepseek["reasoning_content"], "rc");
+        assert!(deepseek.get("reasoning").is_none());
+        assert!(kept(&Value::Null, &[]).is_err());
     }
 
     #[test]

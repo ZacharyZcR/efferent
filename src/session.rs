@@ -12,7 +12,7 @@ use tokio::task::JoinHandle;
 
 use crate::approval::Approver;
 use crate::log::Log;
-use crate::model::{self, Chat};
+use crate::model::{self, Model};
 use crate::robot::{Arm, Camera, Robot, clip};
 use crate::runner::{Event, Outcome, Runner};
 use crate::skill;
@@ -161,20 +161,20 @@ pub fn tools() -> Value {
     ])
 }
 
-pub struct Ctx<R> {
+pub struct Ctx<R, M> {
     pub robot: Arc<R>,
     pub runner: Arc<Runner<R>>,
-    pub chat: Chat,
+    pub model: M,
     pub approver: Approver,
     pub log: Log,
     pub messages: Mutex<Vec<Value>>,
 }
 
-impl<R: Robot> Ctx<R> {
+impl<R: Robot, M: Model> Ctx<R, M> {
     pub fn new(
         robot: Arc<R>,
         runner: Arc<Runner<R>>,
-        chat: Chat,
+        model: M,
         approver: Approver,
         log: Log,
     ) -> Self {
@@ -182,7 +182,7 @@ impl<R: Robot> Ctx<R> {
         Ctx {
             robot,
             runner,
-            chat,
+            model,
             approver,
             log,
             messages,
@@ -196,12 +196,12 @@ impl<R: Robot> Ctx<R> {
 
 /// One model turn: ask, run the tool calls, ask again, until the model stops
 /// calling tools or a motion has started. Can be aborted at any await.
-async fn turn<R: Robot>(ctx: Arc<Ctx<R>>, epoch: u64) {
+async fn turn<R: Robot, M: Model>(ctx: Arc<Ctx<R, M>>, epoch: u64) {
     let tools = tools();
     for _ in 0..ROUNDS_PER_TURN {
         let messages = ctx.messages.lock().unwrap().clone();
         let asked = Instant::now();
-        let reply = match ctx.chat.complete(&messages, &tools).await {
+        let reply = match ctx.model.complete(&messages, &tools).await {
             Ok(reply) => reply,
             Err(e) => return ctx.log.event("error", json!({"error": e.to_string()})),
         };
@@ -243,8 +243,8 @@ async fn turn<R: Robot>(ctx: Arc<Ctx<R>>, epoch: u64) {
 }
 
 /// Run one call. Returns the text for the model and whether a motion started.
-async fn run_call<R: Robot>(
-    ctx: &Ctx<R>,
+async fn run_call<R: Robot, M: Model>(
+    ctx: &Ctx<R, M>,
     epoch: u64,
     call: Call,
     images: &mut Vec<Value>,
@@ -281,7 +281,11 @@ async fn run_call<R: Robot>(
     (out, false)
 }
 
-async fn motion_call<R: Robot>(ctx: &Ctx<R>, epoch: u64, call: Call) -> (String, bool) {
+async fn motion_call<R: Robot, M: Model>(
+    ctx: &Ctx<R, M>,
+    epoch: u64,
+    call: Call,
+) -> (String, bool) {
     if let Some(kind) = ctx.runner.busy() {
         return (
             format!("rejected: a {kind} is still running; call hold first"),
@@ -316,15 +320,15 @@ async fn motion_call<R: Robot>(ctx: &Ctx<R>, epoch: u64, call: Call) -> (String,
     }
 }
 
-pub struct Session<R> {
-    ctx: Arc<Ctx<R>>,
+pub struct Session<R, M> {
+    ctx: Arc<Ctx<R, M>>,
     turn: Option<JoinHandle<()>>,
     spoke: Option<Instant>,
     last_progress: Option<(u64, &'static str, String)>,
 }
 
-impl<R: Robot> Session<R> {
-    pub fn new(ctx: Arc<Ctx<R>>) -> Self {
+impl<R: Robot, M: Model> Session<R, M> {
+    pub fn new(ctx: Arc<Ctx<R, M>>) -> Self {
         Session {
             ctx,
             turn: None,
