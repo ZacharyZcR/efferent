@@ -140,7 +140,15 @@ const KEPT_GRIPS: usize = 64;
 #[derive(Default)]
 struct GripTable {
     next: u64,
-    goals: BTreeMap<String, GripGoal>,
+    /// Keyed by the goal's sequence number, so the first entry is the oldest.
+    goals: BTreeMap<u64, GripGoal>,
+}
+
+/// Sequence number of a grip goal id; 0 (never issued) for anything else.
+fn grip_seq(id: &str) -> u64 {
+    id.strip_prefix(GRIP_PREFIX)
+        .and_then(|n| n.parse().ok())
+        .unwrap_or(0)
 }
 
 struct GripGoal {
@@ -306,7 +314,7 @@ impl IsaacLauncher {
             let table = self.grips.lock().unwrap();
             let g = table
                 .goals
-                .get(id)
+                .get(&grip_seq(id))
                 .ok_or_else(|| Error::new(format!("unknown goal {id}")))?;
             if g.is_final() {
                 return Ok(g.state());
@@ -328,7 +336,7 @@ impl IsaacLauncher {
         }
         {
             let table = self.grips.lock().unwrap();
-            if let Some(g) = table.goals.get(id)
+            if let Some(g) = table.goals.get(&grip_seq(id))
                 && g.is_final()
             {
                 return Ok(g.state());
@@ -340,9 +348,15 @@ impl IsaacLauncher {
         } else if via_reach {
             match start_tick_ms {
                 Some(t0) => self.tick_ms().await?.wrapping_sub(t0) >= GRIP_DURATION_MS,
-                None => self.grips.lock().unwrap().goals.get(id).is_some_and(|g| {
-                    g.started.elapsed() >= Duration::from_secs_f64(GRIP_DURATION_S)
-                }),
+                None => self
+                    .grips
+                    .lock()
+                    .unwrap()
+                    .goals
+                    .get(&grip_seq(id))
+                    .is_some_and(|g| {
+                        g.started.elapsed() >= Duration::from_secs_f64(GRIP_DURATION_S)
+                    }),
             }
         } else {
             !sample.busy
@@ -350,7 +364,7 @@ impl IsaacLauncher {
         let mut table = self.grips.lock().unwrap();
         let g = table
             .goals
-            .get_mut(id)
+            .get_mut(&grip_seq(id))
             .ok_or_else(|| Error::new(format!("unknown goal {id}")))?;
         if g.is_final() {
             return Ok(g.state());
@@ -382,7 +396,7 @@ impl IsaacLauncher {
             let table = self.grips.lock().unwrap();
             let g = table
                 .goals
-                .get(id)
+                .get(&grip_seq(id))
                 .ok_or_else(|| Error::new(format!("unknown goal {id}")))?;
             if g.is_final() {
                 return Ok(g.status.clone());
@@ -396,7 +410,7 @@ impl IsaacLauncher {
         let mut table = self.grips.lock().unwrap();
         let g = table
             .goals
-            .get_mut(id)
+            .get_mut(&grip_seq(id))
             .ok_or_else(|| Error::new(format!("unknown goal {id}")))?;
         if !g.is_final() {
             g.status = "canceled".into();
@@ -481,8 +495,9 @@ impl Robot for IsaacLauncher {
         }
         table.next += 1;
         let id = format!("{GRIP_PREFIX}{}", table.next);
+        let seq = table.next;
         table.goals.insert(
-            id.clone(),
+            seq,
             GripGoal {
                 arm,
                 full_width_m,
@@ -821,6 +836,27 @@ mod tests {
         assert_eq!(g.result["holding"], true);
         assert_eq!(g.result["commanded_m"], 0.0);
         assert_eq!(g.result["measured_m"], 0.0683);
+    }
+
+    #[tokio::test]
+    async fn the_newest_grip_goal_survives_past_a_hundred() {
+        let state = Arc::new(Mutex::new(fake_launcher::State {
+            q_right: 4.5,
+            tick_ms: 1000,
+            via: "move_ee session".into(),
+            fail_cancel: false,
+            calls: Vec::new(),
+        }));
+        let base = fake_launcher::serve(state).await;
+        let launcher = IsaacLauncher::new(&base).unwrap();
+        let mut id = String::new();
+        for _ in 0..(KEPT_GRIPS + 40) {
+            id = launcher.grip(Arm::Right, true).await.unwrap();
+        }
+        assert_eq!(id, format!("{GRIP_PREFIX}{}", KEPT_GRIPS + 40));
+        // "grip-104" sorts before "grip-41" as a string; it must not be pruned.
+        launcher.goal(&id, Duration::ZERO).await.unwrap();
+        assert!(launcher.goal("grip-1", Duration::ZERO).await.is_err());
     }
 
     #[tokio::test]
