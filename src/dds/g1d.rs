@@ -220,4 +220,40 @@ pub(crate) mod tests {
         // two separate reads of a held arm, joints rounded to 1e-4 rad: measured 0.48 mm / 0.18 deg
         assert!(worst.0 < 1e-3 && worst.1.to_degrees() < 0.3, "{worst:?}");
     }
+
+    /// Needs the G1-D URDF (`EFFERENT_G1D_URDF`). The right arm as the simulator held it at home before the
+    /// tangerine pick refused in the run media/runs/20261217-083631 ("74% of the way: 1 mm / 0 deg off"), the
+    /// line to the tangerine's pregrasp pose in the driver's 34 steps. Three quarters of the way the wrist pitch
+    /// sits on its margin; IK must still land on every step, not stop a fraction of a millimetre short of it.
+    #[test]
+    fn ik_converges_with_a_joint_on_its_margin() {
+        let Ok(path) = std::env::var("EFFERENT_G1D_URDF") else {
+            eprintln!("skipped: EFFERENT_G1D_URDF is not set");
+            return;
+        };
+        let body = Body::g1d(&std::fs::read_to_string(path).unwrap(), 0.008).unwrap();
+        let left = [0.245, 0.095, -0.123, -0.489, -0.049, -0.054, 0.077];
+        let right = [0.269, -0.089, 0.099, -0.503, 0.05, -0.061, -0.073];
+        let target = Pose::from_xyzw([0.40174, -0.1266, 0.7746], [0.0, 0.5736, 0.0, 0.8192]);
+        let mut worst = (0.0f64, 0.0f64);
+        for (waist_pitch, waist_yaw) in
+            [(0.35, 0.0), (0.341, -0.027), (0.35, -0.027), (0.33, -0.03)]
+        {
+            let posture = Posture {
+                lift: 0.11,
+                waist_pitch,
+                waist_yaw,
+            };
+            let mut q = body.q(&posture, &[left, right]);
+            let start = body.tcp(&q, Arm::Right);
+            for k in 1..=34 {
+                let pose = start.interpolate(&target, k as f64 / 34.0);
+                let sol = body.ik_near(Arm::Right, &q, &pose, 0.05).unwrap();
+                body.set_arm(&mut q, Arm::Right, &sol);
+                let (d, a) = body.tcp(&q, Arm::Right).error_to(&pose);
+                worst = (worst.0.max(d), worst.1.max(a));
+            }
+        }
+        assert!(worst.0 < 1e-4 && worst.1 < 1e-3, "{worst:?}");
+    }
 }

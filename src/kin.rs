@@ -558,7 +558,6 @@ impl Kinematics {
         hi: &[f64; 7],
     ) -> ([f64; 7], f64, f64) {
         const W: f64 = 0.2; // [m / rad]: weight of the orientation error
-        const LAMBDA: f64 = 0.02;
         let mut x = seed;
         let (mut pos, mut rot) = (f64::INFINITY, f64::INFINITY);
         for _ in 0..300 {
@@ -579,16 +578,21 @@ impl Kinematics {
                 let v = cross(axis, sub(tcp.p, point));
                 [v[0], v[1], v[2], W * axis[0], W * axis[1], W * axis[2]]
             });
-            // (J J^T + lambda^2 I) y = e,  dx = J^T y
-            let mut a = [[0.0; 6]; 6];
-            for (r, row) in a.iter_mut().enumerate() {
-                for (c, v) in row.iter_mut().enumerate() {
-                    *v = cols.iter().map(|col| col[r] * col[c]).sum::<f64>()
-                        + if r == c { LAMBDA * LAMBDA } else { 0.0 };
+            // A joint on its bound that the step would push further out is left out, and the step solved again
+            // with the others; otherwise the step stalls short of the target with that joint pinned.
+            let mut free = [true; 7];
+            let mut dx = loop {
+                let Some(dx) = dls_step(&cols, &free, e) else {
+                    return (x, pos, rot);
+                };
+                let pinned = (0..7).find(|&k| {
+                    free[k] && ((x[k] <= lo[k] && dx[k] < 0.0) || (x[k] >= hi[k] && dx[k] > 0.0))
+                });
+                match pinned {
+                    Some(k) => free[k] = false,
+                    None => break dx,
                 }
-            }
-            let Some(y) = solve6(a, e) else { break };
-            let mut dx: [f64; 7] = std::array::from_fn(|k| (0..6).map(|r| cols[k][r] * y[r]).sum());
+            };
             let n = dx.iter().map(|v| v * v).sum::<f64>().sqrt();
             if n > 0.2 {
                 dx = dx.map(|v| v * 0.2 / n);
@@ -602,6 +606,31 @@ impl Kinematics {
 }
 
 /// Gaussian elimination with partial pivoting.
+/// One damped least-squares step over the free joints: (J J^T + lambda^2 I) y = e, dx = J^T y.
+fn dls_step(cols: &[[f64; 6]; 7], free: &[bool; 7], e: [f64; 6]) -> Option<[f64; 7]> {
+    const LAMBDA: f64 = 0.02;
+    let mut a = [[0.0; 6]; 6];
+    for (r, row) in a.iter_mut().enumerate() {
+        for (c, v) in row.iter_mut().enumerate() {
+            *v = cols
+                .iter()
+                .zip(free)
+                .filter(|(_, f)| **f)
+                .map(|(col, _)| col[r] * col[c])
+                .sum::<f64>()
+                + if r == c { LAMBDA * LAMBDA } else { 0.0 };
+        }
+    }
+    let y = solve6(a, e)?;
+    Some(std::array::from_fn(|k| {
+        if free[k] {
+            (0..6).map(|r| cols[k][r] * y[r]).sum()
+        } else {
+            0.0
+        }
+    }))
+}
+
 fn solve6(mut a: [[f64; 6]; 6], mut b: [f64; 6]) -> Option<[f64; 6]> {
     for c in 0..6 {
         let p = (c..6).max_by(|&i, &j| a[i][c].abs().total_cmp(&a[j][c].abs()))?;
