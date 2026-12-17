@@ -43,15 +43,21 @@ impl SceneReset {
     }
 
     /// Put every movable prop back where it rested at start; the robot stays.
+    /// A transport error is retried once after 2 s (the SSH tunnel to the
+    /// simulator drops now and then); resetting the objects twice is
+    /// harmless. A refusal by the launcher is not retried.
     pub async fn objects(&self) -> Result<(), Error> {
         let body = json!({"name": "reset_sim", "arguments": {"kind": "object"}});
-        let response = self
-            .http
-            .post(&self.url)
-            .json(&body)
-            .send()
-            .await
-            .map_err(|e| Error::network("reset_sim", &e))?;
+        let send = || self.http.post(&self.url).json(&body).send();
+        let response = match send().await {
+            Ok(response) => response,
+            Err(_) => {
+                tokio::time::sleep(Duration::from_secs(2)).await;
+                send()
+                    .await
+                    .map_err(|e| Error::network("reset_sim (retried once)", &e))?
+            }
+        };
         let reply: Value = response
             .json()
             .await
