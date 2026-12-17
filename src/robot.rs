@@ -287,14 +287,20 @@ struct GripSample {
 
 /// The `unitree_sim_isaaclab` launcher over HTTP, on this machine only.
 pub struct IsaacLauncher {
+    tx: Transport,
+    grips: Mutex<GripTable>,
+    /// Drive goals; held across a control step (in a spawned task so dropping `goal()` cannot release it early)
+    /// so that a cancel never interleaves with a new segment.
+    drives: Arc<tokio::sync::Mutex<DriveTable>>,
+    /// The last move_ee goal, until it is seen final: a drive waits for it.
+    arm_goal: Mutex<Option<String>>,
+}
+
+#[derive(Clone)]
+struct Transport {
     base: String,
     http: reqwest::Client,
     tools: &'static [&'static str],
-    grips: Mutex<GripTable>,
-    /// Drive goals; held across a control step so that a cancel never interleaves with a new segment.
-    drives: tokio::sync::Mutex<DriveTable>,
-    /// The last move_ee goal, until it is seen final: a drive waits for it.
-    arm_goal: Mutex<Option<String>>,
 }
 
 impl IsaacLauncher {
@@ -322,11 +328,13 @@ impl IsaacLauncher {
             .build()
             .map_err(|_| Error::new("cannot build the HTTP client"))?;
         Ok(Self {
-            base: url.trim_end_matches('/').to_string(),
-            http,
-            tools,
+            tx: Transport {
+                base: url.trim_end_matches('/').to_string(),
+                http,
+                tools,
+            },
             grips: Mutex::default(),
-            drives: tokio::sync::Mutex::default(),
+            drives: Arc::default(),
             arm_goal: Mutex::default(),
         })
     }
@@ -337,12 +345,13 @@ impl IsaacLauncher {
         args: Value,
         timeout: Duration,
     ) -> Result<Value, Error> {
-        if !self.tools.contains(&name) {
+        if !self.tx.tools.contains(&name) {
             return Err(Error::new(format!("launcher tool {name} is not allowed")));
         }
         let response = self
+            .tx
             .http
-            .post(format!("{}/api/agent/call", self.base))
+            .post(format!("{}/api/agent/call", self.tx.base))
             .json(&json!({"name": name, "arguments": args}))
             .timeout(timeout)
             .send()
@@ -360,36 +369,9 @@ impl IsaacLauncher {
         Ok(body["data"].clone())
     }
 
-    /// The launcher's DDS view (`GET /api/state?dds=1`): activities and a 5 Hz snapshot of each side.
-    async fn dds_state(&self) -> Result<Value, Error> {
-        let response = self
-            .http
-            .get(format!("{}/api/state", self.base))
-            .query(&[("dds", "1")])
-            .timeout(SHORT)
-            .send()
-            .await
-            .map_err(|e| Error::network("state", &e))?;
-        let status = response.status();
-        let body: Value = response
-            .json()
-            .await
-            .map_err(|_| Error::new(format!("state: launcher answered {status} without JSON")))?;
-        if body["ok"] != true {
-            return Err(Error::new("state: launcher reported an error"));
-        }
-        let mut body = body;
-        let dds = body["data"]["dds"].take();
-        let sim = &dds["snapshot"]["sides"]["sim"];
-        if let Some(problem) = sim["problem"].as_str().filter(|s| !s.is_empty()) {
-            return Err(Error::new(format!("state: {}", clip(problem, 200))));
-        }
-        Ok(dds)
-    }
-
     /// Read live Dex1 motor angle and launcher activity flags via `GET /api/state?dds=1`.
     async fn gripper_snapshot(&self, arm: Arm, full_width_m: f64) -> Result<GripSample, Error> {
-        let dds = &self.dds_state().await?;
+        let dds = &self.tx.dds_state().await?;
         let activities = &dds["activities"];
         let busy = activities.get("gripper").is_some() || activities.get("joints").is_some();
         let snap = &dds["snapshot"];
@@ -411,125 +393,44 @@ impl IsaacLauncher {
         })
     }
 
-    /// Odometry, and whether a base command is running in the launcher.
-    async fn base_snapshot(&self) -> Result<(Odom, bool), Error> {
-        let dds = self.dds_state().await?;
-        let odom = Odom::from_json(&dds["snapshot"]["sides"]["sim"]["base"])
-            .ok_or_else(|| Error::new("state: no base odometry from the simulator"))?;
-        Ok((odom, dds["activities"].get("base").is_some()))
-    }
-
-    /// `POST /api/dds/cmd`. Only [`Self::base_segment`] and [`Self::stop_base`] build its body.
-    async fn base_cmd(&self, body: Value) -> Result<(), Error> {
-        if !self.tools.contains(&"move_ee") {
-            return Err(Error::new("this launcher client does not move the base"));
-        }
-        let response = self
-            .http
-            .post(format!("{}/api/dds/cmd", self.base))
-            .json(&body)
-            .timeout(SHORT)
-            .send()
-            .await
-            .map_err(|e| Error::network("base", &e))?;
-        let status = response.status();
-        let answer: Value = response
-            .json()
-            .await
-            .map_err(|_| Error::new(format!("base: launcher answered {status} without JSON")))?;
-        if answer["ok"] != true {
-            let error = answer.get("error").unwrap_or(&answer).to_string();
-            return Err(Error::new(format!("base: {}", clip(&error, 400))));
-        }
-        Ok(())
-    }
-
-    /// One velocity segment to the simulator, at most `MAX_SEGMENT_S` of robot time; the launcher ends it
-    /// with zero velocity.
+    #[cfg(test)]
     async fn base_segment(&self, lin: f64, ang: f64, secs: f64) -> Result<(), Error> {
-        self.base_cmd(json!({
-            "cmd": "base",
-            "target": "sim",
-            "lin": lin.clamp(-base::MAX_LIN, base::MAX_LIN),
-            "ang": ang.clamp(-base::MAX_ANG, base::MAX_ANG),
-            "lift": 0.0,
-            "duration": secs.min(base::MAX_SEGMENT_S),
-            "robot_time": true,
-        }))
-        .await
+        self.tx.base_segment(lin, ang, secs).await
     }
 
     /// Stop the running segment: once the launcher has acknowledged it, its worker has been told to stop and
     /// sends zero velocity. (Its 5 Hz snapshot can show the segment for another second or two.) Returns the
     /// odometry at the stop.
     async fn stop_base(&self) -> Result<Odom, Error> {
-        self.base_cmd(json!({"cmd": "stop_activity", "name": "base"}))
+        self.tx
+            .base_cmd(json!({"cmd": "stop_activity", "name": "base"}))
             .await?;
-        Ok(self.base_snapshot().await?.0)
-    }
-
-    /// One control step of drive `g`: wait while a segment runs, else send the next one or end the goal.
-    async fn drive_step(&self, g: &mut DriveGoal) -> Result<(), Error> {
-        let (at, busy) = self.base_snapshot().await?;
-        if busy {
-            g.sent = None;
-            return Ok(());
-        }
-        if g.sent.is_some_and(|t| t.elapsed() < SEGMENT_SHOWS) {
-            return Ok(()); // sent, not in the snapshot yet
-        }
-        g.sent = None;
-        if g.start.is_none() {
-            g.start = Some(at);
-            g.legs = Leg::plan(at, g.forward_m, g.turn_rad);
-        }
-        while let Some(&leg) = g.legs.get(g.leg) {
-            if let Some(why) = g.stall.blocked(leg, at) {
-                g.end("aborted", why, at);
-                return Ok(());
-            }
-            match leg.command(at) {
-                Cmd::Wait => return Ok(()),
-                Cmd::Arrived => {
-                    g.leg += 1;
-                    g.stall = Stall::default();
-                    if let Some(next) = g.legs.get_mut(g.leg) {
-                        *next = next.restart(at);
-                    }
-                }
-                cmd @ Cmd::Go { lin, ang, secs } => {
-                    if g.stall.count() >= base::MAX_SEGMENTS {
-                        let why = format!(
-                            "{} did not arrive in {} segments",
-                            leg.name(),
-                            base::MAX_SEGMENTS
-                        );
-                        g.end("aborted", why, at);
-                        return Ok(());
-                    }
-                    self.base_segment(lin, ang, secs).await?;
-                    g.stall.sent(cmd, at);
-                    g.sent = Some(Instant::now());
-                    return Ok(());
-                }
-            }
-        }
-        g.end("succeeded", "arrived".into(), at);
-        Ok(())
+        Ok(self.tx.base_snapshot().await?.0)
     }
 
     async fn drive_goal(&self, id: &str, wait: Duration) -> Result<GoalState, Error> {
         let end = Instant::now() + wait;
         loop {
-            {
-                let mut table = self.drives.lock().await;
-                let g = table.get(id)?;
-                if !g.is_final() {
-                    self.drive_step(g).await?;
+            // Run the locked control step in its own task: dropping `drive_goal` (e.g. via
+            // `tokio::select!` on cancel) must not release `drives` while a base HTTP segment is in flight.
+            let step = tokio::spawn({
+                let tx = self.tx.clone();
+                let drives = self.drives.clone();
+                let id = id.to_string();
+                async move {
+                    let mut table = drives.lock().await;
+                    let g = table.get(&id)?;
+                    if !g.is_final() {
+                        tx.drive_step(g).await?;
+                    }
+                    Ok::<GoalState, Error>(g.state())
                 }
-                if g.is_final() || Instant::now() >= end {
-                    return Ok(g.state());
-                }
+            });
+            let state = step
+                .await
+                .map_err(|_| Error::new("drive: step task failed"))??;
+            if state.is_final() || Instant::now() >= end {
+                return Ok(state);
             }
             tokio::time::sleep(DRIVE_STEP.min(end.saturating_duration_since(Instant::now()))).await;
         }
@@ -698,6 +599,133 @@ impl IsaacLauncher {
             g.notify.notify_waiters();
         }
         Ok(g.status.clone())
+    }
+}
+
+impl Transport {
+    /// The launcher's DDS view (`GET /api/state?dds=1`): activities and a 5 Hz snapshot of each side.
+    async fn dds_state(&self) -> Result<Value, Error> {
+        let response = self
+            .http
+            .get(format!("{}/api/state", self.base))
+            .query(&[("dds", "1")])
+            .timeout(SHORT)
+            .send()
+            .await
+            .map_err(|e| Error::network("state", &e))?;
+        let status = response.status();
+        let body: Value = response
+            .json()
+            .await
+            .map_err(|_| Error::new(format!("state: launcher answered {status} without JSON")))?;
+        if body["ok"] != true {
+            return Err(Error::new("state: launcher reported an error"));
+        }
+        let mut body = body;
+        let dds = body["data"]["dds"].take();
+        let sim = &dds["snapshot"]["sides"]["sim"];
+        if let Some(problem) = sim["problem"].as_str().filter(|s| !s.is_empty()) {
+            return Err(Error::new(format!("state: {}", clip(problem, 200))));
+        }
+        Ok(dds)
+    }
+
+    /// Odometry, and whether a base command is running in the launcher.
+    async fn base_snapshot(&self) -> Result<(Odom, bool), Error> {
+        let dds = self.dds_state().await?;
+        let odom = Odom::from_json(&dds["snapshot"]["sides"]["sim"]["base"])
+            .ok_or_else(|| Error::new("state: no base odometry from the simulator"))?;
+        Ok((odom, dds["activities"].get("base").is_some()))
+    }
+
+    /// `POST /api/dds/cmd`. Only [`Self::base_segment`] and `IsaacLauncher::stop_base` build its body.
+    async fn base_cmd(&self, body: Value) -> Result<(), Error> {
+        if !self.tools.contains(&"move_ee") {
+            return Err(Error::new("this launcher client does not move the base"));
+        }
+        let response = self
+            .http
+            .post(format!("{}/api/dds/cmd", self.base))
+            .json(&body)
+            .timeout(SHORT)
+            .send()
+            .await
+            .map_err(|e| Error::network("base", &e))?;
+        let status = response.status();
+        let answer: Value = response
+            .json()
+            .await
+            .map_err(|_| Error::new(format!("base: launcher answered {status} without JSON")))?;
+        if answer["ok"] != true {
+            let error = answer.get("error").unwrap_or(&answer).to_string();
+            return Err(Error::new(format!("base: {}", clip(&error, 400))));
+        }
+        Ok(())
+    }
+
+    /// One velocity segment to the simulator, at most `MAX_SEGMENT_S` of robot time; the launcher ends it
+    /// with zero velocity.
+    async fn base_segment(&self, lin: f64, ang: f64, secs: f64) -> Result<(), Error> {
+        self.base_cmd(json!({
+            "cmd": "base",
+            "target": "sim",
+            "lin": lin.clamp(-base::MAX_LIN, base::MAX_LIN),
+            "ang": ang.clamp(-base::MAX_ANG, base::MAX_ANG),
+            "lift": 0.0,
+            "duration": secs.min(base::MAX_SEGMENT_S),
+            "robot_time": true,
+        }))
+        .await
+    }
+
+    /// One control step of drive `g`: wait while a segment runs, else send the next one or end the goal.
+    async fn drive_step(&self, g: &mut DriveGoal) -> Result<(), Error> {
+        let (at, busy) = self.base_snapshot().await?;
+        if busy {
+            g.sent = None;
+            return Ok(());
+        }
+        if g.sent.is_some_and(|t| t.elapsed() < SEGMENT_SHOWS) {
+            return Ok(()); // sent, not in the snapshot yet
+        }
+        g.sent = None;
+        if g.start.is_none() {
+            g.start = Some(at);
+            g.legs = Leg::plan(at, g.forward_m, g.turn_rad);
+        }
+        while let Some(&leg) = g.legs.get(g.leg) {
+            if let Some(why) = g.stall.blocked(leg, at) {
+                g.end("aborted", why, at);
+                return Ok(());
+            }
+            match leg.command(at) {
+                Cmd::Wait => return Ok(()),
+                Cmd::Arrived => {
+                    g.leg += 1;
+                    g.stall = Stall::default();
+                    if let Some(next) = g.legs.get_mut(g.leg) {
+                        *next = next.restart(at);
+                    }
+                }
+                cmd @ Cmd::Go { lin, ang, secs } => {
+                    if g.stall.count() >= base::MAX_SEGMENTS {
+                        let why = format!(
+                            "{} did not arrive in {} segments",
+                            leg.name(),
+                            base::MAX_SEGMENTS
+                        );
+                        g.end("aborted", why, at);
+                        return Ok(());
+                    }
+                    self.base_segment(lin, ang, secs).await?;
+                    g.stall.sent(cmd, at);
+                    g.sent = Some(Instant::now());
+                    return Ok(());
+                }
+            }
+        }
+        g.end("succeeded", "arrived".into(), at);
+        Ok(())
     }
 }
 
@@ -888,8 +916,9 @@ impl Robot for IsaacLauncher {
 
     async fn image(&self, camera: Camera) -> Result<Vec<u8>, Error> {
         let response = self
+            .tx
             .http
-            .get(format!("{}/api/camera", self.base))
+            .get(format!("{}/api/camera", self.tx.base))
             .query(&[("camera", camera.name())])
             .timeout(SHORT)
             .send()
@@ -1055,6 +1084,9 @@ mod tests {
             pub dds: Vec<Value>,
             /// What get_goal answers.
             pub arm_status: String,
+            /// When set, `POST /api/dds/cmd` ("base") signals `base_entered` and waits on `base_gate` before recording.
+            pub base_entered: Option<Arc<tokio::sync::Notify>>,
+            pub base_gate: Option<Arc<tokio::sync::Notify>>,
         }
 
         pub async fn serve(state: Arc<Mutex<State>>) -> String {
@@ -1130,6 +1162,18 @@ mod tests {
                 })
             } else if first.starts_with("POST /api/dds/cmd") {
                 let body: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
+                let (entered, gate) = if body["cmd"].as_str() == Some("base") {
+                    let st = state.lock().unwrap();
+                    (st.base_entered.clone(), st.base_gate.clone())
+                } else {
+                    (None, None)
+                };
+                if let Some(n) = entered {
+                    n.notify_one();
+                }
+                if let Some(g) = gate {
+                    g.notified().await;
+                }
                 let mut st = state.lock().unwrap();
                 match body["cmd"].as_str() {
                     Some("base") if st.base_busy => json!({"ok": false, "error": "base 正在进行"}),
@@ -1496,5 +1540,45 @@ mod tests {
         let l = IsaacLauncher::perception("http://127.0.0.1:9").unwrap();
         let e = l.base_segment(-0.1, 0.0, 0.5).await.unwrap_err();
         assert!(e.to_string().contains("does not move the base"), "{e}");
+    }
+
+    #[tokio::test]
+    async fn dropping_drive_goal_does_not_let_cancel_interleave_with_base_segment() {
+        let entered = Arc::new(Notify::new());
+        let gate = Arc::new(Notify::new());
+        let (state, l) = base_launcher().await;
+        {
+            let mut st = state.lock().unwrap();
+            st.base_entered = Some(entered.clone());
+            st.base_gate = Some(gate.clone());
+        }
+        let l = Arc::new(l);
+        let id = l.drive(-0.2, 0.0).await.unwrap();
+
+        let l_poll = l.clone();
+        let id_poll = id.clone();
+        let poll = tokio::spawn(async move { l_poll.goal(&id_poll, Duration::from_secs(5)).await });
+        entered.notified().await;
+
+        // Drop the in-flight drive_goal future (as Runner::run_goal's select! does on cancel).
+        poll.abort();
+        let _ = poll.await;
+
+        let l_cancel = l.clone();
+        let id_cancel = id.clone();
+        let cancel = tokio::spawn(async move { l_cancel.cancel_goal(&id_cancel).await });
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        gate.notify_one();
+        assert_eq!(cancel.await.unwrap().unwrap(), "canceled");
+
+        let cmds: Vec<String> = dds(&state)
+            .iter()
+            .filter_map(|v| v["cmd"].as_str().map(String::from))
+            .collect();
+        assert_eq!(
+            cmds,
+            vec!["base", "stop_activity"],
+            "cancel_drive must wait for the in-flight base segment instead of braking before it lands"
+        );
     }
 }
