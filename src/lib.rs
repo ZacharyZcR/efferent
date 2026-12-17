@@ -12,11 +12,13 @@ pub mod log;
 pub mod model;
 pub mod robot;
 pub mod runner;
+pub mod seeing;
 pub mod session;
 pub mod skill;
 #[cfg(feature = "speech")]
 pub mod speech;
 pub mod teleimager;
+pub mod vision;
 
 use std::fmt;
 

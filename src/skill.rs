@@ -6,7 +6,7 @@ use serde_json::{Value, json};
 
 use crate::Error;
 use crate::base;
-use crate::robot::{Arm, Robot};
+use crate::robot::{Arm, Camera, Robot};
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
 #[serde(tag = "do", rename_all = "snake_case")]
@@ -21,6 +21,11 @@ pub enum Action {
     Grip { arm: Arm, close: bool },
     /// Turn the base in place, then drive straight (negative: backwards). The arms hold.
     Drive { forward_m: f64, turn_rad: f64 },
+    /// Take a frame with its camera geometry; kept for the next `Locate`.
+    Snap { camera: Camera },
+    /// Find `object` in the frames taken since the last `Locate`; the plan's remaining steps are then made
+    /// again from where it is, and checked as a whole before anything moves.
+    Locate { object: String },
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -28,6 +33,23 @@ pub struct Step {
     pub phase: &'static str,
     #[serde(flatten)]
     pub action: Action,
+    /// A motion that stops short on contact (the backend reports it stalled or did not settle) at most this far
+    /// from its target counts as reached. Only the final descent of a pick has it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub contact_ok_mm: Option<f64>,
+}
+
+/// How a plan goes on after its `Locate` step.
+#[derive(Clone, Debug)]
+enum Next {
+    /// Seen by the head camera: plan the wrist views.
+    Head { object: String },
+    /// Seen by the wrist camera: plan the grasp. `coarse` is the head's estimate.
+    Wrist {
+        object: String,
+        arm: Arm,
+        coarse: [f64; 3],
+    },
 }
 
 /// A validated plan. The only way to get one is `Plan::new`, so the runner
@@ -38,12 +60,16 @@ pub struct Plan {
     steps: Vec<Step>,
     /// What the skill resolved (object, arm, ...), reported with the result.
     info: Value,
+    #[serde(skip)]
+    next: Option<Next>,
 }
 
 /// Where a TCP may be sent, in the base frame [m]: in front of the robot,
 /// between the counter top and head height.
 const WORKSPACE: [(f64, f64); 3] = [(0.20, 0.70), (-0.45, 0.45), (0.62, 1.10)];
 const MAX_STEPS: usize = 8;
+/// The largest stop short on contact a step may accept [mm].
+const MAX_CONTACT_OK_MM: f64 = 15.0;
 
 impl Plan {
     pub fn new(kind: &'static str, steps: Vec<Step>, info: Value) -> Result<Plan, Error> {
@@ -55,7 +81,83 @@ impl Plan {
         for step in &steps {
             check(step).map_err(|why| Error::new(format!("{kind}, step {}: {why}", step.phase)))?;
         }
-        Ok(Plan { kind, steps, info })
+        let locates = steps
+            .iter()
+            .filter(|s| matches!(s.action, Action::Locate { .. }))
+            .count();
+        if locates > 1
+            || (locates == 1
+                && !matches!(steps.last().map(|s| &s.action), Some(Action::Locate { .. })))
+        {
+            return Err(Error::new(format!(
+                "{kind}: a locate step can only be the last step"
+            )));
+        }
+        Ok(Plan {
+            kind,
+            steps,
+            info,
+            next: None,
+        })
+    }
+
+    /// The steps from `from` on, to resume an interrupted job, checked again. Pictures taken before the
+    /// interruption are gone: if a picture or a locate step remains, its stage starts over from its first step.
+    pub fn rest(&self, from: usize, job: u64) -> Result<Plan, Error> {
+        let seeing = self
+            .steps
+            .get(from..)
+            .unwrap_or_default()
+            .iter()
+            .any(|s| matches!(s.action, Action::Snap { .. } | Action::Locate { .. }));
+        let from = if seeing { 0 } else { from };
+        let remaining = self
+            .steps
+            .get(from..)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| Error::new("the interrupted task has no remaining steps"))?
+            .to_vec();
+        let mut info = self.info.clone();
+        if let Some(obj) = info.as_object_mut() {
+            obj.insert("resumed_from".into(), json!(job));
+            obj.insert("from_phase".into(), json!(remaining[0].phase));
+        }
+        let mut plan = Plan::new(self.kind, remaining, info)?;
+        plan.next = self.next.clone();
+        Ok(plan)
+    }
+
+    fn then(mut self, next: Next) -> Plan {
+        self.next = Some(next);
+        self
+    }
+
+    /// The plan after its `Locate` step found the object at `centre`: new steps, checked as a whole.
+    pub fn resume(&self, centre: [f64; 3]) -> Result<Plan, Error> {
+        match &self.next {
+            Some(Next::Head { object }) => wrist_views(object, centre),
+            Some(Next::Wrist {
+                object,
+                arm,
+                coarse,
+            }) => {
+                let off = (0..3)
+                    .map(|i| (centre[i] - coarse[i]).powi(2))
+                    .sum::<f64>()
+                    .sqrt();
+                if off > MAX_REFINE {
+                    return Err(Error::new(format!(
+                        "pick: the wrist camera puts the {object} {:.0} mm from where the head saw it: not trusted",
+                        off * 1000.0
+                    )));
+                }
+                grasp(object, *arm, centre)
+            }
+            None => Err(Error::new(format!(
+                "{}: nothing follows a locate step",
+                self.kind
+            ))),
+        }
     }
 
     pub fn kind(&self) -> &'static str {
@@ -102,6 +204,15 @@ impl Plan {
                     turn_rad.to_degrees(),
                     forward_m
                 ),
+                Action::Snap { camera } => {
+                    format!("{:<9} picture with the {} camera", s.phase, camera.name())
+                }
+                Action::Locate { object } => {
+                    format!(
+                        "{:<9} find the {object} in them; the rest is planned from there",
+                        s.phase
+                    )
+                }
             };
             out += &format!("  {line}\n");
         }
@@ -112,12 +223,22 @@ impl Plan {
 fn check(step: &Step) -> Result<(), String> {
     let (pos, quat_xyzw) = match &step.action {
         Action::Move { pos, quat_xyzw, .. } => (pos, quat_xyzw),
+        _ if step.contact_ok_mm.is_some() => {
+            return Err("only a motion can stop short on contact".into());
+        }
         Action::Drive {
             forward_m,
             turn_rad,
         } => return base::check(*forward_m, *turn_rad),
-        Action::Grip { .. } => return Ok(()),
+        _ => return Ok(()),
     };
+    if let Some(mm) = step.contact_ok_mm
+        && !(0.0..=MAX_CONTACT_OK_MM).contains(&mm)
+    {
+        return Err(format!(
+            "contact_ok_mm {mm} is outside [0, {MAX_CONTACT_OK_MM}]"
+        ));
+    }
     for (axis, (v, (lo, hi))) in pos.iter().zip(WORKSPACE).enumerate() {
         if !(lo..=hi).contains(v) {
             return Err(format!(
@@ -141,6 +262,7 @@ fn mv(phase: &'static str, arm: Arm, pos: [f64; 3], quat_xyzw: [f64; 4]) -> Step
             pos,
             quat_xyzw,
         },
+        contact_ok_mm: None,
     }
 }
 
@@ -148,6 +270,25 @@ fn grip(phase: &'static str, arm: Arm, close: bool) -> Step {
     Step {
         phase,
         action: Action::Grip { arm, close },
+        contact_ok_mm: None,
+    }
+}
+
+fn snap(phase: &'static str, camera: Camera) -> Step {
+    Step {
+        phase,
+        action: Action::Snap { camera },
+        contact_ok_mm: None,
+    }
+}
+
+fn locate(object: &str) -> Step {
+    Step {
+        phase: "locate",
+        action: Action::Locate {
+            object: object.to_string(),
+        },
+        contact_ok_mm: None,
     }
 }
 
@@ -159,18 +300,23 @@ const APPROACH: [f64; 3] = [0.342, 0.0, -0.940];
 const REST_QUAT: [f64; 4] = [0.0, 0.031, 0.0, 0.9995];
 
 /// Pick plan from the object's bottom origin (pick_recipe.md, measured 6/6).
-pub fn pick_plan(object: &str, name: &str, bottom: [f64; 3]) -> Result<Plan, Error> {
-    let half = match object {
+/// Half the height of an object: its centre above its bottom origin [m].
+pub fn half_height(object: &str) -> f64 {
+    match object {
         "apple" => 0.036,
         "tangerine" | "orange" => 0.030,
         _ => 0.033,
-    };
-    let arm = if bottom[1] > 0.0 {
-        Arm::Left
-    } else {
-        Arm::Right
-    };
-    let g = [bottom[0], bottom[1], bottom[2] + half];
+    }
+}
+
+fn arm_for(y: f64) -> Arm {
+    if y > 0.0 { Arm::Left } else { Arm::Right }
+}
+
+/// Pick plan from the object's bottom origin (pick_recipe.md, measured 6/6).
+pub fn pick_plan(object: &str, name: &str, bottom: [f64; 3]) -> Result<Plan, Error> {
+    let arm = arm_for(bottom[1]);
+    let g = [bottom[0], bottom[1], bottom[2] + half_height(object)];
     let back = |k: f64| [0, 1, 2].map(|i| g[i] - k * APPROACH[i]);
     let steps = vec![
         grip("open", arm, false),
@@ -183,6 +329,95 @@ pub fn pick_plan(object: &str, name: &str, bottom: [f64; 3]) -> Result<Plan, Err
     Plan::new("pick", steps, json!({"object": name, "arm": arm}))
 }
 
+/// Arm poses that keep the grippers out of the head camera's view of the counter.
+const LOOK: [[f64; 3]; 2] = [[0.30, 0.30, 0.98], [0.30, -0.30, 0.98]];
+const LOOK_QUAT: [f64; 4] = [0.0, 0.0, 0.0, 1.0];
+/// The wrist views: 2 cm above the pregrasp point, 15 mm to either side along the gripper's closing direction.
+const VIEW_RISE: f64 = 0.02;
+const VIEW_SIDE: f64 = 0.015;
+/// The wrist camera may move the object at most this far from the head's estimate [m].
+const MAX_REFINE: f64 = 0.03;
+/// The final descent may stop this short on contact (pick tolerance measured in the simulator).
+const GRASP_CONTACT_OK_MM: f64 = 15.0;
+
+/// An arm whose TCP is beside or above the counter does not hide it from the head camera.
+fn out_of_view(tcp: &Value) -> bool {
+    let p: Vec<f64> = tcp["pos"]
+        .as_array()
+        .map(|a| a.iter().filter_map(Value::as_f64).collect())
+        .unwrap_or_default();
+    matches!(p.as_slice(), [_, y, z] if y.abs() >= 0.25 || *z >= 0.95)
+}
+
+/// Vision, first stage: move the arms that hide the counter out of the way, take a head picture, find the object.
+fn head_view(object: &str, hiding: &[Arm]) -> Result<Plan, Error> {
+    let mut steps: Vec<Step> = hiding
+        .iter()
+        .map(|&arm| mv("clear", arm, LOOK[arm as usize], LOOK_QUAT))
+        .collect();
+    steps.push(snap("look", Camera::Head));
+    steps.push(locate(object));
+    Ok(Plan::new(
+        "pick",
+        steps,
+        json!({"object": object, "found_by": "head camera"}),
+    )?
+    .then(Next::Head {
+        object: object.to_string(),
+    }))
+}
+
+/// Vision, second stage: from the head's estimate `centre`, two wrist pictures above the pregrasp point.
+fn wrist_views(object: &str, centre: [f64; 3]) -> Result<Plan, Error> {
+    let arm = arm_for(centre[1]);
+    let camera = if arm == Arm::Left {
+        Camera::LeftWrist
+    } else {
+        Camera::RightWrist
+    };
+    let above =
+        [0, 1, 2].map(|i| centre[i] - 0.08 * APPROACH[i] + if i == 2 { VIEW_RISE } else { 0.0 });
+    let side = |dy: f64| [above[0], above[1] + dy, above[2]];
+    let steps = vec![
+        grip("open", arm, false),
+        mv("view_a", arm, side(-VIEW_SIDE), Q70),
+        snap("snap_a", camera),
+        mv("view_b", arm, side(VIEW_SIDE), Q70),
+        snap("snap_b", camera),
+        locate(object),
+    ];
+    let head = centre.map(|v| (v * 1e4).round() / 1e4);
+    Ok(Plan::new(
+        "pick",
+        steps,
+        json!({"object": object, "arm": arm, "head_estimate": head}),
+    )?
+    .then(Next::Wrist {
+        object: object.to_string(),
+        arm,
+        coarse: centre,
+    }))
+}
+
+/// Vision, last stage: the grasp at the wrist camera's `centre`; the descent may stop short on contact.
+fn grasp(object: &str, arm: Arm, g: [f64; 3]) -> Result<Plan, Error> {
+    let back = |k: f64| [0, 1, 2].map(|i| g[i] - k * APPROACH[i]);
+    let mut descent = mv("grasp", arm, g, Q70);
+    descent.contact_ok_mm = Some(GRASP_CONTACT_OK_MM);
+    let steps = vec![
+        mv("approach", arm, back(0.04), Q70),
+        descent,
+        grip("close", arm, true),
+        mv("lift", arm, [g[0], g[1], g[2] + 0.12], Q60),
+    ];
+    let seen = g.map(|v| (v * 1e4).round() / 1e4);
+    Plan::new(
+        "pick",
+        steps,
+        json!({"object": object, "arm": arm, "wrist_estimate": seen}),
+    )
+}
+
 /// Find the object (read only), then plan. Nothing moves here.
 pub async fn pick<R: Robot>(robot: &R, object: &str) -> Result<Plan, Error> {
     if object.is_empty()
@@ -193,6 +428,16 @@ pub async fn pick<R: Robot>(robot: &R, object: &str) -> Result<Plan, Error> {
             "pick: object must be a lowercase name such as apple or tangerine",
         ));
     }
+    if robot.sees() {
+        let state = robot.state().await?;
+        let hiding: Vec<Arm> = [Arm::Left, Arm::Right]
+            .into_iter()
+            .filter(|a| !out_of_view(&state[a.name()]))
+            .collect();
+        if !hiding.is_empty() {
+            return head_view(object, &hiding);
+        }
+    }
     let found = robot.find(object).await?;
     // The near one; the far row is out of reach.
     let target = found
@@ -200,6 +445,10 @@ pub async fn pick<R: Robot>(robot: &R, object: &str) -> Result<Plan, Error> {
         .filter(|o| !o.name.contains("basket"))
         .min_by(|a, b| a.pos_base[0].total_cmp(&b.pos_base[0]))
         .ok_or_else(|| Error::new(format!("pick: no {object} found")))?;
+    if robot.sees() {
+        let b = target.pos_base;
+        return wrist_views(object, [b[0], b[1], b[2] + half_height(object)]);
+    }
     pick_plan(object, &target.name, target.pos_base)
 }
 
@@ -236,6 +485,7 @@ pub fn drive(forward_m: f64, turn_rad: f64) -> Result<Plan, Error> {
                 forward_m,
                 turn_rad,
             },
+            contact_ok_mm: None,
         }],
         json!({"forward_m": forward_m, "turn_rad": turn_rad}),
     )

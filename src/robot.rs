@@ -11,6 +11,7 @@ use tokio::sync::Notify;
 
 use crate::Error;
 use crate::base::{self, Cmd, Leg, Odom, Stall};
+use crate::vision::{self, Snapshot};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -116,6 +117,24 @@ pub trait Robot: Send + Sync + 'static {
     /// Whether the robot (or simulator) is still there and running. Asked
     /// after a command fails, and before motions resume after a loss.
     fn alive(&self) -> impl Future<Output = Result<(), Error>> + Send;
+    /// One frame and the geometry of its views (intrinsics, poses in the base frame), taken together.
+    fn snap(&self, camera: Camera) -> impl Future<Output = Result<Snapshot, Error>> + Send {
+        let _ = camera;
+        async { Err(Error::new("this robot gives no camera geometry")) }
+    }
+    /// Whether `find` and `locate` use the cameras (vision), not the simulator's object positions.
+    fn sees(&self) -> bool {
+        false
+    }
+    /// Centre of `object` (base frame) from views taken from different positions.
+    fn locate(
+        &self,
+        object: &str,
+        snaps: &[Snapshot],
+    ) -> impl Future<Output = Result<[f64; 3], Error>> + Send {
+        let _ = (object, snaps);
+        async { Err(Error::new("locate needs --objects vision")) }
+    }
 }
 
 /// Launcher tools this driver may call. Nothing that launches, stops or
@@ -128,12 +147,18 @@ pub const ALLOWED_TOOLS: &[&str] = &[
     "scene_get_objects",
     "get_ee_pose",
     "sim_status",
+    "get_camera_image",
 ];
 
 /// Launcher tools of the perception client a DDS driver uses in simulation: ground truth and cameras, plus
 /// `release_arms` so that the launcher stops commanding the arms before the driver takes over. Nothing that
 /// moves anything.
-pub const PERCEPTION_TOOLS: &[&str] = &["scene_get_objects", "release_arms", "sim_status"];
+pub const PERCEPTION_TOOLS: &[&str] = &[
+    "scene_get_objects",
+    "release_arms",
+    "sim_status",
+    "get_camera_image",
+];
 
 /// Commanded point sits at the finger pad centre (measured, see pick recipe).
 pub const TCP_OFFSET: f64 = 0.008;
@@ -885,6 +910,37 @@ impl Robot for IsaacLauncher {
 
     async fn alive(&self) -> Result<(), Error> {
         sim_running(&self.call("sim_status", json!({"lines": 0}), SHORT).await?)
+    }
+
+    async fn snap(&self, camera: Camera) -> Result<Snapshot, Error> {
+        self.snapshot(camera).await
+    }
+}
+
+impl IsaacLauncher {
+    /// A frame with its geometry from the launcher (`get_camera_image(info=true)`: the calibration file and the
+    /// URDF at the joint positions the robot reports, read in the same call as the image).
+    pub async fn snapshot(&self, camera: Camera) -> Result<Snapshot, Error> {
+        let d = self
+            .call(
+                "get_camera_image",
+                json!({"camera": camera.name(), "info": true, "target": "sim"}),
+                SHORT,
+            )
+            .await?;
+        if d["camera_moving"] == true {
+            return Err(Error::new(
+                "camera: the camera moved while the frame was taken",
+            ));
+        }
+        let jpeg = vision::base64_decode(d["image_base64"].as_str().unwrap_or(""))?;
+        let views = d["camera_info"]["views"]
+            .as_array()
+            .ok_or_else(|| Error::new("camera: no camera_info"))?
+            .iter()
+            .map(vision::view_from_launcher)
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(Snapshot { jpeg, views })
     }
 }
 

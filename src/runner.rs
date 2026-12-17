@@ -26,8 +26,9 @@ use tokio::sync::{Notify, mpsc, oneshot};
 use tokio::task::JoinHandle;
 
 use crate::Error;
+use crate::robot::GoalState;
 use crate::robot::Robot;
-use crate::skill::{Action, Plan};
+use crate::skill::{Action, Plan, Step};
 
 const POLL: Duration = Duration::from_millis(300);
 /// How long a cancel may take before the stop counts as unconfirmed.
@@ -100,6 +101,8 @@ struct Status {
     progress: Value,
     /// Last completed gripper reading in this job, carried over if resumed.
     gripper: Value,
+    /// The plan the job runs now, once a locate step has made it again (`step` counts in it).
+    plan: Option<Plan>,
     /// Set by the job when it cancelled its own goal after a stop: the
     /// report and whether the robot confirmed it.
     hold: Option<(String, bool)>,
@@ -234,19 +237,7 @@ impl<R: Robot> Runner<R> {
                 "rejected: resume only after the person asks for it",
             ));
         }
-        let remaining = paused
-            .plan
-            .steps()
-            .get(paused.step..)
-            .filter(|s| !s.is_empty())
-            .ok_or_else(|| Error::new("the interrupted task has no remaining steps"))?
-            .to_vec();
-        let mut info = paused.plan.info().clone();
-        if let Some(obj) = info.as_object_mut() {
-            obj.insert("resumed_from".into(), json!(paused.job));
-            obj.insert("from_phase".into(), json!(remaining[0].phase));
-        }
-        let plan = Plan::new(paused.plan.kind(), remaining, info)?;
+        let plan = paused.plan.rest(paused.step, paused.job)?;
         Ok((paused.job, plan))
     }
 
@@ -378,7 +369,7 @@ impl<R: Robot> Runner<R> {
             } = inner.current.take()?;
             cancel.store(true, Ordering::SeqCst);
             cancel_notify.notify_one();
-            let (goal, in_flight, step, phase, progress, gripper) = {
+            let (goal, in_flight, step, phase, progress, gripper, replanned) = {
                 let mut s = status.lock().unwrap();
                 (
                     s.goal.take(),
@@ -387,8 +378,10 @@ impl<R: Robot> Runner<R> {
                     s.phase,
                     s.progress.clone(),
                     s.gripper.clone(),
+                    s.plan.take(),
                 )
             };
+            let plan = replanned.unwrap_or(plan);
             let kind = plan.kind();
             let info = plan.info().clone();
             // A drive is relative to where the base was when it started: resending it would go the whole way again.
@@ -515,7 +508,12 @@ impl<R: Robot> Work<R> {
     async fn run(&self, plan: &Plan) -> Outcome {
         let mut gripper = self.initial_gripper.clone();
         let mut drove = None;
-        for (idx, step) in plan.steps().iter().enumerate() {
+        let mut plan = plan.clone();
+        let mut snaps = Vec::new();
+        let mut next = 0;
+        while let Some(step) = plan.steps().get(next).cloned() {
+            let idx = next;
+            next += 1;
             if self.cancelled() {
                 return Outcome::Cancelled;
             }
@@ -531,17 +529,48 @@ impl<R: Robot> Work<R> {
                 status: "started".into(),
                 pos_err_mm: Value::Null,
             });
-            match self.run_goal(step.phase, &step.action).await {
-                Ok(result) => match step.action {
-                    Action::Grip { .. } => {
-                        gripper = result.clone();
-                        self.status.lock().unwrap().gripper = result;
-                    }
-                    Action::Drive { .. } => drove = Some(result),
-                    Action::Move { .. } => {}
+            match &step.action {
+                Action::Snap { camera } => match self.robot.snap(*camera).await {
+                    Ok(s) => snaps.push(s),
+                    Err(e) => return self.failed(e).await,
                 },
-                Err(_) if self.cancelled() => return Outcome::Cancelled,
-                Err(e) => return self.failed(e).await,
+                Action::Locate { object } => {
+                    let found = self.robot.locate(object, &snaps).await;
+                    snaps.clear();
+                    // the rest of the plan is made from what was seen, then checked as a whole
+                    match found.and_then(|centre| plan.resume(centre)) {
+                        Ok(rest) => {
+                            plan = rest;
+                            next = 0;
+                            self.status.lock().unwrap().plan = Some(plan.clone());
+                        }
+                        Err(e) => {
+                            return Outcome::Failed {
+                                error: e.to_string(),
+                            };
+                        }
+                    }
+                }
+                _ => match self.run_goal(&step).await {
+                    Ok(result) => match step.action {
+                        Action::Grip { .. } => {
+                            gripper = result.clone();
+                            self.status.lock().unwrap().gripper = result;
+                        }
+                        Action::Drive { .. } => drove = Some(result),
+                        _ => {}
+                    },
+                    Err(_) if self.cancelled() => return Outcome::Cancelled,
+                    Err(e) => return self.failed(e).await,
+                },
+            }
+            if matches!(step.action, Action::Snap { .. } | Action::Locate { .. }) {
+                let _ = self.events.send(Event::Progress {
+                    job: self.id,
+                    phase: step.phase,
+                    status: "succeeded".into(),
+                    pos_err_mm: Value::Null,
+                });
             }
         }
         if self.cancelled() {
@@ -554,9 +583,10 @@ impl<R: Robot> Work<R> {
         Outcome::Done { result }
     }
 
-    async fn run_goal(&self, phase: &'static str, action: &Action) -> Result<Value, Error> {
+    async fn run_goal(&self, step: &Step) -> Result<Value, Error> {
+        let phase = step.phase;
         self.status.lock().unwrap().in_flight = true;
-        let sent = match *action {
+        let sent = match step.action {
             Action::Move {
                 arm,
                 pos,
@@ -567,6 +597,7 @@ impl<R: Robot> Work<R> {
                 forward_m,
                 turn_rad,
             } => self.robot.drive(forward_m, turn_rad).await,
+            _ => Err(Error::new(format!("{phase}: not a goal"))),
         };
         let goal = {
             let mut s = self.status.lock().unwrap();
@@ -624,6 +655,9 @@ impl<R: Robot> Work<R> {
                 self.status.lock().unwrap().goal = None;
                 return match g.status.as_str() {
                     "succeeded" => Ok(g.result),
+                    _ if stopped_on_contact(step, &g) => Ok(
+                        json!({"contact": true, "pos_err_mm": g.pos_err_mm, "message": g.message}),
+                    ),
                     other => Err(Error::new(format!("{phase}: {other} {}", g.message))),
                 };
             }
@@ -674,6 +708,19 @@ impl<R: Robot> Work<R> {
         let hold = cancel_confirmed(&*self.robot, goal, self.cancel_timeout, &self.blocked).await;
         self.status.lock().unwrap().hold = Some(hold);
     }
+}
+
+/// A motion marked `contact_ok_mm` that the backend aborted because it stopped moving (the launcher: "stalled";
+/// the DDS driver: "did not settle") no farther from its target than that.
+fn stopped_on_contact(step: &Step, g: &GoalState) -> bool {
+    let (Some(limit), Action::Move { arm, .. }) = (step.contact_ok_mm, &step.action) else {
+        return false;
+    };
+    let stalled = g.message.contains("stalled") || g.message.contains("did not settle");
+    let err = g.pos_err_mm[arm.name()]
+        .as_f64()
+        .or_else(|| g.pos_err_mm.as_f64());
+    g.status == "aborted" && stalled && err.is_some_and(|mm| mm <= limit)
 }
 
 /// Cancel `goal`. Returns the report and whether the robot confirmed it; an

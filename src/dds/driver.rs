@@ -1111,6 +1111,10 @@ impl Robot for DdsRobot {
         Ok(c.pose_state())
     }
 
+    async fn snap(&self, camera: Camera) -> Result<crate::vision::Snapshot, Error> {
+        self.perception()?.snapshot(camera).await
+    }
+
     async fn image(&self, camera: Camera) -> Result<Vec<u8>, Error> {
         match &self.camera {
             Some(teleimager) => teleimager.frame(camera).await,

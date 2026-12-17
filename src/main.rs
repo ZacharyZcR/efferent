@@ -1,6 +1,6 @@
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
 
@@ -12,7 +12,9 @@ use efferent::log::Log;
 use efferent::model::{Chat, Endpoint, Model};
 use efferent::robot::{IsaacLauncher, Robot};
 use efferent::runner::Runner;
+use efferent::seeing::Seeing;
 use efferent::session::{self, Ctx, Heard, ScriptStep, Session};
+use efferent::vision::{self, ProcessDetector};
 
 #[cfg(feature = "speech")]
 mod speech_cli;
@@ -43,6 +45,8 @@ enum Command {
         #[command(flatten)]
         robot: RobotArgs,
         #[command(flatten)]
+        vision: VisionArgs,
+        #[command(flatten)]
         model: Box<ModelArgs>,
         #[cfg(feature = "speech")]
         #[command(flatten)]
@@ -54,6 +58,27 @@ enum Command {
         #[command(flatten)]
         speech: speech_cli::Args,
     },
+}
+
+#[derive(Args)]
+struct VisionArgs {
+    /// Where objects are found: `truth` (the simulator's object positions) or `vision` (the cameras and an object
+    /// detector, --detector-cmd; see docs/vision.md).
+    #[arg(long, value_enum, default_value_t = Objects::Truth)]
+    objects: Objects,
+    /// The object detector for --objects vision: a command that speaks JSON lines on stdin / stdout, e.g.
+    /// "python3 tools/detector/owlv2.py".
+    #[arg(long)]
+    detector_cmd: Option<String>,
+    /// `<object>=<image.jpg>`: find this object by an example picture instead of its name. Repeatable.
+    #[arg(long = "example")]
+    examples: Vec<String>,
+}
+
+#[derive(Clone, Copy, PartialEq, ValueEnum)]
+enum Objects {
+    Truth,
+    Vision,
 }
 
 #[derive(Args)]
@@ -87,12 +112,13 @@ enum Provider {
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() {
-    let (script, no_approval, launcher, robot, model, speech) = match Cli::parse().command {
+    let (script, no_approval, launcher, robot, see, model, speech) = match Cli::parse().command {
         Command::Run {
             script,
             no_approval,
             launcher,
             robot,
+            vision,
             model,
             #[cfg(feature = "speech")]
             speech,
@@ -101,6 +127,7 @@ async fn main() {
             no_approval,
             launcher,
             robot,
+            vision,
             model,
             #[cfg(feature = "speech")]
             speech,
@@ -123,7 +150,7 @@ async fn main() {
             std::process::exit(2);
         }
     };
-    if let Err(e) = run(script, no_approval, &launcher, robot, chat, speech).await {
+    if let Err(e) = run(script, no_approval, &launcher, robot, see, chat, speech).await {
         eprintln!("efferent: {e}");
         std::process::exit(1);
     }
@@ -172,6 +199,7 @@ async fn run(
     no_approval: bool,
     launcher: &str,
     robot: RobotArgs,
+    see: VisionArgs,
     chat: Chat,
     speech: Speech,
 ) -> Result<(), String> {
@@ -206,20 +234,57 @@ async fn run(
             "script": script.as_ref().map(|p| p.display().to_string()),
             "robot": robot.name(),
             "camera": teleimager.as_ref().map_or("launcher".into(), |h| format!("teleimager:{h}")),
+            "objects": if see.objects == Objects::Vision { "vision" } else { "truth" },
             "unix_ms": SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis()),
         }),
     );
+    let mut vision = match see.objects {
+        Objects::Truth => None,
+        Objects::Vision => {
+            let cmd = see
+                .detector_cmd
+                .as_deref()
+                .ok_or("--objects vision needs --detector-cmd")?;
+            let examples = vision::examples(&see.examples).map_err(|e| e.to_string())?;
+            println!("starting the object detector ...");
+            let detector =
+                ProcessDetector::start(cmd, Duration::from_secs(300), Duration::from_secs(30))
+                    .await
+                    .map_err(|e| e.to_string())?;
+            Some((detector, examples))
+        }
+    };
+    // the same driver, with or without vision for `find` and `locate`
+    macro_rules! go {
+        ($r:expr) => {
+            match vision.take() {
+                Some((d, ex)) => {
+                    drive(
+                        Arc::new(Seeing::new($r, d, ex)),
+                        chat,
+                        approver,
+                        log,
+                        steps,
+                        speech,
+                        &stamp,
+                    )
+                    .await
+                }
+                None => drive(Arc::new($r), chat, approver, log, steps, speech, &stamp).await,
+            }
+        };
+    }
     let done = match robot.robot {
         RobotKind::Launcher => {
             let r = IsaacLauncher::new(launcher).map_err(|e| e.to_string())?;
-            drive(Arc::new(r), chat, approver, log, steps, speech, &stamp).await
+            go!(r)
         }
         #[cfg(feature = "dds")]
         RobotKind::Dds => {
             let trace_path = PathBuf::from("runs").join(format!("{stamp}-dds.jsonl"));
             let r = robot.open_dds(launcher, &trace_path).await?;
             println!("dds trace: {}", trace_path.display());
-            drive(Arc::new(r), chat, approver, log, steps, speech, &stamp).await
+            go!(r)
         }
         #[cfg(not(feature = "dds"))]
         RobotKind::Dds => Err("--robot dds needs a build with --features dds".into()),
