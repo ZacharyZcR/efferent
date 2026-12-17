@@ -176,7 +176,7 @@ cargo build --release --features speech
 
 ## 路线图
 
-顺序依照 [docs/architecture.md](docs/architecture.md#5-implementation-order-planned)。
+实施顺序和已完成的部分见 [docs/architecture.md](docs/architecture.md#5-implementation-order)。
 
 1. **外部驱动协议（进行中）。** 其他语言写的驱动作为子进程运行，通过 stdio 收发 JSON 行。第一个工业目标是 Universal Robots 机械臂，先在官方离线仿真器 URSim 上做。
 2. **驱动契约通用化。** 依据 G1-D 和 UR 两边的真实需求来定，不在第二种机器人接入之前凭空设计。

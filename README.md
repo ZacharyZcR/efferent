@@ -176,7 +176,7 @@ The model and speech pauses dominate latency. The driver loop needs bounded jitt
 
 ## Roadmap
 
-Order follows [docs/architecture.md](docs/architecture.md#5-implementation-order-planned).
+Implementation order, and what is already done: [docs/architecture.md](docs/architecture.md#5-implementation-order).
 
 1. **External driver protocol (in progress).** Drivers in other languages run as child processes speaking JSON lines over stdio. The first industrial target is a Universal Robots arm, starting on the official URSim offline simulator.
 2. **Generalise the driver contract** from what G1-D and UR actually need, instead of designing it ahead of a second robot.

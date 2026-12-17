@@ -28,7 +28,7 @@ Person (text / offline speech)
         ▼                 ▼                 ▼                 ▼                   ▼
   Built-in sim      Isaac launcher     Unitree DDS     External drivers     Native industrial
   (deterministic)   (HTTP loopback)    (rt/lowcmd)     (stdio JSONL, e.g.   SDKs (Rust FFI,
-  [Planned]         [Implemented]      [Implemented]    URSim / ROS 2)      OPC UA / PLC)
+  [Implemented]     [Implemented]      [Implemented]    URSim / ROS 2)      OPC UA / PLC)
                                                        [Planned]            [Planned]
 ```
 
@@ -36,10 +36,10 @@ Person (text / offline speech)
 | --- | --- | --- |
 | **Model** (`src/model.rs`) | Turns conversation + tool schema into one assistant reply; dropping the future abandons the turn. Currently one OpenAI-compatible chat driver (`Chat`). Realtime speech and VLA drivers are future additions; no placeholder shape is reserved in the trait until one is actually built. | Implemented (chat) / Planned (realtime, VLA) |
 | **Session** (`src/session.rs`, `src/approval.rs`) | Full-duplex loop over person input, model turns and runner events; parses and validates an entire tool batch before running any call; gates every motion behind `/dev/tty` approval unless `--no-approval` is set. | Implemented |
-| **Pack** (`src/skill.rs`, `src/system.md`) | Robot- and task-specific tool schemas, system prompt, workspace bounds and skill recipes. Currently compiled into the core for G1-D supermarket manipulation; planned to move into a crate-internal reference pack (`pack/g1d_supermarket`) with zero behaviour change. | Implemented (in core) / Planned (pack split) |
+| **Pack** (`src/pack/`) | Robot- and task-specific tool schemas, system prompt, workspace bounds, skill recipes and eval scenarios. The G1-D supermarket reference pack lives in `src/pack/g1d_supermarket`; the core reaches it only through the `Pack` trait. `src/skill.rs` keeps the generic `Action`/`Step`/`Plan`. | Implemented (one pack) |
 | **Runner** (`src/runner.rs`) | Runs at most one preemptible background job at a time. Owns epochs, cancel-by-id, tail serialisation, `blocked` lockout on unconfirmed stops or robot loss, `paused`/`resume` state, and JSONL event reporting. | Implemented |
 | **Driver contract** (`src/robot.rs`) | The goal protocol between `Runner` and any backend (`start -> id`, `goal(id, wait)`, `cancel_goal(id)`, `alive()`, plus read-only perception). Currently typed around G1-D primitives (`move_ee`, `grip`, `drive`); planned to generalise once a second distinct robot family is integrated. | Implemented (G1-D typed) / Planned (generic) |
-| **Backends & simulation layer** | Concrete implementations of the driver contract: Isaac Sim launcher (`src/robot.rs`), Unitree DDS (`src/dds/`), vision wrapper (`src/seeing.rs`, `src/vision.rs`). Planned: built-in pure-Rust deterministic simulator, driver conformance suite, stdio JSONL external drivers (first target: Universal Robots URSim), and native FFI industrial SDKs. | Implemented (Isaac, DDS, vision) / Planned (built-in sim, conformance, external, industrial) |
+| **Backends & simulation layer** | Concrete implementations of the driver contract: built-in deterministic simulator (`src/sim/`, `--robot sim`), Isaac Sim launcher (`src/robot.rs`), Unitree DDS (`src/dds/`), vision wrapper (`src/seeing.rs`, `src/vision.rs`), and the driver conformance suite (`src/conformance.rs`). Planned: stdio JSONL external drivers (first target: Universal Robots URSim) and native FFI industrial SDKs. | Implemented (built-in sim, Isaac, DDS, vision, conformance) / Planned (external, industrial) |
 
 ---
 
@@ -84,12 +84,12 @@ Once a second distinct robot family is integrated alongside G1-D, the robot-spec
 
 This generalisation is intentionally deferred until the second backend exists so the contract reflects real requirements from both robots.
 
-### First-class simulation layer and conformance suite (Planned)
+### First-class simulation layer and conformance suite
 Simulation serves two roles on the exact same driver contract:
-1. **Built-in deterministic simulator (Planned):** Pure Rust, no GPU, modelling kinematic arm velocity/acceleration limits, box objects with grasp checks, and a planar base with measured delay and deceleration (`0.14 s`, `1.2 m/s²` from G1-D sysid). The goal is to run the full `efferent-eval` matrix inside every CI run, where it now takes about 2.5 h on a GPU host in Isaac Sim.
+1. **Built-in deterministic simulator (Implemented, `--robot sim`):** Pure Rust, no GPU, modelling kinematic arm speed limits, box objects with grasp checks, and a planar base with measured delay and deceleration (`0.14 s`, `1.2 m/s²` from G1-D sysid), with a manually stepped clock for deterministic tests and fault injection. No contact physics, joints or cameras. Every CI run replays 8 interrupts on it with a scripted model; that checks runtime semantics only, not a model. The full matrix with real models still runs in Isaac Sim (about 2.5 h on a GPU host).
 2. **High-fidelity physics / vendor simulators:** Isaac Sim (Implemented) and vendor offline simulators such as URSim or MuJoCo (Planned) for vision, contact dynamics and sim-to-real verification.
 
-**Driver conformance suite (Planned):** A backend-independent test suite run identically against the built-in simulator, Isaac, DDS, external drivers and real hardware. It verifies: cancel does not return before hold confirmation; ambiguous state fails closed; robot loss stops all outgoing commands; braking/holding blocks conflicting starts; cancel-by-id never cancels another goal. A driver must pass this suite before it is permitted to drive real hardware.
+**Driver conformance suite (Implemented, `src/conformance.rs`):** A backend-independent test suite, generic over any driver, meant to run identically against the built-in simulator, Isaac, DDS, external drivers and real hardware. Today it runs in `cargo test` against the built-in simulator (also with injected faults) and a test fake; not yet against Isaac or DDS. It verifies: cancel does not return before hold confirmation; ambiguous state fails closed; robot loss stops all outgoing commands; braking/holding blocks conflicting starts; cancel-by-id never cancels another goal. A driver must pass this suite before it is permitted to drive real hardware.
 
 ### External driver protocol draft — stdio JSONL (Planned)
 Following `ProcessDetector` (`src/vision.rs`), non-Rust drivers (Python SDKs, ROS 2 bridges, vendor simulators) will run as child processes speaking newline-delimited JSON on stdin/stdout, with no listening socket required:
@@ -111,23 +111,23 @@ First planned industrial integration: **Universal Robots via URSim** (official `
 
 ## 4. Pack Boundary
 
-| Belongs in **Core** | Belongs in a **Pack** (e.g. `pack/g1d_supermarket`, Planned) |
+| Belongs in **Core** | Belongs in a **Pack** (e.g. `src/pack/g1d_supermarket`) |
 | --- | --- |
 | Full-duplex `Session`, `Runner`, `Approver`, JSONL `Log` | Robot-specific tool schemas (`pick`, `reach`, `home`, `grip`, `drive`) |
 | Batch parsing, epoch isolation, cancel/hold/blocked/resume state machine | System prompt (`system.md`) and task instructions |
 | Model driver trait and OpenAI-compatible `Chat` driver | Multi-step skill recipes, workspace bounds (`WORKSPACE`), object geometry |
 | Generic evaluation harness and driver conformance suite | Task-specific eval scenarios, reset hooks and success predicates |
 
-Extraction begins as a crate-internal module (`pack/g1d_supermarket`) before considering multiple crates: existing behaviour and all tests remain unchanged.
+The pack is a crate-internal module, not a separate crate; its extraction changed no behaviour and no test assertion.
 
 ---
 
-## 5. Implementation Order (Planned)
+## 5. Implementation Order
 
-1. **Extract reference pack (`pack/g1d_supermarket`)** — move G1-D supermarket skills, prompt and tool definitions behind a pack boundary inside the crate; all existing tests pass unchanged.
-2. **Built-in deterministic simulator + driver conformance suite** — run conformance tests and `efferent-eval` on every CI push in seconds.
-3. **Stdio JSONL external driver protocol + URSim driver** — prove a second robot family and industrial protocol end-to-end (including deadman timeout and confirmed `stopj`/`stopl`).
-4. **Generalise the driver contract** — unify command dispatch and resource locks using concrete requirements from both G1-D and UR.
+1. **Done: extract reference pack (`src/pack/g1d_supermarket`)** — move G1-D supermarket skills, prompt and tool definitions behind a pack boundary inside the crate; all existing tests pass unchanged.
+2. **Done: built-in deterministic simulator + driver conformance suite** — conformance tests and a scripted `efferent-eval` run on every CI push in about a minute.
+3. **In progress: stdio JSONL external driver protocol + URSim driver** — prove a second robot family and industrial protocol end-to-end (including deadman timeout and confirmed `stopj`/`stopl`).
+4. **Planned: generalise the driver contract** — unify command dispatch and resource locks using concrete requirements from both G1-D and UR.
 
 ---
 
