@@ -1,0 +1,45 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" viewBox="0 0 1200 318" width="1200" height="318" role="img" aria-labelledby="title">
+  <title id="title">Efferent · Interrupt → Hold → Replan</title>
+  <defs>
+    <linearGradient id="signal">
+      <stop stop-color="#2da697" stop-opacity="0"/>
+      <stop offset=".28" stop-color="#2da697"/>
+      <stop offset=".5" stop-color="#70ffdc"/>
+      <stop offset=".8" stop-color="#2da697"/>
+      <stop offset="1" stop-color="#0d746c"/>
+    </linearGradient>
+    <radialGradient id="glow">
+      <stop stop-color="#0d746c" stop-opacity=".42"/>
+      <stop offset="1" stop-color="#0d746c" stop-opacity="0"/>
+    </radialGradient>
+    <pattern id="grid" width="36" height="36" patternUnits="userSpaceOnUse">
+      <path d="M36 0H0V36" fill="none" stroke="#6c959f" stroke-opacity=".18"/>
+    </pattern>
+    <path id="wave" fill="none" stroke="url(#signal)" stroke-width="1.6" d="M0 0Q49 102 99 0T198 0T297 0Q330 74 360 0H464C513 0 506-114 568-114S649 118 704 118 753 9 800-25"/>
+    <g id="ribbon">
+      <use xlink:href="#wave"/>
+      <use xlink:href="#wave" transform="scale(1 .91)"/>
+      <use xlink:href="#wave" transform="scale(1 .82)"/>
+      <use xlink:href="#wave" transform="scale(1 .73)"/>
+      <use xlink:href="#wave" transform="scale(1 .64)"/>
+      <use xlink:href="#wave" transform="scale(1 .55)"/>
+      <use xlink:href="#wave" transform="scale(1 .46)"/>
+      <use xlink:href="#wave" transform="scale(1 .37)"/>
+      <use xlink:href="#wave" transform="scale(1 .28)"/>
+      <use xlink:href="#wave" transform="scale(1 .19)"/>
+    </g>
+  </defs>
+  <rect width="1200" height="318" rx="16" fill="#151820"/>
+  <ellipse cx="877" cy="159" rx="346" ry="210" fill="url(#glow)"/>
+  <rect x="492" width="708" height="318" fill="url(#grid)"/>
+  <g transform="translate(465 159)">
+    <use xlink:href="#ribbon"/>
+    <use xlink:href="#ribbon" transform="scale(1 -1)" opacity=".48"/>
+    <path d="M360-108V108M464-108V108" stroke="#80d7cc" stroke-dasharray="3 6"/>
+    <path d="M360 0h104" stroke="#91ffdf" stroke-width="3"/>
+    <g fill="#151820" stroke="#9fffea" stroke-width="3"><circle cx="360" r="7"/><circle cx="464" r="7"/></g>
+  </g>
+  <path transform="translate(72 60)" fill="#69e4ca" d="M10 4h30l-6 8H4zm-2 12h24l-6 8H2zM6 28h26l-6 8H0z"/>
+  <text x="68" y="193" fill="#f3f7f8" font-size="108" font-weight="bold" font-family="Arial,Helvetica,sans-serif" letter-spacing="-6">Efferent</text>
+  <text x="74" y="251" fill="#69e4ca" font-size="24" font-family="monospace">Interrupt → Hold → Replan</text>
+</svg>

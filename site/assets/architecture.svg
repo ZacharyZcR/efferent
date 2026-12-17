@@ -1,0 +1,21 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1080 214" width="1080" height="214" role="img" aria-labelledby="title">
+  <title id="title">Model ↔ Efferent runtime ↔ Robot</title>
+  <rect width="1080" height="214" rx="14" fill="#151820"/>
+  <g stroke="#2da697" stroke-width="2" fill="none">
+    <rect x="362" y="20" width="356" height="174" rx="9" stroke="#0d746c" fill="#14292d"/>
+    <path d="M275 96h75l-8-8m8 8-8 8m8 14h-75l8-8m-8 8 8 8M730 96h75l-8-8m8 8-8 8m8 14h-75l8-8m-8 8 8 8"/>
+  </g>
+  <g text-anchor="middle" font-family="Arial,Helvetica,sans-serif">
+    <g fill="#69e4ca" font-size="19" font-family="monospace">
+      <text x="145" y="58">Model</text><text x="540" y="58">Skills</text><text x="935" y="58">Robot</text>
+    </g>
+    <g fill="#f3f7f8" font-size="29" font-weight="bold">
+      <text x="145" y="101">AI driver</text><text x="540" y="101">Efferent runtime</text><text x="935" y="101">Robot drivers</text>
+    </g>
+    <g fill="#c6d3de" font-size="21">
+      <text x="145" y="140">DeepSeek / Qwen</text><text x="145" y="168">Chat API</text>
+      <text x="540" y="140">Approval · Jobs · Progress</text><text x="540" y="168">Cancel · Hold · Replan</text>
+      <text x="935" y="140">Isaac launcher</text><text x="935" y="168">Unitree DDS</text>
+    </g>
+  </g>
+</svg>

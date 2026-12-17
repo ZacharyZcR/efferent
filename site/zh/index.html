@@ -72,7 +72,7 @@
             </figure>
             <figure class="recording" id="dds" hidden>
               <div class="screen">仿真录像待补</div>
-              <figcaption>同一份抓取技能经 DDS 控制仿真手臂，感知仍走 launcher。</figcaption>
+              <figcaption>同一份抓取技能经 DDS 控制仿真手臂，物体位置仍取自仿真真值。</figcaption>
             </figure>
           </div>
           <ol class="steps">
@@ -119,7 +119,7 @@
     <section id="measurements" class="wrap data">
       <div>
         <h2>实测数据</h2>
-        <p>以下是单次仿真运行记录，均用墙钟计时。手臂运动按仿真速度进行。</p>
+        <p>以下是单次仿真运行记录，均用墙钟计时，不能据此比较性能。手臂运动按仿真速度进行。</p>
         <p><strong>确认保持</strong> 指仿真确认手臂目标已取消，双臂转入保持。此时手臂可能还没静止。</p>
         <p><a href="https://github.com/ZacharyZcR/efferent/blob/main/docs/eval.md">评测方法 ↗</a></p>
       </div>
@@ -191,7 +191,7 @@ cargo build --release
           <tr><th scope="row">技能</th><td>pick、reach、home、grip 任务可抢占。该次仿真只用到 pick。</td></tr>
           <tr><th scope="row">AI 驱动</th><td>Model trait 有一个兼容 OpenAI 的 chat 驱动。DeepSeek V4.1 Flash 和自部署的 Qwen4-35B-A3B（vLLM）各跑过一次仿真剧本。会话测试用脚本化模型。尚无实时语音模型驱动。</td></tr>
           <tr><th scope="row">Isaac launcher</th><td>v0.1 的默认 Robot 驱动。HTTP 只连本机，工具使用白名单。</td></tr>
-          <tr><th scope="row">宇树 DDS</th><td>可选 dds 驱动，仅仿真（domain 1、lo）。DDS 控制动作，感知仍走 launcher。修复后两次都拿到了橘子。无碰撞规避。CI 每周及按需构建和测试（从源码编译 CycloneDDS 0.10.5）。</td></tr>
+          <tr><th scope="row">宇树 DDS</th><td>可选 <code>dds</code> 驱动（<code>--robot dds</code>）只接受仿真环境（domain 1、lo）。动作走 DDS。相机帧来自 launcher 或 teleimager 的 ZMQ 流（与真机同协议，<code>--camera teleimager:&lt;host&gt;</code>，仿真跑过一次）。物体位置仍取自仿真真值。修复后两次都拿到了橘子。无碰撞规避。CI 每周及按需构建和测试（从源码编译 CycloneDDS 0.10.5）。</td></tr>
           <tr><th scope="row">逐动作批准</th><td>终端验证码，已做单元测试。仿真演示用 --no-approval 关闭了批准。</td></tr>
           <tr><th scope="row">离线语音</th><td>可选 speech 功能。Silero VAD、Paraformer 和 MeloTTS 在 CPU 上处理中文。Linux 测试及两次仿真使用合成 WAV。未测真人麦克风或 macOS。仅按文本过滤回声，无声学回声消除。暂不支持 Windows 音频。</td></tr>
           <tr><th scope="row">打断评测</th><td>efferent-eval 通过 launcher 在 Isaac 中用固定中文文本测停止、取消、改目标和恢复。仅用 DeepSeek V4.1 Flash。</td></tr>

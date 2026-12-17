@@ -1,179 +1,169 @@
-# Efferent
+# ![Efferent](site/assets/banner.svg)
 
-**介于 AI 模型和机器人之间的开放运行时：仿真和真机用同一套接口，每个动作都可以打断。**
+[![Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-0d746c)](LICENSE)
+[![CI](https://github.com/ZacharyZcR/efferent/actions/workflows/ci.yml/badge.svg)](https://github.com/ZacharyZcR/efferent/actions/workflows/ci.yml)
+&nbsp; [说明站](https://zacharyzcr.github.io/efferent/zh/) · [English](README.md) · [快速上手](#运行) · [状态](#状态)
 
-[English](README.md)
+**Efferent 是连接 AI 模型与机器人的开放运行时。机器人动作进行中，仍能用语音或文字打断任务。**
 
-> **状态：早期。** Rust 运行时（v0.1）已在仿真里端到端跑通，目前只有一个仿真后端，跑过两个模型（DeepSeek V4.1 Flash 和自部署的 Qwen4-35B-A3B）。还没有在真机上跑过。见[状态](#状态)。
+“帮我拿一个苹果。”左臂伸了出去。“不对，拿橘子，不要苹果了。”手臂保持姿态，模型重新规划，右臂拿起橘子。
+
+<!-- Redirect demo GIF -->
+
+> **仅限仿真**。同一份抓取技能已在 Isaac launcher 和宇树 DDS 两个后端跑通。仿真与真机共用接口是目标，Efferent 还没在真机上跑过。
 
 ## 它是什么
 
-Efferent 夹在"会听、会看、会说的模型"和"会动的硬件"之间：
+![AI 驱动经 Efferent 运行时连接 Isaac launcher 或宇树 DDS，执行进度回传给模型](site/assets/architecture.svg)
 
-```
-  AI 驱动                       Efferent 运行时                      机器人驱动
- ─────────────          ─────────────────────────────────        ─────────────────────
-  实时语音模型    ──▶    技能 = 可抢占的后台任务            ──▶     宇树（DDS）
-  视觉大模型      ◀──    执行进度持续回报给模型             ◀──    Isaac Sim / Isaac Lab
-  自己的策略             安全闸门：批准、停止、保持                 更多 SDK（计划中）
-```
+三个回路让机器人边动边听。**模型**调用技能，**运行时**验证计划并持续回报任务进度，**机器人驱动**把目标转成命令并负责保持姿态。
 
-- **两头都不绑定。** 模型和机器人 SDK 都是驱动。运行时不假定厂商、模型或仿真器。
-- **仿真器只是后端，不是产品。** Isaac Sim 是第一个后端。同一份技能代码，改配置而不是改代码，就能对真机运行（目标）。
-- **全双工。** 机器人动着的时候人可以打断，用语音（可选的离线中文语音输入输出）或打字都行，机器人不用等自己这一轮做完才听。
-- **打断即保持。** 人一打断，当前动作被取消，机器人保持姿态——不是简单地停发命令；被取消的目标永远不会重发。
-- **安全是接口的一部分。** 可抢占技能、逐动作批准、停止永远优先，都是一等概念，不是外挂。
+1. **打断**。收到新指令后，当前模型轮次作废，该轮请求的待执行动作不能再启动。
+2. **保持**。运行时按 ID 取消手臂目标，驱动保持姿态。已发出的夹爪指令要执行完，任务才会停。
+3. **重规划**。模型收到新指令和被打断的任务信息。旧任务完全退出后，新任务才能开始。
+
+<details>
+<summary>停止失败怎么办？谁能批准动作？</summary>
+
+- 取消失败或超时，停止就标为**未确认**。直到目标结束或重试取消成功，所有新动作都会被阻止。某一步失败后留下的目标也一样。
+- 若命令失败且机器人失联，任务中止。运行时通知模型，不再发命令，连取消也不发。只有机器人恢复应答且上个目标处理完，才允许新动作。
+- 发命令前先验证整个计划。一次回复里有无效调用或多个动作，整批都不执行。任务每次等待后检查取消状态，在途目标一拿到 ID 就取消，不重发已取消的目标。
+- 每个动作都要在 `/dev/tty` 输入新生成的四位码。stdin、脚本和模型都不能批准。没有终端就拒绝所有动作，除非显式加 `--no-approval` 关闭批准。
+
+见[执行器](src/runner.rs)、[会话测试](src/session_tests.rs)和[批准逻辑](src/approval.rs)。
+
+</details>
 
 ## 实测数据
 
-仿真里的两次运行：一次是 Python 原型，一次是 Rust 运行时 v0.1。它们证明回路能通，不是基准测试。
+以下为单次仿真记录，均用墙钟计时，不能据此比较性能。手臂运动按仿真速度进行。**确认保持**指仿真确认目标已取消，双臂转入保持。此时手臂可能还没静止。
 
-| | |
-|---|---|
-| 环境 | `unitree_sim_isaaclab` 任务 `Isaac-Supermarket-Shopping-Assistant-G1D-Dex1-Joint`（宇树 G1-D + Dex1 夹爪），Isaac Sim 6.2 + Isaac Lab 3.0，约 0.33 倍实时。运行时经 SSH 隧道连到仿真。 |
-| 模型 | DeepSeek V4.1 Flash；纯文本一轮 0.4–0.8 秒，带相机图像一轮约 2.2 秒 |
-| 剧本 | "帮我拿一个苹果。"左臂伸向苹果 1.5 秒时："不对，拿橘子，不要苹果了。"（[examples/demo.json](examples/demo.json)） |
-| 输入 | 打断是以文本送入的。语音识别和判断说话结束的时间不在这些数字里。 |
-| 打断 → 确认保持 | 原型 130 毫秒，Rust 129 毫秒：从文本到达运行时，到仿真确认手臂目标已取消、双臂转入保持。不是手臂实际静止所需的时间。 |
-| 打断 → 新计划开始执行 | 原型 0.88 秒，Rust 0.64 秒：从文本到达运行时，到新的抓取任务开始。其中模型一轮分别为 0.74 秒和 0.37 秒。 |
-| 结果 | 两次都是右臂抓起橘子。夹爪读数（Rust 这次：holding，开口 68.8 毫米）和物体真值高度（Rust 这次：抬高 0.118 米）都确认抓住；苹果没被碰过。 |
+### 文本注入
 
-录像之后补上。时间是墙钟时间；手臂运动本身按仿真速度进行。
+[剧本](examples/demo.json)在左臂伸出 1.5 秒时注入文本。每种实现各跑一次，不含语音识别和说话结束检测。
 
-### 用嘴说代替打字（v0.2）
+| 测量区间 | Python 原型 | Rust v0.1 |
+| --- | --- | --- |
+| 文本到达 → 确认保持 | 130 ms | 129 ms |
+| 文本到达 → 新抓取开始 | 0.88 s | 0.64 s |
+| 其中的模型耗时 | 0.74 s | 0.37 s |
 
-同一个 demo 在第二个仿真实例上又跑了两次：两句话都经离线“耳朵”送入（[examples/demo-voice.json](examples/demo-voice.json)），机器人的回话由“嘴”合成。语音是 MeloTTS 合成的，从 wav 文件按实时节奏送进耳朵：没有真人，也没有麦克风。三个仿真实例共用一台主机（约 0.26 倍实时）。语音跑在运行时所在机器的 CPU 上（Intel Core Ultra 9 285K，WSL2）。开口、说完的时刻是语音检测的估计值；“确认保持”的含义同上。
+两次都是右臂拿起橘子，苹果没被碰过。Rust 这次夹爪读数为 holding，开口 68.8 毫米，真值高度增加了 0.118 米。
 
-| | 识别出文字时保持（默认） | 一开口就保持（`--hold-on-onset`） |
-|---|---|---|
-| 说完 → 文本到达运行时 | 495 毫秒 | 498 毫秒 |
-| 开口 → 确认保持 | 2.92 秒（这句话本身 2.4 秒） | 261 毫秒 |
-| 说完 → 确认保持 | 534 毫秒 | 说完前已在保持 |
-| 说完 → 新的抓取任务开始 | 1.29 秒（模型一轮 0.71 秒） | 1.73 秒（模型一轮 1.19 秒） |
-| 结果 | 右臂拿着橘子（夹爪：holding，69 毫米） | 右臂拿着橘子（夹爪：holding，68.8 毫米） |
+Isaac Sim 6.2 + Isaac Lab 3.0，宇树 G1-D 搭配 Dex1 夹爪，约 0.33 倍实时，经 SSH 隧道连接。DeepSeek V4.1 Flash 纯文本一轮 0.4–0.8 秒，带相机图像约 2.2 秒。
 
-这两次没有检查苹果的位置。只测耳朵：三段录音各跑三次，说完到出文字 442–498 毫秒，其中识别 32–71 毫秒，其余是判定说完所需的 0.4 秒静音；开口后 230–254 毫秒报出“有人开口”。
+### 语音回放 (v0.2)
 
-## 工作方式
+在第二个仿真实例上每种模式各跑一次，三个实例共用主机，约 0.26 倍实时。两句话均为 MeloTTS 合成的 WAV，按实时节奏播放，没有真人或麦克风。机器人的回答也由语音合成。语音在 WSL2 下的 Intel Core Ultra 9 285K CPU 上运行。 [demo-voice.json](examples/demo-voice.json)
 
-三个回路，各管一件事：
+| 测量区间或结果 | 收到文字（默认） | `--hold-on-onset` |
+| --- | --- | --- |
+| 说完 → 文本到达 | 495 ms | 498 ms |
+| 开口 → 确认保持 | 2.92 s | 261 ms |
+| 说完 → 确认保持 | 534 ms | 已在保持 |
+| 说完 → 新抓取开始 | 1.29 s | 1.73 s |
+| 其中的模型耗时 | 0.71 s | 1.19 s |
+| 右夹爪抓住橘子时的开口 | 69 mm | 68.8 mm |
 
-1. **慢回路：模型。** 看相机画面、听语音、调用技能、回话。模型的一轮随时可以作废。
-2. **中回路：技能。** 技能是先验证过的计划，作为后台任务运行，边跑边回报进度，可被抢占。
-3. **快回路：机器人驱动。** 把目标变成控制命令，并负责"保持"。
+开口和说完均由语音检测器估计。默认模式下，纠正语句持续 2.4 秒。两次都没检查苹果位置。单测语音输入时，三段录音各跑三次。说完到出文字耗时 442–498 毫秒，其中识别耗时 32–71 毫秒，另需 0.4 秒静音。开口后 230–254 毫秒报出语音起点。
 
-人在动作中说话时，顺序固定：
-
-1. 作废当前模型轮次，让它没机会再发出过期动作。
-2. 取消正在执行的目标，机器人保持。
-3. 把人说的话和机器人刚才在做什么交给模型，让它重新规划。
-
-Rust 运行时强制执行的规则（每条都有对着假机器人的单元测试）：
-
-- 发出第一条命令前，先验证整个计划。模型一次回复里有一个工具调用不合法，或者动作超过一个，这次回复里什么都不执行。
-- 每次等待之后，先检查是否已取消，再发下一条命令。停止时按 id 取消该任务自己的目标；还在途中的目标，id 一回来就取消。被取消的目标永远不会重发。
-- 被取消的任务完全退出后，新任务才开始，避免旧任务迟到的命令抢占新目标。
-- 被作废的模型轮次请求的动作，都不会开始。
-- 机器人没有确认的停止（取消失败或超时）报告为"未确认"，不说成已保持；在运行时确认该目标已结束、或重新取消成功之前，任何新动作都不会开始。某一步失败后留下的目标取消不掉时，也是这样。
-- 命令失败、而且机器人或仿真也不再应答时，任务中止（aborted）：之后什么都不发，连取消也不发；在它重新应答之前，动作一直被阻止。运行时会告诉模型，由模型告诉人。
-- 批准只来自模型写不到的通道：控制终端（`/dev/tty`），每个动作一个新的四位码。stdin 和剧本永远不能批准；没有终端，所有动作都被拒绝。只有显式传 `--no-approval` 才关闭批准。
+另见[评测方法](docs/eval.md)和[仿真主机上的 DDS 实测](docs/dds.md#measured)。
 
 ## 运行
 
-需要 Rust（stable），以及运行着超市任务、机器人站在生鲜台前的 `unitree_sim_isaaclab` launcher。运行时只连本机的 launcher；远程的用端口转发：
+需要 Rust 1.89 或更新版本。启动 `unitree_sim_isaaclab` launcher，运行 `Isaac-Supermarket-Shopping-Assistant-G1D-Dex1-Joint` 任务，让机器人站在生鲜台前。同一个实例同时只能由一个进程驱动。
+
+运行时只连本机回环地址。仿真在远端时，替换 SSH 地址，在另一个终端保持隧道开启。
 
 ```sh
-ssh -N -L 18090:127.0.0.1:8090 <仿真主机>
-cargo build --release
-./target/release/efferent run --launcher http://127.0.0.1:18090                      # 每行输入一句话
-./target/release/efferent run --launcher http://127.0.0.1:18090 --script examples/demo.json --no-approval
+ssh -N -L 18090:127.0.0.1:8090 user@sim-host
 ```
 
-模型也是驱动。默认是 DeepSeek V4.1 Flash，key 在启动时从 `~/.pi/agent/auth.json`（`deepseek.key`）读一次。任何支持 tool calling 的 OpenAI 兼容 chat 接口都能这样接上：
+在仓库根目录编译并进入交互模式。每行输入一句话，遇到批准提示先回答，再输入新指令。
+
+```sh
+cargo build --release
+./target/release/efferent run --launcher http://127.0.0.1:18090
+```
+
+本机 launcher 默认端口为 8090，示例使用转发端口 18090。默认模型为 DeepSeek V4.1 Flash，运行时在启动时从 `~/.pi/agent/auth.json` 读取一次 `deepseek.key`。
+
+重放文本打断剧本时，以下命令会**关闭逐动作批准**，请在旁观察仿真。
+
+```sh
+./target/release/efferent run --launcher http://127.0.0.1:18090 \
+  --script examples/demo.json --no-approval
+```
+
+会话事件写入 `runs/<UTC 时间>.jsonl`。可查看 `person`、`hold`（`ms`）、`start`（`since_utterance_ms`）、`progress` 和 `job`。
+
+<details>
+<summary>切换到其他支持工具调用的 OpenAI 兼容 chat 模型</summary>
 
 ```sh
 ./target/release/efferent run --launcher http://127.0.0.1:18090 \
   --provider openai --base-url http://127.0.0.1:8000/v1 --model qwen4-35b-a3b
 ```
 
-`--key` 指定 key 的来源：`auth:<条目>`（`~/.pi/agent/auth.json` 里的条目）、`env:<变量名>` 或 `none`（`openai` 的默认值）。`--header 'Name: value'` 加请求头（可重复），`--extra '<JSON 对象>'` 往每个请求体里加字段（比如 vLLM 上的 `'{"chat_template_kwargs":{"enable_thinking":false}}'`）。key 和请求头都不写日志。
+用 `--key auth:<条目>`、`--key env:<变量名>` 或 `--key none`（`openai` 默认值）指定密钥来源。可重复传 `--header` 添加请求头，用 `--extra` 传入 JSON 对象补充请求字段。密钥和请求头都不写日志。
 
-事件写到 `runs/<UTC 时间>.jsonl`：`person`、`hold`（`ms` 为距说话的毫秒数）、`start`（`since_utterance_ms`）、`progress`、`job`、`stale`、`model`、`tool`、`say`。
+</details>
 
-### 用嘴说
-
-可选、离线、纯 CPU；细节见 [docs/speech.md](docs/speech.md)（英文）。先下载一次模型（约 420 MB，校验 sha256），再带 `speech` feature 构建：
+<details>
+<summary>重放离线中文语音</summary>
 
 ```sh
-scripts/fetch-speech-models.sh                  # 默认放到 ~/.cache/efferent/models
-cargo build --release --features speech         # 会下载 sherpa-onnx 预编译库；代理要用 HTTP，不支持 SOCKS
-
-# 只测麦克风和延迟，不连机器人、不调模型
-./target/release/efferent listen --ear-cmd "parecord --raw --format=s16le --rate=16000 --channels=1"     # Linux
-./target/release/efferent listen --ear-cmd "ffmpeg -loglevel quiet -f avfoundation -i :0 -ac 1 -ar 16000 -f s16le -"  # macOS
-
-# 对机器人说话，并听它回答
+scripts/fetch-speech-models.sh
+cargo build --release --features speech
 ./target/release/efferent run --launcher http://127.0.0.1:18090 \
-    --ear-cmd "parecord --raw --format=s16le --rate=16000 --channels=1" --mouth-cmd paplay           # Linux
-./target/release/efferent run --launcher http://127.0.0.1:18090 \
-    --ear-cmd "ffmpeg -loglevel quiet -f avfoundation -i :0 -ac 1 -ar 16000 -f s16le -" --mouth-cmd afplay  # macOS
-
-# 用录音重放 demo：wav 走的是同一只耳朵
-./target/release/efferent run --launcher http://127.0.0.1:18090 --script examples/demo-voice.json --no-approval --mouth
+  --script examples/demo-voice.json --no-approval --mouth
 ```
 
-任何一句话都会先让机器人保持，再去看说了什么，所以“停下”被听错也照样会停。`--hold-on-onset` 在一开口、还没识别出字时就保持。`--barge-in filter|off|on` 决定机器人自己说话时听到的声音怎么处理（默认：像它自己回声的就丢掉）。音频暂不支持 Windows。
+模型约 420 MB，下载后校验 SHA-256。此重放也会关闭批准。默认收到话语后先请求保持，再让模型理解内容。加 `--hold-on-onset` 可在检测到开口时就请求保持。麦克风、播放、回声过滤和编译说明见[语音文档](docs/speech.md)。
 
-交互模式下，人说话和批准提示共用一个终端；动作请求批准时，先回答提示再说新的话。被当作说话读走的一行永远不能批准，只会撤回这次请求。
+</details>
+
+[用 DDS 运行同一份技能](docs/dds.md) · [评测打断](docs/eval.md) · [参与开发](CONTRIBUTING.md)
 
 ## 状态
 
 | 部分 | 状态 |
-|---|---|
-| 全双工回路（作废 → 保持 → 重规划） | Rust v0.1，仅仿真，跑过一次 |
-| 带进度回报的可抢占技能（pick、reach、home、grip） | Rust v0.1，仅仿真；仿真运行里只用到了 pick |
-| Isaac Sim 后端（`unitree_sim_isaaclab`） | Rust v0.1，经它的 HTTP launcher（只连本机，工具白名单） |
-| Rust 运行时核心（任务、取消、保持、进度） | v0.1，单个 crate |
-| 驱动接口，机器人侧 | 一个 Rust trait，一个驱动（Isaac launcher） |
-| 驱动接口，AI 侧 | 一个 Rust trait（`Model`），一个 OpenAI 兼容 chat 驱动，命令行配置。演示剧本经它在仿真里分别用 DeepSeek V4.1 Flash 和自部署的 Qwen4-35B-A3B（vLLM）各跑过一次。会话流程有针对脚本化假模型的单元测试。还没有实时语音驱动 |
-| 逐动作批准 | 已实现（终端验证码）；有单元测试，仿真运行里没用（`--no-approval`） |
-| 底盘移动 | 只有 Python 原型有；它的停止需要单独设计 |
-| 宇树真机 | 计划中 |
-| 实时语音输入输出 | 可选 feature `speech`：离线中文“耳朵”（Silero VAD + Paraformer）和“嘴”（MeloTTS），纯 CPU。只在 Linux 上、用 wav 文件里的合成语音测过（单元测试和两次仿真运行）；还没有真人对着麦克风测过，也还没在 macOS 上跑过（上面的 macOS 命令未经验证）。没有声学回声消除（机器人自己的声音按文本过滤）。 |
-| 打断评测集 | 计划中 |
+| --- | --- |
+| 核心与会话 | Rust v0.1，单个 crate，含任务、取消、保持和进度回报。v0.1 全双工演示在仿真中跑过一次。 |
+| 技能 | pick、reach、home、grip 任务可抢占。该次仿真只用到 pick。 |
+| AI 驱动 | Model trait 有一个兼容 OpenAI 的 chat 驱动。DeepSeek V4.1 Flash 和自部署的 Qwen4-35B-A3B（vLLM）各跑过一次仿真剧本。会话测试用脚本化模型。尚无实时语音模型驱动。 |
+| Isaac launcher | v0.1 的默认 Robot 驱动。HTTP 只连本机，工具使用白名单。 |
+| 宇树 DDS（`--robot dds`，可选功能 `dds`） | 动作走宇树 DDS。相机帧来自 teleimager 的 ZMQ 流（与真机同协议，`--camera teleimager:<host>`，仿真跑过一次）或 launcher。物体位置仍取自仿真真值。只接受仿真环境。修复后两次演示中，同一份抓取技能都拿到了橘子。无碰撞规避。CI 每周及按需构建和测试（从源码编译 CycloneDDS 0.10.5）。见 [docs/dds.md](docs/dds.md) |
+| 逐动作批准 | 终端验证码，已做单元测试。仿真演示用 `--no-approval` 关闭了批准。 |
+| 离线语音 | 可选 `speech` 功能。Silero VAD、Paraformer 和 MeloTTS 在 CPU 上处理中文。Linux 测试及两次仿真使用合成 WAV。未测真人麦克风或 macOS。仅按文本过滤回声，无声学回声消除。暂不支持 Windows 音频。 |
+| 打断评测 | `efferent-eval` 通过 launcher 在 Isaac 中用固定中文文本测停止、取消、改目标和恢复。仅用 DeepSeek V4.1 Flash。 |
+| 底盘 | 仅 Python 原型支持，底盘停止需要单独设计。 |
+| 真机 | 计划中。还没在宇树真机上运行过。 |
+
+**Efferent 是研究软件，没有安全认证，不适用于生产线。**
 
 ## 为什么用 Rust
 
-不是为了快。这个回路的延迟主要在模型和语音停顿上，不在运行时。用 Rust 是因为：
-
-- 快回路需要有上界的抖动，不能有垃圾回收停顿，边缘板子上也一样。
-- 安全闸门和驱动是出错代价最大的地方，所有权和穷尽匹配在这里有用。
-- 厂商机器人 SDK 是 C/C++，Rust 可以直接调。
+延迟主要来自模型和语音停顿。驱动回路需要限制抖动，避免垃圾回收停顿。所有权和穷尽匹配有助于检查驱动与批准逻辑，Rust 也能直接调用厂商的 C 和 C++ SDK。
 
 ## 路线图
 
-1. Rust 核心：任务模型、取消、保持、进度流、批准闸门。（Isaac 后端上 v0.1 已完成。）
-2. 基于宇树 DDS 的 Isaac Sim 后端，让仿真和真机说同一种协议。
-3. 同一个技能跑在宇树真机上，只改配置切换。
-4. 实时语音驱动。（v0.2：离线中文耳朵和嘴；回声消除和更多语言还没做。）
-5. 可复现的打断评测：停止、取消、改目标、恢复。
-6. 工业接口（OPC UA、PLC、机械臂控制器）。尚未开始。
-
-Efferent 是研究软件，没有安全认证，不适用于生产线。
+1. 让同一份技能只改配置就能切到宇树真机。DDS 手臂控制目前仅限仿真。
+2. 在离线中文语音的基础上，增加实时语音驱动、声学回声消除和更多语言。
+3. 复现停止、取消、改目标和恢复。已有评测工具，目前只覆盖仿真中的文本注入。
+4. 探索 OPC UA、PLC 和机械臂控制器等工业接口，尚未开始。
 
 ## 相关工作
 
-实时跟机器人说话、在任务中途纠正它，已经有人做过。我们在这些工作之上，区别如下：
+Efferent 关注可抢占技能、进度回报，以及模型与机器人驱动之间的保持约定。以下工作涉及相近的问题。
 
-- [Gemini Robotics streaming](https://ai.google.dev/gemini-api/docs/robotics-streaming)：实时语音模型调用机器人函数；插话时机器人怎么办留给应用自己处理。Efferent 就是把这一层做成可复用的运行时。
-- [ELLSA](https://arxiv.org/abs/2510.16756)（及 ELLSA-Bench）：端到端全双工听、看、说、做，在仿真里。它是模型；Efferent 是运行时，可以承载这类模型。
-- [Hi Robot](https://arxiv.org/abs/2502.19417)：在策略层级内部处理任务中途的纠正。
-- [DimOS](https://github.com/dimensionalOS/dimos)：用自然语言控制机器人的 agent 操作系统（Python）。
-- [OM1](https://github.com/OpenMind/OM1)：机器人的模块化 AI 硬件抽象层（Go）。
-- [dora-rs](https://github.com/dora-rs/dora)：面向 AI 机器人的 Rust 数据流中间件。更可能是 Efferent 底下的传输层，而不是竞品。
-- [RAI](https://github.com/RobotecAI/rai)：基于 ROS 2、不绑定厂商的 agent 框架，支持语音。
-
-我们补的那一块很窄：技能作为可抢占任务运行并向全双工模型流式回报进度；"打断即保持"作为控制契约；从桌面 Agent 搬来的批准和停止规则；仿真和真机走同一条路径。
+- [Gemini Robotics streaming](https://ai.google.dev/gemini-api/docs/robotics-streaming) · 实时语音调用机器人函数
+- [ELLSA](https://arxiv.org/abs/2510.16756) · 仿真中的全双工交互
+- [Hi Robot](https://arxiv.org/abs/2502.19417) · 策略层的任务中途纠正
+- [DimOS](https://github.com/dimensionalOS/dimos) · 机器人操作系统
+- [OM1](https://github.com/OpenMind/OM1) · 硬件抽象层
+- [dora-rs](https://github.com/dora-rs/dora) · 数据流中间件
+- [RAI](https://github.com/RobotecAI/rai) · 支持语音的 ROS 2 智能体
 
 ## 许可证
 

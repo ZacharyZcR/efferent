@@ -1,180 +1,169 @@
-# Efferent
+# ![Efferent](site/assets/banner.svg)
 
-**An open runtime between AI models and robots: one interface for simulation and real hardware, and every motion can be interrupted.**
+[![Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-0d746c)](LICENSE)
+[![CI](https://github.com/ZacharyZcR/efferent/actions/workflows/ci.yml/badge.svg)](https://github.com/ZacharyZcR/efferent/actions/workflows/ci.yml)
+&nbsp; [Website](https://zacharyzcr.github.io/efferent/) · [中文](README.zh-CN.md) · [Quick start](#run-it) · [Status](#status)
 
-[中文](README.zh-CN.md)
+**An open runtime between AI models and robots. Interrupt a skill by voice or text while the robot moves.**
 
-> **Status: early.** The Rust runtime (v0.1) runs end to end in simulation, through one simulator backend, with two models (DeepSeek V4.1 Flash and a self-hosted Qwen4-35B-A3B). It has not been run on a real robot. See [Status](#status).
+“Bring me an apple.” The left arm starts reaching. “No, the tangerine.” The arm holds, the model replans and the right arm picks the tangerine.
+
+<!-- Redirect demo GIF -->
+
+> **Simulation only.** The same pick skill runs through the Isaac launcher and Unitree DDS. Sharing one interface with real hardware is the goal. Efferent has never run on a real robot.
 
 ## What it is
 
-Efferent sits between a model that listens, looks and talks, and the hardware that moves:
+![AI driver to Efferent runtime to Isaac launcher or Unitree DDS, with progress flowing back](site/assets/architecture.svg)
 
-```
-  AI drivers                    Efferent runtime                     Robot drivers
- ─────────────          ─────────────────────────────────        ─────────────────────
-  realtime voice  ──▶    skills as preemptible jobs        ──▶     Unitree (DDS)
-  vision LLM      ◀──    progress stream back to the model  ◀──    Isaac Sim / Isaac Lab
-  your own policy        safety gate: approve, stop, hold          more SDKs (planned)
-```
+Three loops let the robot keep listening during motion. The **model** calls skills, the **runtime** validates plans and streams job progress, and the **robot driver** turns goals into commands and holds the pose on cancellation.
 
-- **No lock-in on either side.** Models and robot SDKs are drivers. The runtime does not assume a vendor, a model, or a simulator.
-- **The simulator is a backend, not the product.** Isaac Sim is the first backend. The same skill code is meant to run against the real robot by changing configuration, not code.
-- **Full duplex.** A person can interrupt while the robot moves, by voice (optional offline Chinese speech in and out) or typed text. The robot does not wait for its turn to finish before it listens.
-- **Interrupt means hold.** When a person interrupts, the current motion is cancelled and the robot holds its pose. It does not just stop sending commands, and it never resends a target that was cancelled.
-- **Safety is part of the interface.** Preemptible skills, per-action approval and a stop that always wins are first-class concepts, not add-ons.
+1. **Interrupt.** An incoming utterance invalidates the current model turn. Its pending actions can no longer start.
+2. **Hold.** The runner cancels the arm goal by ID. The driver holds the pose. A gripper command already in progress finishes before the job stops.
+3. **Replan.** The model gets the correction and the interrupted task. A new job waits for the old job to exit.
 
-## What we have measured
+<details>
+<summary>What happens when a stop fails? And who approves motion?</summary>
 
-Two runs in simulation, one with the Python prototype and one with the Rust runtime v0.1. They are evidence that the loop works, not a benchmark.
+- A failed or timed-out cancellation is **unconfirmed**. New motion stays blocked until the goal ends or a retry cancels it. This also applies to a goal left by a failed step.
+- If a command fails and the robot no longer answers, the job aborts. The runtime informs the model and sends no further commands, including cancellation. Motion waits for a response and resolution of the last goal.
+- The runtime checks the whole plan before sending commands. An invalid call or multiple motions in a single reply reject the whole batch. After each wait the job checks for cancellation. It cancels an in-flight goal as soon as its ID arrives and never reissues the cancelled target.
+- Each motion requires a fresh four-digit code on `/dev/tty`. Stdin, scripts and the model cannot approve. Without a terminal all motion is refused unless approval is explicitly disabled with `--no-approval`.
 
-| | |
-|---|---|
-| Setup | `unitree_sim_isaaclab` task `Isaac-Supermarket-Shopping-Assistant-G1D-Dex1-Joint` (Unitree G1-D with Dex1 grippers), Isaac Sim 6.2 + Isaac Lab 3.0, about 0.33× real time. The runtime reached the simulator over an SSH tunnel. |
-| Model | DeepSeek V4.1 Flash; a text-only turn took 0.4–0.8 s, a turn with a camera image about 2.2 s |
-| Script | "Bring me an apple." Then, 1.5 s into the left arm's reach to the apple: "No, the tangerine, not the apple." ([examples/demo.json](examples/demo.json)) |
-| Input | The interrupt was delivered as text. Speech recognition and end-of-speech detection are not included in these times. |
-| Interrupt → hold confirmed | Prototype 130 ms, Rust 129 ms: from the text reaching the runtime to the simulator confirming the arm goal was cancelled and the arms switched to hold. Not the time until the arm is physically still. |
-| Interrupt → new plan executing | Prototype 0.88 s, Rust 0.64 s: from the text reaching the runtime to the new pick job starting. Includes one model turn (0.74 s and 0.37 s). |
-| Result | Both runs: the right arm picked the tangerine. Grasp confirmed by the gripper reading (Rust run: holding, 68.8 mm open) and by ground-truth object height (Rust run: lifted 0.118 m); the apple was not touched. |
+See the [runner](src/runner.rs), [session tests](src/session_tests.rs) and [approval gate](src/approval.rs).
 
-A recording will be added. Times are wall clock; arm motion itself runs at simulation speed.
+</details>
 
-### Speaking instead of typing (v0.2)
+## Measurements
 
-Two more runs of the same demo on a second simulator instance, with both lines spoken through the offline ear ([examples/demo-voice.json](examples/demo-voice.json)) and the robot's lines synthesised by the mouth. The speech was synthetic (MeloTTS) and played from wav files into the ear at real-time pace: no person and no microphone. Three simulator instances shared the host (about 0.26× real time). Speech ran on the CPU of the machine running the runtime (Intel Core Ultra 9 285K, WSL2). Start and end of speech are the voice detector's estimates; "hold confirmed" means the same as above.
+Each figure comes from a single simulation run. These wall-clock times show how the demo unfolded and should not be used as benchmarks. Arm motion follows simulation time. **Hold confirmed** means the simulator confirmed goal cancellation and switched both arms to hold. The arm may still be moving.
 
-| | Hold when the words arrive (default) | Hold on voice onset (`--hold-on-onset`) |
-|---|---|---|
-| End of speech → text reaches the runtime | 495 ms | 498 ms |
-| Start of speech → hold confirmed | 2.92 s (the line lasted 2.4 s) | 261 ms |
-| End of speech → hold confirmed | 534 ms | already holding |
-| End of speech → new pick job started | 1.29 s (model turn 0.71 s) | 1.73 s (model turn 1.19 s) |
-| Result | Right arm holding the tangerine (gripper: holding, 69 mm) | Right arm holding the tangerine (gripper: holding, 68.8 mm) |
+### Text injection
 
-The apple's position was not checked in these two runs. The ear alone, on the three recordings, three times each: 442–498 ms from the end of speech to the text, of which recognition took 32–71 ms and the rest is the 0.4 s of silence that ends an utterance; a voice onset was reported 230–254 ms after the start of speech.
+[The script](examples/demo.json) interrupts the reach after 1.5 s. One run per implementation, excluding speech recognition and end-of-speech detection.
 
-## How it works
+| Interval | Python prototype | Rust v0.1 |
+| --- | --- | --- |
+| Text arrives → hold confirmed | 130 ms | 129 ms |
+| Text arrives → new pick starts | 0.88 s | 0.64 s |
+| Model turn within that interval | 0.74 s | 0.37 s |
 
-Three loops, each with one job:
+Both runs picked the tangerine with the right arm and left the apple untouched. In the Rust run the gripper reported holding at 68.8 mm and ground truth showed a 0.118 m lift.
 
-1. **Slow loop: the model.** Sees camera frames and speech, calls skills, talks back. A model turn can be abandoned at any time.
-2. **Middle loop: skills.** A skill is a validated plan that runs as a background job. It reports progress while it runs and can be preempted.
-3. **Fast loop: the robot driver.** Turns goals into commands and owns "hold".
+Isaac Sim 6.2 + Isaac Lab 3.0, Unitree G1-D with Dex1 grippers, about 0.33× real time over an SSH tunnel. DeepSeek V4.1 Flash took 0.4–0.8 s per text turn and about 2.2 s with a camera image.
 
-When the person speaks during motion, the order is fixed:
+### Speech replay (v0.2)
 
-1. Abandon the current model turn, so it cannot issue a stale action.
-2. Cancel the running goal. The robot holds.
-3. Give the model what was said and what the robot was doing, and let it plan again.
+One run per mode on a second simulator instance. Three instances shared the host at about 0.26× real time. Both lines were synthetic MeloTTS WAVs played in real time, without a person or microphone. The robot’s replies were synthesised too. Speech ran on an Intel Core Ultra 9 285K CPU under WSL2. [demo-voice.json](examples/demo-voice.json)
 
-Rules the Rust runtime enforces (each covered by a unit test against a fake robot):
+| Interval or result | On text (default) | `--hold-on-onset` |
+| --- | --- | --- |
+| Speech end → text arrives | 495 ms | 498 ms |
+| Speech start → hold confirmed | 2.92 s | 261 ms |
+| Speech end → hold confirmed | 534 ms | Already holding |
+| Speech end → new pick starts | 1.29 s | 1.73 s |
+| Model turn within that interval | 0.71 s | 1.19 s |
+| Right gripper holding tangerine | 69 mm | 68.8 mm |
 
-- Validate a whole plan before the first command is sent. One invalid tool call, or more than one motion in a model reply, and nothing in that reply runs.
-- After every wait, check for cancellation before sending the next command. A stop cancels the job's own goal by id; a goal still in flight is cancelled as soon as its id comes back. A cancelled target is never sent again.
-- A new job starts only after the cancelled one has fully exited, so a late command from the old job cannot preempt the new one.
-- Nothing an abandoned model turn asked for can start.
-- A stop the robot does not confirm (the cancel fails or times out) is reported as unconfirmed, not as a hold, and blocks every new motion until the runtime sees the goal ended or cancels it again. The same holds when a step fails and the goal it left behind cannot be cancelled.
-- When a command fails and the robot or simulator no longer answers, the job is aborted: nothing more is sent, not even a cancel, and motions stay blocked until it answers again. The model is told, so it can tell the person.
-- Approval comes from a channel the model cannot write to: the controlling terminal (`/dev/tty`), with a new four-digit code for every motion. Stdin and scripts can never approve; without a terminal every motion is refused. Approval is off only with an explicit `--no-approval`.
+The detector estimated speech boundaries. The default run’s correction lasted 2.4 s. Neither run checked the apple’s position. In separate audio tests (three recordings, three repeats each), speech end to text took 442–498 ms, including 32–71 ms of recognition and a 0.4 s silence window. Onset was reported 230–254 ms after speech began.
+
+See the [evaluation method](docs/eval.md) and separate [on-host DDS measurements](docs/dds.md#measured).
 
 ## Run it
 
-Needs Rust (stable) and the `unitree_sim_isaaclab` launcher running the supermarket task with the robot at the produce counter. The runtime only talks to a launcher on this machine; forward a remote one:
+Use Rust 1.89 or newer. Start the `unitree_sim_isaaclab` launcher with task `Isaac-Supermarket-Shopping-Assistant-G1D-Dex1-Joint` and the robot at the produce counter. Only one process should drive the instance.
+
+The launcher must be on loopback. For a remote simulator, replace the SSH destination and keep the tunnel open in a separate terminal.
 
 ```sh
-ssh -N -L 18090:127.0.0.1:8090 <simulator host>
-cargo build --release
-./target/release/efferent run --launcher http://127.0.0.1:18090                      # type one line per utterance
-./target/release/efferent run --launcher http://127.0.0.1:18090 --script examples/demo.json --no-approval
+ssh -N -L 18090:127.0.0.1:8090 user@sim-host
 ```
 
-The model is a driver too. By default it is DeepSeek V4.1 Flash, with the key read once at start from `~/.pi/agent/auth.json` (`deepseek.key`). Any OpenAI-compatible chat API with tool calling works the same way:
+From the repository root, build and run interactively. Type one line per utterance. Answer any approval prompt before typing the next instruction.
+
+```sh
+cargo build --release
+./target/release/efferent run --launcher http://127.0.0.1:18090
+```
+
+The local launcher defaults to port 8090. The examples use forwarded port 18090. The default model is DeepSeek V4.1 Flash. The runtime reads `deepseek.key` from `~/.pi/agent/auth.json` once on startup.
+
+To replay the text redirect **with approval disabled**, watch the simulation while it runs.
+
+```sh
+./target/release/efferent run --launcher http://127.0.0.1:18090 \
+  --script examples/demo.json --no-approval
+```
+
+Session events go to `runs/<UTC time>.jsonl`. Look for `person`, `hold` (`ms`), `start` (`since_utterance_ms`), `progress` and `job`.
+
+<details>
+<summary>Use another OpenAI-compatible chat model with tool calling</summary>
 
 ```sh
 ./target/release/efferent run --launcher http://127.0.0.1:18090 \
   --provider openai --base-url http://127.0.0.1:8000/v1 --model qwen4-35b-a3b
 ```
 
-`--key` says where the key comes from: `auth:<entry>` (an entry in `~/.pi/agent/auth.json`), `env:<VAR>`, or `none` (the default for `openai`). `--header 'Name: value'` adds a request header (repeatable), `--extra '<JSON object>'` adds fields to every request body (for example `'{"chat_template_kwargs":{"enable_thinking":false}}'` on vLLM). Keys and headers are never logged.
+Use `--key auth:<entry>`, `--key env:<VAR>` or `--key none` (default for `openai`). Repeat `--header` to add headers and pass a JSON object to `--extra` for extra request fields. Keys and headers are never logged.
 
-Events go to `runs/<UTC time>.jsonl`: `person`, `hold` (with `ms` from the utterance), `start` (`since_utterance_ms`), `progress`, `job`, `stale`, `model`, `tool`, `say`.
+</details>
 
-### Speak to it
-
-Optional, offline, CPU only; details in [docs/speech.md](docs/speech.md). Fetch the models once (about 420 MB, checked by sha256) and build with the `speech` feature:
+<details>
+<summary>Replay offline Chinese speech</summary>
 
 ```sh
-scripts/fetch-speech-models.sh                  # into ~/.cache/efferent/models
-cargo build --release --features speech         # downloads sherpa-onnx's prebuilt library; needs an HTTP proxy, not SOCKS
-
-# Check the microphone and the timings, without a robot or a model
-./target/release/efferent listen --ear-cmd "parecord --raw --format=s16le --rate=16000 --channels=1"     # Linux
-./target/release/efferent listen --ear-cmd "ffmpeg -loglevel quiet -f avfoundation -i :0 -ac 1 -ar 16000 -f s16le -"  # macOS
-
-# Talk to the robot and hear it answer
+scripts/fetch-speech-models.sh
+cargo build --release --features speech
 ./target/release/efferent run --launcher http://127.0.0.1:18090 \
-    --ear-cmd "parecord --raw --format=s16le --rate=16000 --channels=1" --mouth-cmd paplay           # Linux
-./target/release/efferent run --launcher http://127.0.0.1:18090 \
-    --ear-cmd "ffmpeg -loglevel quiet -f avfoundation -i :0 -ac 1 -ar 16000 -f s16le -" --mouth-cmd afplay  # macOS
-
-# Replay the demo from recordings: the wav files go through the same ear
-./target/release/efferent run --launcher http://127.0.0.1:18090 --script examples/demo-voice.json --no-approval --mouth
+  --script examples/demo-voice.json --no-approval --mouth
 ```
 
-Any utterance holds the robot before its words are looked at, so a misheard "stop" still stops it. `--hold-on-onset` holds as soon as a voice starts, before the words are recognised. `--barge-in filter|off|on` decides what happens to speech heard while the robot itself is talking (default: drop what reads like its own echo). Windows is not supported for audio yet.
+The download is about 420 MB and SHA-256 checked. This replay also disables approval. By default each accepted utterance triggers hold before the model interprets the words. Use `--hold-on-onset` to request hold as soon as voice activity is detected. See [speech setup](docs/speech.md) for microphone input, playback, echo filtering and build notes.
 
-In interactive mode the person and the approval prompt share one terminal; when a motion asks for approval, answer the prompt before saying something new. A line read as speech can never approve, it withdraws the request.
+</details>
+
+[Run the same skill over DDS](docs/dds.md) · [Evaluate interruptions](docs/eval.md) · [Contribute](CONTRIBUTING.md)
 
 ## Status
 
 | Part | State |
-|---|---|
-| Full-duplex loop (abandon → hold → replan) | Rust v0.1, simulation only, one run |
-| Preemptible skills with progress (pick, reach, home, grip) | Rust v0.1, simulation only; only pick was exercised in the simulator run |
-| Isaac Sim backend (`unitree_sim_isaaclab`) | Rust v0.1, through its HTTP launcher (loopback only, allowlisted tools) |
-| Rust runtime core (jobs, cancel, hold, progress) | v0.1, a single crate |
-| Driver interface, robot side | A Rust trait with two drivers: the Isaac launcher, and Unitree DDS (next row) |
-| DDS backend (`--robot dds`, optional feature `dds`) | Motion over Unitree DDS. Camera frames over teleimager's ZMQ streams, the protocol the real robot uses (`--camera teleimager:<host>`; one simulator run), or from the launcher; object positions still from the simulator's ground truth. Simulator only, refuses anything else. The demo script ran in simulation, two runs after the last fix: the same pick skill picked the tangerine. DDS backend: no collision avoidance. Built and tested weekly and on demand in CI (CycloneDDS 0.10.5 from source). See [docs/dds.md](docs/dds.md) |
-| Driver interface, AI side | A Rust trait (`Model`) with one driver for OpenAI-compatible chat APIs, configured from the command line. The demo script ran in simulation through it with DeepSeek V4.1 Flash and with a self-hosted Qwen4-35B-A3B (vLLM), one run each. Session flow is unit-tested against a scripted model. No realtime speech driver yet |
-| Per-action approval | Implemented (terminal code); unit-tested, not used in the simulator run (`--no-approval`) |
-| Driving the base | Python prototype only; its stop needs its own design |
-| Real Unitree hardware | Planned |
-| Realtime speech in and out | Optional feature `speech`: offline Chinese ear (Silero VAD + Paraformer) and mouth (MeloTTS) on CPU. Run on Linux only, with synthesised speech from wav files (unit tests and two simulator runs); not yet with a person at a microphone, and not yet on macOS (the macOS commands above are untested). No acoustic echo cancellation (the robot's own voice is filtered by text). |
-| Interrupt evaluation suite | Planned |
+| --- | --- |
+| Core & session | Rust v0.1, one crate. Jobs, cancellation, hold and progress. One full-duplex simulation run in the v0.1 demo. |
+| Skills | Preemptible pick, reach, home and grip. Only pick was exercised in that run. |
+| AI driver | One OpenAI-compatible chat driver implements the Model trait. DeepSeek V4.1 Flash and self-hosted Qwen4-35B-A3B (vLLM) ran the script once each in simulation. Session tests use a scripted model. No realtime speech model driver yet. |
+| Isaac launcher | Default Robot driver since v0.1. HTTP over loopback with an allowlist of tools. |
+| DDS backend (`--robot dds`, optional feature `dds`) | Motion over Unitree DDS. Camera frames over teleimager's ZMQ streams, the protocol the real robot uses (`--camera teleimager:<host>`, one simulator run), or from the launcher. Object positions still from the simulator's ground truth. Simulator only, refuses anything else. The demo script ran in simulation, two runs after the last fix: the same pick skill picked the tangerine. DDS backend: no collision avoidance. Built and tested weekly and on demand in CI (CycloneDDS 0.10.5 from source). See [docs/dds.md](docs/dds.md) |
+| Approval | Terminal codes, unit-tested. The simulation demo used `--no-approval`. |
+| Offline speech | Optional `speech` feature. Chinese on CPU with Silero VAD, Paraformer and MeloTTS. Linux tests and two simulation runs used synthetic WAVs. No live microphone or macOS tests. Text echo filtering only, no acoustic echo cancellation. Windows audio is unsupported. |
+| Evaluation | `efferent-eval` tests stop, cancel, redirect and resume with fixed Chinese text in Isaac via the launcher. One model, DeepSeek V4.1 Flash. |
+| Mobile base | Python prototype only. Stopping the base needs a separate design. |
+| Real hardware | Planned. Efferent has not run on a real Unitree robot. |
+
+**Research software. Efferent has no safety certification and is unsuitable for production lines.**
 
 ## Why Rust
 
-Not for speed. Latency in this loop is dominated by the model and by speech pauses, not by the runtime. Rust is here because:
-
-- The fast loop needs bounded jitter and no garbage-collection pauses, including on edge boards.
-- The safety gate and the drivers are where mistakes hurt; ownership and exhaustive matching help there.
-- Vendor robot SDKs are C and C++. Rust can call them directly.
+The model and speech pauses dominate latency. The driver loop needs bounded jitter without garbage-collection pauses. Ownership and exhaustive matching help check driver and approval logic. Rust also calls vendor C and C++ SDKs directly.
 
 ## Roadmap
 
-1. Rust core: job model, cancellation, hold, progress stream, approval gate. (v0.1 done for the Isaac backend.)
-2. Isaac Sim backend over Unitree DDS, so the simulator and the robot speak the same protocol. (v0.2: arm motion in the simulator; camera frames over teleimager ZMQ or from the launcher; object positions still from the launcher.)
-3. Same skill on a real Unitree robot, switched by configuration.
-4. Realtime speech drivers. (v0.2: offline Chinese ear and mouth; echo cancellation and more languages are open.)
-5. A reproducible interrupt evaluation: stop, cancel, redirect, resume.
-6. Industrial interfaces (OPC UA, PLCs, arm controllers). Not started.
+1. Run the same skill on a real Unitree robot by changing configuration. DDS arm control currently works in simulation only.
+2. Add realtime speech drivers, acoustic echo cancellation and more languages beyond the offline Chinese pipeline.
+3. Reproduce stop, cancel, redirect and resume trials. The evaluator currently uses text in simulation.
+4. Explore industrial interfaces such as OPC UA, PLCs and arm controllers. Work has not started.
 
-Efferent is research software. It is not safety-certified and is not intended for production lines.
+## Related work
 
-## Prior art
+Efferent focuses on preemptible skills, progress feedback and the hold contract between a model and a robot driver. These projects explore related problems.
 
-Talking to a robot in real time, and correcting it mid-task, has been done before. We build on and differ from:
-
-- [Gemini Robotics streaming](https://ai.google.dev/gemini-api/docs/robotics-streaming): a live voice model calling robot functions. What happens to the robot on barge-in is left to the application. Efferent is that application layer, made reusable.
-- [ELLSA](https://arxiv.org/abs/2510.16756) (and ELLSA-Bench): end-to-end full-duplex listen, see, speak and act, in simulation. A model; Efferent is a runtime and can host such a model.
-- [Hi Robot](https://arxiv.org/abs/2502.19417): handles mid-task corrections inside the policy hierarchy.
-- [DimOS](https://github.com/dimensionalOS/dimos): agentic operating system for robots in natural language (Python).
-- [OM1](https://github.com/OpenMind/OM1): modular AI hardware abstraction layer for robots (Go).
-- [dora-rs](https://github.com/dora-rs/dora): Rust dataflow middleware for AI robotics. A possible transport under Efferent rather than a competitor.
-- [RAI](https://github.com/RobotecAI/rai): vendor-agnostic agent framework on ROS 2, with voice.
-
-What we add is narrow: skills that run as preemptible jobs and stream progress to a full-duplex model, "interrupt means hold" as a control contract, approval and stop rules carried over from desktop agents, and the same path in simulation and on hardware.
+- [Gemini Robotics streaming](https://ai.google.dev/gemini-api/docs/robotics-streaming) · voice-driven function calls
+- [ELLSA](https://arxiv.org/abs/2510.16756) · full-duplex interaction in simulation
+- [Hi Robot](https://arxiv.org/abs/2502.19417) · mid-task policy corrections
+- [DimOS](https://github.com/dimensionalOS/dimos) · robot operating system
+- [OM1](https://github.com/OpenMind/OM1) · hardware abstraction
+- [dora-rs](https://github.com/dora-rs/dora) · dataflow middleware
+- [RAI](https://github.com/RobotecAI/rai) · ROS 2 agents with voice
 
 ## License
 
