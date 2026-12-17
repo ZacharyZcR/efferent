@@ -232,7 +232,13 @@ pub fn ncc_match(
     dy: usize,
 ) -> Option<([f64; 2], f64)> {
     let [x, y, w, h] = rect;
-    if w < 3 || h < 3 || x + w > left.width || y + h > left.height {
+    if w < 3
+        || h < 3
+        || x.saturating_add(w) > left.width
+        || y.saturating_add(h) > left.height
+        || w > right.width
+        || h > right.height
+    {
         return None;
     }
     let n = (w * h) as f64;
@@ -248,6 +254,9 @@ pub fn ncc_match(
     }
     let xs = x.saturating_sub(dx)..=(x + dx_right).min(right.width - w);
     let ys = y.saturating_sub(dy)..=(y + dy).min(right.height - h);
+    if xs.is_empty() || ys.is_empty() {
+        return None;
+    }
     let score = |sx: usize, sy: usize| {
         let mut sum = 0.0;
         let mut sum2 = 0.0;
@@ -365,6 +374,13 @@ fn found(mut boxes: Vec<Detection>, query: &Query) -> Vec<Detection> {
     boxes
 }
 
+fn crop_view(image: &Image, view: &View) -> Result<Image, Error> {
+    if view.width == 0 || view.x_offset.saturating_add(view.width) > image.width {
+        return Err(Error::new("camera view does not fit in the image"));
+    }
+    Ok(image.crop(view.x_offset, view.width))
+}
+
 /// Centres (base frame) of the objects the head camera sees, nearest the robot first.
 pub async fn locate_head<D: Detector>(
     detector: &D,
@@ -375,10 +391,7 @@ pub async fn locate_head<D: Detector>(
         return Err(Error::new("the head camera gives no stereo pair"));
     };
     let image = Image::decode(&snap.jpeg)?;
-    let (l, r) = (
-        image.crop(left.x_offset, left.width),
-        image.crop(right.x_offset, right.width),
-    );
+    let (l, r) = (crop_view(&image, left)?, crop_view(&image, right)?);
     let boxes = found(detector.detect(&l, query).await?, query);
     let (gl, gr) = (l.gray(), r.gray());
     let mut out = Vec::new();
@@ -397,7 +410,9 @@ pub async fn locate_head<D: Detector>(
         let pl = [rect[0] as f64 + half[0], rect[1] as f64 + half[1]];
         let pr = [at[0] + half[0], at[1] + half[1]];
         let rays = [left.ray(pl), right.ray(pr)];
-        let (surface, gap) = triangulate(&rays)?;
+        let Ok((surface, gap)) = triangulate(&rays) else {
+            continue;
+        };
         if gap > 0.01 {
             continue;
         }
@@ -425,7 +440,7 @@ pub async fn locate_views<D: Detector>(
             .views
             .first()
             .ok_or_else(|| Error::new("a snapshot without a view"))?;
-        let image = Image::decode(&s.jpeg)?.crop(view.x_offset, view.width);
+        let image = crop_view(&Image::decode(&s.jpeg)?, view)?;
         let best = found(detector.detect(&image, query).await?, query)
             .into_iter()
             .next()
@@ -1271,5 +1286,62 @@ mod tests {
         assert!(e.to_string().contains("another request"), "{e}");
         let e = d.detect(&pixel(), &q).await.unwrap_err();
         assert!(e.to_string().contains("failed earlier"), "{e}");
+    }
+
+    struct FixedDetector(Vec<Detection>);
+
+    impl Detector for FixedDetector {
+        async fn detect(&self, _image: &Image, _query: &Query) -> Result<Vec<Detection>, Error> {
+            Ok(self.0.clone())
+        }
+    }
+
+    fn sample_jpeg() -> Vec<u8> {
+        let raw = include_bytes!("testdata/teleimager_right_wrist.zmtp");
+        let start = raw.windows(2).position(|w| w == b"\xff\xd8").unwrap();
+        raw[start..].to_vec()
+    }
+
+    #[tokio::test]
+    async fn locate_head_skips_parallel_box_and_bounds_checks_crop_and_ncc() {
+        // 1. ncc_match must return None (not underflow-panic) when right is smaller than the patch.
+        let left = texture(160, 80, 0.0);
+        let tiny_right = texture(10, 10, 0.0);
+        assert!(ncc_match(&left, &tiny_right, [0, 0, 20, 20], 10, 5, 4).is_none());
+
+        // 2. locate_head must skip a candidate whose stereo rays fail triangulation instead of
+        //    aborting the whole frame with Err("the rays are parallel").
+        let jpeg = sample_jpeg();
+        let mut left_v = camera([0.05, 0.03, 0.85], FORWARD);
+        left_v.width = 320;
+        let mut right_v = camera([0.05, -0.03, 0.85], FORWARD);
+        right_v.width = 320;
+        let snap = Snapshot {
+            jpeg: jpeg.clone(),
+            views: vec![left_v.clone(), right_v],
+        };
+        let det = FixedDetector(vec![det(0.95, [80.0, 100.0, 200.0, 220.0])]);
+        let found = locate_head(&det, &snap, &Query::Text("apple".into()))
+            .await
+            .expect("parallel rays on one candidate box must be skipped, not abort locate_head");
+        assert!(found.is_empty(), "{found:?}");
+
+        // 3. Out-of-bounds view crop must return Err rather than panicking.
+        let mut bad_view = left_v;
+        bad_view.x_offset = 600;
+        bad_view.width = 640;
+        let bad_snap = Snapshot {
+            jpeg,
+            views: vec![bad_view],
+        };
+        assert!(
+            locate_views(
+                &det,
+                &[bad_snap.clone(), bad_snap],
+                &Query::Text("apple".into())
+            )
+            .await
+            .is_err()
+        );
     }
 }
