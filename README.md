@@ -14,7 +14,7 @@
 
 > **Simulation only.** The same pick skill runs through the Isaac launcher and Unitree DDS. Sharing one interface with real hardware is the goal. Efferent has never run on a real robot.
 
-The recordings and the tables below cover different runs. Playback follows robot time except from interruption to job start and during speech (1× wall clock). The DDS video shows the second attempt. On the first, the driver rejected the straight-line path and the tangerine stayed on the counter.
+The recordings and the tables below cover different runs. Playback follows robot time except from interruption to job start and during speech (1× wall clock). The DDS video shows the second attempt. On the first, the driver rejected the straight-line path and the tangerine stayed on the counter: its IK stalled 1 mm short of a waypoint with a wrist joint on its limit margin, since fixed.
 
 ## What it is
 
