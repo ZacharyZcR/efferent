@@ -348,6 +348,9 @@ async fn motion_call<R: Robot, M: Model>(
             false,
         );
     }
+    if let Err(e) = ctx.runner.confirm().await {
+        return (format!("rejected, nothing moved: {e}"), false);
+    }
     let plan = match call {
         Call::Pick { object } => skill::pick(&*ctx.robot, &object).await,
         Call::Reach {
@@ -489,9 +492,8 @@ impl<R: Robot, M: Model> Session<R, M> {
         );
         if let Some(stopped) = &hold.stopped {
             note += &format!(
-                " Your {} was stopped when the voice began; the arms hold. Cancelled: {}. Decide whether to continue.",
-                stopped.kind,
-                json!(stopped)
+                " {} Decide whether to continue.",
+                stopped_note(stopped, "when the voice began")
             );
         }
         self.ctx.push(json!({"role": "user", "content": note}));
@@ -537,9 +539,8 @@ impl<R: Robot, M: Model> Session<R, M> {
         }
         if let Some(stopped) = &stopped {
             note += &format!(
-                "\n[runtime] Your {} was stopped the moment the person spoke; the arms hold. Cancelled: {}",
-                stopped.kind,
-                json!(stopped)
+                "\n[runtime] {}",
+                stopped_note(stopped, "the moment the person spoke")
             );
         }
         // 3. Plan again with what was said and what was cancelled.
@@ -605,6 +606,20 @@ impl<R: Robot, M: Model> Session<R, M> {
         model::repair(&mut self.ctx.messages.lock().unwrap());
         let epoch = self.ctx.runner.epoch();
         self.turn = Some(tokio::spawn(turn(self.ctx.clone(), epoch)));
+    }
+}
+
+/// What the model is told about a stop. It hears "the arms hold" only when
+/// the robot confirmed it.
+fn stopped_note(stopped: &Stopped, when: &str) -> String {
+    let kind = stopped.kind;
+    let what = json!(stopped);
+    if stopped.confirmed {
+        format!("Your {kind} was stopped {when}; the arms hold. Cancelled: {what}.")
+    } else {
+        format!(
+            "Your {kind} was stopped {when}, but the robot did not confirm it: the arm may still be moving. No motion can start until the runtime confirms it is safe. Cancelled: {what}."
+        )
     }
 }
 

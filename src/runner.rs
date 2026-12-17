@@ -25,6 +25,8 @@ use crate::robot::Robot;
 use crate::skill::{Action, Plan};
 
 const POLL: Duration = Duration::from_millis(300);
+/// How long a cancel may take before the stop counts as unconfirmed.
+const CANCEL_TIMEOUT: Duration = Duration::from_secs(3);
 
 #[derive(Debug)]
 pub enum Event {
@@ -63,6 +65,9 @@ pub struct Stopped {
     pub phase: &'static str,
     pub progress: Value,
     pub hold: String,
+    /// The robot confirmed the goal ended. When false the arm may still be
+    /// moving, and no new motion starts until `confirm` succeeds.
+    pub confirmed: bool,
 }
 
 #[derive(Default)]
@@ -76,8 +81,9 @@ struct Status {
     /// cancelling its goal. `stop` then waits for the job to report.
     in_flight: bool,
     progress: Value,
-    /// Set by the job when it cancelled its own goal after a stop.
-    hold: Option<String>,
+    /// Set by the job when it cancelled its own goal after a stop: the
+    /// report and whether the robot confirmed it.
+    hold: Option<(String, bool)>,
 }
 
 struct Job {
@@ -98,10 +104,26 @@ struct Inner {
     tail: Option<JoinHandle<()>>,
 }
 
+/// Why no motion may start: a stop the robot did not confirm, so `goal` may
+/// still be running.
+#[derive(Clone)]
+struct Blocked {
+    goal: Option<String>,
+    why: String,
+}
+
+type Block = Arc<Mutex<Option<Blocked>>>;
+
+fn block(blocked: &Block, goal: Option<String>, why: String) {
+    *blocked.lock().unwrap() = Some(Blocked { goal, why });
+}
+
 pub struct Runner<R> {
     robot: Arc<R>,
     events: mpsc::UnboundedSender<Event>,
     inner: Mutex<Inner>,
+    blocked: Block,
+    cancel_timeout: Duration,
 }
 
 impl<R: Robot> Runner<R> {
@@ -110,7 +132,14 @@ impl<R: Robot> Runner<R> {
             robot,
             events,
             inner: Mutex::default(),
+            blocked: Block::default(),
+            cancel_timeout: CANCEL_TIMEOUT,
         }
+    }
+
+    /// Why motions are refused right now, if they are.
+    pub fn blocked(&self) -> Option<String> {
+        self.blocked.lock().unwrap().as_ref().map(|b| b.why.clone())
     }
 
     pub fn epoch(&self) -> u64 {
@@ -143,6 +172,11 @@ impl<R: Robot> Runner<R> {
                 "not started: a newer event superseded this request",
             ));
         }
+        if let Some(why) = self.blocked() {
+            return Err(Error::new(format!(
+                "rejected: {why}; no motion starts until the runtime confirms the robot is safe"
+            )));
+        }
         if let Some(job) = &inner.current {
             return Err(Error::new(format!(
                 "rejected: a {} is still running; call hold first",
@@ -161,6 +195,8 @@ impl<R: Robot> Runner<R> {
             events: self.events.clone(),
             cancel: cancel.clone(),
             status: status.clone(),
+            blocked: self.blocked.clone(),
+            cancel_timeout: self.cancel_timeout,
         };
         let handle = tokio::spawn(async move {
             if let Some(tail) = tail {
@@ -224,22 +260,25 @@ impl<R: Robot> Runner<R> {
             };
             let (tx, report) = oneshot::channel();
             let robot = self.robot.clone();
+            let (blocked, limit) = (self.blocked.clone(), self.cancel_timeout);
             inner.tail = Some(tokio::spawn(async move {
                 match goal {
                     Some(goal) => {
-                        let _ = tx.send(hold_report(&goal, robot.cancel_goal(&goal).await));
+                        let _ = tx.send(cancel_confirmed(&*robot, &goal, limit, &blocked).await);
                         let _ = handle.await;
                     }
                     None if !in_flight => {
-                        let _ =
-                            tx.send("no arm goal was active; the arms hold their last goal".into());
+                        let _ = tx.send((
+                            "no arm goal was active; the arms hold their last goal".into(),
+                            true,
+                        ));
                         let _ = handle.await;
                     }
                     None => {
                         // The job owns the cancel of its goal; wait for it.
                         let _ = handle.await;
                         let hold = status.lock().unwrap().hold.take();
-                        let _ = tx.send(hold.unwrap_or_else(|| "the job exited".into()));
+                        let _ = tx.send(hold.unwrap_or_else(|| ("the job exited".into(), true)));
                     }
                 }
             }));
@@ -250,13 +289,49 @@ impl<R: Robot> Runner<R> {
                 phase,
                 progress,
                 hold: String::new(),
+                confirmed: true,
             };
             (stopped, report)
         };
-        let hold = report
+        let (hold, confirmed) = report
             .await
-            .unwrap_or_else(|_| "the stop task ended without a report".into());
-        Some(Stopped { hold, ..stopped })
+            .unwrap_or_else(|_| ("the stop task ended without a report".into(), false));
+        Some(Stopped {
+            hold,
+            confirmed,
+            ..stopped
+        })
+    }
+
+    /// Give up on a cancel the robot has not answered after `timeout`.
+    pub fn cancel_timeout(mut self, timeout: Duration) -> Self {
+        self.cancel_timeout = timeout;
+        self
+    }
+
+    /// After an unconfirmed stop: check that the goal has ended, or cancel it
+    /// again. Motions may start again only when this succeeds.
+    pub async fn confirm(&self) -> Result<(), Error> {
+        let Some(blocked) = self.blocked.lock().unwrap().clone() else {
+            return Ok(());
+        };
+        let limit = self.cancel_timeout;
+        let refuse = |e: Error| Error::new(format!("{}; still not confirmed: {e}", blocked.why));
+        if let Some(goal) = &blocked.goal {
+            let ended = within(limit, self.robot.goal(goal, Duration::ZERO))
+                .await
+                .is_ok_and(|g| g.is_final());
+            if !ended {
+                within(limit, self.robot.cancel_goal(goal))
+                    .await
+                    .map_err(refuse)?;
+            }
+        }
+        let mut current = self.blocked.lock().unwrap();
+        if current.as_ref().is_some_and(|b| b.why == blocked.why) {
+            *current = None;
+        }
+        Ok(())
     }
 
     /// Wait until the last stopped or ended job has exited.
@@ -279,6 +354,8 @@ struct Work<R> {
     events: mpsc::UnboundedSender<Event>,
     cancel: Arc<AtomicBool>,
     status: Arc<Mutex<Status>>,
+    blocked: Block,
+    cancel_timeout: Duration,
 }
 
 impl<R: Robot> Work<R> {
@@ -399,16 +476,40 @@ impl<R: Robot> Work<R> {
     }
 
     async fn cancel_own(&self, goal: &str) {
-        let hold = hold_report(goal, self.robot.cancel_goal(goal).await);
+        let hold = cancel_confirmed(&*self.robot, goal, self.cancel_timeout, &self.blocked).await;
         self.status.lock().unwrap().hold = Some(hold);
     }
 }
 
-fn hold_report(goal: &str, cancelled: Result<String, Error>) -> String {
-    match cancelled {
-        Ok(status) => format!("goal {goal} {status}; the arms hold"),
-        Err(e) => format!("cancel of goal {goal} failed: {e}"),
+/// Cancel `goal`. Returns the report and whether the robot confirmed it; an
+/// unconfirmed cancel blocks new motions.
+async fn cancel_confirmed<R: Robot>(
+    robot: &R,
+    goal: &str,
+    limit: Duration,
+    blocked: &Block,
+) -> (String, bool) {
+    match within(limit, robot.cancel_goal(goal)).await {
+        Ok(status) => (format!("goal {goal} {status}; the arms hold"), true),
+        Err(e) => {
+            let why = format!("the stop of goal {goal} was not confirmed ({e})");
+            block(blocked, Some(goal.into()), why.clone());
+            (format!("{why}; the arm may still be moving"), false)
+        }
     }
+}
+
+/// A robot call that gives up after `limit`.
+async fn within<T>(
+    limit: Duration,
+    call: impl Future<Output = Result<T, Error>>,
+) -> Result<T, Error> {
+    tokio::time::timeout(limit, call).await.unwrap_or_else(|_| {
+        Err(Error::new(format!(
+            "no answer within {} ms",
+            limit.as_millis()
+        )))
+    })
 }
 
 #[cfg(test)]
@@ -430,6 +531,8 @@ pub(crate) mod tests {
         pub objects: Vec<SceneObject>,
         /// How long `find` takes.
         pub find_delay: Duration,
+        /// `cancel_goal` fails while set.
+        pub refuse_cancel: AtomicBool,
     }
 
     impl Fake {
@@ -489,6 +592,10 @@ pub(crate) mod tests {
         async fn cancel_goal(&self, id: &str) -> Result<String, Error> {
             if let Some(gate) = &self.cancel_gate {
                 gate.acquire().await.unwrap().forget();
+            }
+            if self.refuse_cancel.load(Ordering::SeqCst) {
+                self.record(format!("cancel_goal {id} refused"));
+                return Err(Error::new("cancel_goal: refused"));
             }
             self.record(format!("cancel_goal {id}"));
             for g in self.goals.lock().unwrap().iter_mut().filter(|g| g.0 == id) {
@@ -696,6 +803,95 @@ pub(crate) mod tests {
                 .contains("still running")
         );
         runner.stop().await;
+    }
+
+    fn at_pregrasp(robot: &Fake, runner: &Runner<Fake>) -> bool {
+        runner.phase().is_some_and(|p| p.0 == "pregrasp") && robot.commands().len() >= 4
+    }
+
+    #[tokio::test]
+    async fn a_refused_cancel_is_unconfirmed_and_blocks_motion_until_a_cancel_succeeds() {
+        let fake = Fake {
+            refuse_cancel: AtomicBool::new(true),
+            ..Fake::default()
+        };
+        let (robot, runner, mut rx) = setup(fake);
+        let job = runner.start(0, apple()).unwrap();
+        until(|| at_pregrasp(&robot, &runner)).await;
+        let stopped = runner.stop().await.unwrap();
+        assert!(!stopped.confirmed);
+        assert!(stopped.hold.contains("not confirmed"), "{}", stopped.hold);
+        assert!(!stopped.hold.contains("the arms hold"), "{}", stopped.hold);
+        assert_eq!(ended(&mut rx, job).await, Outcome::Cancelled);
+        let refused = runner.start(0, tangerine()).unwrap_err().to_string();
+        assert!(refused.contains("not confirmed"), "{refused}");
+        assert!(runner.confirm().await.is_err(), "the robot still refuses");
+        assert!(runner.start(0, tangerine()).is_err());
+        robot.refuse_cancel.store(false, Ordering::SeqCst);
+        runner.confirm().await.unwrap();
+        assert_eq!(robot.goals.lock().unwrap()[0].1, "canceled");
+        runner.start(0, tangerine()).unwrap();
+        runner.stop().await;
+    }
+
+    #[tokio::test]
+    async fn a_cancel_that_times_out_is_unconfirmed_until_the_goal_is_seen_ended() {
+        let fake = Fake {
+            cancel_gate: Some(Semaphore::new(0)),
+            ..Fake::default()
+        };
+        let (robot, runner, mut rx) = setup(fake);
+        let runner = runner.cancel_timeout(Duration::from_millis(40));
+        let job = runner.start(0, apple()).unwrap();
+        until(|| at_pregrasp(&robot, &runner)).await;
+        let asked = Instant::now();
+        let stopped = runner.stop().await.unwrap();
+        assert!(
+            asked.elapsed() < Duration::from_secs(1),
+            "the stop gives up"
+        );
+        assert!(!stopped.confirmed);
+        assert!(stopped.hold.contains("not confirmed"), "{}", stopped.hold);
+        assert_eq!(ended(&mut rx, job).await, Outcome::Cancelled);
+        assert!(runner.start(0, tangerine()).is_err());
+        assert!(
+            runner.confirm().await.is_err(),
+            "goal still executing, cancel hangs"
+        );
+        // The late goal ends on its own; the runner sees it and lets go.
+        robot.goals.lock().unwrap()[0].1 = "succeeded".into();
+        runner.confirm().await.unwrap();
+        runner.start(0, tangerine()).unwrap();
+        robot.cancel_gate.as_ref().unwrap().add_permits(10);
+        runner.stop().await;
+    }
+
+    #[tokio::test]
+    async fn a_refused_cancel_of_a_goal_that_came_back_late_is_unconfirmed() {
+        let fake = Fake {
+            refuse_cancel: AtomicBool::new(true),
+            ..Fake::gated()
+        };
+        let (robot, runner, mut rx) = setup(fake);
+        robot.gate.as_ref().unwrap().add_permits(1); // let the open grip through
+        let job = runner.start(0, apple()).unwrap();
+        until(|| {
+            robot
+                .commands()
+                .iter()
+                .any(|l| l.starts_with("move_ee g1 "))
+        })
+        .await;
+        let stop = runner.stop();
+        let release = async {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            robot.gate.as_ref().unwrap().add_permits(1);
+        };
+        let (stopped, ()) = tokio::join!(stop, release);
+        let stopped = stopped.unwrap();
+        assert!(!stopped.confirmed, "{}", stopped.hold);
+        assert_eq!(ended(&mut rx, job).await, Outcome::Cancelled);
+        assert!(runner.start(0, tangerine()).is_err());
     }
 
     #[tokio::test]

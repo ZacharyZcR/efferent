@@ -444,3 +444,32 @@ async fn a_truncated_or_failed_model_reply_moves_nothing() {
         "no refused call entered the conversation"
     );
 }
+
+#[tokio::test]
+async fn an_unconfirmed_stop_is_reported_as_such_and_blocks_the_next_motion() {
+    let fake = Fake {
+        refuse_cancel: std::sync::atomic::AtomicBool::new(true),
+        ..fruit()
+    };
+    let h = Harness::start(
+        fake,
+        vec![
+            (0, calls(&[("c1", "pick", json!({"object": "apple"}))])),
+            (0, calls(&[("c2", "pick", json!({"object": "tangerine"}))])),
+            (0, text("I cannot move until it is safe")),
+        ],
+    );
+    h.say("bring me an apple").await;
+    h.until("move_ee g1 returned").await;
+    h.say("no, the tangerine").await;
+    h.until("model 3 asked").await;
+
+    let replan = h.asked(2);
+    let note = content(replan.last().unwrap());
+    assert!(note.contains("not confirmed"), "{note}");
+    assert!(!note.contains("the arms hold"), "{note}");
+    let seen = h.asked(3);
+    let refused = seen.iter().find(|m| m["tool_call_id"] == "c2").unwrap();
+    assert!(content(refused).contains("not confirmed"), "{refused}");
+    assert!(h.at("move_ee g2").is_none(), "{:?}", h.timeline());
+}
