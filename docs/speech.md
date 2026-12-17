@@ -58,7 +58,7 @@ Every source delivers 16 kHz mono audio to the ear, chunk by chunk, when a micro
 - `--ear-wav FILE`: a recording, played into the ear in real time (any sample rate; resampled).
 - `--ear-cmd CMD`: a shell command that writes 16 kHz mono signed 16-bit little-endian PCM to stdout.
   - Linux (PulseAudio or PipeWire): `parecord --raw --format=s16le --rate=16000 --channels=1`
-  - macOS: `ffmpeg -loglevel quiet -f avfoundation -i ":0" -ac 1 -ar 16000 -f s16le -` (`:0` is the first audio input; list devices with `ffmpeg -f avfoundation -list_devices true -i ""`)
+  - macOS (untested): `ffmpeg -loglevel quiet -f avfoundation -i ":0" -ac 1 -ar 16000 -f s16le -` (`:0` is the first audio input; list devices with `ffmpeg -f avfoundation -list_devices true -i ""`)
 - `"wav"` steps in a `--script`: a recording played into the ear at a scripted moment, for replaying a demo.
 
 The mouth writes each line to `runs/<time>-say/say-N.wav`. With `--mouth-cmd` it also plays it: `paplay` on Linux, `afplay` on macOS. Without a player it only writes the file and stays "speaking" for the length of the audio.

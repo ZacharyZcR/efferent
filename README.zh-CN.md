@@ -137,7 +137,7 @@ cargo build --release --features speech         # 会下载 sherpa-onnx 预编�
 | 逐动作批准 | 已实现（终端验证码）；有单元测试，仿真运行里没用（`--no-approval`） |
 | 底盘移动 | 只有 Python 原型有；它的停止需要单独设计 |
 | 宇树真机 | 计划中 |
-| 实时语音输入输出 | 可选 feature `speech`：离线中文“耳朵”（Silero VAD + Paraformer）和“嘴”（MeloTTS），纯 CPU，支持 Linux 和 macOS。只用 wav 文件里的合成语音测过，还没有真人对着麦克风测过。没有声学回声消除（机器人自己的声音按文本过滤）。 |
+| 实时语音输入输出 | 可选 feature `speech`：离线中文“耳朵”（Silero VAD + Paraformer）和“嘴”（MeloTTS），纯 CPU。只在 Linux 上、用 wav 文件里的合成语音测过（单元测试和两次仿真运行）；还没有真人对着麦克风测过，也还没在 macOS 上跑过（上面的 macOS 命令未经验证）。没有声学回声消除（机器人自己的声音按文本过滤）。 |
 | 打断评测集 | 计划中 |
 
 ## 为什么用 Rust

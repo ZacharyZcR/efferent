@@ -137,7 +137,7 @@ In interactive mode the person and the approval prompt share one terminal; when 
 | Per-action approval | Implemented (terminal code); unit-tested, not used in the simulator run (`--no-approval`) |
 | Driving the base | Python prototype only; its stop needs its own design |
 | Real Unitree hardware | Planned |
-| Realtime speech in and out | Optional feature `speech`: offline Chinese ear (Silero VAD + Paraformer) and mouth (MeloTTS) on CPU, Linux and macOS. Tested on synthesised speech from wav files; not yet with a person at a microphone. No acoustic echo cancellation (the robot's own voice is filtered by text). |
+| Realtime speech in and out | Optional feature `speech`: offline Chinese ear (Silero VAD + Paraformer) and mouth (MeloTTS) on CPU. Run on Linux only, with synthesised speech from wav files (unit tests and two simulator runs); not yet with a person at a microphone, and not yet on macOS (the macOS commands above are untested). No acoustic echo cancellation (the robot's own voice is filtered by text). |
 | Interrupt evaluation suite | Planned |
 
 ## Why Rust
