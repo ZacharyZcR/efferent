@@ -4,7 +4,7 @@
 
 ## Run it
 
-Needs the `unitree_sim_isaaclab` launcher running the supermarket task (`Isaac-Supermarket-Shopping-Assistant-G1D-Dex1-Joint`) **with the robot standing at the produce counter**, forwarded to this machine, and nobody else driving that instance. The DeepSeek key is read from `~/.pi/agent/auth.json` (`deepseek.key`), as in `efferent run`.
+Needs the `unitree_sim_isaaclab` launcher running the supermarket task (`Isaac-Supermarket-Shopping-Assistant-G1D-Dex1-Joint`) **with the robot standing at the produce counter**, forwarded to this machine, and nobody else driving that instance. The DeepSeek key is read from `~/.pi/agent/auth.json` (`deepseek.key`) by default; `--key env:<VAR>` reads it from the environment instead, as in `efferent run`.
 
 ```sh
 ssh -N -L 18091:127.0.0.1:8091 <simulator host>
@@ -14,6 +14,20 @@ cargo build --release
 ```
 
 Defaults: phases `pregrasp,approach,grasp,lift`, kinds `stop,cancel,redirect,resume`, `--repeat 3`. Also `--still-mm` (10), `--observe-s` (5), `--pause-s` (5), `--out` (default `runs/eval-<unix time>/`).
+
+### On the DDS backend
+
+The same options as `efferent run` choose the backend: `--robot dds` with `--urdf`, and `--dds-domain`, `--dds-iface`, `--camera` if needed (see [dds.md](dds.md)). It needs a build with `--features dds` and runs on the simulator's machine, since DDS is on its loopback interface:
+
+```sh
+cargo build --release --features dds
+DEEPSEEK_KEY=... ./target/release/efferent-eval --launcher http://127.0.0.1:8090 --key env:DEEPSEEK_KEY \
+    --robot dds --urdf <g1_d_with_dex1_1.urdf> --phases pregrasp,grasp --kinds stop,redirect --repeat 3
+```
+
+Who has the arms: at start the DDS driver asks the launcher to `release_arms` and takes them over (it refuses if anything else is writing `rt/lowcmd`). It keeps them for the whole run; homing between trials goes through it, and the scene reset still only resets objects. After the last trial (also after Ctrl-C) the driver stops, and the launcher's own driver moves both arms home and opens the grippers, so the launcher holds them again as before the run; then the objects are reset. If that hand-back fails the run reports it, and the arms stay where the simulator applied the last DDS command. The driver's trace is `dds.jsonl` in the run directory; every trial log's `eval` line names the backend.
+
+The phase timings below are wall seconds into a phase on either backend. DDS motions are slower, so the same 1.5 s into `pregrasp` finds the DDS arm much earlier on its way (see [dds.md](dds.md)).
 
 Before the first trial it homes both arms, resets the objects and checks that an apple and a tangerine can be planned; if not (robot not at the counter) it stops. After the last trial it homes and resets again. Ctrl-C ends the trial in progress the normal way (stop, hold) and starts no new one. Three invalid trials in a row stop the run.
 
@@ -81,7 +95,7 @@ The runtime's driver has an allowlist without `reset_sim`: nothing a model or a 
 
 ## Known limits
 
-- **Simulation only, one backend, one model.** Isaac Sim through the launcher at about 0.33× real time, DeepSeek V4.1 Flash. Arm motion runs at simulation speed, so phase durations and `wall_s` are longer than on a robot; `hold_ms` and model times are not scaled.
+- **Simulation only, one model.** Isaac Sim at about 0.33× real time, through the launcher's move_ee or over Unitree DDS, DeepSeek V4.1 Flash. Arm motion runs at simulation speed, so phase durations and `wall_s` are longer than on a robot; `hold_ms` and model times are not scaled.
 - **Text, not speech.** Utterances are injected as text at an exact moment. A real person's timing and the speech pipeline are not covered.
 - **Fixed sentences, one language.** The same Chinese sentence for every trial of a kind. The model's understanding of paraphrases is not measured.
 - **The model is not deterministic.** It is called with its default sampling; repeated trials measure the spread, they cannot replay one exact run. The simulator's scene reset is the same every time, but its physics is not bit-for-bit reproducible either.

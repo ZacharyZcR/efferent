@@ -97,6 +97,18 @@ pub async fn prepare<R: Robot>(robot: &R, reset: &SceneReset) -> Result<(), Erro
     Ok(())
 }
 
+/// Give the arms back to the launcher after a run on another driver (DDS), which must have stopped
+/// commanding: grippers open and both arms home through `robot` (the launcher's own driver, whose move_ee
+/// then keeps holding them), objects reset. Unlike [`prepare`], an arm already at rest is moved too: the
+/// launcher only holds an arm it has moved itself.
+pub async fn hand_back<R: Robot>(robot: &R, reset: &SceneReset) -> Result<(), Error> {
+    for arm in [Arm::Left, Arm::Right] {
+        run_plan(robot, &skill::gripper(arm, false)?, arm).await?;
+        run_plan(robot, &skill::home(arm)?, arm).await?;
+    }
+    reset.objects().await
+}
+
 async fn run_plan<R: Robot>(robot: &R, plan: &skill::Plan, arm: Arm) -> Result<(), Error> {
     for step in plan.steps() {
         let id = match step.action {

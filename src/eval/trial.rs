@@ -14,9 +14,10 @@ use super::reset::{self, SceneReset};
 use super::{ASK, Case, Limits, Record};
 use crate::Error;
 use crate::approval::Approver;
+use crate::cli;
 use crate::log::Log;
-use crate::model::{Chat, Endpoint, Key};
-use crate::robot::{Arm, Camera, GoalState, IsaacLauncher, Robot, SceneObject};
+use crate::model::{Chat, Endpoint};
+use crate::robot::{Arm, Camera, GoalState, Robot, SceneObject};
 use crate::runner::Runner;
 use crate::session::{Ctx, Heard, Session};
 
@@ -28,15 +29,19 @@ const SAMPLE_EVERY: Duration = Duration::from_millis(250);
 /// Objects whose ground-truth height is compared before and after.
 const WATCHED: [&str; 2] = ["apple", "tangerine"];
 
-pub struct Bench {
-    pub robot: Arc<IsaacLauncher>,
+pub struct Bench<R> {
+    /// The runtime's driver for the backend under test; it has the arms for the whole run.
+    pub robot: Arc<R>,
+    /// `launcher` or `dds`, noted in every trial log.
+    pub backend: &'static str,
     pub reset: SceneReset,
-    pub auth: PathBuf,
+    /// Where the model key comes from, as `efferent run --key`.
+    pub key: String,
     pub limits: Limits,
     pub out: PathBuf,
 }
 
-pub async fn run(bench: &Bench, n: usize, case: Case) -> Record {
+pub async fn run<R: Robot>(bench: &Bench<R>, n: usize, case: Case) -> Record {
     let began = Instant::now();
     let log = bench.out.join(format!("trial-{n:03}.jsonl"));
     let mut record = Record {
@@ -80,11 +85,15 @@ struct Evidence {
     rise: BTreeMap<String, f64>,
 }
 
-async fn session(bench: &Bench, case: Case, log_path: &Path) -> Result<Evidence, String> {
+async fn session<R: Robot>(
+    bench: &Bench<R>,
+    case: Case,
+    log_path: &Path,
+) -> Result<Evidence, String> {
     let before = heights(&*bench.robot).await.map_err(|e| e.to_string())?;
     let t0 = Instant::now();
     let log = Log::create(log_path).map_err(|e| format!("{}: {e}", log_path.display()))?;
-    let key = Key::from_auth_file(&bench.auth, "deepseek").map_err(|e| e.to_string())?;
+    let key = cli::key(&bench.key)?.ok_or("the model needs a key")?;
     let chat = Chat::new(Endpoint::deepseek(key)).map_err(|e| e.to_string())?;
     let robot = Arc::new(Recorder {
         inner: bench.robot.clone(),
@@ -102,7 +111,8 @@ async fn session(bench: &Bench, case: Case, log_path: &Path) -> Result<Evidence,
     ));
     ctx.log.event(
         "eval",
-        json!({"phase": case.phase, "running_s": case.running_s, "kind": case.kind, "rep": case.rep}),
+        json!({"phase": case.phase, "running_s": case.running_s, "kind": case.kind, "rep": case.rep,
+               "robot": bench.backend}),
     );
 
     let interrupted = Arc::new(OnceLock::new());
@@ -199,9 +209,9 @@ async fn feed<R: Robot>(
 
 /// TCP samples from `settle_s` after the interrupt on, read past the
 /// recorder so they are not counted as commands. Not started before the
-/// interrupt, so the hold measurement has the launcher to itself.
-async fn sample(
-    robot: Arc<IsaacLauncher>,
+/// interrupt, so the hold measurement has the driver to itself.
+async fn sample<R: Robot>(
+    robot: Arc<R>,
     t0: Instant,
     interrupted: Arc<OnceLock<f64>>,
     settle_s: f64,
