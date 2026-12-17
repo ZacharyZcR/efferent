@@ -300,8 +300,18 @@ mod tests {
         assert_eq!(lowcmd_crc(&c), 0x0c60_fca9);
         let mut zeroed: LowCmd = unsafe { std::mem::zeroed() };
         zeroed.mode_machine = 3;
-        zeroed.motor_cmd[18] = c.motor_cmd[18];
-        zeroed.motor_cmd[33] = c.motor_cmd[33];
+        // Field by field: copying a whole MotorCmd may carry the source's
+        // undefined padding bytes into `zeroed`.
+        for i in [18, 33] {
+            let (src, dst) = (&c.motor_cmd[i], &mut zeroed.motor_cmd[i]);
+            dst.mode = src.mode;
+            dst.q = src.q;
+            dst.dq = src.dq;
+            dst.tau = src.tau;
+            dst.kp = src.kp;
+            dst.kd = src.kd;
+            dst.reserve = src.reserve;
+        }
         zeroed.reserve[2] = 7;
         assert_eq!(raw_crc(&zeroed), 0x0c60_fca9);
     }
