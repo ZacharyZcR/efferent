@@ -784,6 +784,10 @@ pub(crate) mod tests {
         pub grip_delay: Duration,
         /// The next this many `move_ee` goals succeed immediately instead of staying `executing`.
         pub auto_succeed_moves: std::sync::atomic::AtomicUsize,
+        /// Message and pos_err_mm every goal reports.
+        pub report: Mutex<(String, Value)>,
+        /// What `locate` finds; `None`: an error.
+        pub located: Mutex<Option<[f64; 3]>>,
     }
 
     impl Fake {
@@ -877,10 +881,11 @@ pub(crate) mod tests {
                 .find(|g| g.0 == id)
                 .map(|g| (g.1.clone(), g.2.clone()))
                 .unwrap();
+            let (message, pos_err_mm) = self.report.lock().unwrap().clone();
             Ok(GoalState {
                 status,
-                message: String::new(),
-                pos_err_mm: Value::Null,
+                message,
+                pos_err_mm,
                 result,
             })
         }
@@ -974,6 +979,26 @@ pub(crate) mod tests {
 
         async fn alive(&self) -> Result<(), Error> {
             self.reachable(None)
+        }
+
+        async fn snap(&self, camera: Camera) -> Result<crate::vision::Snapshot, Error> {
+            self.record(format!("snap {}", camera.name()));
+            Ok(crate::vision::Snapshot {
+                jpeg: vec![],
+                views: vec![],
+            })
+        }
+
+        async fn locate(
+            &self,
+            object: &str,
+            snaps: &[crate::vision::Snapshot],
+        ) -> Result<[f64; 3], Error> {
+            self.record(format!("locate {object} in {} pictures", snaps.len()));
+            self.located
+                .lock()
+                .unwrap()
+                .ok_or_else(|| Error::new("not visible"))
         }
     }
 
@@ -1521,5 +1546,136 @@ pub(crate) mod tests {
         // Clearing paused also rejects resume.
         runner.clear_paused();
         assert!(runner.resume_plan().is_err());
+    }
+
+    /// A grasp descent (marked contact_ok_mm 15) and a close.
+    fn descent(contact_ok_mm: Option<f64>) -> Plan {
+        let mut grasp = skill::Step {
+            phase: "grasp",
+            action: Action::Move {
+                arm: Arm::Left,
+                pos: [0.43, 0.13, 0.706],
+                quat_xyzw: [0.0, 0.5736, 0.0, 0.8192],
+            },
+            contact_ok_mm,
+        };
+        let close = skill::Step {
+            phase: "close",
+            action: Action::Grip {
+                arm: Arm::Left,
+                close: true,
+            },
+            contact_ok_mm: None,
+        };
+        grasp.contact_ok_mm = contact_ok_mm;
+        Plan::new("pick", vec![grasp, close], json!({})).unwrap()
+    }
+
+    async fn stall(contact_ok_mm: Option<f64>, short_mm: f64) -> (Outcome, Vec<String>) {
+        let fake = Fake::default();
+        *fake.report.lock().unwrap() = (
+            format!("stalled: no progress for 2.5 s at left {short_mm} mm / 1.0 deg"),
+            json!({"left": short_mm}),
+        );
+        let (robot, runner, mut rx) = setup(fake);
+        let job = runner
+            .start(runner.epoch(), descent(contact_ok_mm))
+            .unwrap();
+        until(|| robot.commands().iter().any(|c| c.starts_with("move_ee g1"))).await;
+        robot.set_goal_status("g1", "aborted");
+        let outcome = ended(&mut rx, job).await;
+        (outcome, robot.commands())
+    }
+
+    #[tokio::test]
+    async fn a_marked_descent_that_stops_on_contact_close_enough_counts_as_reached() {
+        let (outcome, commands) = stall(Some(15.0), 10.0).await;
+        assert!(matches!(outcome, Outcome::Done { .. }), "{outcome:?}");
+        assert!(
+            commands.iter().any(|c| c == "grip left close"),
+            "{commands:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_marked_descent_that_stops_too_far_short_fails() {
+        let (outcome, commands) = stall(Some(15.0), 17.1).await;
+        assert!(matches!(outcome, Outcome::Failed { .. }), "{outcome:?}");
+        assert!(
+            !commands.iter().any(|c| c.starts_with("grip")),
+            "{commands:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_unmarked_motion_that_stops_on_contact_fails() {
+        let (outcome, commands) = stall(None, 2.0).await;
+        assert!(matches!(outcome, Outcome::Failed { .. }), "{outcome:?}");
+        assert!(
+            !commands.iter().any(|c| c.starts_with("grip")),
+            "{commands:?}"
+        );
+    }
+
+    const HEAD: [f64; 3] = [0.43, 0.13, 0.706];
+
+    async fn locate_then(head: [f64; 3], found: Option<[f64; 3]>) -> (Outcome, Vec<String>) {
+        let fake = Fake {
+            auto_succeed_moves: std::sync::atomic::AtomicUsize::new(10),
+            ..Fake::default()
+        };
+        *fake.located.lock().unwrap() = found;
+        let (robot, runner, mut rx) = setup(fake);
+        let plan = skill::wrist_views("apple", head).unwrap();
+        let job = runner.start(runner.epoch(), plan).unwrap();
+        let outcome = ended(&mut rx, job).await;
+        (outcome, robot.commands())
+    }
+
+    fn moves_after_locate(commands: &[String]) -> Vec<String> {
+        let at = commands
+            .iter()
+            .position(|c| c.starts_with("locate"))
+            .unwrap();
+        commands[at..]
+            .iter()
+            .filter(|c| c.starts_with("move_ee g") && !c.ends_with("returned"))
+            .cloned()
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn the_rest_of_a_plan_is_made_from_what_the_wrist_camera_saw() {
+        let (outcome, commands) = locate_then(HEAD, Some([0.432, 0.128, 0.704])).await;
+        assert!(matches!(outcome, Outcome::Done { .. }), "{outcome:?}");
+        assert!(
+            commands.iter().any(|c| c == "locate apple in 2 pictures"),
+            "{commands:?}"
+        );
+        let moves = moves_after_locate(&commands);
+        assert_eq!(moves.len(), 3, "approach, grasp, lift: {moves:?}");
+        assert!(moves[1].contains("[0.432, 0.128, 0.704]"), "{moves:?}");
+    }
+
+    #[tokio::test]
+    async fn a_remade_plan_that_fails_its_checks_sends_nothing() {
+        // 35 mm from the head's estimate; 25 mm from it but the grasp below the workspace (z >= 0.62)
+        for (head, found) in [
+            (HEAD, [0.43, 0.165, 0.706]),
+            ([0.43, 0.13, 0.64], [0.43, 0.13, 0.615]),
+        ] {
+            let (outcome, commands) = locate_then(head, Some(found)).await;
+            let Outcome::Failed { error } = &outcome else {
+                panic!("{outcome:?}");
+            };
+            assert!(
+                error.contains("not trusted") || error.contains("outside"),
+                "{error}"
+            );
+            assert!(moves_after_locate(&commands).is_empty(), "{commands:?}");
+        }
+        let (outcome, commands) = locate_then(HEAD, None).await;
+        assert!(matches!(outcome, Outcome::Failed { .. }), "{outcome:?}");
+        assert!(moves_after_locate(&commands).is_empty(), "{commands:?}");
     }
 }

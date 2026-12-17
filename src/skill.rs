@@ -368,7 +368,7 @@ fn head_view(object: &str, hiding: &[Arm]) -> Result<Plan, Error> {
 }
 
 /// Vision, second stage: from the head's estimate `centre`, two wrist pictures above the pregrasp point.
-fn wrist_views(object: &str, centre: [f64; 3]) -> Result<Plan, Error> {
+pub(crate) fn wrist_views(object: &str, centre: [f64; 3]) -> Result<Plan, Error> {
     let arm = arm_for(centre[1]);
     let camera = if arm == Arm::Left {
         Camera::LeftWrist
