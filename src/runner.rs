@@ -871,6 +871,22 @@ pub(crate) mod tests {
             Err(Error::new("robot: could not connect"))
         }
 
+        fn arm_or_grip_executing(&self) -> bool {
+            self.goals
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(id, st, _)| !id.starts_with('d') && st == "executing")
+        }
+
+        fn drive_executing(&self) -> bool {
+            self.goals
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(id, st, _)| id.starts_with('d') && st == "executing")
+        }
+
         async fn pass(&self) {
             if let Some(gate) = &self.gate {
                 gate.acquire().await.unwrap().forget();
@@ -881,6 +897,9 @@ pub(crate) mod tests {
     impl Robot for Fake {
         async fn move_ee(&self, arm: Arm, pos: [f64; 3], _q: [f64; 4]) -> Result<String, Error> {
             self.reachable(Some("move_ee"))?;
+            if self.drive_executing() {
+                return Err(Error::new("move_ee: base is driving"));
+            }
             let id = {
                 let mut goals = self.goals.lock().unwrap();
                 let n = goals
@@ -918,7 +937,7 @@ pub(crate) mod tests {
                 .iter()
                 .find(|g| g.0 == id)
                 .map(|g| (g.1.clone(), g.2.clone()))
-                .unwrap();
+                .ok_or_else(|| Error::new(format!("unknown goal {id}")))?;
             let (message, pos_err_mm) = self.report.lock().unwrap().clone();
             Ok(GoalState {
                 status,
@@ -938,14 +957,19 @@ pub(crate) mod tests {
                 return Err(Error::new("cancel_goal: refused"));
             }
             self.record(format!("cancel_goal {id}"));
-            for g in self.goals.lock().unwrap().iter_mut().filter(|g| g.0 == id) {
-                g.1 = "canceled".into();
-            }
+            let mut goals = self.goals.lock().unwrap();
+            let Some(g) = goals.iter_mut().find(|g| g.0 == id) else {
+                return Err(Error::new(format!("unknown goal {id}")));
+            };
+            g.1 = "canceled".into();
             Ok("canceled".into())
         }
 
         async fn grip(&self, arm: Arm, close: bool) -> Result<String, Error> {
             self.reachable(Some("grip"))?;
+            if self.drive_executing() {
+                return Err(Error::new("grip: base is driving"));
+            }
             let id = {
                 let mut goals = self.goals.lock().unwrap();
                 let n = goals.iter().filter(|g| g.0.starts_with("grip")).count() + 1;
@@ -994,6 +1018,9 @@ pub(crate) mod tests {
 
         async fn drive(&self, forward_m: f64, turn_rad: f64) -> Result<String, Error> {
             self.reachable(Some("drive"))?;
+            if self.arm_or_grip_executing() {
+                return Err(Error::new("drive: arm or gripper is moving"));
+            }
             let id = {
                 let mut goals = self.goals.lock().unwrap();
                 let id = format!(

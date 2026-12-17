@@ -19,6 +19,7 @@
 pub mod approval;
 pub mod base;
 pub mod cli;
+pub mod conformance;
 pub mod dds;
 pub mod eval;
 pub mod kin;
