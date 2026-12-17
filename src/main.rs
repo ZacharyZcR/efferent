@@ -43,7 +43,7 @@ enum Command {
         #[arg(long, default_value = "http://127.0.0.1:8090")]
         launcher: String,
         #[command(flatten)]
-        robot: RobotArgs,
+        robot: Box<RobotArgs>,
         #[command(flatten)]
         vision: VisionArgs,
         #[command(flatten)]
@@ -150,7 +150,7 @@ async fn main() {
             std::process::exit(2);
         }
     };
-    if let Err(e) = run(script, no_approval, &launcher, robot, see, chat, speech).await {
+    if let Err(e) = run(script, no_approval, &launcher, *robot, see, chat, speech).await {
         eprintln!("efferent: {e}");
         std::process::exit(1);
     }
