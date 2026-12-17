@@ -39,7 +39,7 @@ The launcher HTTP client only connects to loopback (`http://127.0.0.1`, `http://
 
 Tool allowlists are checked before any request leaves the process:
 
-- `IsaacLauncher::new` (`--robot launcher`): `move_ee`, `get_goal`, `cancel_goal`, `set_gripper`, `scene_get_objects`, `get_ee_pose`, `sim_status`, and `GET /api/camera`. It cannot call `reset_sim`, `launch_sim`, `stop_sim`, `drive_base`, or `release_arms`.
+- `IsaacLauncher::new` (`--robot launcher`): `move_ee`, `get_goal`, `cancel_goal`, `set_gripper`, `scene_get_objects`, `get_ee_pose`, `sim_status`, `GET /api/camera`, and `GET /api/state?dds=1`. It cannot call `reset_sim`, `launch_sim`, `stop_sim`, `drive_base`, or `release_arms`.
 - `IsaacLauncher::perception` (`--robot dds`): `scene_get_objects`, `release_arms`, `sim_status`, and `GET /api/camera`. It cannot command arms or grippers through the launcher.
 - `SceneReset` (used only by `efferent-eval`, never handed to `Session` or `Runner`): `reset_sim` (`kind=object`).
 

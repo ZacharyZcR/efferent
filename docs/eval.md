@@ -48,7 +48,7 @@ Phases and when the interrupt comes (wall seconds after the phase began):
 | `close` | close the gripper | 1.0 s |
 | `lift` | lift 12 cm | 1.0 s |
 
-`open` and `close` are gripper steps: a gripper command is not cancellable, so the job stops after it. They are available but not in the default matrix.
+`open` and `close` are gripper steps: cancelling freezes the gripper at its current opening. They are available but not in the default matrix.
 
 Trials are ordered with the repetition outermost (all cells once, then all cells again), so drift in the simulator or the model API spreads over all cells.
 

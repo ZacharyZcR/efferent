@@ -88,7 +88,7 @@
         <details>
           <summary>停止未获确认时会怎样？</summary>
           <p>运行时会等到目标结束，或重试取消成功。若命令失败且机器人失联，任务中止，连取消也不再发。只有机器人恢复应答、上个目标处理完，才允许新动作。</p>
-          <p>在途手臂目标的 ID 一返回就会被取消。已经发出的夹爪指令要执行完，任务才会停。 <a href="https://github.com/ZacharyZcR/efferent/blob/main/src/runner.rs">runner.rs ↗</a></p>
+          <p>手臂和夹爪目标均按 ID 取消；在途目标的 ID 一返回就会被取消，保持当前姿态或开度。 <a href="https://github.com/ZacharyZcR/efferent/blob/main/src/runner.rs">runner.rs ↗</a></p>
         </details>
       </div>
     </section>

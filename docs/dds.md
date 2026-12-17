@@ -51,7 +51,7 @@ The client is a minimal ZMTP 3.0 implementation (`src/teleimager.rs`, NULL secur
 - **A motion is a straight TCP line**, cut into steps of at most 5 mm / 2°; each step is solved by IK starting from the previous one, so the arm stays on one configuration. IK keeps every joint 0.05 rad inside its limits. If a step needs a joint to move more than 0.2 rad, that step is solved again in eight parts; if the parts are not much smaller (a jump to another arm configuration) the goal is refused and nothing moves. A goal that cannot be reached along the line is refused the same way.
 - **Timing is robot time** (the state's tick), so a simulator slower than real time does not speed motions up. Peak speeds: 0.1 m/s along the line, 0.6 rad/s of TCP rotation, 0.6 rad/s per joint, on a minimum-jerk profile.
 - **Settling**: after the trajectory ends, the goal succeeds once the TCP is within 5 mm / 2° for 0.3 s. A small integral term corrects steady offsets (friction in the simulator), at most 0.15 rad per joint. Not within tolerance 5 s after the end: aborted, holding.
-- **Gripper**: Dex1 position ramp over 1 s, done when the motor is still for 0.3 s; holding means the measured opening stays more than 3 mm wider than commanded.
+- **Gripper**: Dex1 position ramp over 1 s, done when the motor is still for 0.3 s; holding means the measured opening stays more than 3 mm wider than commanded. Cancelling a gripper goal freezes it at its current opening.
 
 ## Hold and stop
 
@@ -59,7 +59,7 @@ Hold means the fast loop keeps sending the current setpoint; it never means it s
 
 | Event | What the arm does |
 |---|---|
-| Goal cancelled (interrupt) | Freezes at the setpoint of that instant, velocity target zero, no feed-forward of the motion. `cancel_goal` returns once that frame has been sent. |
+| Goal cancelled (interrupt) | Arm or gripper freezes at the setpoint of that instant, velocity target zero, no feed-forward of the motion. `cancel_goal` returns once that frame has been sent. |
 | Follow error (a joint more than 0.5 rad from its setpoint) | Goal aborted; holds the measured pose. |
 | Robot state lost for 3 s | Every goal aborted; setpoints frozen; commands keep going out. |
 | Another `rt/lowcmd` writer | Driver stops commanding; goals report the conflict. |

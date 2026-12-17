@@ -23,7 +23,7 @@ The recordings and the tables below cover different runs. Playback follows robot
 Three loops let the robot keep listening during motion. The **model** calls skills, the **runtime** validates plans and streams job progress, and the **robot driver** turns goals into commands and holds the pose on cancellation.
 
 1. **Interrupt.** An incoming utterance invalidates the current model turn. Its pending actions can no longer start.
-2. **Hold.** The runner cancels the arm goal by ID. The driver holds the pose. A gripper command already in progress finishes before the job stops.
+2. **Hold.** The runner cancels the active arm or gripper goal by ID. The driver holds the current pose or gripper opening.
 3. **Replan.** The model gets the correction and the interrupted task. A new job waits for the old job to exit.
 
 <details>
