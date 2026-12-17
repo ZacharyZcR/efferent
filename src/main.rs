@@ -41,7 +41,7 @@ enum Command {
         #[command(flatten)]
         robot: RobotArgs,
         #[command(flatten)]
-        model: ModelArgs,
+        model: Box<ModelArgs>,
         #[cfg(feature = "speech")]
         #[command(flatten)]
         speech: speech_cli::Args,
@@ -137,7 +137,7 @@ async fn main() {
             return;
         }
     };
-    let chat = match endpoint(model).and_then(|e| Chat::new(e).map_err(|e| e.to_string())) {
+    let chat = match endpoint(*model).and_then(|e| Chat::new(e).map_err(|e| e.to_string())) {
         Ok(chat) => chat,
         Err(e) => {
             eprintln!("efferent: {e}");
