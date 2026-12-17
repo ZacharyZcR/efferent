@@ -901,3 +901,55 @@ async fn resume_requires_approval() {
     let _ = session.await;
     let _ = std::fs::remove_file(log);
 }
+
+#[tokio::test]
+async fn immediate_resume_on_stop_turn_is_refused_until_person_asks() {
+    let fake = Fake {
+        auto_succeed_moves: AtomicUsize::new(3),
+        ..fruit()
+    };
+    let h = Harness::start(
+        fake,
+        vec![
+            (0, calls(&[("c1", "pick", json!({"object": "apple"}))])),
+            // Model tries to override the person's "stop" by calling resume on the same turn.
+            (0, calls(&[("c2", "resume", json!({}))])),
+            (0, text("Okay, staying stopped.")),
+            // After the person explicitly asks to continue, resume is allowed.
+            (0, calls(&[("c3", "resume", json!({}))])),
+            (0, text("Apple lifted.")),
+        ],
+    );
+    h.say("bring me an apple").await;
+    h.until("move_ee g4 returned").await; // paused in `lift`
+    h.say("stop").await;
+    h.until("cancel_goal g4").await;
+    h.until("model 3 asked").await;
+
+    let cancel = h.at("cancel_goal g4").unwrap();
+    let seen3 = h.asked(3);
+    let refused = seen3.iter().find(|m| m["tool_call_id"] == "c2").unwrap();
+    assert!(
+        content(refused).contains("resume only after the person asks"),
+        "{refused}"
+    );
+    assert!(
+        h.timeline()[cancel + 1..]
+            .iter()
+            .all(|l| !l.starts_with("move_ee") && !l.starts_with("grip")),
+        "immediate resume on stop turn must send zero motion commands: {:?}",
+        &h.timeline()[cancel + 1..]
+    );
+
+    // Now the person asks to continue; resume runs lift and reports prior gripper reading.
+    h.robot.auto_succeed_moves.store(1, Ordering::SeqCst);
+    h.say("go on").await;
+    h.until("model 5 asked").await;
+
+    let seen5 = h.asked(5);
+    let done = content(seen5.last().unwrap());
+    assert!(
+        done.contains("job 2 done") && done.contains("\"holding\":true"),
+        "expected carried gripper reading in done message: {done}"
+    );
+}

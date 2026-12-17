@@ -98,6 +98,8 @@ struct Status {
     /// cancelling its goal. `stop` then waits for the job to report.
     in_flight: bool,
     progress: Value,
+    /// Last completed gripper reading in this job, carried over if resumed.
+    gripper: Value,
     /// Set by the job when it cancelled its own goal after a stop: the
     /// report and whether the robot confirmed it.
     hold: Option<(String, bool)>,
@@ -119,8 +121,10 @@ struct Paused {
     job: u64,
     plan: Plan,
     step: usize,
-    /// True right after `stop()` so the very next person utterance (e.g. "go on")
-    /// may call `resume`; a further utterance without resuming clears it.
+    gripper: Value,
+    /// True right after `stop()`: the person has not spoken again since the
+    /// stop, so `resume` is refused until the next person utterance flips it
+    /// to false; a further utterance without resuming clears `paused`.
     fresh: bool,
 }
 
@@ -215,14 +219,21 @@ impl<R: Robot> Runner<R> {
     }
 
     /// Build and re-validate a plan for the remaining steps of the just-stopped
-    /// job. Returns the interrupted job's id alongside the validated plan so
-    /// `start_resume` can verify nothing invalidated it while awaiting approval.
+    /// job. Refused while `paused.fresh` is still true (the person has not
+    /// spoken again since the stop). Returns the interrupted job's id alongside
+    /// the validated plan so `start_resume` can verify nothing invalidated it
+    /// while awaiting approval.
     pub fn resume_plan(&self) -> Result<(u64, Plan), Error> {
         let paused = self
             .lock()
             .paused
             .clone()
             .ok_or_else(|| Error::new("no interrupted task to resume"))?;
+        if paused.fresh {
+            return Err(Error::new(
+                "rejected: resume only after the person asks for it",
+            ));
+        }
         let remaining = paused
             .plan
             .steps()
@@ -244,7 +255,7 @@ impl<R: Robot> Runner<R> {
     }
 
     /// Start a validated resume plan, succeeding only if `paused_job` is still
-    /// the active paused job (no newer motion or speech invalidated it).
+    /// the active paused job and the person has spoken since the stop.
     pub fn start_resume(&self, epoch: u64, paused_job: u64, plan: Plan) -> Result<u64, Error> {
         self.start_inner(epoch, Some(paused_job), plan)
     }
@@ -272,20 +283,31 @@ impl<R: Robot> Runner<R> {
                 job.plan.kind()
             )));
         }
-        if let Some(expected) = expect_paused
-            && inner.paused.as_ref().is_none_or(|p| p.job != expected)
-        {
-            return Err(Error::new(
-                "rejected: the interrupted task is no longer resumable",
-            ));
-        }
+        let initial_gripper = if let Some(expected) = expect_paused {
+            let Some(paused) = inner.paused.as_ref().filter(|p| p.job == expected) else {
+                return Err(Error::new(
+                    "rejected: the interrupted task is no longer resumable",
+                ));
+            };
+            if paused.fresh {
+                return Err(Error::new(
+                    "rejected: resume only after the person asks for it",
+                ));
+            }
+            paused.gripper.clone()
+        } else {
+            Value::Null
+        };
         // Any new motion (including consuming the resume itself) invalidates the paused plan.
         inner.paused = None;
         inner.next_id += 1;
         let id = inner.next_id;
         let cancel = Arc::new(AtomicBool::new(false));
         let cancel_notify = Arc::new(Notify::new());
-        let status = Arc::new(Mutex::new(Status::default()));
+        let status = Arc::new(Mutex::new(Status {
+            gripper: initial_gripper.clone(),
+            ..Status::default()
+        }));
         let tail = inner.tail.take();
         let saved_plan = plan.clone();
         let work = Work {
@@ -297,6 +319,7 @@ impl<R: Robot> Runner<R> {
             status: status.clone(),
             blocked: self.blocked.clone(),
             cancel_timeout: self.cancel_timeout,
+            initial_gripper,
         };
         let handle = tokio::spawn(async move {
             if let Some(tail) = tail {
@@ -355,7 +378,7 @@ impl<R: Robot> Runner<R> {
             } = inner.current.take()?;
             cancel.store(true, Ordering::SeqCst);
             cancel_notify.notify_one();
-            let (goal, in_flight, step, phase, progress) = {
+            let (goal, in_flight, step, phase, progress, gripper) = {
                 let mut s = status.lock().unwrap();
                 (
                     s.goal.take(),
@@ -363,6 +386,7 @@ impl<R: Robot> Runner<R> {
                     s.step,
                     s.phase,
                     s.progress.clone(),
+                    s.gripper.clone(),
                 )
             };
             let kind = plan.kind();
@@ -372,6 +396,7 @@ impl<R: Robot> Runner<R> {
                 job: id,
                 plan,
                 step,
+                gripper,
                 fresh: true,
             });
             let (tx, report) = oneshot::channel();
@@ -475,6 +500,7 @@ struct Work<R> {
     status: Arc<Mutex<Status>>,
     blocked: Block,
     cancel_timeout: Duration,
+    initial_gripper: Value,
 }
 
 impl<R: Robot> Work<R> {
@@ -483,7 +509,7 @@ impl<R: Robot> Work<R> {
     }
 
     async fn run(&self, plan: &Plan) -> Outcome {
-        let mut gripper = Value::Null;
+        let mut gripper = self.initial_gripper.clone();
         for (idx, step) in plan.steps().iter().enumerate() {
             if self.cancelled() {
                 return Outcome::Cancelled;
@@ -503,7 +529,8 @@ impl<R: Robot> Work<R> {
             match self.run_goal(step.phase, &step.action).await {
                 Ok(result) => {
                     if matches!(step.action, Action::Grip { .. }) {
-                        gripper = result;
+                        gripper = result.clone();
+                        self.status.lock().unwrap().gripper = result;
                     }
                 }
                 Err(_) if self.cancelled() => return Outcome::Cancelled,
@@ -1330,7 +1357,12 @@ pub(crate) mod tests {
         assert_eq!(stopped.phase, "lift");
         assert_eq!(ended(&mut rx, job1).await, Outcome::Cancelled);
 
-        // Resume builds a re-validated plan containing only the remaining `lift` step.
+        // Immediately after stop (before the person speaks again), resume is refused.
+        let err = runner.resume_plan().unwrap_err().to_string();
+        assert!(err.contains("resume only after the person asks"), "{err}");
+
+        // Once the person speaks again, resume builds a re-validated plan for `lift`.
+        runner.note_speech();
         let (paused_job, plan) = runner.resume_plan().unwrap();
         assert_eq!(paused_job, job1);
         assert_eq!(plan.steps().len(), 1);
@@ -1341,7 +1373,14 @@ pub(crate) mod tests {
         robot.auto_succeed_moves.store(1, Ordering::SeqCst);
         let job2 = runner.start_resume(0, paused_job, plan).unwrap();
         let outcome = ended(&mut rx, job2).await;
-        assert!(matches!(outcome, Outcome::Done { .. }), "{outcome:?}");
+        let Outcome::Done { result } = outcome else {
+            panic!("expected done, got {outcome:?}");
+        };
+        assert_eq!(
+            result["gripper"],
+            json!({"holding": true}),
+            "resumed lift should carry forward the prior close gripper reading: {result}"
+        );
         assert!(runner.finish(job2));
         // Consumed once: cannot resume again without another stop.
         assert!(runner.resume_plan().is_err());
@@ -1369,7 +1408,8 @@ pub(crate) mod tests {
         assert!(stopped.resumable);
         assert_eq!(ended(&mut rx, job1).await, Outcome::Cancelled);
 
-        // Snapshot before another action runs.
+        // Snapshot after the person speaks again, before another action runs.
+        runner.note_speech();
         let (paused_job, stale_plan) = runner.resume_plan().unwrap();
         // Starting any other action invalidates the saved paused job.
         let job2 = runner.start(0, skill::home(Arm::Right).unwrap()).unwrap();
