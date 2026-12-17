@@ -3,7 +3,6 @@
   --bg: #151820;
   --paper: #f3f7f8;
   --muted: #b3bfca;
-  --dim: #96a7b6;
   --edge: #333d49;
   --panel: #1c212b;
   --teal: #2da697;
@@ -88,7 +87,7 @@ h1 span { color: var(--mint) }
 .tabs { gap: 26px; margin-bottom: 20px }
 .tabs button { font-size: 16px; color: var(--muted); border-bottom: 2px solid transparent; padding-bottom: 8px }
 .tabs button[aria-pressed=true], .tabs button:hover { color: var(--mint); border-color: currentColor }
-.screen { border-radius: 12px; background: var(--panel); border: 1px solid var(--edge); aspect-ratio: 16/9; width: 100%; display: grid; place-items: center; color: var(--dim); font: 15px var(--mono) }
+.screen { border-radius: 12px; background: var(--panel); border: 1px solid var(--edge); aspect-ratio: 16/9; width: 100%; display: block; object-fit: contain }
 .recording figcaption, .note { font-size: 15px; margin-top: 16px; color: var(--muted) }
 .steps { list-style: none; padding: 0; margin-top: 55px }
 .steps li { position: relative; padding: 0 0 28px 55px }

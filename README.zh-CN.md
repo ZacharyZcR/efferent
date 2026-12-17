@@ -8,9 +8,13 @@
 
 “帮我拿一个苹果。”左臂伸了出去。“不对，拿橘子，不要苹果了。”手臂保持姿态，模型重新规划，右臂拿起橘子。
 
-<!-- Redirect demo GIF -->
+[![Isaac Sim 中用文本打断抓取，从苹果改为橘子](media/demo-redirect.gif)](media/demo-redirect.mp4)
+
+[文本打断](media/demo-redirect.mp4) · [语音回放](media/demo-voice.mp4) · [宇树 DDS](media/demo-dds.mp4) · [录像说明与日志](media/README.md)
 
 > **仅限仿真**。同一份抓取技能已在 Isaac launcher 和宇树 DDS 两个后端跑通。仿真与真机共用接口是目标，Efferent 还没在真机上跑过。
+
+录像与下方实测表来自不同次运行。通常按仿真时间播放，打断到新任务开始及语音播放期间按墙钟原速播放。DDS 录像是第二次尝试，第一次因直线路径不可达，没能拿起橘子。
 
 ## 它是什么
 
@@ -133,7 +137,7 @@ cargo build --release --features speech
 | 技能 | pick、reach、home、grip 任务可抢占。该次仿真只用到 pick。 |
 | AI 驱动 | Model trait 有一个兼容 OpenAI 的 chat 驱动。DeepSeek V4.1 Flash 和自部署的 Qwen4-35B-A3B（vLLM）各跑过一次仿真剧本。会话测试用脚本化模型。尚无实时语音模型驱动。 |
 | Isaac launcher | v0.1 的默认 Robot 驱动。HTTP 只连本机，工具使用白名单。 |
-| 宇树 DDS（`--robot dds`，可选功能 `dds`） | 动作走宇树 DDS。相机帧来自 teleimager 的 ZMQ 流（与真机同协议，`--camera teleimager:<host>`，仿真跑过一次）或 launcher。物体位置仍取自仿真真值。只接受仿真环境。修复后两次演示中，同一份抓取技能都拿到了橘子。无碰撞规避。CI 每周及按需构建和测试（从源码编译 CycloneDDS 0.10.5）。见 [docs/dds.md](docs/dds.md) |
+| 宇树 DDS（`--robot dds`，可选功能 `dds`） | 动作走宇树 DDS。相机帧来自 teleimager 的 ZMQ 流（与真机同协议，`--camera teleimager:<host>`，仿真跑过一次）或 launcher。物体位置仍取自仿真真值。只接受仿真环境。[驱动报告](docs/dds.md#measured)中修复后的两次演示，同一份抓取技能都拿到了橘子。无碰撞规避。CI 每周及按需构建和测试（从源码编译 CycloneDDS 0.10.5）。见 [docs/dds.md](docs/dds.md) |
 | 逐动作批准 | 终端验证码，已做单元测试。仿真演示用 `--no-approval` 关闭了批准。 |
 | 离线语音 | 可选 `speech` 功能。Silero VAD、Paraformer 和 MeloTTS 在 CPU 上处理中文。Linux 测试及两次仿真使用合成 WAV。未测真人麦克风或 macOS。仅按文本过滤回声，无声学回声消除。暂不支持 Windows 音频。 |
 | 打断评测 | `efferent-eval` 通过 launcher 在 Isaac 中用固定中文文本测停止、取消、改目标和恢复。仅用 DeepSeek V4.1 Flash。 |

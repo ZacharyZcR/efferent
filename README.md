@@ -8,9 +8,13 @@
 
 “Bring me an apple.” The left arm starts reaching. “No, the tangerine.” The arm holds, the model replans and the right arm picks the tangerine.
 
-<!-- Redirect demo GIF -->
+[![Text interruption in Isaac Sim redirects a pick from an apple to a tangerine](media/demo-redirect.gif)](media/demo-redirect.mp4)
+
+[Text redirect](media/demo-redirect.mp4) · [Voice replay](media/demo-voice.mp4) · [Unitree DDS](media/demo-dds.mp4) · [Recording notes and logs](media/README.md)
 
 > **Simulation only.** The same pick skill runs through the Isaac launcher and Unitree DDS. Sharing one interface with real hardware is the goal. Efferent has never run on a real robot.
+
+The recordings and the tables below cover different runs. Playback follows robot time except from interruption to job start and during speech (1× wall clock). The DDS video shows the second attempt. On the first, the driver rejected the straight-line path and the tangerine stayed on the counter.
 
 ## What it is
 
@@ -133,7 +137,7 @@ The download is about 420 MB and SHA-256 checked. This replay also disables appr
 | Skills | Preemptible pick, reach, home and grip. Only pick was exercised in that run. |
 | AI driver | One OpenAI-compatible chat driver implements the Model trait. DeepSeek V4.1 Flash and self-hosted Qwen4-35B-A3B (vLLM) ran the script once each in simulation. Session tests use a scripted model. No realtime speech model driver yet. |
 | Isaac launcher | Default Robot driver since v0.1. HTTP over loopback with an allowlist of tools. |
-| DDS backend (`--robot dds`, optional feature `dds`) | Motion over Unitree DDS. Camera frames over teleimager's ZMQ streams, the protocol the real robot uses (`--camera teleimager:<host>`, one simulator run), or from the launcher. Object positions still from the simulator's ground truth. Simulator only, refuses anything else. The demo script ran in simulation, two runs after the last fix: the same pick skill picked the tangerine. DDS backend: no collision avoidance. Built and tested weekly and on demand in CI (CycloneDDS 0.10.5 from source). See [docs/dds.md](docs/dds.md) |
+| DDS backend (`--robot dds`, optional feature `dds`) | Motion over Unitree DDS. Camera frames over teleimager's ZMQ streams, the protocol the real robot uses (`--camera teleimager:<host>`, one simulator run), or from the launcher. Object positions still from the simulator's ground truth. Simulator only, refuses anything else. In the two post-fix runs in [the driver report](docs/dds.md#measured), the same pick skill picked the tangerine. No collision avoidance. Built and tested weekly and on demand in CI (CycloneDDS 0.10.5 from source). See [docs/dds.md](docs/dds.md) |
 | Approval | Terminal codes, unit-tested. The simulation demo used `--no-approval`. |
 | Offline speech | Optional `speech` feature. Chinese on CPU with Silero VAD, Paraformer and MeloTTS. Linux tests and two simulation runs used synthetic WAVs. No live microphone or macOS tests. Text echo filtering only, no acoustic echo cancellation. Windows audio is unsupported. |
 | Evaluation | `efferent-eval` tests stop, cancel, redirect and resume with fixed Chinese text in Isaac via the launcher. One model, DeepSeek V4.1 Flash. |
