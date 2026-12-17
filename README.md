@@ -74,6 +74,8 @@ Rules the Rust runtime enforces (each covered by a unit test against a fake robo
 - After every wait, check for cancellation before sending the next command. A stop cancels the job's own goal by id; a goal still in flight is cancelled as soon as its id comes back. A cancelled target is never sent again.
 - A new job starts only after the cancelled one has fully exited, so a late command from the old job cannot preempt the new one.
 - Nothing an abandoned model turn asked for can start.
+- A stop the robot does not confirm (the cancel fails or times out) is reported as unconfirmed, not as a hold, and blocks every new motion until the runtime sees the goal ended or cancels it again. The same holds when a step fails and the goal it left behind cannot be cancelled.
+- When a command fails and the robot or simulator no longer answers, the job is aborted: nothing more is sent, not even a cancel, and motions stay blocked until it answers again. The model is told, so it can tell the person.
 - Approval comes from a channel the model cannot write to: the controlling terminal (`/dev/tty`), with a new four-digit code for every motion. Stdin and scripts can never approve; without a terminal every motion is refused. Approval is off only with an explicit `--no-approval`.
 
 ## Run it
