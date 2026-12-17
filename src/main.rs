@@ -56,10 +56,14 @@ enum Command {
 
 #[derive(Args)]
 struct RobotArgs {
-    /// `launcher`: arms through the launcher's move_ee. `dds`: arms over Unitree DDS (rt/lowcmd), objects and
-    /// cameras still read from the launcher (needs a build with --features dds).
+    /// `launcher`: arms through the launcher's move_ee. `dds`: arms over Unitree DDS (rt/lowcmd), objects
+    /// still read from the launcher (needs a build with --features dds).
     #[arg(long, value_enum, default_value_t = RobotKind::Launcher)]
     robot: RobotKind,
+    /// Where `look` gets its frames with `--robot dds`: `launcher`, or `teleimager:<host>` for Unitree's image
+    /// server (ZMQ, config port 60000), as on the real robot.
+    #[arg(long, default_value = "launcher", value_parser = camera_source)]
+    camera: CameraSource,
     /// DDS domain (the simulator: 1).
     #[arg(long, default_value_t = 1)]
     dds_domain: u32,
@@ -69,6 +73,20 @@ struct RobotArgs {
     /// The robot's URDF (G1-D with Dex1), for the DDS driver's kinematics.
     #[arg(long)]
     urdf: Option<PathBuf>,
+}
+
+#[derive(Clone)]
+enum CameraSource {
+    Launcher,
+    Teleimager(String),
+}
+
+fn camera_source(s: &str) -> Result<CameraSource, String> {
+    match s.split_once(':') {
+        None if s == "launcher" => Ok(CameraSource::Launcher),
+        Some(("teleimager", host)) if !host.is_empty() => Ok(CameraSource::Teleimager(host.into())),
+        _ => Err("expected `launcher` or `teleimager:<host>`".into()),
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, ValueEnum)]
@@ -210,6 +228,13 @@ async fn run(
     chat: Chat,
     speech: Speech,
 ) -> Result<(), String> {
+    let teleimager = match &robot.camera {
+        CameraSource::Teleimager(_) if robot.robot != RobotKind::Dds => {
+            return Err("--camera teleimager:<host> needs --robot dds".into());
+        }
+        CameraSource::Teleimager(host) => Some(host.clone()),
+        CameraSource::Launcher => None,
+    };
     let steps: Option<Vec<ScriptStep>> = match &script {
         Some(path) => {
             let text =
@@ -239,6 +264,7 @@ async fn run(
             "launcher": launcher, "model": chat.name(), "approval": !no_approval,
             "script": script.as_ref().map(|p| p.display().to_string()),
             "robot": if robot.robot == RobotKind::Dds { "dds" } else { "launcher" },
+            "camera": teleimager.as_ref().map_or("launcher".into(), |h| format!("teleimager:{h}")),
             "unix_ms": SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis()),
         }),
     );
@@ -255,6 +281,7 @@ async fn run(
                 Log::create(&trace_path).map_err(|e| format!("{}: {e}", trace_path.display()))?;
             let r = efferent::dds::open_simulator(
                 launcher,
+                teleimager.as_deref(),
                 robot.dds_domain,
                 &robot.dds_iface,
                 &urdf,

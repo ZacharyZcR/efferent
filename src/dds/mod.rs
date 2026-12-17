@@ -20,11 +20,14 @@ mod open {
     use crate::Error;
     use crate::log::Log;
     use crate::robot::{IsaacLauncher, TCP_OFFSET};
+    use crate::teleimager::Teleimager;
 
     /// The DDS driver on the simulator: the launcher (at `launcher`) releases the arms and stays the source of
-    /// objects and camera frames; the arms are then driven over DDS.
+    /// objects, and of camera frames unless `teleimager` names the image server's host; the arms are then
+    /// driven over DDS.
     pub async fn open_simulator(
         launcher: &str,
+        teleimager: Option<&str>,
         domain: u32,
         iface: &str,
         urdf: &Path,
@@ -34,6 +37,10 @@ mod open {
         let text = std::fs::read_to_string(urdf)
             .map_err(|e| Error::new(format!("{}: {e}", urdf.display())))?;
         let body = Body::g1d(&text, TCP_OFFSET)?;
+        let camera = match teleimager {
+            Some(host) => Some(Teleimager::connect(host).await?),
+            None => None,
+        };
         let perception = IsaacLauncher::perception(launcher)?;
         perception.release().await?;
         let bus = CycloneBus::new(domain, iface)?;
@@ -44,5 +51,6 @@ mod open {
             Some(perception),
             Some(trace),
         )
+        .map(|robot| robot.with_camera(camera))
     }
 }

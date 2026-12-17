@@ -14,6 +14,7 @@ pub mod session;
 pub mod skill;
 #[cfg(feature = "speech")]
 pub mod speech;
+pub mod teleimager;
 
 use std::fmt;
 

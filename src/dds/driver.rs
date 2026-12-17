@@ -28,6 +28,7 @@ use crate::Error;
 use crate::kin::Pose;
 use crate::log::Log;
 use crate::robot::{Arm, Camera, GoalState, IsaacLauncher, Robot, SceneObject};
+use crate::teleimager::Teleimager;
 
 /// The robot's state as the driver needs it.
 #[derive(Clone, Copy, Debug)]
@@ -640,6 +641,7 @@ pub struct DdsRobot {
     stop: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
     perception: Option<IsaacLauncher>,
+    camera: Option<Teleimager>,
 }
 
 impl DdsRobot {
@@ -693,7 +695,14 @@ impl DdsRobot {
             stop,
             thread: Some(thread),
             perception,
+            camera: None,
         })
+    }
+
+    /// Read camera frames from teleimager instead of the launcher (`None`: from the launcher).
+    pub fn with_camera(mut self, camera: Option<Teleimager>) -> Self {
+        self.camera = camera;
+        self
     }
 
     fn core(&self) -> std::sync::MutexGuard<'_, Core> {
@@ -806,7 +815,10 @@ impl Robot for DdsRobot {
     }
 
     async fn image(&self, camera: Camera) -> Result<Vec<u8>, Error> {
-        self.perception()?.image(camera).await
+        match &self.camera {
+            Some(teleimager) => teleimager.frame(camera).await,
+            None => self.perception()?.image(camera).await,
+        }
     }
 
     /// Fresh robot state and no fault: the same check the driver makes before it commands anything.

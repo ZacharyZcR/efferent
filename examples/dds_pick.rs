@@ -35,7 +35,7 @@ async fn main() -> Result<(), String> {
         Log::create(&PathBuf::from("runs/dds_pick-trace.jsonl")).map_err(|e| e.to_string())?,
     );
     let robot = Arc::new(
-        open_simulator(&launcher, 1, "lo", &urdf, trace)
+        open_simulator(&launcher, None, 1, "lo", &urdf, trace)
             .await
             .map_err(|e| e.to_string())?,
     );
