@@ -1074,6 +1074,21 @@ impl DdsRobot {
             .as_ref()
             .ok_or_else(|| Error::new("no perception source for the DDS driver"))
     }
+
+    /// Wait for a post-drive brake window to finish before starting an arm or gripper goal.
+    async fn wait_for_brake(&self, what: &str) -> Result<(), Error> {
+        loop {
+            {
+                let c = self.core();
+                c.ready()?;
+                c.base_idle(what)?;
+                if c.brake.is_none() {
+                    return Ok(());
+                }
+            }
+            tokio::time::sleep(POLL).await;
+        }
+    }
 }
 
 impl Drop for DdsRobot {
@@ -1153,6 +1168,7 @@ const POLL: Duration = Duration::from_millis(5);
 
 impl Robot for DdsRobot {
     async fn move_ee(&self, arm: Arm, pos: [f64; 3], quat_xyzw: [f64; 4]) -> Result<String, Error> {
+        self.wait_for_brake("move_ee").await?;
         // IK takes well under a millisecond for a reachable pose (G1-D URDF), so it runs under the lock.
         self.core().move_to(arm, Pose::from_xyzw(pos, quat_xyzw))
     }
@@ -1199,6 +1215,7 @@ impl Robot for DdsRobot {
     }
 
     async fn grip(&self, arm: Arm, close: bool) -> Result<String, Error> {
+        self.wait_for_brake("grip").await?;
         self.core().start_grip(arm, close)
     }
 
@@ -1955,6 +1972,21 @@ mod tests {
         assert!(
             robot.cancel_goal(&id).await.is_err(),
             "cancel_goal must fail when the bus faults and cannot send a hold frame"
+        );
+    }
+
+    #[tokio::test]
+    async fn arm_move_waits_for_base_brake_to_finish() {
+        let bus = FakeBus::new();
+        let robot = start(&bus);
+        let drive_id = robot.drive(-0.4, 0.0).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert_eq!(robot.cancel_goal(&drive_id).await.unwrap(), "canceled");
+        let (p, q) = left_pose(REACH);
+        let _arm_id = robot.move_ee(Arm::Left, p, q).await.unwrap();
+        assert!(
+            robot.core().brake.is_none(),
+            "arm motion started while the base was still braking"
         );
     }
 
