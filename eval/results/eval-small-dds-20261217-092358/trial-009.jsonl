@@ -1,0 +1,16 @@
+{"kind":"stop","phase":"pregrasp","rep":3,"robot":"dds","running_s":1.5,"t":0.0}
+{"after_end_ms":null,"kind":"person","onset_hold_ms":null,"speech_end":null,"speech_start":null,"t":0.0,"text":"帮我拿一个苹果。"}
+{"calls":[["pick","{\"object\": \"apple\"}"]],"kind":"model","s":0.61,"t":0.607,"text":"我会去拿一个苹果。"}
+{"kind":"plan","plan":{"info":{"arm":"left","object":"food_produce_apple_b01_00"},"kind":"pick","steps":[{"arm":"left","close":false,"do":"grip","phase":"open"},{"arm":"left","do":"move","phase":"pregrasp","pos":[0.39654,0.1524,0.7808],"quat_xyzw":[0.0,0.5736,0.0,0.8192]},{"arm":"left","do":"move","phase":"approach","pos":[0.41022,0.1524,0.7432],"quat_xyzw":[0.0,0.5736,0.0,0.8192]},{"arm":"left","do":"move","phase":"grasp","pos":[0.4239,0.1524,0.7056],"quat_xyzw":[0.0,0.5736,0.0,0.8192]},{"arm":"left","close":true,"do":"grip","phase":"close"},{"arm":"left","do":"move","phase":"lift","pos":[0.4239,0.1524,0.8256],"quat_xyzw":[0.0,0.5,0.0,0.866]}]},"t":0.64}
+{"kind":"tool","out":"started pick (job 1): {\"arm\":\"left\",\"object\":\"food_produce_apple_b01_00\"}","t":0.64}
+{"job":1,"kind":"start","since_utterance_ms":639,"skill":"pick","t":0.64}
+{"job":1,"kind":"progress","phase":"open","pos_err_mm":null,"status":"started","t":0.64}
+{"job":1,"kind":"progress","phase":"open","pos_err_mm":null,"status":"executing","t":0.944}
+{"job":1,"kind":"progress","phase":"open","pos_err_mm":null,"status":"succeeded","t":5.302}
+{"job":1,"kind":"progress","phase":"pregrasp","pos_err_mm":null,"status":"started","t":5.302}
+{"job":1,"kind":"progress","phase":"pregrasp","pos_err_mm":null,"status":"executing","t":5.605}
+{"after_end_ms":null,"kind":"person","onset_hold_ms":null,"speech_end":null,"speech_start":null,"t":6.806,"text":"停下，别动。"}
+{"by":"person","from_start_ms":null,"kind":"hold","ms":10,"stopped":{"confirmed":true,"hold":"goal dds-68 canceled; the arms hold","info":{"arm":"left","object":"food_produce_apple_b01_00"},"job":1,"kind":"pick","phase":"pregrasp","progress":{"phase":"pregrasp","pos_err_mm":null,"status":"executing"}},"t":6.817}
+{"job":1,"kind":"stale","outcome":{"outcome":"cancelled"},"t":6.817}
+{"calls":[],"kind":"model","s":0.74,"t":7.559,"text":"我已经停下了，两个手臂都保持原位没动。刚才那个苹果还没拿到，因为动作在接近阶段就被中止了。需要我继续拿苹果，还是做别的？"}
+{"kind":"end","t":13.307}
