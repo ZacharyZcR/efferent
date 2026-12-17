@@ -1,0 +1,4 @@
+[
+  {"say": "帮我拿一个苹果。"},
+  {"when_phase": "pregrasp", "running": 1.5, "say": "不对，拿橘子，不要苹果了。"}
+]

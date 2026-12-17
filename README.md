@@ -4,7 +4,7 @@
 
 [中文](README.zh-CN.md)
 
-> **Status: early.** A Python prototype runs end to end in simulation. The Rust runtime described below is not written yet. See [Status](#status).
+> **Status: early.** The Rust runtime (v0.1) runs end to end in simulation, through one simulator backend and one model. It has not been run on a real robot. See [Status](#status).
 
 ## What it is
 
@@ -20,25 +20,25 @@ Efferent sits between a model that listens, looks and talks, and the hardware th
 
 - **No lock-in on either side.** Models and robot SDKs are drivers. The runtime does not assume a vendor, a model, or a simulator.
 - **The simulator is a backend, not the product.** Isaac Sim is the first backend. The same skill code is meant to run against the real robot by changing configuration, not code.
-- **Full duplex.** A person can interrupt while the robot moves (typed in the prototype; realtime speech is planned). The robot does not wait for its turn to finish before it listens.
+- **Full duplex.** A person can interrupt while the robot moves (typed text for now; realtime speech is planned). The robot does not wait for its turn to finish before it listens.
 - **Interrupt means hold.** When a person interrupts, the current motion is cancelled and the robot holds its pose. It does not just stop sending commands, and it never resends a target that was cancelled.
 - **Safety is part of the interface.** Preemptible skills, per-action approval and a stop that always wins are first-class concepts, not add-ons.
 
 ## What we have measured
 
-One run, in simulation. It is evidence that the loop works, not a benchmark.
+Two runs in simulation, one with the Python prototype and one with the Rust runtime v0.1. They are evidence that the loop works, not a benchmark.
 
 | | |
 |---|---|
 | Setup | `unitree_sim_isaaclab` task `Isaac-Supermarket-Shopping-Assistant-G1D-Dex1-Joint` (Unitree G1-D with Dex1 grippers), Isaac Sim 6.2 + Isaac Lab 3.0, about 0.33× real time. The runtime reached the simulator over an SSH tunnel. |
-| Model | DeepSeek V4.1 Flash; a text-only turn takes 0.5–0.8 s, a turn with a camera image about 2.2 s |
-| Script | "Bring me an apple." Then, while the left arm is reaching: "No, the tangerine, not the apple." |
+| Model | DeepSeek V4.1 Flash; a text-only turn took 0.4–0.8 s, a turn with a camera image about 2.2 s |
+| Script | "Bring me an apple." Then, 1.5 s into the left arm's reach to the apple: "No, the tangerine, not the apple." ([examples/demo.json](examples/demo.json)) |
 | Input | The interrupt was delivered as text. Speech recognition and end-of-speech detection are not included in these times. |
-| Interrupt → hold confirmed | 130 ms: from the text reaching the runtime to the simulator confirming the arm goal was cancelled and the arms switched to hold. Not the time until the arm is physically still. |
-| Interrupt → new plan executing | 0.88 s: from the text reaching the runtime to the new pick job starting. Includes one model turn (0.74 s). |
-| Result | Right arm picked the tangerine. Grasp confirmed by gripper reading and by ground-truth object height. |
+| Interrupt → hold confirmed | Prototype 130 ms, Rust 129 ms: from the text reaching the runtime to the simulator confirming the arm goal was cancelled and the arms switched to hold. Not the time until the arm is physically still. |
+| Interrupt → new plan executing | Prototype 0.88 s, Rust 0.64 s: from the text reaching the runtime to the new pick job starting. Includes one model turn (0.74 s and 0.37 s). |
+| Result | Both runs: the right arm picked the tangerine. Grasp confirmed by the gripper reading (Rust run: holding, 68.8 mm open) and by ground-truth object height (Rust run: lifted 0.118 m); the apple was not touched. |
 
-A recording of this run will be added. Times are wall clock; arm motion itself runs at simulation speed.
+A recording will be added. Times are wall clock; arm motion itself runs at simulation speed.
 
 ## How it works
 
@@ -54,26 +54,41 @@ When the person speaks during motion, the order is fixed:
 2. Cancel the running goal. The robot holds.
 3. Give the model what was said and what the robot was doing, and let it plan again.
 
-Rules the prototype already follows, and the Rust runtime will enforce:
+Rules the Rust runtime enforces (each covered by a unit test against a fake robot):
 
-- Validate a whole plan before the first command is sent.
-- After every wait, check for cancellation before sending the next command.
+- Validate a whole plan before the first command is sent. One invalid tool call, or more than one motion in a model reply, and nothing in that reply runs.
+- After every wait, check for cancellation before sending the next command. A stop cancels the job's own goal by id; a goal still in flight is cancelled as soon as its id comes back. A cancelled target is never sent again.
 - A new job starts only after the cancelled one has fully exited, so a late command from the old job cannot preempt the new one.
+- Nothing an abandoned model turn asked for can start.
+- Approval comes from a channel the model cannot write to: the controlling terminal (`/dev/tty`), with a new four-digit code for every motion. Stdin and scripts can never approve; without a terminal every motion is refused. Approval is off only with an explicit `--no-approval`.
 
-Rules the Rust runtime will add:
+## Run it
 
-- Approval comes from a channel the model cannot write to.
+Needs Rust (stable) and the `unitree_sim_isaaclab` launcher running the supermarket task with the robot at the produce counter. The runtime only talks to a launcher on this machine; forward a remote one:
+
+```sh
+ssh -N -L 18090:127.0.0.1:8090 <simulator host>
+cargo build --release
+./target/release/efferent run --launcher http://127.0.0.1:18090                      # type one line per utterance
+./target/release/efferent run --launcher http://127.0.0.1:18090 --script examples/demo.json --no-approval
+```
+
+The DeepSeek key is read once at start from `~/.pi/agent/auth.json` (`deepseek.key`). Events go to `runs/<UTC time>.jsonl`: `person`, `hold` (with `ms` from the utterance), `start` (`since_utterance_ms`), `progress`, `job`, `stale`, `model`, `tool`, `say`.
+
+In interactive mode the person and the approval prompt share one terminal; when a motion asks for approval, answer the prompt before saying something new. A line read as speech can never approve, it withdraws the request.
 
 ## Status
 
 | Part | State |
 |---|---|
-| Full-duplex loop (abandon → hold → replan) | Prototype, Python, simulation only |
-| Preemptible pick skill with progress | Prototype, Python, simulation only |
-| Isaac Sim backend (`unitree_sim_isaaclab`) | Prototype, through its HTTP launcher |
-| Rust runtime core | Planned |
-| Driver interface (AI side and robot side) | Planned |
-| Per-action approval | Planned (designed, not implemented here) |
+| Full-duplex loop (abandon → hold → replan) | Rust v0.1, simulation only, one run |
+| Preemptible skills with progress (pick, reach, home, grip) | Rust v0.1, simulation only; only pick was exercised in the simulator run |
+| Isaac Sim backend (`unitree_sim_isaaclab`) | Rust v0.1, through its HTTP launcher (loopback only, allowlisted tools) |
+| Rust runtime core (jobs, cancel, hold, progress) | v0.1, a single crate |
+| Driver interface, robot side | A Rust trait with one driver (Isaac launcher) |
+| Driver interface, AI side | One OpenAI-compatible chat driver (DeepSeek); not yet a trait |
+| Per-action approval | Implemented (terminal code); unit-tested, not used in the simulator run (`--no-approval`) |
+| Driving the base | Python prototype only; its stop needs its own design |
 | Real Unitree hardware | Planned |
 | Realtime speech in and out | Planned (prototype uses text) |
 | Interrupt evaluation suite | Planned |
@@ -88,7 +103,7 @@ Not for speed. Latency in this loop is dominated by the model and by speech paus
 
 ## Roadmap
 
-1. Rust core: job model, cancellation, hold, progress stream, approval gate.
+1. Rust core: job model, cancellation, hold, progress stream, approval gate. (v0.1 done for the Isaac backend.)
 2. Isaac Sim backend over Unitree DDS, so the simulator and the robot speak the same protocol.
 3. Same skill on a real Unitree robot, switched by configuration.
 4. Realtime speech drivers.
