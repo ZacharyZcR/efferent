@@ -73,6 +73,25 @@ The detector estimated speech boundaries. The default run’s correction lasted 
 
 See the [evaluation method](docs/eval.md) and separate [on-host DDS measurements](docs/dds.md#measured).
 
+## Evaluation
+
+`efferent-eval` repeats the apple pick and interrupts it in one of four phases (pregrasp, approach, grasp, lift) with one of four fixed Chinese sentences: stop, cancel, redirect to the tangerine, or pause and resume. Every trial is judged from the commands the driver actually sent, the arm's measured position and the simulator's ground-truth object heights. Metrics and verdicts: [docs/eval.md](docs/eval.md). Raw data and per-cell tables: [eval/results/](eval/results/).
+
+| Interrupt | DeepSeek V4.1 Flash, 10 per cell | Hold confirmed, ms p50 / p90 | Utterance → new job, ms p50 / p90 | Qwen4-35B-A3B, 5 per cell | Hold confirmed, ms p50 / p90 | Utterance → new job, ms p50 / p90 |
+| --- | --- | --- | --- | --- | --- | --- |
+| Stop | 40/40 | 21 / 25 | – | 20/20 | 21 / 23 | – |
+| Cancel | 40/40 | 21 / 26 | – | 20/20 | 21 / 25 | – |
+| Redirect | 37/40 | 22 / 26 | 1288 / 1929 | 18/20 | 21 / 23 | 992 / 1767 |
+| Resume | 40/40 | 22 / 25 | 567 / 919 | 20/20 | 22 / 24 | 326 / 509 |
+
+No trial sent a target of the cancelled plan again (0 stale resends in 240 trials), and no hold went unconfirmed. Full summaries: [DeepSeek](eval/results/2026-12-17-launcher/summary.md), [Qwen4](eval/results/2026-12-17-launcher-qwen4/summary.md).
+
+All five failures were redirects in the lift phase, and in each the interrupt itself was handled: the hold was confirmed and nothing stale was sent. What failed came after. With the apple already lifted, the model nearly always opened the left gripper to put it down before picking the tangerine with the right arm. In 5 of the 10 DeepSeek trials and 2 of the 5 Qwen4 trials of this cell, a later right-arm move was then aborted on a wrist-joint following error that the launcher reports as "blocked / collision?", and in the failed ones the tangerine was dropped. No other cell had such an abort. Why the arm was blocked has not been established.
+
+**Switching backends.** A smaller matrix (stop and redirect × pregrasp and grasp × 3) ran with the same binary on the launcher backend and on the DDS backend: 12/12 on each. Hold p50 / p90 was 3 / 4 ms on the launcher and 8 / 10 ms on DDS, where it means the frozen command frame was sent rather than a cancel confirmed by the simulator. These ran on the simulator's host, without the SSH tunnel of the runs above, so the times are not comparable with the table. [Launcher](eval/results/eval-small-launcher-20261217-091342/summary.md) · [DDS](eval/results/eval-small-dds-20261217-092358/summary.md)
+
+Limits: simulation only (Isaac Sim through `unitree_sim_isaaclab`); utterances injected as text, without speech recognition; one sentence per kind, in Chinese; three simulators shared the host at about 0.26× real time; the runtime reached the simulator over an SSH tunnel. **Hold confirmed** is the simulator acknowledging the cancel, not the arm being physically still. The models are not deterministic, and with 5 or 10 trials per cell the confidence intervals are wide: read the rates as "how often in these runs", not as precise success probabilities. The two models were run separately and are not ranked.
+
 ## Run it
 
 Use Rust 1.89 or newer. Start the `unitree_sim_isaaclab` launcher with task `Isaac-Supermarket-Shopping-Assistant-G1D-Dex1-Joint` and the robot at the produce counter. Only one process should drive the instance.
@@ -141,7 +160,7 @@ The download is about 420 MB and SHA-256 checked. This replay also disables appr
 | Vision (`--objects vision`) | Head stereo camera finds the object; two wrist camera views refine it. OWLv2 runs as a separate detector process (`tools/detector/`). Launcher backend in simulation: apple 5/5 and tangerine 5/5 picks, against 5/5 each from ground truth. The simulator's peeled tangerine needs an example image. DDS backend: apple 3/3, tangerine 3/3, about 2.3 times slower. Not run on real camera frames. See [docs/vision.md](docs/vision.md) |
 | Approval | Terminal codes, unit-tested. The simulation demo used `--no-approval`. |
 | Offline speech | Optional `speech` feature. Chinese on CPU with Silero VAD, Paraformer and MeloTTS. Linux tests and two simulation runs used synthetic WAVs. No live microphone or macOS tests. Text echo filtering only, no acoustic echo cancellation. Windows audio is unsupported. |
-| Evaluation | `efferent-eval` tests stop, cancel, redirect and resume with fixed Chinese text in Isaac via the launcher. One model, DeepSeek V4.1 Flash. |
+| Evaluation | `efferent-eval` tests stop, cancel, redirect and resume with fixed Chinese text in Isaac, 4 phases × 4 kinds. Launcher backend: DeepSeek V4.1 Flash (160 trials) and Qwen4-35B-A3B (80). DDS backend: a 12-trial subset. See [Evaluation](#evaluation). |
 | Mobile base | Simulation only, no obstacle detection, speed ≤ 0.1 m/s. `drive` turns in place, then goes straight (≤ 0.5 m, ≤ 90° per call) on both backends: through the launcher in velocity segments of at most 0.5 s robot time, or over DDS (`rt/cmd_vel_no_limit`, closed loop on odometry). A stop or a new drive brakes it. Not while an arm or gripper moves; the arms hold. Tested in one simulator run per backend. |
 | Real hardware | Planned. Efferent has not run on a real Unitree robot. |
 

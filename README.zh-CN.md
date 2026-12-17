@@ -73,6 +73,25 @@ Isaac Sim 6.2 + Isaac Lab 3.0，宇树 G1-D 搭配 Dex1 夹爪，约 0.33 倍实
 
 另见[评测方法](docs/eval.md)和[仿真主机上的 DDS 实测](docs/dds.md#measured)。
 
+## 打断评测
+
+`efferent-eval` 反复执行拿苹果，在四个阶段之一（pregrasp、approach、grasp、lift）用四句固定中文之一打断：停下、取消、改拿橘子、暂停后继续。每次试验都按驱动层实际发出的命令、实测的手臂位置和仿真里物体的真值高度判定。指标和判定见 [docs/eval.md](docs/eval.md)，原始数据和逐格表格在 [eval/results/](eval/results/)。
+
+| 打断 | DeepSeek V4.1 Flash，每格 10 次 | 确认停住 ms p50 / p90 | 说话 → 新任务开始 ms p50 / p90 | Qwen4-35B-A3B，每格 5 次 | 确认停住 ms p50 / p90 | 说话 → 新任务开始 ms p50 / p90 |
+| --- | --- | --- | --- | --- | --- | --- |
+| 停下 | 40/40 | 21 / 25 | – | 20/20 | 21 / 23 | – |
+| 取消 | 40/40 | 21 / 26 | – | 20/20 | 21 / 25 | – |
+| 改目标 | 37/40 | 22 / 26 | 1288 / 1929 | 18/20 | 21 / 23 | 992 / 1767 |
+| 暂停后继续 | 40/40 | 22 / 25 | 567 / 919 | 20/20 | 22 / 24 | 326 / 509 |
+
+240 次试验里没有一次重发被取消计划的目标，也没有一次停住未被确认。完整汇总：[DeepSeek](eval/results/2026-12-17-launcher/summary.md)、[Qwen4](eval/results/2026-12-17-launcher-qwen4/summary.md)。
+
+五次失败全是 lift 阶段的改目标，而且每次打断本身都处理对了：停住已确认，没有发出过期目标。出问题的是之后的步骤。苹果已经被抬起，模型几乎每次都先张开左手夹爪把它放下，再用右手去拿橘子。在这一格里，DeepSeek 10 次中有 5 次、Qwen4 5 次中有 2 次，右臂随后的某个动作因为手腕关节跟随误差被中止（launcher 报 "blocked / collision?"），失败的那几次橘子掉了。其他格子没有出现这种中止。手臂为什么被挡住，目前没有查清。
+
+**切换后端。** 一个小矩阵（停下和改目标 × pregrasp 和 grasp × 3 次）用同一个二进制分别跑了 launcher 后端和 DDS 后端，都是 12/12。确认停住 p50 / p90 在 launcher 上是 3 / 4 ms，在 DDS 上是 8 / 10 ms；DDS 这里指冻结的命令帧已发出，不是仿真确认了取消。这两组直接在仿真主机上跑，没有上面那样的 SSH 隧道，所以时间不能和上表比较。[launcher](eval/results/eval-small-launcher-20261217-091342/summary.md) · [DDS](eval/results/eval-small-dds-20261217-092358/summary.md)
+
+限定：只在仿真中（Isaac Sim，经 `unitree_sim_isaaclab`）；话语以文本注入，不含语音识别；每类一句固定中文；主机上同时跑三个仿真，约 0.26 倍实时；运行时经 SSH 隧道连仿真。**确认停住**指仿真确认取消，不是手臂物理上已静止。模型输出有随机性，每格 5 或 10 次，置信区间很宽：比例只表示“这几轮里出现的频率”，不是精确的成功概率。两个模型分开跑，不比高低。
+
 ## 运行
 
 需要 Rust 1.89 或更新版本。启动 `unitree_sim_isaaclab` launcher，运行 `Isaac-Supermarket-Shopping-Assistant-G1D-Dex1-Joint` 任务，让机器人站在生鲜台前。同一个实例同时只能由一个进程驱动。
@@ -141,7 +160,7 @@ cargo build --release --features speech
 | 视觉定位（`--objects vision`） | 头部双目找到物体，腕部相机两个视角细化位置。OWLv2 作为独立的检测进程运行（`tools/detector/`）。仿真 launcher 后端：苹果 5/5、橘子 5/5，同场景用仿真真值各 5/5。仿真里的橘子是剥了皮的，需要给样例图。DDS 后端：苹果 3/3、橘子 3/3，单次抓取约慢 2.3 倍。未在真实相机画面上跑过。见 [docs/vision.md](docs/vision.md) |
 | 逐动作批准 | 终端验证码，已做单元测试。仿真演示用 `--no-approval` 关闭了批准。 |
 | 离线语音 | 可选 `speech` 功能。Silero VAD、Paraformer 和 MeloTTS 在 CPU 上处理中文。Linux 测试及两次仿真使用合成 WAV。未测真人麦克风或 macOS。仅按文本过滤回声，无声学回声消除。暂不支持 Windows 音频。 |
-| 打断评测 | `efferent-eval` 通过 launcher 在 Isaac 中用固定中文文本测停止、取消、改目标和恢复。仅用 DeepSeek V4.1 Flash。 |
+| 打断评测 | `efferent-eval` 在 Isaac 中用固定中文文本测停止、取消、改目标和恢复，4 阶段 × 4 类。launcher 后端：DeepSeek V4.1 Flash（160 次）和 Qwen4-35B-A3B（80 次）；DDS 后端：12 次的子集。见[打断评测](#打断评测)。 |
 | 底盘 | 仅限仿真，无障碍检测，速度 ≤ 0.1 m/s。`drive` 先原地转向再直行（每次 ≤ 0.5 m、≤ 90°），两个后端都支持：经 launcher 时每段速度命令最长 0.5 s 机器人时间；走 DDS 时发 `rt/cmd_vel_no_limit`，按里程计闭环。停止或新的 drive 会让它刹车。手臂或夹爪在动时不能开，开动时手臂保持不动。每个后端在仿真中各测过一次。 |
 | 真机 | 计划中。还没在宇树真机上运行过。 |
 

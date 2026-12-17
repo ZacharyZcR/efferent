@@ -159,6 +159,33 @@
           <p class="note">The detector estimated speech boundaries. The default run’s correction lasted 2.4 s. Neither run checked the apple’s position. The onset mode uses <code>--hold-on-onset</code>. <a href="https://github.com/ZacharyZcR/efferent/blob/main/examples/demo-voice.json">demo-voice.json ↗</a></p>
           <details><summary>Audio timing in isolation</summary><p>In separate audio tests (three recordings, three repeats each), speech end to text took 442–498 ms, including 32–71 ms of recognition and a 0.4 s silence window. Onset was reported 230–254 ms after speech began.</p></details>
         </div>
+        <div class="measured" id="evaluation">
+          <h3>Interrupt evaluation</h3>
+          <p>The apple pick, interrupted in one of four phases (pregrasp, approach, grasp, lift) with one of four fixed Chinese sentences: stop, cancel, redirect to the tangerine, or pause and resume. Each trial is judged from the commands the driver sent, the measured arm position and the simulator’s ground-truth object heights.</p>
+          <h4>DeepSeek V4.1 Flash · 10 trials per cell</h4>
+          <table>
+            <thead><tr><th scope="col">Interrupt</th><th scope="col">Success</th><th scope="col">Hold confirmed, ms p50 / p90</th><th scope="col">Utterance → new job, ms p50 / p90</th></tr></thead>
+            <tbody>
+              <tr><th scope="row">Stop</th><td>40/40</td><td>21 / 25</td><td>–</td></tr>
+              <tr><th scope="row">Cancel</th><td>40/40</td><td>21 / 26</td><td>–</td></tr>
+              <tr><th scope="row">Redirect</th><td>37/40</td><td>22 / 26</td><td>1288 / 1929</td></tr>
+              <tr><th scope="row">Resume</th><td>40/40</td><td>22 / 25</td><td>567 / 919</td></tr>
+            </tbody>
+          </table>
+          <h4>Qwen4-35B-A3B · 5 trials per cell</h4>
+          <table>
+            <thead><tr><th scope="col">Interrupt</th><th scope="col">Success</th><th scope="col">Hold confirmed, ms p50 / p90</th><th scope="col">Utterance → new job, ms p50 / p90</th></tr></thead>
+            <tbody>
+              <tr><th scope="row">Stop</th><td>20/20</td><td>21 / 23</td><td>–</td></tr>
+              <tr><th scope="row">Cancel</th><td>20/20</td><td>21 / 25</td><td>–</td></tr>
+              <tr><th scope="row">Redirect</th><td>18/20</td><td>21 / 23</td><td>992 / 1767</td></tr>
+              <tr><th scope="row">Resume</th><td>20/20</td><td>22 / 24</td><td>326 / 509</td></tr>
+            </tbody>
+          </table>
+          <p class="note">No trial resent a target of the cancelled plan (0 in 240) and no hold went unconfirmed. All five failures were redirects in the lift phase, where the interrupt itself was handled: the model then put the lifted apple down and picked the tangerine, and a later right-arm move was aborted on a wrist following error the launcher reports as “blocked / collision?” (5 of 10 DeepSeek and 2 of 5 Qwen4 trials of that cell). Why the arm was blocked has not been established.</p>
+          <p class="note"><strong>Switching backends:</strong> a 12-trial subset (stop and redirect × pregrasp and grasp × 3) with the same binary went 12/12 on the launcher backend and 12/12 on the DDS backend. It ran on the simulator’s host without the SSH tunnel, so its hold times (3 / 4 ms launcher, 8 / 10 ms DDS, where hold means the frozen frame was sent) are not comparable with the tables.</p>
+          <p class="note">Simulation only, text injected without speech recognition, three simulators sharing the host at about 0.26× real time, runtime reached the simulator over an SSH tunnel. Hold confirmed is the simulator acknowledging the cancel, not the arm being still. The models are not deterministic; with 5 or 10 trials per cell the confidence intervals are wide. The two models ran separately and are not ranked. <a href="https://github.com/ZacharyZcR/efferent/blob/main/docs/eval.md">Method ↗</a> <a href="https://github.com/ZacharyZcR/efferent/tree/main/eval/results">Raw data ↗</a></p>
+        </div>
       </div>
     </section>
 
@@ -203,7 +230,7 @@ cargo build --release
           <tr><th scope="row">Vision</th><td><code>--objects vision</code>: the head stereo camera finds the object; two wrist camera views refine it. OWLv2 runs as a separate detector process. Launcher backend in simulation: apple 5/5 and tangerine 5/5 picks, against 5/5 each from ground truth. The simulator's peeled tangerine needs an example image. DDS backend: apple 3/3, tangerine 3/3, about 2.3 times slower. Not run on real camera frames.</td></tr>
           <tr><th scope="row">Approval</th><td>Terminal codes, unit-tested. The simulation demo used --no-approval.</td></tr>
           <tr><th scope="row">Offline speech</th><td>Optional speech feature. Chinese on CPU with Silero VAD, Paraformer and MeloTTS. Linux tests and two simulation runs used synthetic WAVs. No live microphone or macOS tests. Text echo filtering only, no acoustic echo cancellation. Windows audio is unsupported.</td></tr>
-          <tr><th scope="row">Evaluation</th><td>efferent-eval tests stop, cancel, redirect and resume with fixed Chinese text in Isaac via the launcher. One model, DeepSeek V4.1 Flash.</td></tr>
+          <tr><th scope="row">Evaluation</th><td>efferent-eval tests stop, cancel, redirect and resume with fixed Chinese text in Isaac, 4 phases × 4 kinds. Launcher backend: DeepSeek V4.1 Flash (160 trials) and Qwen4-35B-A3B (80). DDS backend: a 12-trial subset. <a href="#evaluation">Results</a></td></tr>
           <tr><th scope="row">Mobile base</th><td>Python prototype only. Stopping the base needs a separate design.</td></tr>
           <tr><th scope="row">Real hardware</th><td>Planned. Efferent has not run on a real Unitree robot.</td></tr>
         </tbody>
