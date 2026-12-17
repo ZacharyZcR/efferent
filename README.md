@@ -113,4 +113,4 @@ What we add is narrow: skills that run as preemptible jobs and stream progress t
 
 ## License
 
-To be decided.
+[Apache-2.0](LICENSE)
