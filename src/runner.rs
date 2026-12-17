@@ -1,0 +1,713 @@
+//! Runs one plan at a time as a preemptible background job.
+//!
+//! Contracts:
+//! - After every await the job checks for cancellation before it sends
+//!   anything else. A cancelled job sends nothing more except the cancel of
+//!   its own goal, so a cancelled target is never sent again.
+//! - Stopping cancels the job's goal by id, never "all": a cancel for "all"
+//!   could reach the robot before a `move_ee` still in flight.
+//! - A new job sends its first command only after the previous job has fully
+//!   exited, so a late command from the old job cannot preempt the new one.
+//! - A job may only start in the current epoch: once a model turn has been
+//!   abandoned, nothing it asked for can start.
+
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use serde::Serialize;
+use serde_json::{Value, json};
+use tokio::sync::{mpsc, oneshot};
+use tokio::task::JoinHandle;
+
+use crate::Error;
+use crate::robot::Robot;
+use crate::skill::{Action, Plan};
+
+const POLL: Duration = Duration::from_millis(300);
+
+#[derive(Debug)]
+pub enum Event {
+    /// The job is about to send its first command (the previous job has exited).
+    Started {
+        job: u64,
+        kind: &'static str,
+    },
+    Progress {
+        job: u64,
+        phase: &'static str,
+        status: String,
+        pos_err_mm: Value,
+    },
+    Ended {
+        job: u64,
+        outcome: Outcome,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(tag = "outcome", rename_all = "lowercase")]
+pub enum Outcome {
+    Done { result: Value },
+    Failed { error: String },
+    Cancelled,
+}
+
+/// What `stop` reports: what was running, how far it got and how the robot
+/// confirmed the hold.
+#[derive(Debug, Clone, Serialize)]
+pub struct Stopped {
+    pub job: u64,
+    pub kind: &'static str,
+    pub info: Value,
+    pub phase: &'static str,
+    pub progress: Value,
+    pub hold: String,
+}
+
+#[derive(Default)]
+struct Status {
+    phase: &'static str,
+    phase_since: Option<Instant>,
+    /// The goal this job owns right now. Whoever takes it out cancels it.
+    goal: Option<String>,
+    /// The job itself owns the next cancel: a `move_ee` is in flight (its
+    /// goal id is not back yet), or the job saw the stop first and is
+    /// cancelling its goal. `stop` then waits for the job to report.
+    in_flight: bool,
+    progress: Value,
+    /// Set by the job when it cancelled its own goal after a stop.
+    hold: Option<String>,
+}
+
+struct Job {
+    id: u64,
+    kind: &'static str,
+    info: Value,
+    cancel: Arc<AtomicBool>,
+    status: Arc<Mutex<Status>>,
+    handle: JoinHandle<()>,
+}
+
+#[derive(Default)]
+struct Inner {
+    epoch: u64,
+    next_id: u64,
+    current: Option<Job>,
+    /// The last job that was stopped or ended; the next job waits for it.
+    tail: Option<JoinHandle<()>>,
+}
+
+pub struct Runner<R> {
+    robot: Arc<R>,
+    events: mpsc::UnboundedSender<Event>,
+    inner: Mutex<Inner>,
+}
+
+impl<R: Robot> Runner<R> {
+    pub fn new(robot: Arc<R>, events: mpsc::UnboundedSender<Event>) -> Self {
+        Self {
+            robot,
+            events,
+            inner: Mutex::default(),
+        }
+    }
+
+    pub fn epoch(&self) -> u64 {
+        self.lock().epoch
+    }
+
+    /// Nothing asked for in an earlier epoch can start any more.
+    pub fn next_epoch(&self) -> u64 {
+        let mut inner = self.lock();
+        inner.epoch += 1;
+        inner.epoch
+    }
+
+    /// The running job's kind, if any.
+    pub fn busy(&self) -> Option<&'static str> {
+        self.lock().current.as_ref().map(|j| j.kind)
+    }
+
+    /// The running job's phase and how long it has been in it.
+    pub fn phase(&self) -> Option<(&'static str, Duration)> {
+        let inner = self.lock();
+        let status = inner.current.as_ref()?.status.lock().unwrap();
+        Some((status.phase, status.phase_since?.elapsed()))
+    }
+
+    pub fn start(&self, epoch: u64, plan: Plan) -> Result<u64, Error> {
+        let mut inner = self.lock();
+        if epoch != inner.epoch {
+            return Err(Error::new(
+                "not started: a newer event superseded this request",
+            ));
+        }
+        if let Some(job) = &inner.current {
+            return Err(Error::new(format!(
+                "rejected: a {} is still running; call hold first",
+                job.kind
+            )));
+        }
+        inner.next_id += 1;
+        let id = inner.next_id;
+        let cancel = Arc::new(AtomicBool::new(false));
+        let status = Arc::new(Mutex::new(Status::default()));
+        let tail = inner.tail.take();
+        let (kind, info) = (plan.kind(), plan.info().clone());
+        let work = Work {
+            id,
+            robot: self.robot.clone(),
+            events: self.events.clone(),
+            cancel: cancel.clone(),
+            status: status.clone(),
+        };
+        let handle = tokio::spawn(async move {
+            if let Some(tail) = tail {
+                let _ = tail.await;
+            }
+            let outcome = if work.cancelled() {
+                Outcome::Cancelled
+            } else {
+                let _ = work.events.send(Event::Started {
+                    job: id,
+                    kind: plan.kind(),
+                });
+                work.run(&plan).await
+            };
+            let _ = work.events.send(Event::Ended { job: id, outcome });
+        });
+        inner.current = Some(Job {
+            id,
+            kind,
+            info,
+            cancel,
+            status,
+            handle,
+        });
+        Ok(id)
+    }
+
+    /// Called for `Event::Ended`. True if `job` was the current job; false
+    /// for the late end of a job that was already stopped.
+    pub fn finish(&self, job: u64) -> bool {
+        let mut inner = self.lock();
+        if inner.current.as_ref().is_none_or(|j| j.id != job) {
+            return false;
+        }
+        let ended = inner.current.take().unwrap();
+        inner.tail = Some(ended.handle);
+        true
+    }
+
+    /// Stop the running job and confirm that the robot holds.
+    ///
+    /// Cancel-safe: the cancel runs in its own task, which is also the tail
+    /// the next job waits for. Dropping this future (an aborted model turn)
+    /// only drops the wait for the report; a goal taken out here is always
+    /// cancelled.
+    pub async fn stop(&self) -> Option<Stopped> {
+        let (stopped, report) = {
+            let mut inner = self.lock();
+            let Job {
+                id,
+                kind,
+                info,
+                cancel,
+                status,
+                handle,
+            } = inner.current.take()?;
+            cancel.store(true, Ordering::SeqCst);
+            let (goal, in_flight, phase, progress) = {
+                let mut s = status.lock().unwrap();
+                (s.goal.take(), s.in_flight, s.phase, s.progress.clone())
+            };
+            let (tx, report) = oneshot::channel();
+            let robot = self.robot.clone();
+            inner.tail = Some(tokio::spawn(async move {
+                match goal {
+                    Some(goal) => {
+                        let _ = tx.send(hold_report(&goal, robot.cancel_goal(&goal).await));
+                        let _ = handle.await;
+                    }
+                    None if !in_flight => {
+                        let _ =
+                            tx.send("no arm goal was active; the arms hold their last goal".into());
+                        let _ = handle.await;
+                    }
+                    None => {
+                        // The job owns the cancel of its goal; wait for it.
+                        let _ = handle.await;
+                        let hold = status.lock().unwrap().hold.take();
+                        let _ = tx.send(hold.unwrap_or_else(|| "the job exited".into()));
+                    }
+                }
+            }));
+            let stopped = Stopped {
+                job: id,
+                kind,
+                info,
+                phase,
+                progress,
+                hold: String::new(),
+            };
+            (stopped, report)
+        };
+        let hold = report
+            .await
+            .unwrap_or_else(|_| "the stop task ended without a report".into());
+        Some(Stopped { hold, ..stopped })
+    }
+
+    /// Wait until the last stopped or ended job has exited.
+    pub async fn drain(&self) {
+        let tail = self.lock().tail.take();
+        if let Some(tail) = tail {
+            let _ = tail.await;
+        }
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, Inner> {
+        self.inner.lock().unwrap()
+    }
+}
+
+/// The job side.
+struct Work<R> {
+    id: u64,
+    robot: Arc<R>,
+    events: mpsc::UnboundedSender<Event>,
+    cancel: Arc<AtomicBool>,
+    status: Arc<Mutex<Status>>,
+}
+
+impl<R: Robot> Work<R> {
+    fn cancelled(&self) -> bool {
+        self.cancel.load(Ordering::SeqCst)
+    }
+
+    async fn run(&self, plan: &Plan) -> Outcome {
+        let mut gripper = Value::Null;
+        for step in plan.steps() {
+            if self.cancelled() {
+                return Outcome::Cancelled;
+            }
+            {
+                let mut s = self.status.lock().unwrap();
+                s.phase = step.phase;
+                s.phase_since = Some(Instant::now());
+            }
+            let _ = self.events.send(Event::Progress {
+                job: self.id,
+                phase: step.phase,
+                status: "started".into(),
+                pos_err_mm: Value::Null,
+            });
+            let done = match &step.action {
+                Action::Grip { arm, close } => {
+                    self.robot.grip(*arm, *close).await.map(|g| gripper = g)
+                }
+                Action::Move {
+                    arm,
+                    pos,
+                    quat_xyzw,
+                } => self.reach(step.phase, *arm, *pos, *quat_xyzw).await,
+            };
+            match done {
+                Ok(()) => {}
+                Err(_) if self.cancelled() => return Outcome::Cancelled,
+                Err(e) => {
+                    return Outcome::Failed {
+                        error: e.to_string(),
+                    };
+                }
+            }
+        }
+        if self.cancelled() {
+            return Outcome::Cancelled;
+        }
+        Outcome::Done {
+            result: json!({"plan": plan.info(), "gripper": gripper}),
+        }
+    }
+
+    async fn reach(
+        &self,
+        phase: &'static str,
+        arm: crate::robot::Arm,
+        pos: [f64; 3],
+        quat: [f64; 4],
+    ) -> Result<(), Error> {
+        self.status.lock().unwrap().in_flight = true;
+        let sent = self.robot.move_ee(arm, pos, quat).await;
+        let goal = {
+            let mut s = self.status.lock().unwrap();
+            let goal = match sent {
+                Ok(goal) => goal,
+                Err(e) => {
+                    s.in_flight = false;
+                    return Err(e);
+                }
+            };
+            if self.cancelled() {
+                Some(goal) // in_flight stays set: this job cancels it
+            } else {
+                s.in_flight = false;
+                s.goal = Some(goal);
+                None
+            }
+        };
+        if let Some(goal) = goal {
+            // Stopped while move_ee was in flight: cancel exactly this goal.
+            self.cancel_own(&goal).await;
+            return Err(Error::new("cancelled"));
+        }
+        loop {
+            let id = self.status.lock().unwrap().goal.clone();
+            let Some(id) = id else {
+                return Err(Error::new("cancelled")); // stop() took the goal and cancelled it
+            };
+            let g = self.robot.goal(&id, POLL).await;
+            if self.cancelled() {
+                let mine = {
+                    let mut s = self.status.lock().unwrap();
+                    s.in_flight = s.goal.is_some();
+                    s.goal.take()
+                };
+                if let Some(id) = mine {
+                    self.cancel_own(&id).await;
+                }
+                return Err(Error::new("cancelled"));
+            }
+            let g = g?;
+            self.status.lock().unwrap().progress =
+                json!({"phase": phase, "status": g.status, "pos_err_mm": g.pos_err_mm});
+            let _ = self.events.send(Event::Progress {
+                job: self.id,
+                phase,
+                status: g.status.clone(),
+                pos_err_mm: g.pos_err_mm.clone(),
+            });
+            if g.is_final() {
+                self.status.lock().unwrap().goal = None;
+                return match g.status.as_str() {
+                    "succeeded" => Ok(()),
+                    other => Err(Error::new(format!("{phase}: {other} {}", g.message))),
+                };
+            }
+        }
+    }
+
+    async fn cancel_own(&self, goal: &str) {
+        let hold = hold_report(goal, self.robot.cancel_goal(goal).await);
+        self.status.lock().unwrap().hold = Some(hold);
+    }
+}
+
+fn hold_report(goal: &str, cancelled: Result<String, Error>) -> String {
+    match cancelled {
+        Ok(status) => format!("goal {goal} {status}; the arms hold"),
+        Err(e) => format!("cancel of goal {goal} failed: {e}"),
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+    use crate::robot::{Arm, Camera, GoalState, SceneObject};
+    use crate::skill;
+    use tokio::sync::Semaphore;
+
+    /// A robot that records every command. Goals run until cancelled;
+    /// `gate` (when closed) holds `move_ee` and `grip` in flight.
+    #[derive(Default)]
+    pub struct Fake {
+        pub log: Mutex<Vec<String>>,
+        pub gate: Option<Semaphore>,
+        /// When set, holds `cancel_goal` in flight.
+        pub cancel_gate: Option<Semaphore>,
+        pub goals: Mutex<Vec<(String, String)>>,
+        pub objects: Vec<SceneObject>,
+    }
+
+    impl Fake {
+        pub fn gated() -> Self {
+            Self {
+                gate: Some(Semaphore::new(0)),
+                ..Self::default()
+            }
+        }
+
+        fn record(&self, line: String) {
+            self.log.lock().unwrap().push(line);
+        }
+
+        pub fn commands(&self) -> Vec<String> {
+            self.log.lock().unwrap().clone()
+        }
+
+        async fn pass(&self) {
+            if let Some(gate) = &self.gate {
+                gate.acquire().await.unwrap().forget();
+            }
+        }
+    }
+
+    impl Robot for Fake {
+        async fn move_ee(&self, arm: Arm, pos: [f64; 3], _q: [f64; 4]) -> Result<String, Error> {
+            let id = format!("g{}", self.goals.lock().unwrap().len() + 1);
+            self.record(format!("move_ee {id} {} {pos:?}", arm.name()));
+            self.goals
+                .lock()
+                .unwrap()
+                .push((id.clone(), "executing".into()));
+            self.pass().await;
+            self.record(format!("move_ee {id} returned"));
+            Ok(id)
+        }
+
+        async fn goal(&self, id: &str, _wait: Duration) -> Result<GoalState, Error> {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            let status = self
+                .goals
+                .lock()
+                .unwrap()
+                .iter()
+                .find(|g| g.0 == id)
+                .unwrap()
+                .1
+                .clone();
+            Ok(GoalState {
+                status,
+                message: String::new(),
+                pos_err_mm: Value::Null,
+            })
+        }
+
+        async fn cancel_goal(&self, id: &str) -> Result<String, Error> {
+            if let Some(gate) = &self.cancel_gate {
+                gate.acquire().await.unwrap().forget();
+            }
+            self.record(format!("cancel_goal {id}"));
+            for g in self.goals.lock().unwrap().iter_mut().filter(|g| g.0 == id) {
+                g.1 = "canceled".into();
+            }
+            Ok("canceled".into())
+        }
+
+        async fn grip(&self, arm: Arm, close: bool) -> Result<Value, Error> {
+            self.record(format!(
+                "grip {} {}",
+                arm.name(),
+                if close { "close" } else { "open" }
+            ));
+            self.pass().await;
+            self.record("grip returned".into());
+            Ok(json!({"holding": close}))
+        }
+
+        async fn find(&self, query: &str) -> Result<Vec<SceneObject>, Error> {
+            self.record(format!("find {query}"));
+            Ok(self
+                .objects
+                .iter()
+                .filter(|o| o.name.contains(query))
+                .cloned()
+                .collect())
+        }
+
+        async fn state(&self) -> Result<Value, Error> {
+            Ok(json!({}))
+        }
+
+        async fn image(&self, _camera: Camera) -> Result<Vec<u8>, Error> {
+            Ok(vec![])
+        }
+    }
+
+    fn apple() -> Plan {
+        skill::pick_plan("apple", "apple_b01_00", [0.4258, 0.1474, 0.6696]).unwrap()
+    }
+
+    fn tangerine() -> Plan {
+        skill::pick_plan("tangerine", "tangerine_b01_00", [0.4288, -0.1316, 0.6694]).unwrap()
+    }
+
+    fn setup(fake: Fake) -> (Arc<Fake>, Runner<Fake>, mpsc::UnboundedReceiver<Event>) {
+        let robot = Arc::new(fake);
+        let (tx, rx) = mpsc::unbounded_channel();
+        (robot.clone(), Runner::new(robot, tx), rx)
+    }
+
+    async fn until(mut cond: impl FnMut() -> bool) {
+        for _ in 0..400 {
+            if cond() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        panic!("condition not reached");
+    }
+
+    async fn ended(rx: &mut mpsc::UnboundedReceiver<Event>, job: u64) -> Outcome {
+        loop {
+            if let Event::Ended { job: j, outcome } = rx.recv().await.unwrap()
+                && j == job
+            {
+                return outcome;
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn stop_cancels_the_goal_by_id_and_the_target_is_never_sent_again() {
+        let (robot, runner, mut rx) = setup(Fake::default());
+        let job = runner.start(0, apple()).unwrap();
+        until(|| runner.phase().is_some_and(|p| p.0 == "pregrasp") && robot.commands().len() >= 4)
+            .await;
+        let stopped = runner.stop().await.unwrap();
+        assert_eq!(stopped.phase, "pregrasp");
+        assert!(stopped.hold.contains("g1 canceled"), "{}", stopped.hold);
+        assert_eq!(ended(&mut rx, job).await, Outcome::Cancelled);
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        let log = robot.commands();
+        let cancel = log.iter().position(|l| l == "cancel_goal g1").unwrap();
+        assert_eq!(cancel, log.len() - 1, "nothing after the cancel: {log:?}");
+        assert_eq!(
+            log.iter()
+                .filter(|l| l.starts_with("move_ee g") && !l.ends_with("returned"))
+                .count(),
+            1
+        );
+        assert!(!runner.finish(job), "a stopped job's end is stale");
+    }
+
+    #[tokio::test]
+    async fn stop_while_move_is_in_flight_cancels_that_goal_when_it_returns() {
+        let (robot, runner, mut rx) = setup(Fake::gated());
+        robot.gate.as_ref().unwrap().add_permits(1); // let the open grip through
+        let job = runner.start(0, apple()).unwrap();
+        until(|| {
+            robot
+                .commands()
+                .iter()
+                .any(|l| l.starts_with("move_ee g1 "))
+        })
+        .await;
+        let stop = runner.stop();
+        let release = async {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            robot.gate.as_ref().unwrap().add_permits(1);
+        };
+        let (stopped, ()) = tokio::join!(stop, release);
+        assert!(stopped.unwrap().hold.contains("g1 canceled"));
+        assert_eq!(ended(&mut rx, job).await, Outcome::Cancelled);
+        let log = robot.commands();
+        assert_eq!(log.last().unwrap(), "cancel_goal g1", "{log:?}");
+        assert!(!log.iter().any(|l| l.contains("cancel_goal all")));
+    }
+
+    #[tokio::test]
+    async fn a_new_job_waits_until_the_stopped_one_has_exited() {
+        let (robot, runner, mut rx) = setup(Fake::gated());
+        let old = runner.start(0, apple()).unwrap();
+        until(|| robot.commands() == ["grip left open"]).await; // old job blocked in a grip
+        let stopped = runner.stop().await.unwrap();
+        assert!(stopped.hold.contains("no arm goal"));
+        let new = runner.start(0, tangerine()).unwrap();
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert_eq!(
+            robot.commands(),
+            ["grip left open"],
+            "new job must not send while the old one is in flight"
+        );
+        robot.gate.as_ref().unwrap().add_permits(10);
+        assert_eq!(ended(&mut rx, old).await, Outcome::Cancelled);
+        until(|| {
+            robot
+                .commands()
+                .iter()
+                .any(|l| l.starts_with("move_ee g1 right"))
+        })
+        .await;
+        let log = robot.commands();
+        assert_eq!(
+            &log[..3],
+            ["grip left open", "grip returned", "grip right open"]
+        );
+        assert!(
+            !log.iter().any(|l| l.contains(" left [")),
+            "the old target is never sent: {log:?}"
+        );
+        runner.stop().await;
+        let _ = new;
+    }
+
+    #[tokio::test]
+    async fn a_goal_taken_by_stop_is_cancelled_even_if_the_caller_is_dropped() {
+        // The model's `hold` runs stop() inside a turn; the person speaks and
+        // the turn is aborted while cancel_goal is in flight.
+        let fake = Fake {
+            cancel_gate: Some(Semaphore::new(0)),
+            ..Fake::default()
+        };
+        let (robot, runner, mut rx) = setup(fake);
+        let runner = Arc::new(runner);
+        let job = runner.start(0, apple()).unwrap();
+        until(|| runner.phase().is_some_and(|p| p.0 == "pregrasp") && robot.commands().len() >= 4)
+            .await;
+        let stopping = tokio::spawn({
+            let runner = runner.clone();
+            async move { runner.stop().await }
+        });
+        until(|| runner.busy().is_none()).await; // stop() has taken the job and its goal
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        stopping.abort();
+        robot.cancel_gate.as_ref().unwrap().add_permits(10);
+        assert_eq!(ended(&mut rx, job).await, Outcome::Cancelled);
+        runner.drain().await;
+        let log = robot.commands();
+        assert_eq!(log.last().unwrap(), "cancel_goal g1", "{log:?}");
+        assert_eq!(robot.goals.lock().unwrap()[0].1, "canceled");
+    }
+
+    #[tokio::test]
+    async fn requests_from_an_abandoned_epoch_never_start() {
+        let (robot, runner, _rx) = setup(Fake::default());
+        let epoch = runner.epoch();
+        runner.next_epoch();
+        assert!(runner.start(epoch, apple()).is_err());
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(robot.commands().is_empty());
+    }
+
+    #[tokio::test]
+    async fn only_one_job_at_a_time() {
+        let (_robot, runner, _rx) = setup(Fake::default());
+        runner.start(0, apple()).unwrap();
+        assert!(
+            runner
+                .start(0, tangerine())
+                .unwrap_err()
+                .to_string()
+                .contains("still running")
+        );
+        runner.stop().await;
+    }
+
+    #[tokio::test]
+    async fn a_plan_that_fails_validation_sends_nothing() {
+        // The fruit is reported below the counter: the plan is rejected as a
+        // whole and only the read-only lookup reached the robot.
+        let fake = Fake {
+            objects: vec![SceneObject {
+                name: "apple_b01_00".into(),
+                pos_base: [0.4258, 0.1474, 0.20],
+            }],
+            ..Fake::default()
+        };
+        let (robot, _runner, _rx) = setup(fake);
+        assert!(skill::pick(&*robot, "apple").await.is_err());
+        assert_eq!(robot.commands(), ["find apple"]);
+    }
+}

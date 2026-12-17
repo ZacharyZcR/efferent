@@ -1,0 +1,44 @@
+//! Efferent: a runtime between AI models and robots where every motion can be
+//! interrupted. v0.1: one model driver (OpenAI-compatible chat), one robot
+//! driver (Isaac Sim through the `unitree_sim_isaaclab` launcher).
+
+pub mod approval;
+pub mod log;
+pub mod model;
+pub mod robot;
+pub mod runner;
+pub mod session;
+pub mod skill;
+
+use std::fmt;
+
+/// Errors carry a short human message, never a request or response body from
+/// the model API and never a credential.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Error(String);
+
+impl Error {
+    pub fn new(message: impl Into<String>) -> Self {
+        Self(message.into())
+    }
+
+    /// A transport error, reduced to its kind: no URL, headers or body.
+    pub fn network(what: &str, e: &reqwest::Error) -> Self {
+        let kind = if e.is_timeout() {
+            "timed out"
+        } else if e.is_connect() {
+            "could not connect"
+        } else {
+            "network error"
+        };
+        Self(format!("{what}: {kind}"))
+    }
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for Error {}
