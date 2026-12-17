@@ -106,6 +106,8 @@ struct Status {
     /// Set by the job when it cancelled its own goal after a stop: the
     /// report and whether the robot confirmed it.
     hold: Option<(String, bool)>,
+    /// True once the job has finished running and is about to emit `Event::Ended`.
+    ended: bool,
 }
 
 struct Job {
@@ -333,6 +335,7 @@ impl<R: Robot> Runner<R> {
                 });
                 work.run(&plan).await
             };
+            work.status.lock().unwrap().ended = true;
             let _ = work.events.send(Event::Ended { job: id, outcome });
         });
         inner.current = Some(Job {
@@ -367,18 +370,14 @@ impl<R: Robot> Runner<R> {
     pub async fn stop(&self) -> Option<Stopped> {
         let (stopped, report) = {
             let mut inner = self.lock();
-            let Job {
-                id,
-                plan,
-                cancel,
-                cancel_notify,
-                status,
-                handle,
-            } = inner.current.take()?;
-            cancel.store(true, Ordering::SeqCst);
-            cancel_notify.notify_one();
             let (goal, in_flight, step, phase, progress, gripper, replanned) = {
-                let mut s = status.lock().unwrap();
+                let job = inner.current.as_ref()?;
+                let mut s = job.status.lock().unwrap();
+                if s.ended {
+                    return None;
+                }
+                job.cancel.store(true, Ordering::SeqCst);
+                job.cancel_notify.notify_one();
                 (
                     s.goal.take(),
                     s.in_flight,
@@ -389,6 +388,13 @@ impl<R: Robot> Runner<R> {
                     s.plan.take(),
                 )
             };
+            let Job {
+                id,
+                plan,
+                status,
+                handle,
+                ..
+            } = inner.current.take()?;
             let plan = replanned.unwrap_or(plan);
             let kind = plan.kind();
             let info = plan.info().clone();
@@ -1871,5 +1877,35 @@ pub(crate) mod tests {
             );
             let _ = robot;
         }
+    }
+
+    #[tokio::test]
+    async fn stop_after_job_ended_before_finish_does_not_swallow_outcome_or_mark_resumable() {
+        let fake = Fake {
+            auto_succeed_moves: std::sync::atomic::AtomicUsize::new(1),
+            ..Fake::default()
+        };
+        let (_robot, runner, mut rx) = setup(fake);
+        let plan = skill::reach(Arm::Left, [0.4, 0.15, 0.85], [0.0, 0.0, 0.0, 1.0]).unwrap();
+        let job = runner.start(runner.epoch(), plan).unwrap();
+
+        // Wait until Event::Ended is already queued, before Session calls finish(job).
+        let outcome = ended(&mut rx, job).await;
+        assert!(matches!(outcome, Outcome::Done { .. }), "{outcome:?}");
+
+        // Speech arrives before finish(job) runs: stop() must not pretend the completed job was
+        // interrupted, must not make it resumable, and must leave finish(job) able to deliver it.
+        assert!(
+            runner.stop().await.is_none(),
+            "stop() must return None for a job that has already ended"
+        );
+        assert!(
+            runner.finish(job),
+            "finish(job) must still succeed so the session does not drop the Outcome as stale"
+        );
+        assert!(
+            runner.resume_plan().is_err(),
+            "a completed job must not be saved as resumable"
+        );
     }
 }
