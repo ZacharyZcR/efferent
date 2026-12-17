@@ -20,7 +20,7 @@ Efferent 夹在"会听、会看、会说的模型"和"会动的硬件"之间：
 
 - **两头都不绑定。** 模型和机器人 SDK 都是驱动。运行时不假定厂商、模型或仿真器。
 - **仿真器只是后端，不是产品。** Isaac Sim 是第一个后端。同一份技能代码，改配置而不是改代码，就能对真机运行（目标）。
-- **全双工。** 机器人动着的时候人可以打断（目前是打字，实时语音在计划中），机器人不用等自己这一轮做完才听。
+- **全双工。** 机器人动着的时候人可以打断，用语音（可选的离线中文语音输入输出）或打字都行，机器人不用等自己这一轮做完才听。
 - **打断即保持。** 人一打断，当前动作被取消，机器人保持姿态——不是简单地停发命令；被取消的目标永远不会重发。
 - **安全是接口的一部分。** 可抢占技能、逐动作批准、停止永远优先，都是一等概念，不是外挂。
 
@@ -84,6 +84,30 @@ cargo build --release
 
 事件写到 `runs/<UTC 时间>.jsonl`：`person`、`hold`（`ms` 为距说话的毫秒数）、`start`（`since_utterance_ms`）、`progress`、`job`、`stale`、`model`、`tool`、`say`。
 
+### 用嘴说
+
+可选、离线、纯 CPU；细节见 [docs/speech.md](docs/speech.md)（英文）。先下载一次模型（约 420 MB，校验 sha256），再带 `speech` feature 构建：
+
+```sh
+scripts/fetch-speech-models.sh                  # 默认放到 ~/.cache/efferent/models
+cargo build --release --features speech         # 会下载 sherpa-onnx 预编译库；代理要用 HTTP，不支持 SOCKS
+
+# 只测麦克风和延迟，不连机器人、不调模型
+./target/release/efferent listen --ear-cmd "parecord --raw --format=s16le --rate=16000 --channels=1"     # Linux
+./target/release/efferent listen --ear-cmd "ffmpeg -loglevel quiet -f avfoundation -i :0 -ac 1 -ar 16000 -f s16le -"  # macOS
+
+# 对机器人说话，并听它回答
+./target/release/efferent run --launcher http://127.0.0.1:18090 \
+    --ear-cmd "parecord --raw --format=s16le --rate=16000 --channels=1" --mouth-cmd paplay           # Linux
+./target/release/efferent run --launcher http://127.0.0.1:18090 \
+    --ear-cmd "ffmpeg -loglevel quiet -f avfoundation -i :0 -ac 1 -ar 16000 -f s16le -" --mouth-cmd afplay  # macOS
+
+# 用录音重放 demo：wav 走的是同一只耳朵
+./target/release/efferent run --launcher http://127.0.0.1:18090 --script examples/demo-voice.json --no-approval --mouth
+```
+
+任何一句话都会先让机器人保持，再去看说了什么，所以“停下”被听错也照样会停。`--hold-on-onset` 在一开口、还没识别出字时就保持。`--barge-in filter|off|on` 决定机器人自己说话时听到的声音怎么处理（默认：像它自己回声的就丢掉）。音频暂不支持 Windows。
+
 交互模式下，人说话和批准提示共用一个终端；动作请求批准时，先回答提示再说新的话。被当作说话读走的一行永远不能批准，只会撤回这次请求。
 
 ## 状态
@@ -99,7 +123,7 @@ cargo build --release
 | 逐动作批准 | 已实现（终端验证码）；有单元测试，仿真运行里没用（`--no-approval`） |
 | 底盘移动 | 只有 Python 原型有；它的停止需要单独设计 |
 | 宇树真机 | 计划中 |
-| 实时语音输入输出 | 计划中（原型用文本） |
+| 实时语音输入输出 | 可选 feature `speech`：离线中文“耳朵”（Silero VAD + Paraformer）和“嘴”（MeloTTS），纯 CPU，支持 Linux 和 macOS。只用 wav 文件里的合成语音测过，还没有真人对着麦克风测过。没有声学回声消除（机器人自己的声音按文本过滤）。 |
 | 打断评测集 | 计划中 |
 
 ## 为什么用 Rust
@@ -115,7 +139,7 @@ cargo build --release
 1. Rust 核心：任务模型、取消、保持、进度流、批准闸门。（Isaac 后端上 v0.1 已完成。）
 2. 基于宇树 DDS 的 Isaac Sim 后端，让仿真和真机说同一种协议。
 3. 同一个技能跑在宇树真机上，只改配置切换。
-4. 实时语音驱动。
+4. 实时语音驱动。（v0.2：离线中文耳朵和嘴；回声消除和更多语言还没做。）
 5. 可复现的打断评测：停止、取消、改目标、恢复。
 6. 工业接口（OPC UA、PLC、机械臂控制器）。尚未开始。
 

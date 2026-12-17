@@ -20,7 +20,7 @@ Efferent sits between a model that listens, looks and talks, and the hardware th
 
 - **No lock-in on either side.** Models and robot SDKs are drivers. The runtime does not assume a vendor, a model, or a simulator.
 - **The simulator is a backend, not the product.** Isaac Sim is the first backend. The same skill code is meant to run against the real robot by changing configuration, not code.
-- **Full duplex.** A person can interrupt while the robot moves (typed text for now; realtime speech is planned). The robot does not wait for its turn to finish before it listens.
+- **Full duplex.** A person can interrupt while the robot moves, by voice (optional offline Chinese speech in and out) or typed text. The robot does not wait for its turn to finish before it listens.
 - **Interrupt means hold.** When a person interrupts, the current motion is cancelled and the robot holds its pose. It does not just stop sending commands, and it never resends a target that was cancelled.
 - **Safety is part of the interface.** Preemptible skills, per-action approval and a stop that always wins are first-class concepts, not add-ons.
 
@@ -84,6 +84,30 @@ The model is a driver too. By default it is DeepSeek V4.1 Flash, with the key re
 
 Events go to `runs/<UTC time>.jsonl`: `person`, `hold` (with `ms` from the utterance), `start` (`since_utterance_ms`), `progress`, `job`, `stale`, `model`, `tool`, `say`.
 
+### Speak to it
+
+Optional, offline, CPU only; details in [docs/speech.md](docs/speech.md). Fetch the models once (about 420 MB, checked by sha256) and build with the `speech` feature:
+
+```sh
+scripts/fetch-speech-models.sh                  # into ~/.cache/efferent/models
+cargo build --release --features speech         # downloads sherpa-onnx's prebuilt library; needs an HTTP proxy, not SOCKS
+
+# Check the microphone and the timings, without a robot or a model
+./target/release/efferent listen --ear-cmd "parecord --raw --format=s16le --rate=16000 --channels=1"     # Linux
+./target/release/efferent listen --ear-cmd "ffmpeg -loglevel quiet -f avfoundation -i :0 -ac 1 -ar 16000 -f s16le -"  # macOS
+
+# Talk to the robot and hear it answer
+./target/release/efferent run --launcher http://127.0.0.1:18090 \
+    --ear-cmd "parecord --raw --format=s16le --rate=16000 --channels=1" --mouth-cmd paplay           # Linux
+./target/release/efferent run --launcher http://127.0.0.1:18090 \
+    --ear-cmd "ffmpeg -loglevel quiet -f avfoundation -i :0 -ac 1 -ar 16000 -f s16le -" --mouth-cmd afplay  # macOS
+
+# Replay the demo from recordings: the wav files go through the same ear
+./target/release/efferent run --launcher http://127.0.0.1:18090 --script examples/demo-voice.json --no-approval --mouth
+```
+
+Any utterance holds the robot before its words are looked at, so a misheard "stop" still stops it. `--hold-on-onset` holds as soon as a voice starts, before the words are recognised. `--barge-in filter|off|on` decides what happens to speech heard while the robot itself is talking (default: drop what reads like its own echo). Windows is not supported for audio yet.
+
 In interactive mode the person and the approval prompt share one terminal; when a motion asks for approval, answer the prompt before saying something new. A line read as speech can never approve, it withdraws the request.
 
 ## Status
@@ -99,7 +123,7 @@ In interactive mode the person and the approval prompt share one terminal; when 
 | Per-action approval | Implemented (terminal code); unit-tested, not used in the simulator run (`--no-approval`) |
 | Driving the base | Python prototype only; its stop needs its own design |
 | Real Unitree hardware | Planned |
-| Realtime speech in and out | Planned (prototype uses text) |
+| Realtime speech in and out | Optional feature `speech`: offline Chinese ear (Silero VAD + Paraformer) and mouth (MeloTTS) on CPU, Linux and macOS. Tested on synthesised speech from wav files; not yet with a person at a microphone. No acoustic echo cancellation (the robot's own voice is filtered by text). |
 | Interrupt evaluation suite | Planned |
 
 ## Why Rust
@@ -115,7 +139,7 @@ Not for speed. Latency in this loop is dominated by the model and by speech paus
 1. Rust core: job model, cancellation, hold, progress stream, approval gate. (v0.1 done for the Isaac backend.)
 2. Isaac Sim backend over Unitree DDS, so the simulator and the robot speak the same protocol.
 3. Same skill on a real Unitree robot, switched by configuration.
-4. Realtime speech drivers.
+4. Realtime speech drivers. (v0.2: offline Chinese ear and mouth; echo cancellation and more languages are open.)
 5. A reproducible interrupt evaluation: stop, cancel, redirect, resume.
 6. Industrial interfaces (OPC UA, PLCs, arm controllers). Not started.
 
