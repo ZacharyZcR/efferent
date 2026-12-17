@@ -556,7 +556,9 @@ impl<R: Robot> Work<R> {
                         Ok(rest) => {
                             plan = rest;
                             next = 0;
-                            self.status.lock().unwrap().plan = Some(plan.clone());
+                            let mut s = self.status.lock().unwrap();
+                            s.plan = Some(plan.clone());
+                            s.step = 0;
                         }
                         Err(e) => {
                             return Outcome::Failed {
@@ -1827,5 +1829,47 @@ pub(crate) mod tests {
             "queued job must not send a command after previous job blocked: {:?}",
             robot.commands()
         );
+    }
+
+    #[tokio::test]
+    async fn locate_replan_resets_step_atomically_with_new_plan() {
+        for _ in 0..50 {
+            let fake = Fake {
+                auto_succeed_moves: std::sync::atomic::AtomicUsize::new(10),
+                ..Fake::default()
+            };
+            *fake.located.lock().unwrap() = Some([0.432, 0.128, 0.704]);
+            let (robot, runner, mut rx) = setup(fake);
+            let job = runner
+                .start(runner.epoch(), skill::wrist_views("apple", HEAD).unwrap())
+                .unwrap();
+            let status = runner.lock().current.as_ref().unwrap().status.clone();
+            let done = Arc::new(AtomicBool::new(false));
+            let saw_stale_step = Arc::new(AtomicBool::new(false));
+            let watcher = {
+                let status = status.clone();
+                let done = done.clone();
+                let saw = saw_stale_step.clone();
+                std::thread::spawn(move || {
+                    while !done.load(Ordering::Relaxed) {
+                        let s = status.lock().unwrap();
+                        if let Some(ref p) = s.plan {
+                            if s.step >= p.steps().len() {
+                                saw.store(true, Ordering::SeqCst);
+                            }
+                            break;
+                        }
+                    }
+                })
+            };
+            let _ = ended(&mut rx, job).await;
+            done.store(true, Ordering::Relaxed);
+            watcher.join().unwrap();
+            assert!(
+                !saw_stale_step.load(Ordering::SeqCst),
+                "s.plan was updated to the replanned grasp stage while s.step still held the old locate index"
+            );
+            let _ = robot;
+        }
     }
 }
