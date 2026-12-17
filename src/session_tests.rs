@@ -953,3 +953,51 @@ async fn immediate_resume_on_stop_turn_is_refused_until_person_asks() {
         "expected carried gripper reading in done message: {done}"
     );
 }
+
+#[tokio::test]
+async fn resume_works_with_hold_on_onset() {
+    let fake = Fake {
+        auto_succeed_moves: AtomicUsize::new(3),
+        ..fruit()
+    };
+    let h = Harness::start(
+        fake,
+        vec![
+            (0, calls(&[("c1", "pick", json!({"object": "apple"}))])),
+            (0, text("Holding mid-lift.")),
+            (0, calls(&[("c2", "resume", json!({}))])),
+            (0, text("Apple lifted.")),
+        ],
+    );
+    h.say("bring me an apple").await;
+    h.until("move_ee g4 returned").await;
+
+    // First utterance in --hold-on-onset mode stops the pick at onset.
+    h.said
+        .send(Heard::Onset {
+            detected: Instant::now(),
+        })
+        .await
+        .unwrap();
+    h.say("stop").await;
+    h.until("cancel_goal g4").await;
+    h.until("model 2 asked").await;
+
+    // Second utterance in --hold-on-onset mode also begins with an onset (nothing running).
+    h.robot.auto_succeed_moves.store(1, Ordering::SeqCst);
+    h.said
+        .send(Heard::Onset {
+            detected: Instant::now(),
+        })
+        .await
+        .unwrap();
+    h.say("go on").await;
+    h.until("model 4 asked").await;
+
+    let seen4 = h.asked(4);
+    let done = content(seen4.last().unwrap());
+    assert!(
+        done.contains("job 2 done"),
+        "expected resume to complete the interrupted pick under --hold-on-onset, got: {done}"
+    );
+}

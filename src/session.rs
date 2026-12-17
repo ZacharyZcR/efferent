@@ -601,8 +601,8 @@ impl<R: Robot, M: Model> Session<R, M> {
                 "hold",
                 json!({"by": "person", "ms": ms(spoke), "from_start_ms": started.map(ms), "stopped": stopped}),
             );
-        } else if let Some(onset) = onset {
-            stopped = onset.stopped;
+        } else if let Some(onset_stopped) = onset.and_then(|o| o.stopped) {
+            stopped = Some(onset_stopped);
         } else {
             self.ctx.runner.note_speech();
         }
