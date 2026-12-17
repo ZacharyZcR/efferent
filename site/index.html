@@ -88,7 +88,7 @@
         <details>
           <summary>What if the stop is unconfirmed?</summary>
           <p>The runner waits until the goal ends or a retry cancels it. If a command fails and the robot stops responding, the job aborts without sending even a cancel. New motion waits for a response and resolution of the last goal.</p>
-          <p>Arm and gripper goals are cancelled by ID; an in-flight goal is cancelled as soon as its ID arrives, holding the current pose or opening. <a href="https://github.com/ZacharyZcR/efferent/blob/main/src/runner.rs">runner.rs ↗</a></p>
+          <p>Arm and gripper goals are cancelled by ID; an in-flight goal is cancelled as soon as its ID arrives, holding the current pose or opening. A cancelled target is never reissued unless the person explicitly asks to continue after the stop and approves <code>resume</code>, which replans the remaining steps from the current pose. <a href="https://github.com/ZacharyZcR/efferent/blob/main/src/runner.rs">runner.rs ↗</a></p>
         </details>
       </div>
     </section>
