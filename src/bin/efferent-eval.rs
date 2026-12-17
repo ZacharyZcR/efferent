@@ -9,10 +9,11 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use clap::Parser;
 
-use efferent::cli::{RobotArgs, RobotKind};
+use efferent::cli::{ModelArgs, RobotArgs, RobotKind};
 use efferent::eval::reset::{self, SceneReset};
 use efferent::eval::trial::{self, Bench};
 use efferent::eval::{self, Kind, Limits, summary};
+use efferent::model::{Chat, Model};
 use efferent::robot::{IsaacLauncher, Robot};
 use efferent::skill;
 
@@ -55,9 +56,8 @@ struct Cli {
     /// Pause between "wait" and "go on" in resume trials [s].
     #[arg(long, default_value_t = Limits::default().pause_s)]
     pause_s: f64,
-    /// Where the DeepSeek key comes from: `auth:<entry>` (~/.pi/agent/auth.json) or `env:<VAR>`.
-    #[arg(long, default_value = "auth:deepseek")]
-    key: String,
+    #[command(flatten)]
+    model: ModelArgs,
     #[command(flatten)]
     robot: RobotArgs,
 }
@@ -83,6 +83,7 @@ async fn run(cli: Cli) -> Result<(), String> {
         ..Limits::default()
     };
     let cases = eval::matrix(&phases, &cli.kinds, cli.repeat);
+    let chat = cli.model.chat()?;
     let out = cli.out.clone().unwrap_or_else(|| {
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -94,7 +95,7 @@ async fn run(cli: Cli) -> Result<(), String> {
     match cli.robot.robot {
         RobotKind::Launcher => {
             evaluate(
-                bench(&cli, Arc::new(launcher()?), "launcher", limits, &out)?,
+                bench(&cli, chat, Arc::new(launcher()?), limits, &out)?,
                 cases,
                 &limits,
             )
@@ -111,7 +112,7 @@ async fn run(cli: Cli) -> Result<(), String> {
                     .await?,
             );
             let done = evaluate(
-                bench(&cli, dds.clone(), "dds", limits, &out)?,
+                bench(&cli, chat, dds.clone(), limits, &out)?,
                 cases,
                 &limits,
             )
@@ -138,16 +139,17 @@ async fn run(cli: Cli) -> Result<(), String> {
 
 fn bench<R>(
     cli: &Cli,
+    chat: Chat,
     robot: Arc<R>,
-    backend: &'static str,
     limits: Limits,
     out: &Path,
 ) -> Result<Bench<R>, String> {
     Ok(Bench {
         robot,
-        backend,
+        backend: cli.robot.name(),
         reset: SceneReset::new(&cli.launcher).map_err(|e| e.to_string())?,
-        key: cli.key.clone(),
+        provider: cli.model.provider(),
+        chat,
         limits,
         out: out.to_path_buf(),
     })
@@ -185,6 +187,10 @@ async fn evaluate<R: Robot>(
     let jsonl = out.join("trials.jsonl");
     let mut trials =
         std::fs::File::create(&jsonl).map_err(|e| format!("{}: {e}", jsonl.display()))?;
+    let path = out.join("summary.md");
+    let markdown = |records: &[eval::Record]| {
+        summary::markdown(records, limits, bench.provider, bench.chat.name())
+    };
     let mut records = Vec::new();
     let mut invalid_in_a_row = 0;
     for (i, case) in cases.into_iter().enumerate() {
@@ -214,7 +220,8 @@ async fn evaluate<R: Robot>(
             0
         };
         records.push(record);
-        write_summary(&out, &records, limits)?;
+        std::fs::write(&path, markdown(&records))
+            .map_err(|e| format!("{}: {e}", path.display()))?;
         if invalid_in_a_row >= 3 {
             eprintln!("efferent-eval: three invalid trials in a row; stopping");
             break;
@@ -224,17 +231,7 @@ async fn evaluate<R: Robot>(
     reset::prepare(&*bench.robot, &bench.reset)
         .await
         .map_err(|e| format!("final reset: {e}"))?;
-    println!("{}", summary::markdown(&records, limits));
+    println!("{}", markdown(&records));
     println!("results: {}", out.display());
     Ok(())
-}
-
-fn write_summary(
-    out: &std::path::Path,
-    records: &[eval::Record],
-    limits: &Limits,
-) -> Result<(), String> {
-    let path = out.join("summary.md");
-    std::fs::write(&path, summary::markdown(records, limits))
-        .map_err(|e| format!("{}: {e}", path.display()))
 }

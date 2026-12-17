@@ -57,9 +57,10 @@ fn row(label: &str, kind: Kind, records: &[&Record]) -> String {
     )
 }
 
-pub fn markdown(records: &[Record], limits: &Limits) -> String {
-    let mut out = String::from(
-        "| kind | phase | success | invalid | hold ms p50 / p90 | replan ms p50 / p90 | model turn s p50 / p90 | still mm p50 / p90 | stale resends | aborted | trial wall s p50 / p90 |\n\
+pub fn markdown(records: &[Record], limits: &Limits, provider: &str, model: &str) -> String {
+    let mut out = format!(
+        "Provider: `{provider}`, model: `{model}`\n\n\
+         | kind | phase | success | invalid | hold ms p50 / p90 | replan ms p50 / p90 | model turn s p50 / p90 | still mm p50 / p90 | stale resends | aborted | trial wall s p50 / p90 |\n\
          |---|---|---|---|---|---|---|---|---|---|---|\n",
     );
     let mut kinds: Vec<Kind> = records.iter().map(|r| r.kind).collect();
@@ -155,7 +156,8 @@ mod tests {
             record(Kind::Stop, "pregrasp", None, 9999),
             record(Kind::Stop, "grasp", Some(true), 130),
         ];
-        let md = markdown(&records, &Limits::default());
+        let md = markdown(&records, &Limits::default(), "openai", "test-model");
+        assert!(md.contains("Provider: `openai`, model: `test-model`"));
         assert!(
             md.contains("| stop | pregrasp | 1/2 (50%) | 1 | 120 / 140 |"),
             "{md}"

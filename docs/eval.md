@@ -15,6 +15,18 @@ cargo build --release
 
 Defaults: phases `pregrasp,approach,grasp,lift`, kinds `stop,cancel,redirect,resume`, `--repeat 3`. Also `--still-mm` (10), `--observe-s` (5), `--pause-s` (5), `--out` (default `runs/eval-<unix time>/`).
 
+### Switch models
+
+`efferent-eval` accepts the same model options as `efferent run`. For an OpenAI-compatible server with tool calling, set `--base-url` to the API root and use the model ID from its `/models` response. For example, with a local vLLM endpoint:
+
+```sh
+./target/release/efferent-eval --launcher http://127.0.0.1:18092 \
+    --provider openai --base-url http://127.0.0.1:18100/v1 --model qwen4-35b-a3b --key none \
+    --repeat 5 --out runs/eval-qwen4
+```
+
+`openai` defaults to `--key none`. For authenticated servers, use `--key env:<VAR>` or `--key auth:<entry>` over HTTPS or loopback HTTP. Repeat `--header 'Name: value'` for extra headers and use `--extra` for a JSON object of request options. The provider and model appear in `summary.md` and each trial log's `eval` event.
+
 ### On the DDS backend
 
 The same options as `efferent run` choose the backend: `--robot dds` with `--urdf`, and `--dds-domain`, `--dds-iface`, `--camera` if needed (see [dds.md](dds.md)). It needs a build with `--features dds` and runs on the simulator's machine, since DDS is on its loopback interface:

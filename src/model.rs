@@ -6,6 +6,7 @@
 use std::fmt;
 use std::future::Future;
 use std::path::Path;
+use std::sync::Arc;
 use std::time::Duration;
 
 use serde_json::{Value, json};
@@ -101,10 +102,11 @@ impl Endpoint {
     }
 }
 
+#[derive(Clone)]
 pub struct Chat {
     http: reqwest::Client,
     url: String,
-    endpoint: Endpoint,
+    endpoint: Arc<Endpoint>,
 }
 
 /// Request body fields the driver owns; `extra` may not set them.
@@ -125,7 +127,7 @@ impl Chat {
                 "{}/chat/completions",
                 endpoint.base_url.trim_end_matches('/')
             ),
-            endpoint,
+            endpoint: Arc::new(endpoint),
         })
     }
 }

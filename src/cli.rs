@@ -1,5 +1,4 @@
-//! Command-line options shared by `efferent` and `efferent-eval`: which robot backend to drive, and where the
-//! model key comes from.
+//! Command-line options shared by `efferent` and `efferent-eval`: robot backend and chat model.
 
 use std::path::PathBuf;
 #[cfg(feature = "dds")]
@@ -7,7 +6,7 @@ use std::sync::Arc;
 
 use clap::{Args, ValueEnum};
 
-use crate::model::Key;
+use crate::model::{Chat, Endpoint, Key};
 
 #[derive(Args)]
 pub struct RobotArgs {
@@ -126,4 +125,133 @@ pub fn key(source: &str) -> Result<Option<Key>, String> {
         _ => return Err("--key must be auth:<entry>, env:<VAR> or none".into()),
     };
     key.map(Some).map_err(|e| e.to_string())
+}
+
+#[derive(Args)]
+pub struct ModelArgs {
+    /// `deepseek`, or `openai` for any OpenAI-compatible chat API (needs --base-url and --model).
+    #[arg(long, value_enum, default_value_t = Provider::Deepseek)]
+    provider: Provider,
+    /// Base URL of the API; `/chat/completions` is appended.
+    #[arg(long)]
+    base_url: Option<String>,
+    /// Model name sent to the API.
+    #[arg(long)]
+    model: Option<String>,
+    /// Where the key comes from: `auth:<entry>` (~/.pi/agent/auth.json), `env:<VAR>` or `none`.
+    /// Default: `auth:deepseek` for deepseek, `none` for openai.
+    #[arg(long)]
+    key: Option<String>,
+    /// Extra request header, `Name: value`. Repeatable.
+    #[arg(long = "header")]
+    headers: Vec<String>,
+    /// JSON object merged into every request body, e.g. '{"reasoning_effort":"low"}'.
+    #[arg(long)]
+    extra: Option<String>,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum Provider {
+    Deepseek,
+    Openai,
+}
+
+impl ModelArgs {
+    pub fn provider(&self) -> &'static str {
+        match self.provider {
+            Provider::Deepseek => "deepseek",
+            Provider::Openai => "openai",
+        }
+    }
+
+    pub fn chat(&self) -> Result<Chat, String> {
+        Chat::new(self.endpoint()?).map_err(|e| e.to_string())
+    }
+
+    fn endpoint(&self) -> Result<Endpoint, String> {
+        let default_key = match self.provider {
+            Provider::Deepseek => "auth:deepseek",
+            Provider::Openai => "none",
+        };
+        let key = key(self.key.as_deref().unwrap_or(default_key))?;
+        let mut endpoint = match self.provider {
+            Provider::Deepseek => Endpoint::deepseek(key.ok_or("deepseek needs a key")?),
+            Provider::Openai => Endpoint::openai("", "", key),
+        };
+        if let Some(base_url) = &self.base_url {
+            endpoint.base_url.clone_from(base_url);
+        }
+        if let Some(model) = &self.model {
+            endpoint.model.clone_from(model);
+        }
+        if endpoint.base_url.is_empty() || endpoint.model.is_empty() {
+            return Err("--provider openai needs --base-url and --model".into());
+        }
+        for header in &self.headers {
+            let (name, value) = header
+                .split_once(':')
+                .ok_or("--header needs the form 'Name: value'")?;
+            endpoint
+                .headers
+                .push((name.trim().into(), value.trim().into()));
+        }
+        if let Some(extra) = &self.extra {
+            let extra: serde_json::Value =
+                serde_json::from_str(extra).map_err(|e| format!("--extra: {e}"))?;
+            let serde_json::Value::Object(extra) = extra else {
+                return Err("--extra must be a JSON object".into());
+            };
+            endpoint.extra.extend(extra);
+        }
+        Ok(endpoint)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::Parser;
+
+    #[derive(Parser)]
+    struct Cli {
+        #[command(flatten)]
+        model: ModelArgs,
+    }
+
+    #[test]
+    fn openai_defaults_to_no_key_and_accepts_request_options() {
+        let args = Cli::parse_from([
+            "eval",
+            "--provider",
+            "openai",
+            "--base-url",
+            "http://localhost:8000/v1",
+            "--model",
+            "test-model",
+            "--header",
+            "X-One: a",
+            "--header",
+            "X-Two: b:c",
+            "--extra",
+            r#"{"temperature":0.3}"#,
+        ])
+        .model;
+        assert_eq!(args.provider(), "openai");
+        let endpoint = args.endpoint().unwrap();
+        assert!(endpoint.key.is_none());
+        assert_eq!(endpoint.base_url, "http://localhost:8000/v1");
+        assert_eq!(endpoint.model, "test-model");
+        assert_eq!(
+            endpoint.headers,
+            [("X-One".into(), "a".into()), ("X-Two".into(), "b:c".into())]
+        );
+        assert_eq!(endpoint.extra["temperature"], 0.3);
+    }
+
+    #[test]
+    fn deepseek_is_the_default_and_needs_a_key() {
+        let args = Cli::parse_from(["eval", "--key", "none"]).model;
+        assert_eq!(args.provider(), "deepseek");
+        assert_eq!(args.endpoint().unwrap_err(), "deepseek needs a key");
+    }
 }

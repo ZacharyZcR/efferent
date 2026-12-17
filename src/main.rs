@@ -4,12 +4,12 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
 
-use efferent::cli::{self, RobotArgs, RobotKind};
+use efferent::cli::{ModelArgs, RobotArgs, RobotKind};
 use tokio::sync::mpsc;
 
 use efferent::approval::Approver;
 use efferent::log::Log;
-use efferent::model::{Chat, Endpoint, Model};
+use efferent::model::{Chat, Model};
 use efferent::robot::{IsaacLauncher, Robot};
 use efferent::runner::Runner;
 use efferent::seeing::Seeing;
@@ -81,35 +81,6 @@ enum Objects {
     Vision,
 }
 
-#[derive(Args)]
-struct ModelArgs {
-    /// `deepseek`, or `openai` for any OpenAI-compatible chat API (needs --base-url and --model).
-    #[arg(long, value_enum, default_value_t = Provider::Deepseek)]
-    provider: Provider,
-    /// Base URL of the API; `/chat/completions` is appended.
-    #[arg(long)]
-    base_url: Option<String>,
-    /// Model name sent to the API.
-    #[arg(long)]
-    model: Option<String>,
-    /// Where the key comes from: `auth:<entry>` (~/.pi/agent/auth.json), `env:<VAR>` or `none`.
-    /// Default: `auth:deepseek` for deepseek, `none` for openai.
-    #[arg(long)]
-    key: Option<String>,
-    /// Extra request header, `Name: value`. Repeatable.
-    #[arg(long = "header")]
-    headers: Vec<String>,
-    /// JSON object merged into every request body, e.g. '{"reasoning_effort":"low"}'.
-    #[arg(long)]
-    extra: Option<String>,
-}
-
-#[derive(Clone, Copy, ValueEnum)]
-enum Provider {
-    Deepseek,
-    Openai,
-}
-
 #[tokio::main(flavor = "current_thread")]
 async fn main() {
     let (script, no_approval, launcher, robot, see, model, speech) = match Cli::parse().command {
@@ -143,7 +114,7 @@ async fn main() {
             return;
         }
     };
-    let chat = match endpoint(*model).and_then(|e| Chat::new(e).map_err(|e| e.to_string())) {
+    let chat = match model.chat() {
         Ok(chat) => chat,
         Err(e) => {
             eprintln!("efferent: {e}");
@@ -154,44 +125,6 @@ async fn main() {
         eprintln!("efferent: {e}");
         std::process::exit(1);
     }
-}
-
-fn endpoint(args: ModelArgs) -> Result<Endpoint, String> {
-    let default_key = match args.provider {
-        Provider::Deepseek => "auth:deepseek",
-        Provider::Openai => "none",
-    };
-    let key = cli::key(args.key.as_deref().unwrap_or(default_key))?;
-    let mut endpoint = match args.provider {
-        Provider::Deepseek => Endpoint::deepseek(key.ok_or("deepseek needs a key")?),
-        Provider::Openai => Endpoint::openai("", "", key),
-    };
-    if let Some(base_url) = args.base_url {
-        endpoint.base_url = base_url;
-    }
-    if let Some(model) = args.model {
-        endpoint.model = model;
-    }
-    if endpoint.base_url.is_empty() || endpoint.model.is_empty() {
-        return Err("--provider openai needs --base-url and --model".into());
-    }
-    for header in args.headers {
-        let (name, value) = header
-            .split_once(':')
-            .ok_or("--header needs the form 'Name: value'")?;
-        endpoint
-            .headers
-            .push((name.trim().into(), value.trim().into()));
-    }
-    if let Some(extra) = args.extra {
-        let extra: serde_json::Value =
-            serde_json::from_str(&extra).map_err(|e| format!("--extra: {e}"))?;
-        let serde_json::Value::Object(extra) = extra else {
-            return Err("--extra must be a JSON object".into());
-        };
-        endpoint.extra.extend(extra);
-    }
-    Ok(endpoint)
 }
 
 async fn run(

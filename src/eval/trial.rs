@@ -14,9 +14,8 @@ use super::reset::{self, SceneReset};
 use super::{ASK, Case, Limits, Record};
 use crate::Error;
 use crate::approval::Approver;
-use crate::cli;
 use crate::log::Log;
-use crate::model::{Chat, Endpoint};
+use crate::model::{Chat, Model};
 use crate::robot::{Arm, Camera, GoalState, Robot, SceneObject};
 use crate::runner::Runner;
 use crate::session::{Ctx, Heard, Session};
@@ -35,8 +34,8 @@ pub struct Bench<R> {
     /// `launcher` or `dds`, noted in every trial log.
     pub backend: &'static str,
     pub reset: SceneReset,
-    /// Where the model key comes from, as `efferent run --key`.
-    pub key: String,
+    pub provider: &'static str,
+    pub chat: Chat,
     pub limits: Limits,
     pub out: PathBuf,
 }
@@ -93,8 +92,6 @@ async fn session<R: Robot>(
     let before = heights(&*bench.robot).await.map_err(|e| e.to_string())?;
     let t0 = Instant::now();
     let log = Log::create(log_path).map_err(|e| format!("{}: {e}", log_path.display()))?;
-    let key = cli::key(&bench.key)?.ok_or("the model needs a key")?;
-    let chat = Chat::new(Endpoint::deepseek(key)).map_err(|e| e.to_string())?;
     let robot = Arc::new(Recorder {
         inner: bench.robot.clone(),
         t0,
@@ -105,14 +102,14 @@ async fn session<R: Robot>(
     let ctx = Arc::new(Ctx::new(
         robot.clone(),
         runner.clone(),
-        chat,
+        bench.chat.clone(),
         Approver::Off,
         log,
     ));
     ctx.log.event(
         "eval",
-        json!({"phase": case.phase, "running_s": case.running_s, "kind": case.kind, "rep": case.rep,
-               "robot": bench.backend}),
+        json!({"phase": case.phase, "running_s": case.running_s, "interrupt": case.kind, "rep": case.rep,
+               "robot": bench.backend, "provider": bench.provider, "model": bench.chat.name()}),
     );
 
     let interrupted = Arc::new(OnceLock::new());
