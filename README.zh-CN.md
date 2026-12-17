@@ -127,7 +127,7 @@ cargo build --release --features speech
 
 </details>
 
-[用 DDS 运行同一份技能](docs/dds.md) · [评测打断](docs/eval.md) · [参与开发](CONTRIBUTING.md)
+[用 DDS 运行同一份技能](docs/dds.md) · [用相机找物体](docs/vision.md) · [评测打断](docs/eval.md) · [参与开发](CONTRIBUTING.md)
 
 ## 状态
 
@@ -137,7 +137,8 @@ cargo build --release --features speech
 | 技能 | pick、reach、home（保持夹爪现状）、grip 均可抢占，并支持 `resume` 从断点继续。 |
 | AI 驱动 | Model trait 有一个兼容 OpenAI 的 chat 驱动。DeepSeek V4.1 Flash 和自部署的 Qwen4-35B-A3B（vLLM）各跑过一次仿真剧本。会话测试用脚本化模型。尚无实时语音模型驱动。 |
 | Isaac launcher | v0.1 的默认 Robot 驱动。HTTP 只连本机，工具使用白名单。 |
-| 宇树 DDS（`--robot dds`，可选功能 `dds`） | 动作走宇树 DDS。相机帧来自 teleimager 的 ZMQ 流（与真机同协议，`--camera teleimager:<host>`，仿真跑过一次）或 launcher。物体位置仍取自仿真真值。只接受仿真环境。[驱动报告](docs/dds.md#measured)中修复后的两次演示，同一份抓取技能都拿到了橘子。无碰撞规避。CI 每周及按需构建和测试（从源码编译 CycloneDDS 0.10.5）。见 [docs/dds.md](docs/dds.md) |
+| 宇树 DDS（`--robot dds`，可选功能 `dds`） | 动作走宇树 DDS。相机帧来自 teleimager 的 ZMQ 流（与真机同协议，`--camera teleimager:<host>`，仿真跑过一次）或 launcher。物体位置仍取自仿真真值，视觉模式尚未在此后端跑过。只接受仿真环境。[驱动报告](docs/dds.md#measured)中修复后的两次演示，同一份抓取技能都拿到了橘子。无碰撞规避。CI 每周及按需构建和测试（从源码编译 CycloneDDS 0.10.5）。见 [docs/dds.md](docs/dds.md) |
+| 视觉定位（`--objects vision`） | 头部双目找到物体，腕部相机两个视角细化位置。OWLv2 作为独立的检测进程运行（`tools/detector/`）。仿真 launcher 后端：苹果 5/5、橘子 5/5，同场景用仿真真值各 5/5。仿真里的橘子是剥了皮的，需要给样例图。未在 DDS 后端或真实相机画面上跑过。见 [docs/vision.md](docs/vision.md) |
 | 逐动作批准 | 终端验证码，已做单元测试。仿真演示用 `--no-approval` 关闭了批准。 |
 | 离线语音 | 可选 `speech` 功能。Silero VAD、Paraformer 和 MeloTTS 在 CPU 上处理中文。Linux 测试及两次仿真使用合成 WAV。未测真人麦克风或 macOS。仅按文本过滤回声，无声学回声消除。暂不支持 Windows 音频。 |
 | 打断评测 | `efferent-eval` 通过 launcher 在 Isaac 中用固定中文文本测停止、取消、改目标和恢复。仅用 DeepSeek V4.1 Flash。 |

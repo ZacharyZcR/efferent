@@ -1,6 +1,6 @@
 # DDS backend
 
-`--robot dds` moves the arms over Unitree's low-level DDS interface (`rt/lowcmd`, `rt/lowstate`), the messages the real robot takes, instead of the launcher's `move_ee`. Camera images can come from Unitree's image server, teleimager, over ZMQ as on the real robot (`--camera teleimager:<host>`, [below](#camera)); otherwise they come from the launcher. Object positions always come from the launcher (the simulator's ground truth): there is no visual localisation. The skills (pick, reach, home, grip) are the same code for both backends.
+`--robot dds` moves the arms over Unitree's low-level DDS interface (`rt/lowcmd`, `rt/lowstate`), the messages the real robot takes, instead of the launcher's `move_ee`. Camera images can come from Unitree's image server, teleimager, over ZMQ as on the real robot (`--camera teleimager:<host>`, [below](#camera)); otherwise they come from the launcher. Object positions come from the launcher (the simulator's ground truth) by default; `--objects vision` ([docs/vision.md](vision.md)) has not been run on this backend yet, and it still takes the camera geometry from the launcher. The skills (pick, reach, home, grip) are the same code for both backends.
 
 This version only drives the simulator (`unitree_sim_isaaclab`, G1-D with Dex1 grippers). It refuses any DDS domain other than 1 and any interface other than `lo`; there is no switch to drive a real robot.
 

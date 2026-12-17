@@ -184,6 +184,7 @@ cargo build --release
         <div class="resources">
           <a href="https://github.com/ZacharyZcR/efferent/blob/main/docs/speech.md">Speech ↗</a>
           <a href="https://github.com/ZacharyZcR/efferent/blob/main/docs/dds.md">Unitree DDS ↗</a>
+          <a href="https://github.com/ZacharyZcR/efferent/blob/main/docs/vision.md">Vision ↗</a>
           <a href="https://github.com/ZacharyZcR/efferent/blob/main/docs/eval.md">efferent-eval ↗</a>
         </div>
       </div>
@@ -198,7 +199,8 @@ cargo build --release
           <tr><th scope="row">Skills</th><td>Preemptible pick, reach, home (keeps gripper state), grip, and resume from the interrupted step.</td></tr>
           <tr><th scope="row">AI driver</th><td>One OpenAI-compatible chat driver implements the Model trait. DeepSeek V4.1 Flash and self-hosted Qwen4-35B-A3B (vLLM) ran the script once each in simulation. Session tests use a scripted model. No realtime speech model driver yet.</td></tr>
           <tr><th scope="row">Isaac launcher</th><td>Default Robot driver since v0.1. HTTP over loopback with an allowlist of tools.</td></tr>
-          <tr><th scope="row">Unitree DDS</th><td>The optional <code>dds</code> driver (<code>--robot dds</code>) only accepts simulation (domain 1, lo). It uses DDS for motion. Frames come from the launcher or from teleimager over ZMQ, the protocol used on hardware (<code>--camera teleimager:&lt;host&gt;</code>, one simulation run). Object positions still come from simulator ground truth. Both post-fix runs in the driver report picked the tangerine. No collision avoidance. Built and tested weekly and on demand in CI (CycloneDDS 0.10.5 from source).</td></tr>
+          <tr><th scope="row">Unitree DDS</th><td>The optional <code>dds</code> driver (<code>--robot dds</code>) only accepts simulation (domain 1, lo). It uses DDS for motion. Frames come from the launcher or from teleimager over ZMQ, the protocol used on hardware (<code>--camera teleimager:&lt;host&gt;</code>, one simulation run). Object positions come from simulator ground truth; vision mode not run on this backend yet. Both post-fix runs in the driver report picked the tangerine. No collision avoidance. Built and tested weekly and on demand in CI (CycloneDDS 0.10.5 from source).</td></tr>
+          <tr><th scope="row">Vision</th><td><code>--objects vision</code>: the head stereo camera finds the object; two wrist camera views refine it. OWLv2 runs as a separate detector process. Launcher backend in simulation: apple 5/5 and tangerine 5/5 picks, against 5/5 each from ground truth. The simulator's peeled tangerine needs an example image. Not run on the DDS backend or on real camera frames.</td></tr>
           <tr><th scope="row">Approval</th><td>Terminal codes, unit-tested. The simulation demo used --no-approval.</td></tr>
           <tr><th scope="row">Offline speech</th><td>Optional speech feature. Chinese on CPU with Silero VAD, Paraformer and MeloTTS. Linux tests and two simulation runs used synthetic WAVs. No live microphone or macOS tests. Text echo filtering only, no acoustic echo cancellation. Windows audio is unsupported.</td></tr>
           <tr><th scope="row">Evaluation</th><td>efferent-eval tests stop, cancel, redirect and resume with fixed Chinese text in Isaac via the launcher. One model, DeepSeek V4.1 Flash.</td></tr>
