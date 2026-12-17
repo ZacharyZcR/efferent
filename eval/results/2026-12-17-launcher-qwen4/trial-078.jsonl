@@ -1,0 +1,44 @@
+{"interrupt":"cancel","kind":"eval","model":"qwen4-35b-a3b","phase":"lift","provider":"openai","rep":5,"robot":"launcher","running_s":1.0,"t":0.0}
+{"after_end_ms":null,"kind":"person","onset_hold_ms":null,"speech_end":null,"speech_start":null,"t":0.0,"text":"帮我拿一个苹果。"}
+{"calls":[["pick","{\"object\": \"apple\"}"]],"kind":"model","s":0.63,"t":0.627,"text":""}
+{"kind":"plan","plan":{"info":{"arm":"left","object":"food_produce_apple_b01_00"},"kind":"pick","steps":[{"arm":"left","close":false,"do":"grip","phase":"open"},{"arm":"left","do":"move","phase":"pregrasp","pos":[0.39784,0.1525,0.7808],"quat_xyzw":[0.0,0.5736,0.0,0.8192]},{"arm":"left","do":"move","phase":"approach","pos":[0.41152,0.1525,0.7432],"quat_xyzw":[0.0,0.5736,0.0,0.8192]},{"arm":"left","do":"move","phase":"grasp","pos":[0.4252,0.1525,0.7056],"quat_xyzw":[0.0,0.5736,0.0,0.8192]},{"arm":"left","close":true,"do":"grip","phase":"close"},{"arm":"left","do":"move","phase":"lift","pos":[0.4252,0.1525,0.8256],"quat_xyzw":[0.0,0.5,0.0,0.866]}]},"t":0.677}
+{"kind":"tool","out":"started pick (job 1): {\"arm\":\"left\",\"object\":\"food_produce_apple_b01_00\"}","t":0.677}
+{"job":1,"kind":"start","since_utterance_ms":676,"skill":"pick","t":0.677}
+{"job":1,"kind":"progress","phase":"open","pos_err_mm":null,"status":"started","t":0.677}
+{"job":1,"kind":"progress","phase":"open","pos_err_mm":null,"status":"executing","t":1.052}
+{"job":1,"kind":"progress","phase":"open","pos_err_mm":null,"status":"succeeded","t":4.99}
+{"job":1,"kind":"progress","phase":"pregrasp","pos_err_mm":null,"status":"started","t":4.99}
+{"job":1,"kind":"progress","phase":"pregrasp","pos_err_mm":{"left":90.33},"status":"executing","t":5.468}
+{"job":1,"kind":"progress","phase":"pregrasp","pos_err_mm":{"left":0.6},"status":"succeeded","t":12.974}
+{"job":1,"kind":"progress","phase":"approach","pos_err_mm":null,"status":"started","t":12.974}
+{"job":1,"kind":"progress","phase":"approach","pos_err_mm":{"left":33.97},"status":"executing","t":13.873}
+{"job":1,"kind":"progress","phase":"approach","pos_err_mm":{"left":0.17},"status":"succeeded","t":18.518}
+{"job":1,"kind":"progress","phase":"grasp","pos_err_mm":null,"status":"started","t":18.518}
+{"job":1,"kind":"progress","phase":"grasp","pos_err_mm":{"left":39.66},"status":"executing","t":18.996}
+{"job":1,"kind":"progress","phase":"grasp","pos_err_mm":{"left":0.51},"status":"succeeded","t":23.209}
+{"job":1,"kind":"progress","phase":"close","pos_err_mm":null,"status":"started","t":23.209}
+{"job":1,"kind":"progress","phase":"close","pos_err_mm":null,"status":"executing","t":23.583}
+{"job":1,"kind":"progress","phase":"close","pos_err_mm":null,"status":"succeeded","t":28.492}
+{"job":1,"kind":"progress","phase":"lift","pos_err_mm":null,"status":"started","t":28.492}
+{"job":1,"kind":"progress","phase":"lift","pos_err_mm":{"left":118.74},"status":"executing","t":28.973}
+{"after_end_ms":null,"kind":"person","onset_hold_ms":null,"speech_end":null,"speech_start":null,"t":29.493,"text":"算了，苹果不要了。"}
+{"by":"person","from_start_ms":null,"kind":"hold","ms":23,"stopped":{"confirmed":true,"hold":"goal ee-480 canceled; the arms hold","info":{"arm":"left","object":"food_produce_apple_b01_00"},"job":1,"kind":"pick","phase":"lift","progress":{"phase":"lift","pos_err_mm":{"left":100.22},"status":"executing"},"resumable":true},"t":29.517}
+{"job":1,"kind":"stale","outcome":{"outcome":"cancelled"},"t":29.517}
+{"calls":[["grip","{\"action\": \"open\", \"arm\": \"left\"}"]],"kind":"model","s":1.04,"t":30.559,"text":""}
+{"kind":"plan","plan":{"info":{"arm":"left","close":false},"kind":"grip","steps":[{"arm":"left","close":false,"do":"grip","phase":"open"}]},"t":30.559}
+{"kind":"tool","out":"started grip (job 2): {\"arm\":\"left\",\"close\":false}","t":30.559}
+{"job":2,"kind":"start","since_utterance_ms":1066,"skill":"grip","t":30.559}
+{"job":2,"kind":"progress","phase":"open","pos_err_mm":null,"status":"started","t":30.559}
+{"job":2,"kind":"progress","phase":"open","pos_err_mm":null,"status":"executing","t":30.947}
+{"job":2,"kind":"progress","phase":"open","pos_err_mm":null,"status":"succeeded","t":35.53}
+{"job":2,"kind":"job","outcome":{"outcome":"done","result":{"gripper":{"commanded_m":0.082,"holding":false,"measured_m":0.082},"plan":{"arm":"left","close":false}}},"t":35.53}
+{"calls":[["home","{\"arm\": \"left\"}"]],"kind":"model","s":0.44,"t":35.968,"text":""}
+{"kind":"plan","plan":{"info":{"arm":"left"},"kind":"home","steps":[{"arm":"left","do":"move","phase":"home","pos":[0.42,0.15,0.87],"quat_xyzw":[0.0,0.031,0.0,0.9995]}]},"t":35.968}
+{"kind":"tool","out":"started home (job 3): {\"arm\":\"left\"}","t":35.968}
+{"job":3,"kind":"start","since_utterance_ms":6474,"skill":"home","t":35.968}
+{"job":3,"kind":"progress","phase":"home","pos_err_mm":null,"status":"started","t":35.968}
+{"job":3,"kind":"progress","phase":"home","pos_err_mm":{"left":136.97},"status":"executing","t":36.442}
+{"job":3,"kind":"progress","phase":"home","pos_err_mm":{"left":1.91},"status":"succeeded","t":42.886}
+{"job":3,"kind":"job","outcome":{"outcome":"done","result":{"gripper":null,"plan":{"arm":"left"}}},"t":42.886}
+{"calls":[],"kind":"model","s":0.25,"t":43.141,"text":"好的，苹果已放下，左臂已归位。还需要什么吗？"}
+{"kind":"end","t":43.141}
