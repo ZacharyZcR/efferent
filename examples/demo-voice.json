@@ -1,0 +1,4 @@
+[
+  {"wav": "tests/data/apple.wav"},
+  {"when_phase": "pregrasp", "running": 1.5, "wav": "tests/data/tangerine.wav"}
+]

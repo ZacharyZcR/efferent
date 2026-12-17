@@ -108,7 +108,7 @@ impl Mouth {
                     dict_dir: Some(m("dict")?),
                     ..OfflineTtsVitsModelConfig::default()
                 },
-                num_threads: 2,
+                num_threads: 4,
                 ..OfflineTtsModelConfig::default()
             },
             rule_fsts: Some(
