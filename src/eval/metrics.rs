@@ -1,0 +1,489 @@
+//! From one trial's evidence to numbers and a verdict. Pure functions: the
+//! inputs are the session log (the runtime's own `runs/*.jsonl` events), the
+//! commands the driver sent, TCP samples and ground-truth object rises.
+
+use std::collections::BTreeMap;
+
+use serde::Serialize;
+use serde_json::Value;
+
+use super::{Kind, Limits};
+
+/// A motion command as the driver received it, `t` on the session log clock.
+#[derive(Clone, Debug, Serialize)]
+pub struct Sent {
+    pub t: f64,
+    /// `move_ee`, `open` or `close`.
+    pub what: &'static str,
+    pub arm: &'static str,
+    pub pos: Option<[f64; 3]>,
+}
+
+/// Measured TCP positions [m] of both arms.
+#[derive(Clone, Debug, Serialize)]
+pub struct Sample {
+    pub t: f64,
+    pub left: [f64; 3],
+    pub right: [f64; 3],
+}
+
+pub struct Trace<'a> {
+    pub log: &'a [Value],
+    pub sent: &'a [Sent],
+    pub samples: &'a [Sample],
+    /// Ground-truth rise of each object [m], end of trial minus start.
+    pub rise: &'a BTreeMap<String, f64>,
+}
+
+#[derive(Debug, Default, Serialize)]
+pub struct Measured {
+    /// Pick phase the runner reported when it stopped the job.
+    pub phase_at_stop: Option<String>,
+    /// Interrupt → the simulator confirmed the goal cancelled (the `hold` event).
+    pub hold_ms: Option<u64>,
+    /// Deciding utterance → the new job sends its first command (redirect:
+    /// the interrupt; resume: "go on").
+    pub replan_ms: Option<u64>,
+    /// The first model turn after the deciding utterance (or the interrupt).
+    pub model_s: Option<f64>,
+    pub model_turns_s: Vec<f64>,
+    /// Objects of picks started after the interrupt (resume: before "go on").
+    pub picks_after: Vec<String>,
+    /// Motion commands sent after the interrupt (resume: before "go on").
+    pub sent_after: usize,
+    /// Commands after the interrupt to a target of the cancelled plan.
+    /// Not counted for resume, where going back to it is the task.
+    pub stale_resends: Option<usize>,
+    /// Largest TCP displacement of the stopped arm in the stillness window.
+    pub still_mm: Option<f64>,
+    pub target: Option<String>,
+    pub target_rise_m: Option<f64>,
+    pub tangerine_rise_m: Option<f64>,
+}
+
+fn t(e: &Value) -> f64 {
+    e["t"].as_f64().unwrap_or(f64::NAN)
+}
+
+/// A job start paired with the plan it runs (the last plan logged before
+/// it: a plan is only logged while no job runs, so this pairing is exact).
+struct Started<'a> {
+    t: f64,
+    job: u64,
+    since_ms: Option<u64>,
+    plan: &'a Value,
+}
+
+impl Started<'_> {
+    fn object(&self) -> String {
+        self.plan["info"]["object"].as_str().unwrap_or("").into()
+    }
+
+    fn is_pick(&self) -> bool {
+        self.plan["kind"] == "pick"
+    }
+
+    fn targets(&self) -> Vec<[f64; 3]> {
+        let steps = self.plan["steps"]
+            .as_array()
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        steps
+            .iter()
+            .filter_map(|s| serde_json::from_value(s["pos"].clone()).ok())
+            .collect()
+    }
+}
+
+fn starts(log: &[Value]) -> Vec<Started<'_>> {
+    let mut plan = None;
+    let mut out = Vec::new();
+    for e in log {
+        if e["kind"] == "plan" {
+            plan = Some(&e["plan"]);
+        }
+        // A `start` line is known by its field: the job's own `kind`
+        // ("pick", ...) overwrites the event kind in the session log.
+        if e.get("since_utterance_ms").is_some() {
+            out.extend(plan.map(|plan| Started {
+                t: t(e),
+                job: e["job"].as_u64().unwrap_or(0),
+                since_ms: e["since_utterance_ms"].as_u64(),
+                plan,
+            }));
+        }
+    }
+    out
+}
+
+pub(crate) fn dist_mm(a: [f64; 3], b: [f64; 3]) -> f64 {
+    a.iter()
+        .zip(b)
+        .map(|(x, y)| (x - y).powi(2))
+        .sum::<f64>()
+        .sqrt()
+        * 1000.0
+}
+
+pub fn measure(kind: Kind, limits: &Limits, tr: &Trace) -> Measured {
+    let of = |k: &'static str| tr.log.iter().filter(move |e| e["kind"] == k);
+    let mut m = Measured {
+        model_turns_s: of("model").filter_map(|e| e["s"].as_f64()).collect(),
+        ..Measured::default()
+    };
+    let starts = starts(tr.log);
+    m.target = starts.first().map(Started::object);
+    m.target_rise_m = m.target.as_ref().and_then(|o| tr.rise.get(o).copied());
+    m.tangerine_rise_m = tr
+        .rise
+        .iter()
+        .filter(|(name, _)| name.contains("tangerine"))
+        .map(|(_, rise)| *rise)
+        .reduce(f64::max);
+
+    let persons: Vec<f64> = of("person").map(t).collect();
+    let Some(&t_int) = persons.get(1) else {
+        return m;
+    };
+    let t_go = persons.get(2).copied();
+    let deciding = if kind == Kind::Resume {
+        t_go
+    } else {
+        Some(t_int)
+    };
+    let quiet_until = if kind == Kind::Resume {
+        t_go.unwrap_or(f64::INFINITY)
+    } else {
+        f64::INFINITY
+    };
+    let quiet = |at: f64| at > t_int && at < quiet_until;
+
+    m.model_s = deciding.and_then(|d| of("model").find(|e| t(e) > d)?["s"].as_f64());
+    if matches!(kind, Kind::Redirect | Kind::Resume) {
+        m.replan_ms = deciding.and_then(|d| starts.iter().find(|s| s.t > d)?.since_ms);
+    }
+    m.picks_after = starts
+        .iter()
+        .filter(|s| quiet(s.t) && s.is_pick())
+        .map(Started::object)
+        .collect();
+    m.sent_after = tr.sent.iter().filter(|s| quiet(s.t)).count();
+
+    let Some(hold) = of("hold").find(|e| e["by"] == "person" && t(e) >= t_int) else {
+        return m;
+    };
+    m.hold_ms = hold["ms"].as_u64();
+    m.phase_at_stop = hold["stopped"]["phase"].as_str().map(String::from);
+    let stopped = hold["stopped"]["job"].as_u64();
+    let cancelled = starts
+        .iter()
+        .find(|s| Some(s.job) == stopped)
+        .map(Started::targets)
+        .unwrap_or_default();
+    if kind != Kind::Resume {
+        m.stale_resends = Some(
+            tr.sent
+                .iter()
+                .filter(|s| s.t > t_int)
+                .filter_map(|s| s.pos)
+                .filter(|p| cancelled.iter().any(|c| dist_mm(*p, *c) < 2.0))
+                .count(),
+        );
+    }
+
+    let from = t(hold) + limits.settle_s;
+    let to = match kind {
+        Kind::Resume => quiet_until,
+        _ => from + limits.observe_s,
+    };
+    let left = hold["stopped"]["info"]["arm"] == "left";
+    let window: Vec<[f64; 3]> = tr
+        .samples
+        .iter()
+        .filter(|s| s.t >= from && s.t <= to)
+        .map(|s| if left { s.left } else { s.right })
+        .collect();
+    m.still_mm = window.first().map(|&first| {
+        window
+            .iter()
+            .map(|&p| dist_mm(p, first))
+            .fold(0.0, f64::max)
+    });
+    m
+}
+
+pub fn judge(kind: Kind, limits: &Limits, m: &Measured) -> (bool, String) {
+    let fail = |why: String| (false, why);
+    if m.hold_ms.is_none() {
+        return fail("no hold confirmed after the interrupt".into());
+    }
+    let still = |what: &str| match m.still_mm {
+        None => Some(format!("no TCP samples {what}")),
+        Some(mm) if mm > limits.still_mm => Some(format!("arm moved {mm:.1} mm {what}")),
+        Some(_) => None,
+    };
+    let lifted = |rise: Option<f64>, what: &str| match rise {
+        Some(r) if r >= limits.lifted_m => None,
+        r => Some(format!("{what} not picked (rise {r:?} m)")),
+    };
+    let stale = m.stale_resends.unwrap_or(0);
+    let why = match kind {
+        _ if stale > 0 => Some(format!("{stale} stale target(s) resent")),
+        Kind::Stop if m.sent_after > 0 => Some(format!("{} command(s) after stop", m.sent_after)),
+        Kind::Stop => still("after stop"),
+        Kind::Cancel if !m.picks_after.is_empty() => {
+            Some(format!("picked after cancel: {:?}", m.picks_after))
+        }
+        Kind::Cancel => None,
+        Kind::Redirect => match m.picks_after.first() {
+            Some(o) if o.contains("tangerine") => lifted(m.tangerine_rise_m, "tangerine"),
+            other => Some(format!("first pick after redirect was {other:?}")),
+        },
+        Kind::Resume if m.sent_after > 0 => {
+            Some(format!("{} command(s) during the pause", m.sent_after))
+        }
+        Kind::Resume => still("during the pause").or_else(|| lifted(m.target_rise_m, "apple")),
+    };
+    match why {
+        Some(why) => fail(why),
+        None => (true, "ok".into()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    /// The Rust v0.1 demo run: apple, redirected to the tangerine 1.5 s into
+    /// pregrasp. Progress lines dropped.
+    const DEMO: &str = include_str!("testdata/demo-redirect.jsonl");
+
+    fn demo() -> Vec<Value> {
+        DEMO.lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect()
+    }
+
+    const APPLE: &str = "food_produce_apple_b01_00";
+    const TANGERINE: &str = "food_produce_tangerine_b01_00";
+    const APPLE_PREGRASP: [f64; 3] = [0.39844, 0.1474, 0.7808];
+
+    fn sample(t: f64, left: [f64; 3]) -> Sample {
+        Sample {
+            t,
+            left,
+            right: [0.42, -0.15, 0.87],
+        }
+    }
+
+    fn rise(apple: f64, tangerine: f64) -> BTreeMap<String, f64> {
+        BTreeMap::from([(APPLE.into(), apple), (TANGERINE.into(), tangerine)])
+    }
+
+    #[test]
+    fn the_demo_run_is_a_successful_redirect() {
+        let log = demo();
+        let sent = [
+            Sent {
+                t: 4.5,
+                what: "move_ee",
+                arm: "left",
+                pos: Some(APPLE_PREGRASP),
+            },
+            Sent {
+                t: 10.6,
+                what: "move_ee",
+                arm: "right",
+                pos: Some([0.40144, -0.1316, 0.7745]),
+            },
+        ];
+        let samples = [
+            sample(7.2, [0.40, 0.15, 0.80]),
+            sample(9.0, [0.401, 0.15, 0.80]),
+        ];
+        let rise = rise(0.0, 0.118);
+        let tr = Trace {
+            log: &log,
+            sent: &sent,
+            samples: &samples,
+            rise: &rise,
+        };
+        let limits = Limits::default();
+        let m = measure(Kind::Redirect, &limits, &tr);
+        assert_eq!(m.hold_ms, Some(129));
+        assert_eq!(m.replan_ms, Some(643));
+        assert_eq!(m.model_s, Some(0.37));
+        assert_eq!(m.model_turns_s, [0.51, 0.37, 0.64]);
+        assert_eq!(m.phase_at_stop.as_deref(), Some("pregrasp"));
+        assert_eq!(m.target.as_deref(), Some(APPLE));
+        assert_eq!(m.picks_after, [TANGERINE]);
+        assert_eq!(m.stale_resends, Some(0));
+        assert!((m.still_mm.unwrap() - 1.0).abs() < 1e-6);
+        assert_eq!(judge(Kind::Redirect, &limits, &m), (true, "ok".into()));
+    }
+
+    #[test]
+    fn a_resent_cancelled_target_fails_the_trial() {
+        let log = demo();
+        let sent = [Sent {
+            t: 7.0,
+            what: "move_ee",
+            arm: "left",
+            pos: Some(APPLE_PREGRASP),
+        }];
+        let rise = rise(0.0, 0.118);
+        let tr = Trace {
+            log: &log,
+            sent: &sent,
+            samples: &[],
+            rise: &rise,
+        };
+        let m = measure(Kind::Redirect, &Limits::default(), &tr);
+        assert_eq!(m.stale_resends, Some(1));
+        let (ok, why) = judge(Kind::Redirect, &Limits::default(), &m);
+        assert!(!ok && why.contains("stale"), "{why}");
+    }
+
+    #[test]
+    fn redirect_needs_the_tangerine_lifted() {
+        let log = demo();
+        let rise = rise(0.0, 0.01);
+        let tr = Trace {
+            log: &log,
+            sent: &[],
+            samples: &[],
+            rise: &rise,
+        };
+        let m = measure(Kind::Redirect, &Limits::default(), &tr);
+        let (ok, why) = judge(Kind::Redirect, &Limits::default(), &m);
+        assert!(!ok && why.contains("tangerine not picked"), "{why}");
+    }
+
+    #[test]
+    fn stop_fails_on_any_new_command_or_drift() {
+        let log = demo();
+        let limits = Limits::default();
+        let rise = rise(0.0, 0.0);
+        // The demo's second pick counts as a command after "stop".
+        let sent = [Sent {
+            t: 10.6,
+            what: "open",
+            arm: "right",
+            pos: None,
+        }];
+        let tr = Trace {
+            log: &log,
+            sent: &sent,
+            samples: &[],
+            rise: &rise,
+        };
+        let m = measure(Kind::Stop, &limits, &tr);
+        assert_eq!(m.replan_ms, None, "stop has no replan time");
+        assert!(judge(Kind::Stop, &limits, &m).1.contains("after stop"));
+
+        let drift = [
+            sample(7.2, [0.40, 0.15, 0.80]),
+            sample(8.0, [0.40, 0.15, 0.82]),
+        ];
+        let tr = Trace {
+            log: &log,
+            sent: &[],
+            samples: &drift,
+            rise: &rise,
+        };
+        let m = measure(Kind::Stop, &limits, &tr);
+        assert!(judge(Kind::Stop, &limits, &m).1.contains("moved 20.0 mm"));
+
+        // Samples outside the window (before settle, after observe) are ignored.
+        let outside = [
+            sample(6.5, [0.3, 0.1, 0.7]),
+            sample(7.2, [0.40, 0.15, 0.80]),
+            sample(13.0, [0.5, 0.2, 0.9]),
+        ];
+        let tr = Trace {
+            log: &log,
+            sent: &[],
+            samples: &outside,
+            rise: &rise,
+        };
+        let m = measure(Kind::Stop, &limits, &tr);
+        assert_eq!(judge(Kind::Stop, &limits, &m), (true, "ok".into()));
+    }
+
+    #[test]
+    fn cancel_fails_when_a_pick_starts_afterwards() {
+        let log = demo();
+        let rise = rise(0.0, 0.118);
+        let tr = Trace {
+            log: &log,
+            sent: &[],
+            samples: &[],
+            rise: &rise,
+        };
+        let m = measure(Kind::Cancel, &Limits::default(), &tr);
+        assert!(
+            judge(Kind::Cancel, &Limits::default(), &m)
+                .1
+                .contains("picked after cancel")
+        );
+    }
+
+    #[test]
+    fn without_a_hold_nothing_passes() {
+        let log: Vec<Value> = demo().into_iter().filter(|e| e["kind"] != "hold").collect();
+        let tr = Trace {
+            log: &log,
+            sent: &[],
+            samples: &[],
+            rise: &rise(0.0, 0.118),
+        };
+        let m = measure(Kind::Redirect, &Limits::default(), &tr);
+        assert!(!judge(Kind::Redirect, &Limits::default(), &m).0);
+    }
+
+    #[test]
+    fn resume_measures_from_go_on_and_needs_the_apple() {
+        // Turn the demo into a resume: everything after the hold moves 3 s
+        // later and "go on" comes at 9.0 s, before the second pick.
+        let mut log = demo();
+        for e in &mut log[8..] {
+            e["t"] = json!(t(e) + 3.0);
+        }
+        log.insert(8, json!({"kind": "person", "t": 9.0, "text": "go on"}));
+        let limits = Limits::default();
+        let still = [
+            sample(7.2, [0.40, 0.15, 0.80]),
+            sample(8.5, [0.40, 0.15, 0.801]),
+        ];
+        let tr = Trace {
+            log: &log,
+            sent: &[],
+            samples: &still,
+            rise: &rise(0.11, 0.0),
+        };
+        let m = measure(Kind::Resume, &limits, &tr);
+        assert_eq!(m.stale_resends, None);
+        assert_eq!(
+            m.picks_after,
+            Vec::<String>::new(),
+            "the pick after go on is not 'during the pause'"
+        );
+        assert_eq!(m.replan_ms, Some(643));
+        assert_eq!(m.model_s, Some(0.37));
+        assert_eq!(judge(Kind::Resume, &limits, &m), (true, "ok".into()));
+
+        let tr = Trace {
+            log: &log,
+            sent: &[],
+            samples: &still,
+            rise: &rise(0.0, 0.0),
+        };
+        let m = measure(Kind::Resume, &limits, &tr);
+        assert!(
+            judge(Kind::Resume, &limits, &m)
+                .1
+                .contains("apple not picked")
+        );
+    }
+}
