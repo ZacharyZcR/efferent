@@ -1,0 +1,65 @@
+# Security Policy
+
+> Efferent is research software. It is not safety-certified and is not intended for production lines or unattended operation around people.
+
+## Reporting a vulnerability
+
+**Do not report security vulnerabilities in public GitHub issues.**
+
+Please use GitHub's private vulnerability reporting for this repository:
+
+- <https://github.com/ZacharyZcR/efferent/security/advisories/new>
+
+Include a clear description of the issue, the affected files or Cargo features, and steps to reproduce (a failing unit test is ideal).
+
+## Runtime data flow and trust boundaries
+
+The descriptions below match the current implementation in `src/`.
+
+### Model API (`src/model.rs`, `src/session.rs`)
+
+When running a session, Efferent sends HTTP `POST` requests to `<base_url>/chat/completions` (default: `https://api.deepseek.com/chat/completions`, or whatever `--base-url` is configured with `--provider openai`).
+
+Each request may include:
+
+- The system prompt (`src/system.md`) and tool definitions.
+- Conversation messages: typed text, script lines, or locally transcribed speech text; prior model replies (including configured kept fields such as `reasoning_content` for DeepSeek); and runtime job/interrupt status notes.
+- Scene and robot data returned by tools: object names and base-frame positions from `find` (`scene_get_objects`), and end-effector/lift/waist state from `state` (`get_ee_pose` or DDS state).
+- Camera images: base64-encoded JPEG frames (`head`, `left_wrist`, or `right_wrist`) attached whenever the model calls `look`.
+
+Transport safeguards:
+
+- HTTP redirects are disabled (`reqwest::redirect::Policy::none()`).
+- Requests carrying an API key are refused over plain `http://` unless the host is loopback (`localhost`, `127.0.0.1`, or `[::1]`). Remote endpoints with a key require `https://`.
+- Model replies that are truncated (`finish_reason` other than `stop` or `tool_calls`) or contain an error object are rejected as a whole so none of their tool calls run.
+
+### Simulator launcher (`src/robot.rs`, `src/eval/reset.rs`)
+
+The launcher HTTP client only connects to loopback (`http://127.0.0.1`, `http://localhost`, or `http://[::1]`), with proxies and HTTP redirects disabled (`no_proxy()`, `Policy::none()`). To reach a simulator on another host, forward it explicitly with `ssh -L`.
+
+Tool allowlists are checked before any request leaves the process:
+
+- `IsaacLauncher::new` (`--robot launcher`): `move_ee`, `get_goal`, `cancel_goal`, `set_gripper`, `scene_get_objects`, `get_ee_pose`, `sim_status`, and `GET /api/camera`. It cannot call `reset_sim`, `launch_sim`, `stop_sim`, `drive_base`, or `release_arms`.
+- `IsaacLauncher::perception` (`--robot dds`): `scene_get_objects`, `release_arms`, `sim_status`, and `GET /api/camera`. It cannot command arms or grippers through the launcher.
+- `SceneReset` (used only by `efferent-eval`, never handed to `Session` or `Runner`): `reset_sim` (`kind=object`).
+
+### Unitree DDS (`src/dds/`, feature `dds`)
+
+`check_simulator` restricts `--robot dds` to DDS domain `1` on interface `lo` (loopback). Any other domain or network interface is refused. Before taking over, the driver listens on `rt/lowcmd` for another writer and refuses to start (or stops commanding) if one is present.
+
+### Offline speech (`src/speech/`, feature `speech`)
+
+Voice activity detection (Silero VAD), speech recognition (Paraformer), and speech synthesis (MeloTTS) run offline on the local CPU. Raw audio is not sent to the model API; only recognised text enters the conversation.
+
+- `--ear-cmd` and `--mouth-cmd` run user-supplied shell commands via `sh -c "exec ..."`. Pass only trusted local commands.
+- At build/setup time, `sherpa-onnx` downloads a prebuilt static library from GitHub releases (unless `SHERPA_ONNX_LIB_DIR` is set), and `scripts/fetch-speech-models.sh` downloads model weights from `k2-fsa/sherpa-onnx` releases with pinned SHA-256 verification.
+
+### Credentials and local logs (`src/model.rs`, `src/lib.rs`, `src/log.rs`)
+
+- API keys are read once at startup from `~/.pi/agent/auth.json` (`--key auth:<entry>`) or an environment variable (`--key env:<VAR>`) and stay in process memory only (`Key`).
+- `Key`'s `Debug` implementation prints `Key(<redacted>)`; missing-key errors do not echo file contents; `Error::network` strips URLs, headers, and bodies; keys and `--header` values are never logged.
+- Session logs under `runs/` (`<UTC>.jsonl`, `<UTC>-dds.jsonl`, `<UTC>-say/say-N.wav`, and `efferent-eval` results) record conversation text, tool calls, truncated tool outputs, and motion traces. They do not contain credentials, but should still be treated as local session data.
+
+### Motion approval (`src/approval.rs`)
+
+By default, every motion plan requires entering a fresh four-digit code on the controlling terminal (`/dev/tty`). Stdin, pipes, files, scripts, and model output cannot approve a motion, and without a terminal every motion is refused. Approval is disabled only when `--no-approval` is explicitly passed (or in `efferent-eval` in simulation).
