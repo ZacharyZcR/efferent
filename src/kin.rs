@@ -173,6 +173,21 @@ impl Pose {
         if q[3] < 0.0 { q.map(|v| -v) } else { q }
     }
 
+    /// The pose a fraction `s` of the way to `to`: position on the straight line, rotation about one axis.
+    pub fn interpolate(&self, to: &Pose, s: f64) -> Pose {
+        let delta = rot_log(&mat_mul(&transpose(&self.r), &to.r));
+        let angle = norm(delta);
+        let r = if angle < 1e-12 {
+            self.r
+        } else {
+            mat_mul(&self.r, &axis_angle(scale(delta, 1.0 / angle), s * angle))
+        };
+        Pose {
+            p: add(self.p, scale(sub(to.p, self.p), s)),
+            r,
+        }
+    }
+
     /// Position error [m] and rotation error [rad] of `self` from `target`.
     pub fn error_to(&self, target: &Pose) -> (f64, f64) {
         let r = mat_mul(&target.r, &transpose(&self.r));
@@ -463,6 +478,29 @@ impl Kinematics {
         target: &Pose,
         margin: f64,
     ) -> Result<[f64; 7], Unreachable> {
+        self.solve(arm, q, target, margin, true)
+    }
+
+    /// Like [`Kinematics::ik`], but only from the arm's values in `q`: for a target close to the current pose,
+    /// a solution on the same branch, never a jump to another configuration.
+    pub fn ik_near(
+        &self,
+        arm: &Arm,
+        q: &[f64],
+        target: &Pose,
+        margin: f64,
+    ) -> Result<[f64; 7], Unreachable> {
+        self.solve(arm, q, target, margin, false)
+    }
+
+    fn solve(
+        &self,
+        arm: &Arm,
+        q: &[f64],
+        target: &Pose,
+        margin: f64,
+        restarts: bool,
+    ) -> Result<[f64; 7], Unreachable> {
         let lo: [f64; 7] = std::array::from_fn(|k| arm.lower[k] + margin);
         let hi: [f64; 7] = std::array::from_fn(|k| arm.upper[k] - margin);
         let start: [f64; 7] = std::array::from_fn(|k| q[arm.joints[k]].clamp(lo[k], hi[k]));
@@ -473,7 +511,7 @@ impl Kinematics {
                 0.0
             }
         });
-        let mut seeds = vec![start, mid];
+        let mut seeds = vec![start];
         for (k, d) in [
             (0, 0.6),
             (0, -0.6),
@@ -485,6 +523,10 @@ impl Kinematics {
             let mut s = start;
             s[k] = (s[k] + d).clamp(lo[k], hi[k]);
             seeds.push(s);
+        }
+        seeds.insert(1, mid);
+        if !restarts {
+            seeds.truncate(1);
         }
         let mut best = Unreachable {
             pos_mm: f64::INFINITY,
@@ -762,6 +804,26 @@ pub(crate) mod tests {
                 assert!((back[i] - q[i] / n).abs() < 1e-9, "{q:?} -> {back:?}");
             }
         }
+    }
+
+    #[test]
+    fn interpolation_follows_the_line_and_one_rotation_axis() {
+        let a = Pose {
+            p: [0.0, 0.0, 0.0],
+            r: EYE,
+        };
+        let b = Pose {
+            p: [0.2, -0.1, 0.4],
+            r: axis_angle([0.0, 1.0, 0.0], 1.2),
+        };
+        let mid = a.interpolate(&b, 0.25);
+        assert!(close(mid.p, [0.05, -0.025, 0.1], 1e-12));
+        let (_, rot) = mid.error_to(&Pose {
+            p: mid.p,
+            r: axis_angle([0.0, 1.0, 0.0], 0.3),
+        });
+        assert!(rot < 1e-12);
+        assert_eq!(a.interpolate(&b, 1.0).error_to(&b).0, 0.0);
     }
 
     #[test]

@@ -85,6 +85,22 @@ impl Body {
         q
     }
 
+    pub fn set_arm(&self, q: &mut [f64], arm: Arm, values: &[f64; 7]) {
+        for (&j, &v) in self.arms[side(arm)].joints.iter().zip(values) {
+            q[j] = v;
+        }
+    }
+
+    pub fn ik_near(
+        &self,
+        arm: Arm,
+        q: &[f64],
+        target: &Pose,
+        margin: f64,
+    ) -> Result<[f64; 7], Unreachable> {
+        self.kin.ik_near(&self.arms[side(arm)], q, target, margin)
+    }
+
     pub fn tcp(&self, q: &[f64], arm: Arm) -> Pose {
         self.kin.tcp(&self.arms[side(arm)], &self.kin.forward(q))
     }

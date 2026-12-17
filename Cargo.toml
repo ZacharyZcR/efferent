@@ -25,3 +25,7 @@ dds = ["dep:cc"]
 
 [build-dependencies]
 cc = { version = "1", optional = true }
+
+[[example]]
+name = "dds_pick"
+required-features = ["dds"]

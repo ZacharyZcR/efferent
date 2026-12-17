@@ -69,6 +69,9 @@ pub struct Config {
     pub stale: Duration,
     /// Peak joint speed of a trajectory [rad/s].
     pub max_speed: f64,
+    /// Peak TCP speed [m/s] and rotation rate [rad/s] along a line.
+    pub lin_speed: f64,
+    pub ang_speed: f64,
     /// IK keeps every joint this far inside its limits [rad].
     pub limit_margin: f64,
     pub tol_mm: f64,
@@ -92,11 +95,13 @@ impl Default for Config {
         Self {
             stale: Duration::from_secs(3),
             max_speed: 0.6,
+            lin_speed: 0.1,
+            ang_speed: 0.6,
             limit_margin: 0.05,
             tol_mm: 5.0,
             tol_deg: 2.0,
             settle_ms: 300,
-            timeout_ms: 10_000,
+            timeout_ms: 5_000,
             max_follow: 0.5,
             grip_ramp_ms: 1000,
             grip_still_ms: 300,
@@ -111,6 +116,9 @@ const SLOTS: [[usize; 7]; 2] = [LEFT_ARM, RIGHT_ARM];
 /// Below this joint speed [rad/s] an arm counts as still.
 const STILL: f32 = 0.05;
 const KEPT_GOALS: usize = 50;
+/// Integral gain of the settling correction [1/s] and its limit [rad].
+const BIAS_GAIN: f64 = 2.0;
+const MAX_BIAS: f64 = 0.15;
 
 struct Goal {
     arm: usize,
@@ -120,12 +128,13 @@ struct Goal {
     err: Option<(f64, f64)>,
 }
 
-/// A quintic (minimum-jerk) joint trajectory, in robot time.
-#[derive(Clone, Copy)]
+/// A straight TCP line as joint waypoints (IK at evenly spaced poses), timed by a quintic (minimum-jerk) profile
+/// in robot time.
+#[derive(Clone)]
 struct Motion {
     goal: u64,
-    q0: [f64; 7],
-    q1: [f64; 7],
+    /// At least two: the start, then one per step along the line.
+    path: Vec<[f64; 7]>,
     t0: u32,
     duration_ms: f64,
     settled_since: Option<u32>,
@@ -134,10 +143,21 @@ struct Motion {
 impl Motion {
     fn at(&self, tick: u32) -> [f64; 7] {
         let s = (f64::from(tick.wrapping_sub(self.t0)) / self.duration_ms).clamp(0.0, 1.0);
-        let k = s * s * s * (10.0 - 15.0 * s + 6.0 * s * s);
-        std::array::from_fn(|j| self.q0[j] + k * (self.q1[j] - self.q0[j]))
+        let x = s * s * s * (10.0 - 15.0 * s + 6.0 * s * s) * (self.path.len() - 1) as f64;
+        let i = (x.floor() as usize).min(self.path.len() - 2);
+        let (a, b, f) = (self.path[i], self.path[i + 1], x - i as f64);
+        std::array::from_fn(|j| a[j] + f * (b[j] - a[j]))
+    }
+
+    fn end(&self) -> [f64; 7] {
+        self.path[self.path.len() - 1]
     }
 }
+
+/// Steps along a straight TCP line: at most this far [m] or this much rotation [rad] apart.
+const PATH_STEP: (f64, f64) = (0.005, 0.035);
+/// A joint moving more than this [rad] between two steps: the line passes too close to a singularity.
+const MAX_JOINT_STEP: f64 = 0.2;
 
 #[derive(Clone, Copy)]
 struct Grip {
@@ -162,7 +182,11 @@ struct Core {
     cfg: Config,
     state: BodyState,
     fresh: Instant,
+    /// What is sent: the plan plus `bias`.
     setpoint: [[f64; 7]; 2],
+    /// Integrated joint error while settling on a goal [rad].
+    bias: [[f64; 7]; 2],
+    last_tick: u32,
     motion: [Option<Motion>; 2],
     waist_yaw: f64,
     grip_q: [f64; 2],
@@ -204,6 +228,8 @@ impl Core {
             cfg,
             fresh: Instant::now(),
             setpoint: [arm_q(&st, 0), arm_q(&st, 1)],
+            bias: [[0.0; 7]; 2],
+            last_tick: st.tick,
             motion: [None, None],
             waist_yaw: f64::from(st.q[WAIST_YAW]),
             grip_q: DEX1.map(|s| f64::from(st.q[s])),
@@ -240,6 +266,7 @@ impl Core {
             self.finish(m.goal, "aborted", message);
         }
         self.setpoint[arm] = arm_q(&self.state, arm);
+        self.bias[arm] = [0.0; 7];
     }
 
     /// Another program writes rt/lowcmd: stop commanding, end every goal.
@@ -289,6 +316,7 @@ impl Core {
             self.advance(arm, tick);
         }
         self.advance_grips(tick);
+        self.last_tick = tick;
         self.check_still(now);
 
         let q = self.body.q(
@@ -310,13 +338,23 @@ impl Core {
     }
 
     fn advance(&mut self, arm: usize, tick: u32) {
-        let Some(mut m) = self.motion[arm] else {
+        let Some(mut m) = self.motion[arm].clone() else {
             return;
         };
-        self.setpoint[arm] = m.at(tick);
+        let plan = m.at(tick);
         let measured = arm_q(&self.state, arm);
+        let elapsed = f64::from(tick.wrapping_sub(m.t0));
+        if elapsed >= m.duration_ms {
+            // Settling: integrate the joint error into the bias (friction and bias torques the feed-forward
+            // does not know about would otherwise leave the arm short of the goal).
+            let dt = f64::from(tick.wrapping_sub(self.last_tick)) / 1e3;
+            for (b, (goal, now)) in self.bias[arm].iter_mut().zip(m.end().iter().zip(&measured)) {
+                *b = (*b + BIAS_GAIN * dt * (goal - now)).clamp(-MAX_BIAS, MAX_BIAS);
+            }
+        }
+        self.setpoint[arm] = std::array::from_fn(|j| plan[j] + self.bias[arm][j]);
         let (j, follow) = (0..7)
-            .map(|j| (j, (measured[j] - self.setpoint[arm][j]).abs()))
+            .map(|j| (j, (measured[j] - plan[j]).abs()))
             .fold((0, 0.0), |a, b| if b.1 > a.1 { b } else { a });
         if follow > self.cfg.max_follow {
             return self.abort(
@@ -324,7 +362,6 @@ impl Core {
                 format!("follow error {follow:.2} rad at arm joint {j}: holding"),
             );
         }
-        let elapsed = f64::from(tick.wrapping_sub(m.t0));
         if elapsed < m.duration_ms {
             return;
         }
@@ -336,8 +373,7 @@ impl Core {
         if pos <= self.cfg.tol_mm && rot <= self.cfg.tol_deg {
             let since = *m.settled_since.get_or_insert(tick);
             if tick.wrapping_sub(since) >= self.cfg.settle_ms {
-                self.motion[arm] = None;
-                self.setpoint[arm] = m.q1;
+                self.motion[arm] = None; // the setpoint (goal + bias) stays
                 return self.finish(m.goal, "succeeded", "reached: holding".into());
             }
         } else {
@@ -403,29 +439,56 @@ impl Core {
     fn move_to(&mut self, arm: Arm, target: Pose) -> Result<String, Error> {
         self.ready()?;
         let a = side(arm);
-        let q = self.body.q(&posture(&self.state), &self.setpoint);
-        let q1 = self
-            .body
-            .ik(arm, &q, &target, self.cfg.limit_margin)
-            .map_err(|e| {
+        // The new line starts where the old plan is now; the bias carries over, so the command is continuous.
+        let q0: [f64; 7] = std::array::from_fn(|j| self.setpoint[a][j] - self.bias[a][j]);
+        let mut arms = self.setpoint;
+        arms[a] = q0;
+        let mut q = self.body.q(&posture(&self.state), &arms);
+        let start = self.body.tcp(&q, arm);
+        let (dist, angle) = start.error_to(&target);
+        let steps = ((dist / PATH_STEP.0).max(angle / PATH_STEP.1).ceil() as usize).clamp(1, 400);
+        let mut path = vec![q0];
+        let mut largest = 0.0f64;
+        for k in 1..=steps {
+            let pose = start.interpolate(&target, k as f64 / steps as f64);
+            let sol = self.body.ik_near(arm, &q, &pose, self.cfg.limit_margin).map_err(|e| {
                 Error::new(format!(
-                    "pose out of reach (closest {:.0} mm / {:.0} deg): nothing moved",
-                    e.pos_mm, e.rot_deg
+                    "pose out of reach along a straight line ({:.0}% of the way: {:.0} mm / {:.0} deg off): nothing moved",
+                    100.0 * k as f64 / steps as f64, e.pos_mm, e.rot_deg
                 ))
             })?;
+            let prev = path[path.len() - 1];
+            let step = (0..7).map(|j| (sol[j] - prev[j]).abs()).fold(0.0, f64::max);
+            if step > MAX_JOINT_STEP {
+                return Err(Error::new(format!(
+                    "the straight line passes too close to a singularity ({step:.2} rad in one step): nothing moved"
+                )));
+            }
+            largest = largest.max(step);
+            self.body.set_arm(&mut q, arm, &sol);
+            path.push(sol);
+        }
         if let Some(old) = self.motion[a].take() {
             self.finish(old.goal, "preempted", "preempted by a newer goal".into());
         }
-        let q0 = self.setpoint[a];
-        let longest = (0..7).map(|j| (q1[j] - q0[j]).abs()).fold(0.0, f64::max);
-        // the quintic's peak speed is 1.875 x the mean speed
-        let duration_ms = (1.875 * longest / self.cfg.max_speed * 1e3).max(300.0);
+        // the quintic's peak rate is 1.875 x its mean rate
+        let cfg = &self.cfg;
+        let duration_ms = 1.875e3
+            * (dist / cfg.lin_speed)
+                .max(angle / cfg.ang_speed)
+                .max(steps as f64 * largest / cfg.max_speed);
+        let duration_ms = duration_ms.max(300.0);
+        let q1 = path[path.len() - 1];
         let id = self.next_goal;
         self.next_goal += 1;
+        self.events.push((
+            "dds_goal",
+            json!({"goal": goal_id(id), "arm": arm.name(), "q0": q0.map(|v| (v * 1e3).round() / 1e3),
+                   "q1": q1.map(|v| (v * 1e3).round() / 1e3), "duration_ms": duration_ms.round()}),
+        ));
         self.motion[a] = Some(Motion {
             goal: id,
-            q0,
-            q1,
+            path,
             t0: self.state.tick,
             duration_ms,
             settled_since: None,
@@ -453,7 +516,7 @@ impl Core {
             .get(&id)
             .ok_or_else(|| Error::new(format!("unknown goal {}", goal_id(id))))?;
         let arm = g.arm;
-        if self.motion[arm].is_some_and(|m| m.goal == id) {
+        if self.motion[arm].as_ref().is_some_and(|m| m.goal == id) {
             self.motion[arm] = None; // the setpoint stays where the last frame put it
             self.finish(id, "canceled", "canceled: the arm holds where it is".into());
             self.watch = Some(Watch {
@@ -726,14 +789,26 @@ mod tests {
         foreign: u32,
         dead: bool,
         stuck: Vec<usize>,
+        /// (slot, offset): the joint settles this far short of its command (friction)
+        lag: Vec<(usize, f32)>,
     }
 
     #[derive(Clone)]
     struct FakeBus(Arc<Mutex<World>>);
 
+    /// Both arms start here, elbows bent (a straight arm is singular).
+    const START: [f64; 7] = [-0.3, 0.2, 0.0, 0.8, 0.0, 0.0, 0.0];
+
     impl FakeBus {
         fn new() -> Self {
+            Self::with_arms(START)
+        }
+
+        fn with_arms(arm: [f64; 7]) -> Self {
             let mut q = vec![0.0f32; MOTORS];
+            for (j, (&l, &r)) in LEFT_ARM.iter().zip(&RIGHT_ARM).enumerate() {
+                (q[l], q[r]) = (arm[j] as f32, arm[j] as f32);
+            }
             q[DEX1[0]] = 5.4;
             q[DEX1[1]] = 5.4;
             Self(Arc::new(Mutex::new(World {
@@ -761,7 +836,8 @@ mod tests {
                 for s in 0..MOTORS {
                     let m = cmd.motor_cmd[s];
                     if m.mode == 1 && !w.stuck.contains(&s) {
-                        let next = w.q[s] + 0.3 * (m.q - w.q[s]);
+                        let lag = w.lag.iter().find(|l| l.0 == s).map_or(0.0, |l| l.1);
+                        let next = w.q[s] + 0.3 * (m.q - lag - w.q[s]);
                         w.dq[s] = (next - w.q[s]) / 0.01;
                         w.q[s] = next;
                     } else {
@@ -902,6 +978,68 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn settling_integrates_away_a_joint_that_stops_short() {
+        let bus = FakeBus::new();
+        // 0.03 rad short at the shoulder and the elbow: ~1 cm at the TCP, beyond the 5 mm tolerance
+        bus.w().lag = vec![(LEFT_ARM[0], 0.03), (LEFT_ARM[3], -0.03)];
+        let robot = start(&bus);
+        let (p, q) = left_pose(REACH);
+        let id = robot.move_ee(Arm::Left, p, q).await.unwrap();
+        let g = wait_final(&robot, &id).await;
+        assert_eq!(g.status, "succeeded", "{g:?}");
+        tokio::time::sleep(Duration::from_millis(20)).await; // the frame of the success cycle is out
+        let held = bus.w().sent.last().unwrap().motor_cmd[LEFT_ARM[0]].q;
+        // commanded beyond the goal by about the lag
+        assert!(held > -0.8 + 0.01, "{held}");
+        // the bias stays put while the arm holds
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        assert_eq!(bus.w().sent.last().unwrap().motor_cmd[LEFT_ARM[0]].q, held);
+    }
+
+    #[tokio::test]
+    async fn the_tcp_moves_on_a_straight_line() {
+        let bus = FakeBus::new();
+        let robot = start(&bus);
+        let body = test_body();
+        let posture = Posture {
+            lift: 0.1,
+            waist_pitch: 0.0,
+            waist_yaw: 0.0,
+        };
+        let (p0, q0) = left_pose(START);
+        let (p, q) = left_pose(REACH);
+        let id = robot.move_ee(Arm::Left, p, q).await.unwrap();
+        assert_eq!(wait_final(&robot, &id).await.status, "succeeded");
+        let (a, b) = (Pose::from_xyzw(p0, q0), Pose::from_xyzw(p, q));
+        let mut worst = 0.0f64;
+        for cmd in bus.w().sent.iter() {
+            let arm = LEFT_ARM.map(|s| f64::from(cmd.motor_cmd[s].q));
+            let tcp = body.tcp(&body.q(&posture, &[arm, [0.0; 7]]), Arm::Left).p;
+            // distance from the segment a-b
+            let ab = [0, 1, 2].map(|i| b.p[i] - a.p[i]);
+            let ap = [0, 1, 2].map(|i| tcp[i] - a.p[i]);
+            let t = ((0..3).map(|i| ab[i] * ap[i]).sum::<f64>()
+                / (0..3).map(|i| ab[i] * ab[i]).sum::<f64>())
+            .clamp(0.0, 1.0);
+            let d = (0..3)
+                .map(|i| (ap[i] - t * ab[i]).powi(2))
+                .sum::<f64>()
+                .sqrt();
+            worst = worst.max(d);
+        }
+        assert!(worst < 0.002, "{worst} m off the line");
+    }
+
+    #[tokio::test]
+    async fn a_line_out_of_a_singularity_is_refused() {
+        let bus = FakeBus::with_arms([0.0; 7]); // arm straight down
+        let robot = start(&bus);
+        let (p, q) = left_pose(REACH);
+        let err = robot.move_ee(Arm::Left, p, q).await.unwrap_err();
+        assert!(err.to_string().contains("singularity"), "{err}");
+    }
+
+    #[tokio::test]
     async fn a_new_goal_preempts_the_old_one() {
         let bus = FakeBus::new();
         let robot = start(&bus);
@@ -938,7 +1076,17 @@ mod tests {
     async fn a_follow_error_aborts_and_holds_the_measured_pose() {
         let bus = FakeBus::new();
         bus.w().stuck.push(LEFT_ARM[3]); // the elbow does not move
-        let robot = start(&bus);
+        let robot = DdsRobot::start(
+            Box::new(bus.clone()),
+            test_body(),
+            Config {
+                max_follow: 0.2,
+                ..cfg()
+            },
+            None,
+            None,
+        )
+        .unwrap();
         let (p, q) = left_pose(REACH);
         let id = robot.move_ee(Arm::Left, p, q).await.unwrap();
         let g = wait_final(&robot, &id).await;
@@ -946,7 +1094,7 @@ mod tests {
         assert!(g.message.contains("follow error"), "{}", g.message);
         tokio::time::sleep(Duration::from_millis(20)).await;
         let last = *bus.w().sent.last().unwrap();
-        assert_eq!(last.motor_cmd[LEFT_ARM[3]].q, 0.0); // the measured elbow
+        assert_eq!(last.motor_cmd[LEFT_ARM[3]].q, 0.8); // the measured elbow
     }
 
     #[tokio::test]
@@ -1036,8 +1184,7 @@ mod tests {
     fn trajectories_are_minimum_jerk_in_robot_time() {
         let m = Motion {
             goal: 1,
-            q0: [0.0; 7],
-            q1: [1.0; 7],
+            path: vec![[0.0; 7], [0.5; 7], [1.0; 7]],
             t0: u32::MAX - 100,
             duration_ms: 1000.0,
             settled_since: None,
