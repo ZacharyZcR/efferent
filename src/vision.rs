@@ -101,8 +101,14 @@ impl View {
     }
 }
 
-/// The point nearest to all rays, and twice the largest distance from it to a ray.
+/// The point nearest to all rays (in front of every ray origin), and twice the largest distance from it to a ray.
 pub fn triangulate(rays: &[(Vec3, Vec3)]) -> Result<(Vec3, f64), Error> {
+    if rays
+        .iter()
+        .any(|(o, d)| !o.iter().chain(d).all(|v| v.is_finite()))
+    {
+        return Err(Error::new("a ray is not finite"));
+    }
     let mut a = [[0.0; 3]; 3];
     let mut b = [0.0; 3];
     for (o, d) in rays {
@@ -115,14 +121,15 @@ pub fn triangulate(rays: &[(Vec3, Vec3)]) -> Result<(Vec3, f64), Error> {
         }
     }
     let p = solve3(a, b).ok_or_else(|| Error::new("the rays are parallel"))?;
-    let gap = rays
-        .iter()
-        .map(|(o, d)| {
-            let v = sub(p, *o);
-            let along = dot(v, *d);
-            (dot(v, v) - along * along).max(0.0).sqrt()
-        })
-        .fold(0.0, f64::max);
+    let mut gap = 0.0_f64;
+    for (o, d) in rays {
+        let v = sub(p, *o);
+        let along = dot(v, *d);
+        if !along.is_finite() || along <= 0.0 {
+            return Err(Error::new("the rays meet behind a camera"));
+        }
+        gap = gap.max((dot(v, v) - along * along).max(0.0).sqrt());
+    }
     Ok((p, 2.0 * gap))
 }
 
@@ -133,16 +140,17 @@ fn solve3(a: [[f64; 3]; 3], b: Vec3) -> Option<Vec3> {
             + m[0][2] * (m[1][0] * m[2][1] - m[1][1] * m[2][0])
     };
     let d = det(&a);
-    if d.abs() < 1e-9 {
+    if !d.is_finite() || d.abs() < 1e-9 {
         return None;
     }
-    Some([0, 1, 2].map(|c| {
+    let out = [0, 1, 2].map(|c| {
         let mut m = a;
         for r in 0..3 {
             m[r][c] = b[r];
         }
         det(&m) / d
-    }))
+    });
+    out.iter().all(|v| v.is_finite()).then_some(out)
 }
 
 /// An 8-bit image, one or three channels.
@@ -951,6 +959,24 @@ mod tests {
         let (_, gap) = triangulate(&[rays[0], right.ray([u, w + 3.0])]).unwrap();
         assert!(gap > 1e-3, "{gap}");
         assert!(triangulate(&[rays[0], rays[0]]).is_err());
+    }
+
+    #[test]
+    fn triangulate_rejects_points_behind_cameras_and_non_finite_rays() {
+        let left = camera([0.05, 0.03, 0.85], FORWARD);
+        let right = camera([0.05, -0.03, 0.85], FORWARD);
+        // Negative disparity: the two rays diverge in front and meet behind the cameras.
+        let rays = [left.ray([310.0, 240.0]), right.ray([330.0, 240.0])];
+        assert!(
+            triangulate(&rays).is_err(),
+            "rays meeting behind the cameras must be rejected: {:?}",
+            triangulate(&rays)
+        );
+        let nan_ray = ([0.0, 0.0, 0.0], [f64::NAN, 0.0, 1.0]);
+        assert!(
+            triangulate(&[rays[0], nan_ray]).is_err(),
+            "non-finite ray must be rejected"
+        );
     }
 
     fn texture(width: usize, height: usize, shift: f64) -> Image {
