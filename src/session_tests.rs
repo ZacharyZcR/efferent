@@ -94,7 +94,7 @@ fn fruit() -> Fake {
 struct Harness {
     robot: Arc<Fake>,
     ctx: Arc<Ctx<Fake, Scripted>>,
-    said: mpsc::Sender<String>,
+    said: mpsc::Sender<Heard>,
     session: JoinHandle<()>,
     log: PathBuf,
 }
@@ -134,7 +134,7 @@ impl Harness {
     }
 
     async fn say(&self, text: &str) {
-        self.said.send(text.into()).await.unwrap();
+        self.said.send(Heard::typed(text)).await.unwrap();
     }
 
     fn timeline(&self) -> Vec<String> {

@@ -27,7 +27,12 @@ impl Log {
     }
 
     pub fn t(&self) -> f64 {
-        (self.start.elapsed().as_secs_f64() * 1000.0).round() / 1000.0
+        self.at(Instant::now())
+    }
+
+    /// `when` on this log's clock, in seconds since start.
+    pub fn at(&self, when: Instant) -> f64 {
+        (when.saturating_duration_since(self.start).as_secs_f64() * 1000.0).round() / 1000.0
     }
 
     pub fn event(&self, kind: &str, data: Value) {

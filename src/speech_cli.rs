@@ -1,0 +1,161 @@
+//! Command-line wiring for the ear and the mouth (feature `speech`).
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Instant;
+
+use serde_json::json;
+use tokio::sync::mpsc;
+
+use efferent::log::Log;
+use efferent::model::Model;
+use efferent::robot::Robot;
+use efferent::session::{Ctx, Heard, Play, ScriptStep};
+use efferent::speech::{self, BargeIn, Ear, EarConfig, Mouth, Spoken, audio, ear};
+
+#[derive(clap::Args)]
+pub struct Args {
+    /// Hear a recording, as if it were spoken into a microphone now.
+    #[arg(long, conflicts_with = "ear_cmd")]
+    pub ear_wav: Option<PathBuf>,
+    /// Hear a microphone: a shell command writing 16 kHz mono s16le PCM to stdout.
+    #[arg(long)]
+    pub ear_cmd: Option<String>,
+    /// Speak what the model says: synthesise each line to a wav file.
+    #[arg(long)]
+    pub mouth: bool,
+    /// Play each spoken line with this shell command (the wav path is appended). Implies --mouth.
+    #[arg(long)]
+    pub mouth_cmd: Option<String>,
+    /// Seconds of silence that end an utterance.
+    #[arg(long, default_value_t = 0.4)]
+    pub vad_silence: f64,
+    /// Speech heard while the robot talks: filter (drop its own echo), off (ignore all), on (keep all).
+    #[arg(long, default_value = "filter")]
+    pub barge_in: BargeIn,
+    /// Hold the robot as soon as a voice starts, before the words are recognised.
+    #[arg(long)]
+    pub hold_on_onset: bool,
+    /// Model directory [default: $EFFERENT_MODELS or ~/.cache/efferent/models].
+    #[arg(long)]
+    pub models: Option<PathBuf>,
+}
+
+impl Args {
+    fn models(&self) -> Result<PathBuf, String> {
+        self.models
+            .clone()
+            .or_else(speech::default_models)
+            .ok_or_else(|| "no model directory; pass --models".into())
+    }
+
+    fn ear(&self) -> EarConfig {
+        EarConfig {
+            silence: self.vad_silence as f32,
+            hold_on_onset: self.hold_on_onset,
+            barge_in: self.barge_in,
+        }
+    }
+
+    fn has_source(&self) -> bool {
+        self.ear_wav.is_some() || self.ear_cmd.is_some()
+    }
+
+    /// Start the configured audio source feeding `tx`.
+    fn start_source(&self, tx: &audio::AudioTx) -> Result<(), String> {
+        if let Some(wav) = &self.ear_wav {
+            audio::play(audio::load_wav(wav)?, tx.clone());
+        }
+        if let Some(cmd) = &self.ear_cmd {
+            audio::capture(cmd, tx.clone())?;
+        }
+        Ok(())
+    }
+}
+
+/// The context with its mouth, the player for wav steps, and whether the ear
+/// replaces stdin.
+type Wired<R, M> = (Ctx<R, M>, Option<Play>, bool);
+
+/// Attach the mouth and the ear to a session. Returns the context, the player
+/// for wav script steps, and whether the ear replaces stdin.
+pub fn wire<R: Robot, M: Model>(
+    args: &Args,
+    mut ctx: Ctx<R, M>,
+    stamp: &str,
+    steps: Option<&[ScriptStep]>,
+    said: &mpsc::Sender<Heard>,
+) -> Result<Wired<R, M>, String> {
+    let spoken = Spoken::default();
+    let script_wavs = steps.is_some_and(|s| s.iter().any(|s| s.wav.is_some()));
+    let wants_mouth = args.mouth || args.mouth_cmd.is_some();
+    if !wants_mouth && !args.has_source() && !script_wavs {
+        return Ok((ctx, None, false));
+    }
+    let models = args.models()?;
+    if wants_mouth {
+        let dir = PathBuf::from("runs").join(format!("{stamp}-say"));
+        let mouth = Mouth::new(
+            &models,
+            args.mouth_cmd.clone(),
+            dir,
+            spoken.clone(),
+            ctx.log.clone(),
+        )?;
+        let (tx, rx) = mpsc::unbounded_channel();
+        tokio::spawn(mouth.run(rx));
+        ctx = ctx.with_mouth(tx);
+    }
+    if !args.has_source() && !script_wavs {
+        return Ok((ctx, None, false));
+    }
+    let ear = Ear::new(&models, args.ear(), spoken, ctx.log.clone())?;
+    let (tx, rx) = std::sync::mpsc::channel();
+    ear::spawn(ear, rx, said.clone());
+    args.start_source(&tx)?;
+    let play: Option<Play> = script_wavs.then(|| {
+        let log = ctx.log.clone();
+        Box::new(move |path: &Path| match audio::load_wav(path) {
+            Ok(samples) => {
+                log.event("play", json!({"wav": path.display().to_string()}));
+                audio::play(samples, tx.clone());
+            }
+            Err(e) => log.event("error", json!({"error": e})),
+        }) as Play
+    });
+    Ok((ctx, play, args.has_source()))
+}
+
+/// Only the ear: log what it hears and how long after the end of speech the
+/// text was ready.
+pub async fn listen(args: Args, stamp: &str) -> Result<(), String> {
+    if !args.has_source() {
+        return Err("give --ear-wav or --ear-cmd".into());
+    }
+    let path = PathBuf::from("runs").join(format!("listen-{stamp}.jsonl"));
+    let log = Arc::new(Log::create(&path).map_err(|e| format!("{}: {e}", path.display()))?);
+    log.event(
+        "listen",
+        json!({"vad_silence": args.vad_silence, "hold_on_onset": args.hold_on_onset}),
+    );
+    let ear = Ear::new(&args.models()?, args.ear(), Spoken::default(), log.clone())?;
+    let (tx, rx) = std::sync::mpsc::channel();
+    let (said_tx, mut said) = mpsc::channel(16);
+    ear::spawn(ear, rx, said_tx);
+    args.start_source(&tx)?;
+    drop(tx);
+    while let Some(heard) = said.recv().await {
+        match heard {
+            Heard::Onset { detected } => log.event("onset", json!({"detected": log.at(detected)})),
+            Heard::Said(u) => log.event(
+                "said",
+                json!({
+                    "text": u.text,
+                    "after_end_ms": u.ended.map(|e| Instant::now().duration_since(e).as_millis() as u64),
+                }),
+            ),
+        }
+    }
+    println!("log: {}", path.display());
+    Ok(())
+}

@@ -12,3 +12,10 @@ reqwest = { version = "0.12", default-features = false, features = ["json", "rus
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tokio = { version = "1", features = ["macros", "rt", "time", "sync", "signal", "io-std", "io-util", "net"] }
+sherpa-onnx = { version = "2.0.4", optional = true }
+
+[features]
+# Offline speech in and out (VAD, ASR, TTS) through sherpa-onnx. Its build
+# script downloads a prebuilt static library from the sherpa-onnx GitHub
+# releases, or uses SHERPA_ONNX_LIB_DIR.
+speech = ["dep:sherpa-onnx", "tokio/process"]

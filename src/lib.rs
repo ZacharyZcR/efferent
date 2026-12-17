@@ -9,6 +9,8 @@ pub mod robot;
 pub mod runner;
 pub mod session;
 pub mod skill;
+#[cfg(feature = "speech")]
+pub mod speech;
 
 use std::fmt;
 

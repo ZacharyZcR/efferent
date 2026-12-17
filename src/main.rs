@@ -10,7 +10,10 @@ use efferent::log::Log;
 use efferent::model::{Chat, Endpoint, Key, Model};
 use efferent::robot::IsaacLauncher;
 use efferent::runner::Runner;
-use efferent::session::{self, Ctx, ScriptStep, Session};
+use efferent::session::{self, Ctx, Heard, ScriptStep, Session};
+
+#[cfg(feature = "speech")]
+mod speech_cli;
 
 #[derive(Parser)]
 #[command(
@@ -37,6 +40,15 @@ enum Command {
         launcher: String,
         #[command(flatten)]
         model: ModelArgs,
+        #[cfg(feature = "speech")]
+        #[command(flatten)]
+        speech: speech_cli::Args,
+    },
+    /// Only the ear: print what it hears, with timings. No robot, no model.
+    #[cfg(feature = "speech")]
+    Listen {
+        #[command(flatten)]
+        speech: speech_cli::Args,
     },
 }
 
@@ -71,12 +83,33 @@ enum Provider {
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() {
-    let Command::Run {
-        script,
-        no_approval,
-        launcher,
-        model,
-    } = Cli::parse().command;
+    let (script, no_approval, launcher, model, speech) = match Cli::parse().command {
+        Command::Run {
+            script,
+            no_approval,
+            launcher,
+            model,
+            #[cfg(feature = "speech")]
+            speech,
+        } => (
+            script,
+            no_approval,
+            launcher,
+            model,
+            #[cfg(feature = "speech")]
+            speech,
+            #[cfg(not(feature = "speech"))]
+            (),
+        ),
+        #[cfg(feature = "speech")]
+        Command::Listen { speech } => {
+            if let Err(e) = speech_cli::listen(speech, &stamp()).await {
+                eprintln!("efferent: {e}");
+                std::process::exit(1);
+            }
+            return;
+        }
+    };
     let chat = match endpoint(model).and_then(|e| Chat::new(e).map_err(|e| e.to_string())) {
         Ok(chat) => chat,
         Err(e) => {
@@ -84,7 +117,7 @@ async fn main() {
             std::process::exit(2);
         }
     };
-    if let Err(e) = run(script, no_approval, &launcher, chat).await {
+    if let Err(e) = run(script, no_approval, &launcher, chat, speech).await {
         eprintln!("efferent: {e}");
         std::process::exit(1);
     }
@@ -147,13 +180,20 @@ async fn run(
     no_approval: bool,
     launcher: &str,
     chat: Chat,
+    #[cfg_attr(not(feature = "speech"), allow(unused_variables))] speech: Speech,
 ) -> Result<(), String> {
     let robot = Arc::new(IsaacLauncher::new(launcher).map_err(|e| e.to_string())?);
     let steps: Option<Vec<ScriptStep>> = match &script {
         Some(path) => {
             let text =
                 std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
-            Some(serde_json::from_str(&text).map_err(|e| format!("{}: {e}", path.display()))?)
+            let steps: Vec<ScriptStep> =
+                serde_json::from_str(&text).map_err(|e| format!("{}: {e}", path.display()))?;
+            session::check_script(&steps).map_err(|e| format!("{}: {e}", path.display()))?;
+            if cfg!(not(feature = "speech")) && steps.iter().any(|s| s.wav.is_some()) {
+                return Err("wav steps need a build with --features speech".into());
+            }
+            Some(steps)
         }
         None => None,
     };
@@ -163,7 +203,8 @@ async fn run(
         Approver::terminal()
     };
 
-    let log_path = PathBuf::from("runs").join(format!("{}.jsonl", stamp()));
+    let stamp = stamp();
+    let log_path = PathBuf::from("runs").join(format!("{stamp}.jsonl"));
     let log = Log::create(&log_path).map_err(|e| format!("{}: {e}", log_path.display()))?;
     log.event(
         "session",
@@ -175,17 +216,33 @@ async fn run(
 
     let (events_tx, events_rx) = mpsc::unbounded_channel();
     let runner = Arc::new(Runner::new(robot.clone(), events_tx));
-    let ctx = Arc::new(Ctx::new(robot, runner.clone(), chat, approver, log));
-    let (said_tx, said_rx) = mpsc::channel(16);
+    let ctx = Ctx::new(robot, runner.clone(), chat, approver, log);
+    let (said_tx, said_rx) = mpsc::channel::<Heard>(16);
+    #[cfg(feature = "speech")]
+    let (ctx, play, has_ear) = speech_cli::wire(&speech, ctx, &stamp, steps.as_deref(), &said_tx)?;
+    #[cfg(not(feature = "speech"))]
+    let (play, has_ear) = (None, false);
+    let ctx = Arc::new(ctx);
     let feeder = match steps {
-        Some(steps) => tokio::spawn(session::script(steps, runner, said_tx)),
-        None => tokio::spawn(session::stdin(said_tx)),
+        Some(steps) => Some(tokio::spawn(session::script(steps, runner, said_tx, play))),
+        None if !has_ear => Some(tokio::spawn(session::stdin(said_tx))),
+        None => {
+            drop(said_tx); // the ear is the only input
+            None
+        }
     };
     Session::new(ctx).run(said_rx, events_rx).await;
-    feeder.abort();
+    if let Some(feeder) = feeder {
+        feeder.abort();
+    }
     println!("log: {}", log_path.display());
     Ok(())
 }
+
+#[cfg(feature = "speech")]
+type Speech = speech_cli::Args;
+#[cfg(not(feature = "speech"))]
+type Speech = ();
 
 /// UTC time as YYYYMMDD-HHMMSS, for log file names.
 fn stamp() -> String {

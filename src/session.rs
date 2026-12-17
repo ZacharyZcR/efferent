@@ -2,6 +2,7 @@
 //! jobs. When the person speaks the order is fixed: abandon the model turn,
 //! stop the motion (the robot holds), then let the model plan again.
 
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -14,11 +15,51 @@ use crate::approval::Approver;
 use crate::log::Log;
 use crate::model::{self, Model};
 use crate::robot::{Arm, Camera, Robot, clip};
-use crate::runner::{Event, Outcome, Runner};
+use crate::runner::{Event, Outcome, Runner, Stopped};
 use crate::skill;
 
 const SYSTEM: &str = include_str!("system.md");
 const ROUNDS_PER_TURN: usize = 8;
+/// After a hold on voice onset, how long to wait for words before telling the
+/// model that nothing was understood. The ear closes every onset with an
+/// utterance (possibly empty) well before this; it is a backstop.
+pub const ONSET_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// What reaches the session from the person: typed lines, a script, or the ear.
+#[derive(Debug, Clone)]
+pub enum Heard {
+    /// Voice activity began (only with hold-on-onset). The ear always follows
+    /// it with a `Said`, whose text is empty when no words were recognised.
+    Onset {
+        detected: Instant,
+    },
+    Said(Utterance),
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct Utterance {
+    pub text: String,
+    /// When the voice started and ended, by the ear's clock; `None` for text.
+    pub started: Option<Instant>,
+    pub ended: Option<Instant>,
+}
+
+impl Heard {
+    pub fn typed(text: impl Into<String>) -> Heard {
+        Heard::Said(Utterance {
+            text: text.into(),
+            ..Utterance::default()
+        })
+    }
+}
+
+/// Messages to a speech output driver.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Voice {
+    Say(String),
+    /// Stop talking now and drop anything queued.
+    Hush,
+}
 
 /// A tool call from the model, parsed and typed before anything runs.
 #[derive(Debug, Deserialize)]
@@ -166,8 +207,9 @@ pub struct Ctx<R, M> {
     pub runner: Arc<Runner<R>>,
     pub model: M,
     pub approver: Approver,
-    pub log: Log,
+    pub log: Arc<Log>,
     pub messages: Mutex<Vec<Value>>,
+    mouth: Option<mpsc::UnboundedSender<Voice>>,
 }
 
 impl<R: Robot, M: Model> Ctx<R, M> {
@@ -184,8 +226,21 @@ impl<R: Robot, M: Model> Ctx<R, M> {
             runner,
             model,
             approver,
-            log,
+            log: Arc::new(log),
             messages,
+            mouth: None,
+        }
+    }
+
+    /// Also speak what the model says, through a speech output driver.
+    pub fn with_mouth(mut self, mouth: mpsc::UnboundedSender<Voice>) -> Self {
+        self.mouth = Some(mouth);
+        self
+    }
+
+    fn voice(&self, voice: Voice) {
+        if let Some(mouth) = &self.mouth {
+            let _ = mouth.send(voice);
         }
     }
 
@@ -274,6 +329,7 @@ async fn run_call<R: Robot, M: Model>(
         },
         Call::Say { text } => {
             ctx.log.event("say", json!({"text": text}));
+            ctx.voice(Voice::Say(text));
             "said".into()
         }
         motion => return motion_call(ctx, epoch, motion).await,
@@ -325,6 +381,17 @@ pub struct Session<R, M> {
     turn: Option<JoinHandle<()>>,
     spoke: Option<Instant>,
     last_progress: Option<(u64, &'static str, String)>,
+    onset: Option<OnsetHold>,
+    onset_timeout: Duration,
+}
+
+/// A hold made on voice onset, waiting for the words.
+struct OnsetHold {
+    held: Instant,
+    deadline: Instant,
+    stopped: Option<Stopped>,
+    /// Whether a motion was stopped or a model turn abandoned.
+    interrupted: bool,
 }
 
 impl<R: Robot, M: Model> Session<R, M> {
@@ -334,21 +401,25 @@ impl<R: Robot, M: Model> Session<R, M> {
             turn: None,
             spoke: None,
             last_progress: None,
+            onset: None,
+            onset_timeout: ONSET_TIMEOUT,
         }
     }
 
     pub async fn run(
         mut self,
-        mut said: mpsc::Receiver<String>,
+        mut said: mpsc::Receiver<Heard>,
         mut events: mpsc::UnboundedReceiver<Event>,
     ) {
         let mut listening = true;
         loop {
             tokio::select! {
-                line = said.recv(), if listening => match line {
-                    Some(text) => self.person(text).await,
+                heard = said.recv(), if listening => match heard {
+                    Some(Heard::Said(utterance)) => self.person(utterance).await,
+                    Some(Heard::Onset { detected }) => self.onset(detected).await,
                     None => listening = false,
                 },
+                () = onset_deadline(&self.onset) => self.no_words("timeout"),
                 Some(event) = events.recv() => self.job_event(event),
                 () = turn_done(&mut self.turn) => self.turn = None,
                 _ = tokio::signal::ctrl_c() => {
@@ -356,7 +427,11 @@ impl<R: Robot, M: Model> Session<R, M> {
                     break;
                 }
             }
-            if !listening && self.turn.is_none() && self.ctx.runner.busy().is_none() {
+            if !listening
+                && self.turn.is_none()
+                && self.onset.is_none()
+                && self.ctx.runner.busy().is_none()
+            {
                 break;
             }
         }
@@ -370,20 +445,97 @@ impl<R: Robot, M: Model> Session<R, M> {
         self.ctx.log.event("end", json!({}));
     }
 
-    async fn person(&mut self, text: String) {
-        let spoke = Instant::now();
+    /// Hold on voice onset, before the words are known. What was said, if
+    /// anything, arrives later as a `Said`.
+    async fn onset(&mut self, detected: Instant) {
+        let log = &self.ctx.log;
+        log.event("onset", json!({"detected": log.at(detected)}));
+        if self.onset.is_some() {
+            return;
+        }
+        let abandoned = self.abandon();
+        self.ctx.voice(Voice::Hush);
+        let stopped = self.ctx.runner.stop().await;
+        let held = Instant::now();
+        if let Some(stopped) = &stopped {
+            self.ctx.log.event(
+                "hold",
+                json!({"by": "onset", "from_onset_ms": ms(detected), "stopped": stopped}),
+            );
+        }
+        self.onset = Some(OnsetHold {
+            held,
+            deadline: held + self.onset_timeout,
+            interrupted: abandoned || stopped.is_some(),
+            stopped,
+        });
+    }
+
+    /// An onset hold ended without words: tell the model, so the robot is not
+    /// left holding for good.
+    fn no_words(&mut self, why: &str) {
+        let Some(hold) = self.onset.take() else {
+            return;
+        };
+        self.ctx
+            .log
+            .event("no_words", json!({"why": why, "stopped": hold.stopped}));
+        if !hold.interrupted {
+            return;
+        }
+        let mut note = format!(
+            "[runtime, t={}s] The person started to speak but no words were recognised ({why}); maybe a cough or noise.",
+            self.ctx.log.t()
+        );
+        if let Some(stopped) = &hold.stopped {
+            note += &format!(
+                " Your {} was stopped when the voice began; the arms hold. Cancelled: {}. Decide whether to continue.",
+                stopped.kind,
+                json!(stopped)
+            );
+        }
+        self.ctx.push(json!({"role": "user", "content": note}));
+        self.wake();
+    }
+
+    async fn person(&mut self, utterance: Utterance) {
+        let Utterance {
+            text,
+            started,
+            ended,
+        } = utterance;
+        if text.is_empty() {
+            return self.no_words("no words in the utterance");
+        }
+        let onset = self.onset.take();
+        let spoke = ended.unwrap_or_else(Instant::now);
         self.spoke = Some(spoke);
-        self.ctx.log.event("person", json!({"text": text}));
+        let log = &self.ctx.log;
+        log.event(
+            "person",
+            json!({
+                "text": text,
+                "speech_start": started.map(|i| log.at(i)),
+                "speech_end": ended.map(|i| log.at(i)),
+                "after_end_ms": ended.map(ms),
+                "onset_hold_ms": onset.as_ref().zip(started).map(|(o, s)| since(s, o.held)),
+            }),
+        );
         // 1. The old turn can no longer start anything.
         self.abandon();
+        self.ctx.voice(Voice::Hush);
         // 2. Stop the motion; the robot holds.
-        let stopped = self.ctx.runner.stop().await;
+        let mut stopped = self.ctx.runner.stop().await;
         let mut note = format!("[person, t={}s] {text}", self.ctx.log.t());
         if let Some(stopped) = &stopped {
             self.ctx.log.event(
                 "hold",
-                json!({"by": "person", "ms": ms(spoke), "stopped": stopped}),
+                json!({"by": "person", "ms": ms(spoke), "from_start_ms": started.map(ms), "stopped": stopped}),
             );
+        } else if let Some(onset) = onset {
+            stopped = onset.stopped;
+        }
+        if let Some(stopped) = &stopped {
             note += &format!(
                 "\n[runtime] Your {} was stopped the moment the person spoke; the arms hold. Cancelled: {}",
                 stopped.kind,
@@ -435,14 +587,17 @@ impl<R: Robot, M: Model> Session<R, M> {
     }
 
     /// Abort the model turn in flight; nothing it asked for can start now.
-    fn abandon(&mut self) {
+    /// Returns whether a turn was still running.
+    fn abandon(&mut self) -> bool {
         self.ctx.runner.next_epoch();
         if let Some(turn) = self.turn.take()
             && !turn.is_finished()
         {
             turn.abort();
             self.ctx.log.event("abandon", json!({"why": "newer event"}));
+            return true;
         }
+        false
     }
 
     fn wake(&mut self) {
@@ -450,6 +605,13 @@ impl<R: Robot, M: Model> Session<R, M> {
         model::repair(&mut self.ctx.messages.lock().unwrap());
         let epoch = self.ctx.runner.epoch();
         self.turn = Some(tokio::spawn(turn(self.ctx.clone(), epoch)));
+    }
+}
+
+async fn onset_deadline(onset: &Option<OnsetHold>) {
+    match onset {
+        Some(hold) => tokio::time::sleep_until(hold.deadline.into()).await,
+        None => std::future::pending().await,
     }
 }
 
@@ -462,11 +624,17 @@ async fn turn_done(turn: &mut Option<JoinHandle<()>>) {
     }
 }
 
+/// Sends a recording to the ear (a script's `wav` step).
+pub type Play = Box<dyn Fn(&std::path::Path) + Send + Sync>;
+
 /// Feed a script: `[{"say": …}, {"after": s, "say": …}, {"when_phase": p, "running": s, "say": …}]`.
+/// A step may give `"wav": path` instead of `"say"`; `play` then sends that
+/// recording to the ear, which hears it like a microphone.
 pub async fn script<R: Robot>(
     steps: Vec<ScriptStep>,
     runner: Arc<Runner<R>>,
-    said: mpsc::Sender<String>,
+    said: mpsc::Sender<Heard>,
+    play: Option<Play>,
 ) {
     for step in steps {
         if let Some(after) = step.after {
@@ -481,7 +649,11 @@ pub async fn script<R: Robot>(
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
         }
-        if said.send(step.say).await.is_err() {
+        if let (Some(wav), Some(play)) = (&step.wav, &play) {
+            play(wav);
+        } else if let Some(text) = step.say
+            && said.send(Heard::typed(text)).await.is_err()
+        {
             return;
         }
     }
@@ -490,19 +662,30 @@ pub async fn script<R: Robot>(
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ScriptStep {
-    pub say: String,
+    pub say: Option<String>,
+    pub wav: Option<PathBuf>,
     pub after: Option<f64>,
     pub when_phase: Option<String>,
     pub running: Option<f64>,
 }
 
+/// Check that every step says or plays exactly one thing.
+pub fn check_script(steps: &[ScriptStep]) -> Result<(), String> {
+    for (i, step) in steps.iter().enumerate() {
+        if step.say.is_some() == step.wav.is_some() {
+            return Err(format!("step {i}: give exactly one of \"say\" or \"wav\""));
+        }
+    }
+    Ok(())
+}
+
 /// Feed stdin lines. Stdin is speech only; it can never approve a motion.
-pub async fn stdin(said: mpsc::Sender<String>) {
+pub async fn stdin(said: mpsc::Sender<Heard>) {
     use tokio::io::AsyncBufReadExt;
     let mut lines = tokio::io::BufReader::new(tokio::io::stdin()).lines();
     while let Ok(Some(line)) = lines.next_line().await {
         let line = line.trim().to_string();
-        if !line.is_empty() && said.send(line).await.is_err() {
+        if !line.is_empty() && said.send(Heard::typed(line)).await.is_err() {
             return;
         }
     }
@@ -510,6 +693,14 @@ pub async fn stdin(said: mpsc::Sender<String>) {
 
 fn ms(since: Instant) -> u64 {
     since.elapsed().as_millis() as u64
+}
+
+/// Milliseconds from `a` to `b`, negative if `b` came first.
+fn since(a: Instant, b: Instant) -> i64 {
+    match b.checked_duration_since(a) {
+        Some(d) => d.as_millis() as i64,
+        None => -(a.duration_since(b).as_millis() as i64),
+    }
 }
 
 fn round(s: f64) -> f64 {
@@ -590,6 +781,162 @@ mod tests {
         let demo = r#"[{"say":"a"},{"when_phase":"pregrasp","running":1.5,"say":"b"}]"#;
         let steps: Vec<ScriptStep> = serde_json::from_str(demo).unwrap();
         assert_eq!(steps[1].when_phase.as_deref(), Some("pregrasp"));
+        assert!(check_script(&steps).is_ok());
+        let wav: Vec<ScriptStep> = serde_json::from_str(r#"[{"wav":"x.wav","after":1}]"#).unwrap();
+        assert!(check_script(&wav).is_ok());
+        for bad in [r#"[{"after":1}]"#, r#"[{"say":"a","wav":"x.wav"}]"#] {
+            let steps: Vec<ScriptStep> = serde_json::from_str(bad).unwrap();
+            assert!(check_script(&steps).is_err(), "{bad}");
+        }
+    }
+
+    use crate::runner::tests::Fake;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// A model that always fails at once.
+    struct Absent;
+
+    impl Model for Absent {
+        fn name(&self) -> &str {
+            "absent"
+        }
+
+        async fn complete(&self, _: &[Value], _: &Value) -> Result<Value, crate::Error> {
+            Err(crate::Error::new("no model"))
+        }
+    }
+
+    struct Rig {
+        ctx: Arc<Ctx<Fake, Absent>>,
+        runner: Arc<Runner<Fake>>,
+        events: mpsc::UnboundedReceiver<Event>,
+        voices: mpsc::UnboundedReceiver<Voice>,
+    }
+
+    /// A session against a fake robot. Every model turn ends at once with an error.
+    fn rig() -> Rig {
+        static N: AtomicUsize = AtomicUsize::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "efferent-session-{}-{}",
+            std::process::id(),
+            N.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let robot = Arc::new(Fake::default());
+        let (tx, events) = mpsc::unbounded_channel();
+        let runner = Arc::new(Runner::new(robot.clone(), tx));
+        let log = Log::create(&dir.join("log.jsonl")).unwrap();
+        let (mouth, voices) = mpsc::unbounded_channel();
+        let ctx = Ctx::new(robot, runner.clone(), Absent, Approver::Off, log).with_mouth(mouth);
+        Rig {
+            ctx: Arc::new(ctx),
+            runner,
+            events,
+            voices,
+        }
+    }
+
+    async fn reaching(runner: &Runner<Fake>) {
+        let plan = skill::pick_plan("apple", "apple_b01_00", [0.4258, 0.1474, 0.6696]).unwrap();
+        runner.start(0, plan).unwrap();
+        for _ in 0..400 {
+            if runner.phase().is_some_and(|p| p.0 == "pregrasp") {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        panic!("the pick never reached pregrasp");
+    }
+
+    /// Run a session on `heard`, then return what was told to the model.
+    async fn session(rig: Rig, timeout: Duration, heard: Vec<Heard>) -> (Vec<String>, Vec<Voice>) {
+        let Rig {
+            ctx,
+            runner,
+            events,
+            mut voices,
+        } = rig;
+        let (tx, rx) = mpsc::channel(8);
+        for h in heard {
+            tx.send(h).await.unwrap();
+        }
+        drop(tx);
+        let mut session = Session::new(ctx.clone());
+        session.onset_timeout = timeout;
+        session.run(rx, events).await;
+        assert!(runner.busy().is_none(), "the robot holds");
+        let notes = ctx.messages.lock().unwrap()[1..]
+            .iter()
+            .filter(|m| m["role"] == "user")
+            .map(|m| m["content"].as_str().unwrap_or("").to_string())
+            .collect();
+        let mut said = Vec::new();
+        while let Ok(v) = voices.try_recv() {
+            said.push(v);
+        }
+        (notes, said)
+    }
+
+    fn onset() -> Heard {
+        Heard::Onset {
+            detected: Instant::now(),
+        }
+    }
+
+    #[tokio::test]
+    async fn an_onset_holds_and_an_empty_utterance_tells_the_model() {
+        let rig = rig();
+        reaching(&rig.runner).await;
+        let heard = vec![onset(), Heard::Said(Utterance::default())];
+        let (notes, voices) = session(rig, ONSET_TIMEOUT, heard).await;
+        let note = notes
+            .iter()
+            .find(|n| n.contains("no words were recognised"))
+            .expect("the model hears that nothing was understood");
+        assert!(
+            note.contains("pick was stopped when the voice began"),
+            "{note}"
+        );
+        assert_eq!(voices, vec![Voice::Hush]);
+    }
+
+    #[tokio::test]
+    async fn an_onset_without_words_times_out_and_tells_the_model() {
+        let rig = rig();
+        reaching(&rig.runner).await;
+        let (notes, _) = session(rig, Duration::from_millis(50), vec![onset()]).await;
+        assert!(
+            notes
+                .iter()
+                .any(|n| n.contains("(timeout)") && n.contains("was stopped")),
+            "{notes:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn words_after_an_onset_carry_what_the_onset_stopped() {
+        let rig = rig();
+        reaching(&rig.runner).await;
+        let words = Heard::Said(Utterance {
+            text: "停下".into(),
+            started: Some(Instant::now()),
+            ended: Some(Instant::now()),
+        });
+        let (notes, _) = session(rig, ONSET_TIMEOUT, vec![onset(), words]).await;
+        let note = notes.iter().find(|n| n.contains("停下")).unwrap();
+        assert!(note.contains("Your pick was stopped"), "{note}");
+        assert!(!notes.iter().any(|n| n.contains("no words")), "{notes:?}");
+    }
+
+    #[tokio::test]
+    async fn an_onset_with_nothing_running_and_no_words_does_not_wake_the_model() {
+        let (notes, _) = session(
+            rig(),
+            ONSET_TIMEOUT,
+            vec![onset(), Heard::Said(Utterance::default())],
+        )
+        .await;
+        assert!(notes.is_empty(), "{notes:?}");
     }
 }
 
