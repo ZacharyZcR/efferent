@@ -380,6 +380,8 @@ pub(crate) fn wrist_views(object: &str, centre: [f64; 3]) -> Result<Plan, Error>
     let side = |dy: f64| [above[0], above[1] + dy, above[2]];
     let steps = vec![
         grip("open", arm, false),
+        // through the home pose: straight from the clear pose the hand sweeps the basket along the counter
+        mv("ready", arm, home_pos(arm), REST_QUAT),
         mv("view_a", arm, side(-VIEW_SIDE), Q70),
         snap("snap_a", camera),
         mv("view_b", arm, side(VIEW_SIDE), Q70),
@@ -452,9 +454,13 @@ pub async fn pick<R: Robot>(robot: &R, object: &str) -> Result<Plan, Error> {
     pick_plan(object, &target.name, target.pos_base)
 }
 
-pub fn home(arm: Arm) -> Result<Plan, Error> {
+fn home_pos(arm: Arm) -> [f64; 3] {
     let y = if arm == Arm::Left { 0.15 } else { -0.15 };
-    let steps = vec![mv("home", arm, [0.42, y, 0.87], REST_QUAT)];
+    [0.42, y, 0.87]
+}
+
+pub fn home(arm: Arm) -> Result<Plan, Error> {
+    let steps = vec![mv("home", arm, home_pos(arm), REST_QUAT)];
     Plan::new("home", steps, json!({"arm": arm}))
 }
 
