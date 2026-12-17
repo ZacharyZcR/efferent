@@ -119,6 +119,10 @@ The runtime's driver has an allowlist without `reset_sim`: nothing a model or a 
 - **Approval is off.** The evaluation runs unattended (`Approver::Off`); the approval gate is unit-tested separately and its time is not included.
 - **One trial at a time per simulator instance.** Trials must not share an instance with anyone else driving it.
 
+## Results
+
+Raw data and summaries of the recorded runs are in [eval/results/](../eval/results/), with the conditions of each run in its README. The README's Evaluation section has the overview.
+
 ## Earlier run: first full matrix, camera unavailable
 
 The first 4 × 4 × 10 run (2026-12-17, 160 trials, 0 invalid) ran while the simulator's image server was down: every `look` the model made (28 in total, the first in trial 14) returned an error, so the model worked without a camera. Its raw data was lost by an operator mistake (the working directory was deleted); only the summary below survives. It was produced by the evaluator before `hold_confirmed`, `aborted` and `reset_retried` existed. Same limits as above: simulation, text injection, DeepSeek V4.1 Flash, three simulators on the machine (real-time factor about 0.26), ten trials per cell.
