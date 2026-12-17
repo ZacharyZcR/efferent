@@ -787,15 +787,11 @@ pub(crate) mod tests {
                     .count()
                     + 1;
                 let id = format!("g{n}");
-                let status = if self
-                    .auto_succeed_moves
-                    .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |k| k.checked_sub(1))
-                    .is_ok()
-                {
-                    "succeeded"
-                } else {
-                    "executing"
-                };
+                let left = self.auto_succeed_moves.load(Ordering::SeqCst);
+                if left > 0 {
+                    self.auto_succeed_moves.store(left - 1, Ordering::SeqCst);
+                }
+                let status = if left > 0 { "succeeded" } else { "executing" };
                 goals.push((id.clone(), status.into(), Value::Null));
                 id
             };
