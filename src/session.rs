@@ -205,7 +205,7 @@ pub fn tools() -> Value {
         ),
         tool(
             "resume",
-            "START resuming the just-interrupted task from the step where it was stopped (for example finishing a close or lift without dropping the object). Valid only when the person asks to continue and no other motion or unrelated speech happened since.",
+            "START resuming the just-interrupted task from the step where it was stopped (for example finishing a close or lift without dropping the object). Valid only when the person asks to continue and no other motion or unrelated speech happened since. A drive cannot be resumed: call drive again for what is left.",
             json!({}),
             json!([])
         ),

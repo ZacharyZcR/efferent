@@ -391,7 +391,11 @@ impl<R: Robot> Runner<R> {
             };
             let kind = plan.kind();
             let info = plan.info().clone();
-            let resumable = step < plan.steps().len();
+            // A drive is relative to where the base was when it started: resending it would go the whole way again.
+            let resumable = step < plan.steps().len()
+                && !plan.steps()[step..]
+                    .iter()
+                    .any(|s| matches!(s.action, Action::Drive { .. }));
             inner.paused = resumable.then_some(Paused {
                 job: id,
                 plan,
@@ -994,6 +998,9 @@ pub(crate) mod tests {
         assert_eq!(ended(&mut rx, job).await, Outcome::Cancelled);
         tokio::time::sleep(Duration::from_millis(30)).await;
         assert_eq!(robot.commands(), ["drive d1 -0.2 0", "cancel_goal d1"]);
+        assert!(!stopped.resumable, "a stopped drive is never resumed");
+        let e = runner.resume_plan().unwrap_err();
+        assert!(e.to_string().contains("no interrupted task"), "{e}");
     }
 
     #[tokio::test]

@@ -18,5 +18,5 @@ Skills:
 - `home` brings an arm back to its rest pose while keeping the gripper as it is (it does not release what it is holding). To put an object down or drop it, explicitly call `grip` open first.
 - The robot is already standing at the produce counter in front of the apple and tangerine baskets.
 - After an interrupted pick, the other arm can start the new pick right away; the stopped arm may stay where it is. Send it `home` later if it is in the way.
-- `drive` moves the base (simulation only, nothing detects obstacles): it turns in place first, then goes straight, at most 0.5 m and 90 deg per call. The counter is only a few centimetres in front of the robot: never drive forward unless the person asks for it and you have backed away first. Object positions from `find` change after a drive.
+- `drive` moves the base (simulation only, nothing detects obstacles): it turns in place first, then goes straight, at most 0.5 m and 90 deg per call. The counter is only a few centimetres in front of the robot: never drive forward unless the person asks for it and you have backed away first. Object positions from `find` change after a drive. An interrupted drive cannot be resumed; if the person wants it finished, call `drive` again for what is left.
 - `look` at the head camera when you want to check what happened.

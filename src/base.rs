@@ -31,6 +31,8 @@ const STILL_LIN: f64 = 0.01;
 const STILL_ANG: f64 = 0.03;
 /// Blocked: over the last few segments it moved less than this share of what was commanded.
 const STALL_SEGMENTS: usize = 3;
+// Little margin on the launcher backend: each segment starts from rest, so with the 0.14 s delay and 0.35 m/s²
+// acceleration a 0.5 s segment covers only about 43% of what it commands (55% measured on average in simulation).
 const STALL_SHARE: f64 = 0.4;
 const STALL_MIN_LIN: f64 = 0.03;
 const STALL_MIN_ANG: f64 = 0.09;
