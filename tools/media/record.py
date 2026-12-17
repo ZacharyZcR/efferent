@@ -1,14 +1,16 @@
 #!/usr/bin/env python3
 """Record a real efferent run from the side: poll the launcher's cameras and
 simulation clock while efferent runs, and stamp every line efferent prints
-with the wall clock, so compose.py can line the run log up with the frames.
+with the time it arrived, so compose.py can line the run log up with the frames.
 
     tools/media/record.py --launcher http://127.0.0.1:18092 --out /tmp/rec \
         -- ./target/release/efferent run --launcher http://127.0.0.1:18092 \
            --script examples/demo.json --no-approval
 
-Only reads from the launcher (GET /api/camera, sim_control status); efferent
-is the only thing that drives the robot. Standard library only.
+Times are time.monotonic(), like efferent's own log clock: the system clock
+can step during a run (WSL's did, by a second). Only reads from the launcher
+(GET /api/camera, sim_control status); efferent is the only thing that drives
+the robot. Standard library only.
 """
 
 import argparse
@@ -36,13 +38,13 @@ def poll_camera(base, cam, out, index, lock, stop):
     d.mkdir(parents=True, exist_ok=True)
     i = 0
     while not stop.is_set():
-        t0 = time.time()
+        t0 = time.monotonic()
         try:
             jpg = get(f"{base}/api/camera?camera={cam}")
         except Exception:
             time.sleep(0.2)
             continue
-        t1 = time.time()
+        t1 = time.monotonic()
         (d / f"{i:05d}.jpg").write_bytes(jpg)
         with lock:
             index.write(json.dumps({"cam": cam, "i": i, "t0": t0, "t1": t1}) + "\n")
@@ -52,11 +54,11 @@ def poll_camera(base, cam, out, index, lock, stop):
 def poll_sim(base, out, stop):
     with open(out / "sim.jsonl", "w") as f:
         while not stop.is_set():
-            t0 = time.time()
+            t0 = time.monotonic()
             try:
                 r = json.loads(get(f"{base}/api/agent/call",
                                    {"name": "sim_control", "arguments": {"action": "status"}}))
-                f.write(json.dumps({"w": (t0 + time.time()) / 2, "sim_time": r["data"]["sim_time"]}) + "\n")
+                f.write(json.dumps({"w": (t0 + time.monotonic()) / 2, "sim_time": r["data"]["sim_time"]}) + "\n")
                 f.flush()
             except Exception:
                 pass
@@ -83,12 +85,12 @@ def main():
         t.start()
     time.sleep(a.pre)
 
-    started = time.time()
+    started = time.monotonic()
     proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, text=True, bufsize=1)
     with open(a.out / "stdout.jsonl", "w") as f:
-        f.write(json.dumps({"w": started, "spawn": cmd}) + "\n")
+        f.write(json.dumps({"w": started, "unix": time.time(), "spawn": cmd}) + "\n")
         for line in proc.stdout:
-            f.write(json.dumps({"w": time.time(), "line": line.rstrip("\n")}) + "\n")
+            f.write(json.dumps({"w": time.monotonic(), "line": line.rstrip("\n")}) + "\n")
             f.flush()
             sys.stdout.write(line)
     code = proc.wait()
