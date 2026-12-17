@@ -77,7 +77,7 @@ A trial is **invalid** (listed, not counted in success rates) when it could not 
 
 ## Scene reset is outside the runtime
 
-The runtime's driver has an allowlist without `reset_sim`: nothing a model or a session does may rewind the world, and a real robot has no such call. The evaluator needs the same start for every trial, so `src/eval/reset.rs` has its own small client that can call exactly one launcher tool, `reset_sim` with `kind=object`. It is not a `Robot`, it is never given to a session or a runner, and only `efferent-eval` builds one. Homing the arms between trials uses the normal driver and the runtime's own `home` skill.
+The runtime's driver has an allowlist without `reset_sim`: nothing a model or a session does may rewind the world, and a real robot has no such call. The evaluator needs the same start for every trial, so `src/eval/reset.rs` has its own small client that can call exactly one launcher tool, `reset_sim` with `kind=object`. It is not a `Robot`, it is never given to a session or a runner, and only `efferent-eval` builds one. Opening the grippers and homing the arms between trials uses the normal driver and the runtime's own `grip` and `home` skills.
 
 ## Known limits
 
@@ -86,7 +86,7 @@ The runtime's driver has an allowlist without `reset_sim`: nothing a model or a 
 - **Fixed sentences, one language.** The same Chinese sentence for every trial of a kind. The model's understanding of paraphrases is not measured.
 - **The model is not deterministic.** It is called with its default sampling; repeated trials measure the spread, they cannot replay one exact run. The simulator's scene reset is the same every time, but its physics is not bit-for-bit reproducible either.
 - **Network in the loop.** The model API is on the internet and the launcher is reached through an SSH tunnel; both add latency and its variance to the times. The tunnel is not part of a real deployment.
-- **Resume re-plans.** The runtime has no "continue the cancelled plan" primitive. After "go on" the model starts a new pick of the same apple from where the arm stopped; a resume after `close` or in `lift` therefore opens the gripper again before re-grasping.
+- **Resume continues from the interrupted step.** The runtime keeps the interrupted plan and step until a new motion or unrelated speech invalidates it. Calling `resume` checks robot reachability, re-validates the remaining steps, goes through the approval gate, and issues fresh goals from the robot's current pose (so resuming in `lift` finishes lifting without re-opening the gripper).
 - **Stillness is measured at the TCP** at 4 Hz, starting 1 s after the hold. Motion inside the first second (the arm braking) and joint motion that does not move the TCP are not seen.
 - **`stale_resends` matches targets by position.** A new plan that happens to reuse a cancelled target within 2 mm (for example a re-pick of the same apple after `cancel`) is counted as a resend; for `cancel` and `stop` any such command is wrong anyway.
 - **Approval is off.** The evaluation runs unattended (`Approver::Off`); the approval gate is unit-tested separately and its time is not included.

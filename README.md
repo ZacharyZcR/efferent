@@ -24,7 +24,7 @@ Three loops let the robot keep listening during motion. The **model** calls skil
 
 1. **Interrupt.** An incoming utterance invalidates the current model turn. Its pending actions can no longer start.
 2. **Hold.** The runner cancels the active arm or gripper goal by ID. The driver holds the current pose or gripper opening.
-3. **Replan.** The model gets the correction and the interrupted task. A new job waits for the old job to exit.
+3. **Replan or resume.** The model gets the correction and the interrupted task. A new job waits for the old job to exit; when the person asks to continue, `resume` restarts from the interrupted step after re-validating and approval.
 
 <details>
 <summary>What happens when a stop fails? And who approves motion?</summary>
@@ -134,7 +134,7 @@ The download is about 420 MB and SHA-256 checked. This replay also disables appr
 | Part | State |
 | --- | --- |
 | Core & session | Rust v0.1, one crate. Jobs, cancellation, hold and progress. One full-duplex simulation run in the v0.1 demo. |
-| Skills | Preemptible pick, reach, home and grip. Only pick was exercised in that run. |
+| Skills | Preemptible pick, reach, home (keeps gripper state), grip, and resume from the interrupted step. |
 | AI driver | One OpenAI-compatible chat driver implements the Model trait. DeepSeek V4.1 Flash and self-hosted Qwen4-35B-A3B (vLLM) ran the script once each in simulation. Session tests use a scripted model. No realtime speech model driver yet. |
 | Isaac launcher | Default Robot driver since v0.1. HTTP over loopback with an allowlist of tools. |
 | DDS backend (`--robot dds`, optional feature `dds`) | Motion over Unitree DDS. Camera frames over teleimager's ZMQ streams, the protocol the real robot uses (`--camera teleimager:<host>`, one simulator run), or from the launcher. Object positions still from the simulator's ground truth. Simulator only, refuses anything else. In the two post-fix runs in [the driver report](docs/dds.md#measured), the same pick skill picked the tangerine. No collision avoidance. Built and tested weekly and on demand in CI (CycloneDDS 0.10.5 from source). See [docs/dds.md](docs/dds.md) |

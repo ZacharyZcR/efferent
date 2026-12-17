@@ -24,7 +24,7 @@
 
 1. **打断**。收到新指令后，当前模型轮次作废，该轮请求的待执行动作不能再启动。
 2. **保持**。运行时按 ID 取消正在执行的手臂或夹爪目标，驱动保持当前姿态或夹爪开度。
-3. **重规划**。模型收到新指令和被打断的任务信息。旧任务完全退出后，新任务才能开始。
+3. **重规划或继续**。模型收到新指令和被打断的任务信息。旧任务完全退出后，新任务才能开始；若人要求继续，`resume` 在重新校验并获批准后从被打断的步骤继续。
 
 <details>
 <summary>停止失败怎么办？谁能批准动作？</summary>
@@ -134,7 +134,7 @@ cargo build --release --features speech
 | 部分 | 状态 |
 | --- | --- |
 | 核心与会话 | Rust v0.1，单个 crate，含任务、取消、保持和进度回报。v0.1 全双工演示在仿真中跑过一次。 |
-| 技能 | pick、reach、home、grip 任务可抢占。该次仿真只用到 pick。 |
+| 技能 | pick、reach、home（保持夹爪现状）、grip 均可抢占，并支持 `resume` 从断点继续。 |
 | AI 驱动 | Model trait 有一个兼容 OpenAI 的 chat 驱动。DeepSeek V4.1 Flash 和自部署的 Qwen4-35B-A3B（vLLM）各跑过一次仿真剧本。会话测试用脚本化模型。尚无实时语音模型驱动。 |
 | Isaac launcher | v0.1 的默认 Robot 驱动。HTTP 只连本机，工具使用白名单。 |
 | 宇树 DDS（`--robot dds`，可选功能 `dds`） | 动作走宇树 DDS。相机帧来自 teleimager 的 ZMQ 流（与真机同协议，`--camera teleimager:<host>`，仿真跑过一次）或 launcher。物体位置仍取自仿真真值。只接受仿真环境。[驱动报告](docs/dds.md#measured)中修复后的两次演示，同一份抓取技能都拿到了橘子。无碰撞规避。CI 每周及按需构建和测试（从源码编译 CycloneDDS 0.10.5）。见 [docs/dds.md](docs/dds.md) |

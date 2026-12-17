@@ -81,7 +81,7 @@
           <ol class="steps">
             <li><b>01</b><h3>Interrupt</h3><p>“Bring me an apple.” As the left arm reaches, a correction arrives. The session drops the current model turn so it can’t start a stale action.</p></li>
             <li><b>02</b><h3>Hold</h3><p>The runner cancels the arm goal by ID. The driver holds the pose. If cancellation fails or times out, new motion stays blocked.</p></li>
-            <li><b>03</b><h3>Replan</h3><p>“No, the tangerine.” The model gets the correction and the interrupted task. Once the old job exits, a new pick can start.</p></li>
+            <li><b>03</b><h3>Replan</h3><p>“No, the tangerine.” The model gets the correction and the interrupted task. Once the old job exits, a new pick can start—or <code>resume</code> can continue from the interrupted step.</p></li>
           </ol>
         </div>
         <p class="note">The recordings and tables cover different runs. Playback follows robot time (about 3.5× wall clock), switching to 1× from interruption to job start and during speech. <a href="https://github.com/ZacharyZcR/efferent/blob/main/media/README.md">Recording logs ↗</a></p>
@@ -195,7 +195,7 @@ cargo build --release
         <thead><tr><th scope="col">Component</th><th scope="col">Scope and limits</th></tr></thead>
         <tbody>
           <tr><th scope="row">Core & session</th><td>Rust v0.1, one crate. Jobs, cancellation, hold and progress. One full-duplex simulation run in the v0.1 demo.</td></tr>
-          <tr><th scope="row">Skills</th><td>Preemptible pick, reach, home and grip. Only pick was exercised in that run.</td></tr>
+          <tr><th scope="row">Skills</th><td>Preemptible pick, reach, home (keeps gripper state), grip, and resume from the interrupted step.</td></tr>
           <tr><th scope="row">AI driver</th><td>One OpenAI-compatible chat driver implements the Model trait. DeepSeek V4.1 Flash and self-hosted Qwen4-35B-A3B (vLLM) ran the script once each in simulation. Session tests use a scripted model. No realtime speech model driver yet.</td></tr>
           <tr><th scope="row">Isaac launcher</th><td>Default Robot driver since v0.1. HTTP over loopback with an allowlist of tools.</td></tr>
           <tr><th scope="row">Unitree DDS</th><td>The optional <code>dds</code> driver (<code>--robot dds</code>) only accepts simulation (domain 1, lo). It uses DDS for motion. Frames come from the launcher or from teleimager over ZMQ, the protocol used on hardware (<code>--camera teleimager:&lt;host&gt;</code>, one simulation run). Object positions still come from simulator ground truth. Both post-fix runs in the driver report picked the tangerine. No collision avoidance. Built and tested weekly and on demand in CI (CycloneDDS 0.10.5 from source).</td></tr>
