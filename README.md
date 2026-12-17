@@ -40,6 +40,20 @@ Two runs in simulation, one with the Python prototype and one with the Rust runt
 
 A recording will be added. Times are wall clock; arm motion itself runs at simulation speed.
 
+### Speaking instead of typing (v0.2)
+
+Two more runs of the same demo on a second simulator instance, with both lines spoken through the offline ear ([examples/demo-voice.json](examples/demo-voice.json)) and the robot's lines synthesised by the mouth. The speech was synthetic (MeloTTS) and played from wav files into the ear at real-time pace: no person and no microphone. Three simulator instances shared the host (about 0.26× real time). Speech ran on the CPU of the machine running the runtime (Intel Core Ultra 9 285K, WSL2). Start and end of speech are the voice detector's estimates; "hold confirmed" means the same as above.
+
+| | Hold when the words arrive (default) | Hold on voice onset (`--hold-on-onset`) |
+|---|---|---|
+| End of speech → text reaches the runtime | 495 ms | 498 ms |
+| Start of speech → hold confirmed | 2.92 s (the line lasted 2.4 s) | 261 ms |
+| End of speech → hold confirmed | 534 ms | already holding |
+| End of speech → new pick job started | 1.29 s (model turn 0.71 s) | 1.73 s (model turn 1.19 s) |
+| Result | Right arm holding the tangerine (gripper: holding, 69 mm) | Right arm holding the tangerine (gripper: holding, 68.8 mm) |
+
+The apple's position was not checked in these two runs. The ear alone, on the three recordings, three times each: 442–498 ms from the end of speech to the text, of which recognition took 32–71 ms and the rest is the 0.4 s of silence that ends an utterance; a voice onset was reported 230–254 ms after the start of speech.
+
 ## How it works
 
 Three loops, each with one job:
