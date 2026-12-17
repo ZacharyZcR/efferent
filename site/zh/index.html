@@ -1,0 +1,230 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#151820">
+  <title>Efferent | 可打断的机器人运行时</title>
+  <meta name="description" content="连接 AI 模型与机器人的开放运行时。了解仿真抓取如何响应打断，查看保持与重规划的实测数据。">
+  <link rel="alternate" hreflang="en" href="../">
+  <link rel="icon" href="../assets/mark.svg">
+  <link rel="stylesheet" href="../assets/site.css">
+  <script defer src="../assets/site.js"></script>
+</head>
+<body id="top">
+  <header>
+    <nav class="wrap" aria-label="主导航">
+      <a class="brand" href="#top"><img src="../assets/mark.svg" alt="">Efferent</a>
+      <div>
+        <a href="#demo">演示</a>
+        <a href="#architecture">架构</a>
+        <a href="#measurements">实测</a>
+        <a href="#status">状态</a>
+      </div>
+      <div class="tools">
+        <a href="../" lang="en">English</a>
+        <a class="source" href="https://github.com/ZacharyZcR/efferent">GitHub ↗</a>
+      </div>
+    </nav>
+  </header>
+  <main>
+    <div class="hero wrap">
+      <div class="intro">
+        <div class="eyebrow">
+          <svg viewBox="0 0 36 22" aria-hidden="true"><path d="M0 11h8l4-8 6 16 5-11 3 3h10"/></svg>
+          开源运行时 · Rust
+        </div>
+        <h1>动作进行中，<br><span>也能改主意。</span></h1>
+        <p>Efferent 是连接 AI 模型与机器人的开放运行时。仿真手臂伸向苹果时，用语音或文字让它改拿橘子。</p>
+        <div class="actions">
+          <a class="btn" href="#start">快速上手 <svg viewBox="0 0 18 18" aria-hidden="true"><path d="M2 9h14m-6-6 6 6-6 6"/></svg></a>
+          <a class="btn" href="#demo"><svg viewBox="0 0 18 18" aria-hidden="true"><path d="M4 2 16 9 4 16Z"/></svg> 观看演示</a>
+        </div>
+      </div>
+      <figure class="scene">
+        <object type="image/svg+xml" data="../assets/arm.svg" tabindex="-1" aria-label="夹爪改变目标的示意动画"></object>
+        <figcaption class="sequence">
+          <span>打断</span><i></i><span>保持</span><i></i><span>重规划</span>
+          <button hidden aria-pressed="false" aria-label="暂停动画">
+            <svg viewBox="0 0 14 14" aria-hidden="true"><path class="pause" d="M3 2h3v10H3zm5 0h3v10H8z"/><path class="play" d="M3 1 13 7 3 13Z"/></svg>
+          </button>
+        </figcaption>
+      </figure>
+    </div>
+
+    <section class="demo" id="demo">
+      <div class="wrap">
+        <h2>从苹果到橘子</h2>
+        <div class="split">
+          <div>
+            <div class="tabs" role="group" aria-label="仿真演示">
+              <button aria-pressed="true" aria-controls="redirect">文本打断</button>
+              <button aria-pressed="false" aria-controls="voice">语音</button>
+              <button aria-pressed="false" aria-controls="dds">宇树 DDS</button>
+            </div>
+            <figure class="recording" id="redirect">
+              <div class="screen">仿真录像待补</div>
+              <figcaption>在 Isaac Sim 中注入文本，把抓取目标从苹果改为橘子。</figcaption>
+            </figure>
+            <figure class="recording" id="voice" hidden>
+              <div class="screen">仿真录像待补</div>
+              <figcaption>用合成 WAV 文件输入离线中文语音，在仿真中改变抓取目标。</figcaption>
+            </figure>
+            <figure class="recording" id="dds" hidden>
+              <div class="screen">仿真录像待补</div>
+              <figcaption>同一份抓取技能经 DDS 控制仿真手臂，感知仍走 launcher。</figcaption>
+            </figure>
+          </div>
+          <ol class="steps">
+            <li><b>01</b><h3>打断</h3><p>“帮我拿一个苹果。”左臂伸向苹果时，新的指令传来。会话作废当前模型轮次，阻止过期的动作启动。</p></li>
+            <li><b>02</b><h3>保持</h3><p>运行时按 ID 取消手臂目标，由驱动保持姿态。取消失败或超时，运行时就会阻止新动作。</p></li>
+            <li><b>03</b><h3>重规划</h3><p>“不对，拿橘子，不要苹果了。”模型收到新指令和被打断的任务信息。旧任务退出后，新抓取才能开始。</p></li>
+          </ol>
+        </div>
+        <details>
+          <summary>停止未获确认时会怎样？</summary>
+          <p>运行时会等到目标结束，或重试取消成功。若命令失败且机器人失联，任务中止，连取消也不再发。只有机器人恢复应答、上个目标处理完，才允许新动作。</p>
+          <p>在途手臂目标的 ID 一返回就会被取消。已经发出的夹爪指令要执行完，任务才会停。 <a href="https://github.com/ZacharyZcR/efferent/blob/main/src/runner.rs">runner.rs ↗</a></p>
+        </details>
+      </div>
+    </section>
+
+    <section id="architecture" class="wrap">
+      <h2>三个控制回路</h2>
+      <div class="diagram">
+        <div class="loop">
+          <span>慢回路 · Model</span>
+          <svg viewBox="0 0 240 50" aria-hidden="true"><path d="M0 28H24C58 28 56 5 88 5S120 45 150 45 182 20 211 20H240"/></svg>
+          <h3>AI 驱动</h3>
+          <p>DeepSeek 或自部署模型通过兼容 OpenAI 的 chat API 调用技能。</p>
+        </div>
+        <svg class="join" viewBox="0 0 80 36" aria-hidden="true"><path d="M0 11H78l-7-6m7 6-7 6M80 25H2l7-6m-7 6 7 6"/></svg>
+        <div class="loop">
+          <span>中回路 · 技能</span>
+          <svg viewBox="0 0 240 50" aria-hidden="true"><path d="M0 37H18V12H49V37H91V12H140V37H166V12H202V37H240"/></svg>
+          <h3>Efferent 运行时</h3>
+          <p>运行时验证计划、请求批准，一次执行一个任务，并持续向模型回报进度。</p>
+        </div>
+        <svg class="join" viewBox="0 0 80 36" aria-hidden="true"><path d="M0 11H78l-7-6m7 6-7 6M80 25H2l7-6m-7 6 7 6"/></svg>
+        <div class="loop">
+          <span>快回路 · Robot</span>
+          <svg viewBox="0 0 240 50" aria-hidden="true"><path d="M0 25h10l5 -19 10 38 5 -19h5l5 -19 10 38 5 -19h5l5 -19 10 38 5 -19h5l5 -19 10 38 5 -19h5l5 -19 10 38 5 -19h5l5 -19 10 38 5 -19h5l5 -19 10 38 5 -19h5l5 -19 10 38 5 -19h5l5 -19 10 38 5 -19h5h5"/></svg>
+          <h3>机器人驱动</h3>
+          <p>Isaac launcher 或宇树 DDS 驱动把目标转成命令，并负责保持姿态。两者都在仿真中运行。</p>
+        </div>
+      </div>
+      <p>两个仿真驱动共用同一份抓取技能。仿真和真机共用接口是目标，Efferent 还没在真机上跑过。</p>
+    </section>
+
+    <section id="measurements" class="wrap data">
+      <div>
+        <h2>实测数据</h2>
+        <p>以下是单次仿真运行记录，均用墙钟计时。手臂运动按仿真速度进行。</p>
+        <p><strong>确认保持</strong> 指仿真确认手臂目标已取消，双臂转入保持。此时手臂可能还没静止。</p>
+        <p><a href="https://github.com/ZacharyZcR/efferent/blob/main/docs/eval.md">评测方法 ↗</a></p>
+      </div>
+      <div>
+        <div class="measured">
+          <h3>文本注入</h3>
+          <p>每种实现各跑一次。左臂伸出 1.5 秒时注入纠正文本。计时不含语音识别和说话结束检测。</p>
+          <table>
+            <thead><tr><th scope="col">测量区间</th><th scope="col">Python 原型</th><th scope="col">Rust v0.1</th></tr></thead>
+            <tbody>
+              <tr><th scope="row">文本到达 → 确认保持</th><td>130 ms</td><td>129 ms</td></tr>
+              <tr><th scope="row">文本到达 → 新抓取开始</th><td>0.88 s</td><td>0.64 s</td></tr>
+              <tr><th scope="row">其中的模型耗时</th><td>0.74 s</td><td>0.37 s</td></tr>
+            </tbody>
+          </table>
+          <p class="note">两次都是右臂拿起橘子，苹果没被碰过。Rust 这次夹爪读数为 holding，开口 68.8 毫米，真值高度增加了 0.118 米。</p>
+          <p class="note">Isaac Sim 6.2 + Isaac Lab 3.0，宇树 G1-D 搭配 Dex1 夹爪，约 0.33 倍实时，经 SSH 隧道连接。DeepSeek V4.1 Flash 纯文本一轮 0.4–0.8 秒，带相机图像约 2.2 秒。 <a href="https://github.com/ZacharyZcR/efferent/blob/main/examples/demo.json">demo.json ↗</a></p>
+        </div>
+        <div class="measured">
+          <h3>语音回放 · v0.2</h3>
+          <p>在第二个仿真实例上每种模式各跑一次，三个实例共用主机，约 0.26 倍实时。两句话均为 MeloTTS 合成的 WAV，按实时节奏播放，没有真人或麦克风。机器人的回答也由语音合成。语音在 WSL2 下的 Intel Core Ultra 9 285K CPU 上运行。</p>
+          <table>
+            <thead><tr><th scope="col">测量区间</th><th scope="col">收到文字（默认）</th><th scope="col">检测到开口</th></tr></thead>
+            <tbody>
+              <tr><th scope="row">说完 → 文本到达</th><td>495 ms</td><td>498 ms</td></tr>
+              <tr><th scope="row">开口 → 确认保持</th><td>2.92 s</td><td>261 ms</td></tr>
+              <tr><th scope="row">说完 → 确认保持</th><td>534 ms</td><td>已在保持</td></tr>
+              <tr><th scope="row">说完 → 新抓取开始</th><td>1.29 s</td><td>1.73 s</td></tr>
+              <tr><th scope="row">其中的模型耗时</th><td>0.71 s</td><td>1.19 s</td></tr>
+              <tr><th scope="row">右夹爪抓住橘子时的开口</th><td>69 mm</td><td>68.8 mm</td></tr>
+            </tbody>
+          </table>
+          <p class="note">开口和说完均由语音检测器估计。默认模式下，纠正语句持续 2.4 秒。两次都没检查苹果位置。开口即保持选项为 <code>--hold-on-onset</code>。 <a href="https://github.com/ZacharyZcR/efferent/blob/main/examples/demo-voice.json">demo-voice.json ↗</a></p>
+          <details><summary>单独测量语音输入</summary><p>单测语音输入时，三段录音各跑三次。说完到出文字耗时 442–498 毫秒，其中识别耗时 32–71 毫秒，另需 0.4 秒静音。开口后 230–254 毫秒报出语音起点。</p></details>
+        </div>
+      </div>
+    </section>
+
+    <section class="wrap begin" id="start">
+      <div>
+        <h2>快速上手</h2>
+        <p>使用 Rust stable，启动 <code>unitree_sim_isaaclab</code> launcher，将机器人放在生鲜台前。</p>
+        <p>任务 <code>Isaac-Supermarket-Shopping-Assistant-G1D-Dex1-Joint</code></p>
+        <p>默认使用 DeepSeek V4.1 Flash，运行时从 <code>~/.pi/agent/auth.json</code> 读取 <code>deepseek.key</code>。</p>
+      </div>
+      <div>
+        <p>远程仿真请替换 SSH 地址，在单独的终端保持隧道开启。</p>
+        <pre><code>ssh -N -L 18090:127.0.0.1:8090 user@sim-host</code></pre>
+        <p>编译后每行输入一句话，在控制终端用每次新生成的四位码批准动作。</p>
+        <pre><code>git clone https://github.com/ZacharyZcR/efferent.git
+cd efferent
+cargo build --release
+./target/release/efferent run --launcher http://127.0.0.1:18090</code></pre>
+        <p class="note">本地 launcher 使用实际的回环端口，默认为 8090。 <a href="https://github.com/ZacharyZcR/efferent/blob/main/README.zh-CN.md">剧本演示与模型配置 ↗</a></p>
+        <div class="resources">
+          <a href="https://github.com/ZacharyZcR/efferent/blob/main/docs/speech.md">语音 ↗</a>
+          <a href="https://github.com/ZacharyZcR/efferent/blob/main/docs/dds.md">Unitree DDS ↗</a>
+          <a href="https://github.com/ZacharyZcR/efferent/blob/main/docs/eval.md">efferent-eval ↗</a>
+        </div>
+      </div>
+    </section>
+
+    <section id="status" class="wrap">
+      <h2>项目状态</h2>
+      <table class="status">
+        <thead><tr><th scope="col">组件</th><th scope="col">进展与限制</th></tr></thead>
+        <tbody>
+          <tr><th scope="row">核心与会话</th><td>Rust v0.1，单个 crate，含任务、取消、保持和进度回报。v0.1 全双工演示在仿真中跑过一次。</td></tr>
+          <tr><th scope="row">技能</th><td>pick、reach、home、grip 任务可抢占。该次仿真只用到 pick。</td></tr>
+          <tr><th scope="row">AI 驱动</th><td>Model trait 有一个兼容 OpenAI 的 chat 驱动。DeepSeek V4.1 Flash 和自部署的 Qwen4-35B-A3B（vLLM）各跑过一次仿真剧本。会话测试用脚本化模型。尚无实时语音模型驱动。</td></tr>
+          <tr><th scope="row">Isaac launcher</th><td>v0.1 的默认 Robot 驱动。HTTP 只连本机，工具使用白名单。</td></tr>
+          <tr><th scope="row">宇树 DDS</th><td>可选 dds 驱动，仅仿真（domain 1、lo）。DDS 控制动作，感知仍走 launcher。修复后两次都拿到了橘子。无碰撞规避。需要 libddsc，已在仿真主机上测试。</td></tr>
+          <tr><th scope="row">逐动作批准</th><td>终端验证码，已做单元测试。仿真演示用 --no-approval 关闭了批准。</td></tr>
+          <tr><th scope="row">离线语音</th><td>可选 speech 功能。Silero VAD、Paraformer 和 MeloTTS 在 CPU 上处理中文。Linux 测试及两次仿真使用合成 WAV。未测真人麦克风或 macOS。仅按文本过滤回声，无声学回声消除。暂不支持 Windows 音频。</td></tr>
+          <tr><th scope="row">打断评测</th><td>efferent-eval 通过 launcher 在 Isaac 中用固定中文文本测停止、取消、改目标和恢复。仅用 DeepSeek V4.1 Flash。</td></tr>
+          <tr><th scope="row">底盘</th><td>仅 Python 原型支持，底盘停止需要单独设计。</td></tr>
+          <tr><th scope="row">真机</th><td>计划中。还没在宇树真机上运行过。</td></tr>
+        </tbody>
+      </table>
+      <p>Efferent 是研究软件，没有安全认证，不适用于生产线。</p>
+    </section>
+    <section class="wrap more">
+      <div>
+        <h2>路线图</h2>
+        <ol>
+          <li>让同一份技能只改配置就能切到宇树真机。DDS 手臂控制目前仅限仿真。</li>
+          <li>在离线中文语音的基础上，增加实时语音驱动、声学回声消除和更多语言。</li>
+          <li>复现停止、取消、改目标和恢复。已有评测工具，目前只覆盖仿真中的文本注入。</li>
+          <li>探索 OPC UA、PLC 和机械臂控制器等工业接口，尚未开始。</li>
+        </ol>
+      </div>
+      <div>
+        <h2>相关工作</h2>
+        <p><a href="https://ai.google.dev/gemini-api/docs/robotics-streaming">Gemini Robotics streaming</a> 实时语音调用机器人函数 · <a href="https://arxiv.org/abs/2510.16756">ELLSA</a> 仿真中的全双工交互 · <a href="https://arxiv.org/abs/2502.19417">Hi Robot</a> 策略层的任务中途纠正</p>
+        <p><a href="https://github.com/dimensionalOS/dimos">DimOS</a> 机器人操作系统 · <a href="https://github.com/OpenMind/OM1">OM1</a> 硬件抽象层</p>
+        <p><a href="https://github.com/dora-rs/dora">dora-rs</a> 数据流中间件 · <a href="https://github.com/RobotecAI/rai">RAI</a> 支持语音的 ROS 2 智能体</p>
+      </div>
+    </section>
+  </main>
+  <footer>
+    <div class="wrap">
+      <a class="brand" href="#top"><img src="../assets/mark.svg" alt="">Efferent</a>
+      <a href="https://github.com/ZacharyZcR/efferent/blob/main/LICENSE">Apache-2.0</a>
+      <a href="#top">返回顶部 ↑</a>
+    </div>
+  </footer>
+</body>
+</html>

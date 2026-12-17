@@ -1,0 +1,208 @@
+:root {
+  color-scheme: dark;
+  --bg: #151820;
+  --paper: #f3f7f8;
+  --muted: #b3bfca;
+  --dim: #96a7b6;
+  --edge: #333d49;
+  --panel: #1c212b;
+  --teal: #2da697;
+  --deep: #0d746c;
+  --mint: #69e4ca;
+  --mono: "SFMono-Regular", Consolas, "Liberation Mono", monospace;
+}
+* { box-sizing: border-box }
+body {
+  margin: 0;
+  color: var(--paper);
+  background: var(--bg);
+  font: 17px/1.65 "Helvetica Neue", Arial, "PingFang SC", "Microsoft YaHei", sans-serif;
+  -webkit-font-smoothing: antialiased;
+}
+a { color: var(--mint); text-decoration: none; text-underline-offset: .22em }
+a:hover { text-decoration: underline }
+button { cursor: pointer; font: inherit; color: inherit; background: transparent; border: 0; padding: 0 }
+:focus-visible { outline: 3px solid var(--mint); outline-offset: 5px }
+h1, h2, h3, p, figure, ol, pre { margin: 0 }
+h1, h2, h3 { font-weight: 600; line-height: 1.12; text-wrap: balance; letter-spacing: -.045em }
+h2 { font-size: clamp(34px, 3.6vw, 52px); margin-bottom: 36px }
+h3 { font-size: 24px; letter-spacing: -.03em }
+p { color: var(--muted) }
+strong { color: var(--paper) }
+code, pre { font: .91em/1.65 var(--mono); overflow-wrap: anywhere }
+code { color: #d0e5ec }
+svg { display: block }
+.wrap { width: min(1200px, 86%); margin-inline: auto }
+section { padding-block: clamp(64px, 7vw, 100px); border-top: 1px solid var(--edge) }
+header { border-bottom: 1px solid var(--edge) }
+nav, .brand, nav div, footer .wrap, .actions, .btn, .sequence, .source, .tabs { display: flex; align-items: center }
+nav, footer .wrap { min-height: 78px; justify-content: space-between; gap: 24px }
+nav div { gap: clamp(20px, 2.7vw, 40px) }
+nav a, footer a { color: var(--muted); font-size: 15px }
+nav a:hover, footer a:hover { color: var(--mint); text-decoration: none }
+.brand { gap: 11px; font-size: 25px; color: var(--paper); letter-spacing: -.04em; font-weight: 650 }
+.brand img { width: 33px }
+.source { gap: 8px; color: var(--paper); font-weight: 500 }
+nav .tools { gap: 24px }
+.tools a + a { border-left: 1px solid var(--edge); padding-left: 24px }
+.hero {
+  display: grid;
+  grid-template-columns: 48% 52%;
+  align-items: center;
+  padding-block: 50px 74px;
+}
+.intro { position: relative; z-index: 1 }
+.eyebrow { display: flex; align-items: center; gap: 14px; color: var(--mint); font: 13px/1.5 var(--mono); text-transform: uppercase; letter-spacing: .12em }
+.eyebrow svg { width: 35px; stroke: currentColor; stroke-width: 2; fill: none }
+h1 { font-size: clamp(55px, 5.55vw, 80px); letter-spacing: -.062em; line-height: 1.04; margin-block: 26px; font-weight: 600 }
+h1 span { color: var(--mint) }
+.intro p { max-width: 475px; font-size: clamp(18px, 1.45vw, 21px); line-height: 1.55; text-wrap: pretty }
+.actions { margin-top: 36px; gap: 16px }
+.btn { justify-content: center; gap: 13px; border: 1px solid #495562; border-radius: 8px; font-size: 16px; font-weight: 600; min-height: 52px; padding: 0 23px; color: var(--paper); white-space: nowrap }
+.btn:first-child { color: #0b2827; background: var(--mint); border-color: var(--mint) }
+.btn:hover { border-color: var(--mint); text-decoration: none; background: #213136 }
+.btn:first-child:hover { background: #9cf3df }
+.btn svg { width: 17px; fill: none; stroke: currentColor; stroke-width: 1.8 }
+.scene { width: 103%; margin-left: -3% }
+.scene object { width: 100%; aspect-ratio: 4 / 3; display: block; pointer-events: none }
+.sequence { justify-content: center; gap: 17px; color: var(--muted); font: 14px/1 var(--mono) }
+.sequence i { width: 50px; height: 1px; background: var(--edge); position: relative }
+.sequence i::after { content: ""; position: absolute; inset: 0; background: var(--mint); transform-origin: left; transform: scaleX(0) }
+.sequence button { width: 36px; height: 36px; border-radius: 50%; border: 1px solid #526071; display: grid; place-items: center; margin-left: 8px }
+.sequence button:hover { color: var(--mint); border-color: var(--mint) }
+.sequence svg { width: 14px; height: 14px; fill: currentColor }
+.sequence [hidden], .sequence button[aria-pressed=false] .play, .sequence button[aria-pressed=true] .pause { display: none }
+@media (prefers-reduced-motion: no-preference) {
+  .sequence span { animation: label 9s linear infinite }
+  .sequence i::after { animation: link 9s ease infinite }
+  .sequence span:nth-of-type(2), .sequence i:nth-of-type(2)::after { animation-delay: -6s }
+  .sequence span:nth-of-type(3) { animation-delay: -3s }
+  @keyframes label { 0%, 30% { color: var(--mint) } 34%, 98% { color: var(--muted) } }
+  @keyframes link { 0%, 7%, 39%, 100% { transform: scaleX(0) } 30%, 34% { transform: scaleX(1) } }
+}
+.sequence.paused span, .sequence.paused i::after { animation-play-state: paused }
+.demo { background: #12151c }
+.split { display: grid; grid-template-columns: 58% 36%; justify-content: space-between; align-items: start }
+.tabs { gap: 26px; margin-bottom: 20px }
+.tabs button { font-size: 16px; color: var(--muted); border-bottom: 2px solid transparent; padding-bottom: 8px }
+.tabs button[aria-pressed=true], .tabs button:hover { color: var(--mint); border-color: currentColor }
+.screen { border-radius: 12px; background: var(--panel); border: 1px solid var(--edge); aspect-ratio: 16/9; width: 100%; display: grid; place-items: center; color: var(--dim); font: 15px var(--mono) }
+.recording figcaption, .note { font-size: 15px; margin-top: 16px; color: var(--muted) }
+.steps { list-style: none; padding: 0; margin-top: 55px }
+.steps li { position: relative; padding: 0 0 28px 55px }
+.steps li:not(:last-child)::before { content: ""; width: 1px; left: 17px; top: 36px; bottom: 0; position: absolute; background: var(--deep) }
+.steps b { display: grid; place-items: center; position: absolute; left: 0; top: 0; width: 36px; height: 36px; border: 1px solid var(--deep); color: var(--mint); font: 15px var(--mono); border-radius: 50% }
+.steps h3 { line-height: 36px }
+.steps p, .loop p { margin-top: 8px; font-size: 16px }
+details { margin-top: 24px; border-block-start: 1px solid var(--edge); padding-top: 20px }
+summary { cursor: pointer; color: var(--mint); font-weight: 500 }
+details p { margin-top: 14px; max-width: 88ch }
+.diagram { display: grid; grid-template-columns: 1fr 7% 1fr 7% 1fr; align-items: center }
+.loop { align-self: stretch; border: 1px solid var(--edge); background: var(--panel); border-radius: 12px; padding: clamp(18px, 2.2vw, 32px) }
+.loop:nth-child(3) { border-color: var(--deep); background: #14292d }
+.loop span { font: 14px var(--mono); color: var(--mint) }
+.loop svg { width: 100%; max-height: 50px; margin-block: 18px 28px; stroke: var(--mint); stroke-width: 2; fill: none }
+.join { width: 100%; stroke: var(--teal); stroke-width: 1.6; fill: none }
+.diagram + p { margin-top: 26px; max-width: 84ch }
+.data, .begin { display: grid; grid-template-columns: 31% 63%; justify-content: space-between }
+@media (min-width: 901px) and (min-height: 580px) {
+  .data > div:first-child { position: sticky; top: 48px; align-self: start }
+}
+.data p + p, .begin p + p { margin-top: 18px }
+.data h3 { margin-bottom: 14px }
+.measured + .measured { margin-top: 48px }
+table { border-collapse: collapse; width: 100%; text-align: left; font-size: 16px; line-height: 1.5; color: var(--muted) }
+th, td { padding: 15px 12px; vertical-align: top; overflow-wrap: anywhere }
+th { color: var(--paper); font-weight: 500 }
+thead { background: #232b36; border-bottom: 1px solid #455466 }
+thead th { font-size: 14px; color: #d6e4ea }
+tbody tr + tr { border-top: 1px solid var(--edge) }
+.measured table { margin-top: 20px; table-layout: fixed }
+.measured tr > :first-child { width: 41% }
+.measured td { font-variant-numeric: tabular-nums; color: var(--mint) }
+.measured td small { display: block; font-size: 14px; color: var(--muted) }
+.begin { align-items: start }
+pre { white-space: pre-wrap; background: #101319; border: 1px solid var(--edge); border-radius: 10px; padding: 24px; color: #e0f1f2; margin-block: 12px 28px }
+pre code { font-size: inherit }
+.begin pre:last-of-type { margin-bottom: 16px }
+.begin div { min-width: 0 }
+.resources { display: flex; gap: 24px; flex-wrap: wrap; margin-top: 24px }
+.status th:first-child { width: 26% }
+.status td { padding-right: 0 }
+.status + p { margin-top: 24px; color: var(--paper) }
+.more { display: grid; grid-template-columns: 46% 46%; justify-content: space-between }
+.more ol { color: var(--muted); padding-left: 1.4em }
+.more li { padding: 0 0 14px 8px }
+.more li::marker { font: 15px var(--mono); color: var(--mint) }
+.more p + p { margin-top: 16px }
+footer { border-top: 1px solid var(--edge) }
+footer .wrap { min-height: 112px; justify-content: flex-start }
+footer a:last-child { margin-left: auto }
+:lang(zh-CN):is(h1, h2, h3) { letter-spacing: -.02em; line-height: 1.24 }
+h1:lang(zh-CN) { font-size: clamp(46px, 4.8vw, 70px) }
+@media (max-width: 1100px) {
+  .wrap { width: 91% }
+  .hero { padding-block: 60px }
+  .sequence { gap: 12px; font-size: 13px }
+  .sequence i { width: 30px }
+  .data, .begin { grid-template-columns: 32% 64% }
+  .split { grid-template-columns: 54% 42% }
+  .hero p { max-width: 92% }
+  .btn { padding-inline: 17px }
+}
+@media (max-width: 900px) {
+  nav div:first-of-type { display: none }
+  .hero, .split, .data, .begin, .more { grid-template-columns: 100%; gap: 36px }
+  .wrap { width: min(88%, 680px) }
+  .hero p { max-width: 490px }
+  h1 { font-size: clamp(46px, 9vw, 76px) }
+  h1:lang(zh-CN) { font-size: clamp(38px, 8.8vw, 64px) }
+  .scene { width: 106%; margin-left: -3% }
+  .steps { margin-top: 0 }
+  .steps li:last-child { padding-bottom: 0 }
+  .diagram { grid-template-columns: 100%; justify-items: center }
+  .loop { width: 100%; position: relative; padding: 24px }
+  .loop h3 { margin-top: 15px }
+  .loop svg { position: absolute; right: 24px; top: 25px; width: 28%; margin: 0 }
+  .join { width: 52px; height: 52px; transform: rotate(90deg) }
+  h2 { margin-bottom: 24px }
+}
+@media (max-width: 540px) {
+  body { font-size: 16px }
+  .wrap { width: 89% }
+  nav, footer .wrap { min-height: 66px; gap: 14px }
+  nav .tools { gap: 14px }
+  .tools a + a { padding-left: 14px }
+  .brand { gap: 8px; font-size: 22px }
+  .brand img { width: 27px }
+  .hero { padding-block: 47px 40px; gap: 18px }
+  .eyebrow { font-size: 11px }
+  h1 { font-size: 11.2vw; margin-block: 20px }
+  h1:lang(zh-CN) { font-size: 9.6vw }
+  .hero p { max-width: 100%; font-size: 17px }
+  .actions { gap: 10px; margin-top: 25px }
+  .btn { min-height: 47px; padding: 0 14px; gap: 8px; font-size: 15px }
+  .scene { width: 110%; margin-left: -5% }
+  .sequence { gap: 9px; font-size: 12px }
+  .sequence i { width: 7vw }
+  .sequence button { margin-left: 2px }
+  .tabs { gap: 19px }
+  .tabs button { font-size: 15px }
+  th, td { padding: 12px 6px }
+  table { font-size: 14px }
+  thead th, .measured td small { font-size: 13px }
+  .measured tr > :first-child { width: 36% }
+  .status th:first-child { width: 31% }
+  .status td { font-size: 15px }
+  pre { padding: 15px; font-size: 13px }
+  .resources { gap: 14px }
+  footer .wrap { min-height: 92px }
+  footer .brand { font-size: 0; gap: 0 }
+}
+@media (max-width: 365px) {
+  .btn { font-size: 14px; padding: 0 11px }
+  .actions svg { display: none }
+  .tabs { gap: 10px }
+  .tabs button { font-size: 14px }
+  .sequence { gap: 6px }
+}

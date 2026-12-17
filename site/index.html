@@ -1,0 +1,230 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#151820">
+  <title>Efferent | Interruptible robot motion</title>
+  <meta name="description" content="An open runtime between AI models and robots. Explore a simulated pick, how interruption works, and measured hold and replan times.">
+  <link rel="alternate" hreflang="zh-CN" href="zh/">
+  <link rel="icon" href="assets/mark.svg">
+  <link rel="stylesheet" href="assets/site.css">
+  <script defer src="assets/site.js"></script>
+</head>
+<body id="top">
+  <header>
+    <nav class="wrap" aria-label="Main">
+      <a class="brand" href="#top"><img src="assets/mark.svg" alt="">Efferent</a>
+      <div>
+        <a href="#demo">Demos</a>
+        <a href="#architecture">Architecture</a>
+        <a href="#measurements">Measurements</a>
+        <a href="#status">Status</a>
+      </div>
+      <div class="tools">
+        <a href="zh/" lang="zh-CN">中文</a>
+        <a class="source" href="https://github.com/ZacharyZcR/efferent">GitHub ↗</a>
+      </div>
+    </nav>
+  </header>
+  <main>
+    <div class="hero wrap">
+      <div class="intro">
+        <div class="eyebrow">
+          <svg viewBox="0 0 36 22" aria-hidden="true"><path d="M0 11h8l4-8 6 16 5-11 3 3h10"/></svg>
+          Open source · Rust
+        </div>
+        <h1>Interrupt a robot<br><span>mid-motion.</span></h1>
+        <p>Efferent is an open runtime between AI models and robots. Redirect a simulated pick by voice or text.</p>
+        <div class="actions">
+          <a class="btn" href="#start">Get started <svg viewBox="0 0 18 18" aria-hidden="true"><path d="M2 9h14m-6-6 6 6-6 6"/></svg></a>
+          <a class="btn" href="#demo"><svg viewBox="0 0 18 18" aria-hidden="true"><path d="M4 2 16 9 4 16Z"/></svg> Watch demos</a>
+        </div>
+      </div>
+      <figure class="scene">
+        <object type="image/svg+xml" data="assets/arm.svg" tabindex="-1" aria-label="Illustration of a gripper changing targets"></object>
+        <figcaption class="sequence">
+          <span>Interrupt</span><i></i><span>Hold</span><i></i><span>Replan</span>
+          <button hidden aria-pressed="false" aria-label="Pause animation">
+            <svg viewBox="0 0 14 14" aria-hidden="true"><path class="pause" d="M3 2h3v10H3zm5 0h3v10H8z"/><path class="play" d="M3 1 13 7 3 13Z"/></svg>
+          </button>
+        </figcaption>
+      </figure>
+    </div>
+
+    <section class="demo" id="demo">
+      <div class="wrap">
+        <h2>From apple to tangerine</h2>
+        <div class="split">
+          <div>
+            <div class="tabs" role="group" aria-label="Simulation demos">
+              <button aria-pressed="true" aria-controls="redirect">Text redirect</button>
+              <button aria-pressed="false" aria-controls="voice">Voice</button>
+              <button aria-pressed="false" aria-controls="dds">Unitree DDS</button>
+            </div>
+            <figure class="recording" id="redirect">
+              <div class="screen">Simulation recording pending</div>
+              <figcaption>A text correction redirects the pick from an apple to a tangerine in Isaac Sim.</figcaption>
+            </figure>
+            <figure class="recording" id="voice" hidden>
+              <div class="screen">Simulation recording pending</div>
+              <figcaption>Offline Chinese speech from synthetic WAV files drives the simulated pick.</figcaption>
+            </figure>
+            <figure class="recording" id="dds" hidden>
+              <div class="screen">Simulation recording pending</div>
+              <figcaption>The same pick skill moves the simulated arms over DDS. Perception still comes from the launcher.</figcaption>
+            </figure>
+          </div>
+          <ol class="steps">
+            <li><b>01</b><h3>Interrupt</h3><p>“Bring me an apple.” As the left arm reaches, a correction arrives. The session drops the current model turn so it can’t start a stale action.</p></li>
+            <li><b>02</b><h3>Hold</h3><p>The runner cancels the arm goal by ID. The driver holds the pose. If cancellation fails or times out, new motion stays blocked.</p></li>
+            <li><b>03</b><h3>Replan</h3><p>“No, the tangerine.” The model gets the correction and the interrupted task. Once the old job exits, a new pick can start.</p></li>
+          </ol>
+        </div>
+        <details>
+          <summary>What if the stop is unconfirmed?</summary>
+          <p>The runner waits until the goal ends or a retry cancels it. If a command fails and the robot stops responding, the job aborts without sending even a cancel. New motion waits for a response and resolution of the last goal.</p>
+          <p>An in-flight arm goal is cancelled as soon as its ID arrives. A gripper command already in progress must finish before the job stops. <a href="https://github.com/ZacharyZcR/efferent/blob/main/src/runner.rs">runner.rs ↗</a></p>
+        </details>
+      </div>
+    </section>
+
+    <section id="architecture" class="wrap">
+      <h2>Three control loops</h2>
+      <div class="diagram">
+        <div class="loop">
+          <span>Slow loop · Model</span>
+          <svg viewBox="0 0 240 50" aria-hidden="true"><path d="M0 28H24C58 28 56 5 88 5S120 45 150 45 182 20 211 20H240"/></svg>
+          <h3>AI driver</h3>
+          <p>DeepSeek or a self-hosted model calls skills through an OpenAI-compatible chat API.</p>
+        </div>
+        <svg class="join" viewBox="0 0 80 36" aria-hidden="true"><path d="M0 11H78l-7-6m7 6-7 6M80 25H2l7-6m-7 6 7 6"/></svg>
+        <div class="loop">
+          <span>Middle loop · Skills</span>
+          <svg viewBox="0 0 240 50" aria-hidden="true"><path d="M0 37H18V12H49V37H91V12H140V37H166V12H202V37H240"/></svg>
+          <h3>Efferent runtime</h3>
+          <p>The runtime validates plans, requests approval and runs one job at a time. Progress flows back to the model.</p>
+        </div>
+        <svg class="join" viewBox="0 0 80 36" aria-hidden="true"><path d="M0 11H78l-7-6m7 6-7 6M80 25H2l7-6m-7 6 7 6"/></svg>
+        <div class="loop">
+          <span>Fast loop · Robot</span>
+          <svg viewBox="0 0 240 50" aria-hidden="true"><path d="M0 25h10l5 -19 10 38 5 -19h5l5 -19 10 38 5 -19h5l5 -19 10 38 5 -19h5l5 -19 10 38 5 -19h5l5 -19 10 38 5 -19h5l5 -19 10 38 5 -19h5l5 -19 10 38 5 -19h5l5 -19 10 38 5 -19h5l5 -19 10 38 5 -19h5h5"/></svg>
+          <h3>Robot drivers</h3>
+          <p>The Isaac launcher or Unitree DDS driver turns goals into commands and handles hold. Both run in simulation.</p>
+        </div>
+      </div>
+      <p>The same pick skill works with both simulation drivers. Using the same interface on real hardware is a goal. Efferent has only run in simulation.</p>
+    </section>
+
+    <section id="measurements" class="wrap data">
+      <div>
+        <h2>Measurements</h2>
+        <p>These are individual simulation runs. Times are wall clock. Arm motion follows simulation time.</p>
+        <p><strong>Hold confirmed</strong> means the simulator acknowledged cancellation of the arm goal and switched both arms to hold. The arm may still be moving.</p>
+        <p><a href="https://github.com/ZacharyZcR/efferent/blob/main/docs/eval.md">Evaluation method ↗</a></p>
+      </div>
+      <div>
+        <div class="measured">
+          <h3>Text injection</h3>
+          <p>One run per implementation. The correction arrived 1.5 s into the reach. Timings exclude speech recognition and endpoint detection.</p>
+          <table>
+            <thead><tr><th scope="col">Interval</th><th scope="col">Python prototype</th><th scope="col">Rust v0.1</th></tr></thead>
+            <tbody>
+              <tr><th scope="row">Text arrives → hold confirmed</th><td>130 ms</td><td>129 ms</td></tr>
+              <tr><th scope="row">Text arrives → new pick starts</th><td>0.88 s</td><td>0.64 s</td></tr>
+              <tr><th scope="row">Model turn within that interval</th><td>0.74 s</td><td>0.37 s</td></tr>
+            </tbody>
+          </table>
+          <p class="note">Both runs picked the tangerine with the right arm and left the apple untouched. In the Rust run the gripper reported holding at 68.8 mm and ground truth showed a 0.118 m lift.</p>
+          <p class="note">Isaac Sim 6.2 + Isaac Lab 3.0, Unitree G1-D with Dex1 grippers, about 0.33× real time over an SSH tunnel. DeepSeek V4.1 Flash took 0.4–0.8 s per text turn and about 2.2 s with a camera image. <a href="https://github.com/ZacharyZcR/efferent/blob/main/examples/demo.json">demo.json ↗</a></p>
+        </div>
+        <div class="measured">
+          <h3>Recorded speech · v0.2</h3>
+          <p>One run per mode on a second simulator instance. Three instances shared the host at about 0.26× real time. Both lines were synthetic MeloTTS WAVs played in real time, without a person or microphone. The robot’s replies were synthesised too. Speech ran on an Intel Core Ultra 9 285K CPU under WSL2.</p>
+          <table>
+            <thead><tr><th scope="col">Interval</th><th scope="col">On text (default)</th><th scope="col">On voice onset</th></tr></thead>
+            <tbody>
+              <tr><th scope="row">Speech end → text arrives</th><td>495 ms</td><td>498 ms</td></tr>
+              <tr><th scope="row">Speech start → hold confirmed</th><td>2.92 s</td><td>261 ms</td></tr>
+              <tr><th scope="row">Speech end → hold confirmed</th><td>534 ms</td><td>Already holding</td></tr>
+              <tr><th scope="row">Speech end → new pick starts</th><td>1.29 s</td><td>1.73 s</td></tr>
+              <tr><th scope="row">Model turn within that interval</th><td>0.71 s</td><td>1.19 s</td></tr>
+              <tr><th scope="row">Right gripper holding tangerine</th><td>69 mm</td><td>68.8 mm</td></tr>
+            </tbody>
+          </table>
+          <p class="note">The detector estimated speech boundaries. The default run’s correction lasted 2.4 s. Neither run checked the apple’s position. The onset mode uses <code>--hold-on-onset</code>. <a href="https://github.com/ZacharyZcR/efferent/blob/main/examples/demo-voice.json">demo-voice.json ↗</a></p>
+          <details><summary>Audio timing in isolation</summary><p>In separate audio tests (three recordings, three repeats each), speech end to text took 442–498 ms, including 32–71 ms of recognition and a 0.4 s silence window. Onset was reported 230–254 ms after speech began.</p></details>
+        </div>
+      </div>
+    </section>
+
+    <section class="wrap begin" id="start">
+      <div>
+        <h2>Get started</h2>
+        <p>Use stable Rust and a running <code>unitree_sim_isaaclab</code> launcher with the robot at the produce counter.</p>
+        <p>Task <code>Isaac-Supermarket-Shopping-Assistant-G1D-Dex1-Joint</code></p>
+        <p>By default the runtime uses DeepSeek V4.1 Flash and reads <code>deepseek.key</code> from <code>~/.pi/agent/auth.json</code>.</p>
+      </div>
+      <div>
+        <p>For a remote simulator, replace the SSH destination and keep the tunnel open in a separate terminal.</p>
+        <pre><code>ssh -N -L 18090:127.0.0.1:8090 user@sim-host</code></pre>
+        <p>Build and type one utterance per line. Approve each motion with the new four-digit code in the controlling terminal.</p>
+        <pre><code>git clone https://github.com/ZacharyZcR/efferent.git
+cd efferent
+cargo build --release
+./target/release/efferent run --launcher http://127.0.0.1:18090</code></pre>
+        <p class="note">For a local launcher, use its loopback port (default 8090). <a href="https://github.com/ZacharyZcR/efferent/blob/main/README.md">Scripted demo and model configuration ↗</a></p>
+        <div class="resources">
+          <a href="https://github.com/ZacharyZcR/efferent/blob/main/docs/speech.md">Speech ↗</a>
+          <a href="https://github.com/ZacharyZcR/efferent/blob/main/docs/dds.md">Unitree DDS ↗</a>
+          <a href="https://github.com/ZacharyZcR/efferent/blob/main/docs/eval.md">efferent-eval ↗</a>
+        </div>
+      </div>
+    </section>
+
+    <section id="status" class="wrap">
+      <h2>Project status</h2>
+      <table class="status">
+        <thead><tr><th scope="col">Component</th><th scope="col">Scope and limits</th></tr></thead>
+        <tbody>
+          <tr><th scope="row">Core & session</th><td>Rust v0.1, one crate. Jobs, cancellation, hold and progress. One full-duplex simulation run in the v0.1 demo.</td></tr>
+          <tr><th scope="row">Skills</th><td>Preemptible pick, reach, home and grip. Only pick was exercised in that run.</td></tr>
+          <tr><th scope="row">AI driver</th><td>One OpenAI-compatible chat driver implements the Model trait. DeepSeek V4.1 Flash and self-hosted Qwen4-35B-A3B (vLLM) ran the script once each in simulation. Session tests use a scripted model. No realtime speech model driver yet.</td></tr>
+          <tr><th scope="row">Isaac launcher</th><td>Default Robot driver since v0.1. HTTP over loopback with an allowlist of tools.</td></tr>
+          <tr><th scope="row">Unitree DDS</th><td>Optional dds driver, simulator only (domain 1, lo). Motion over DDS, perception via launcher. Both runs after the fix picked the tangerine. No collision avoidance. Requires libddsc, tested on the simulator host.</td></tr>
+          <tr><th scope="row">Approval</th><td>Terminal codes, unit-tested. The simulation demo used --no-approval.</td></tr>
+          <tr><th scope="row">Offline speech</th><td>Optional speech feature. Chinese on CPU with Silero VAD, Paraformer and MeloTTS. Linux tests and two simulation runs used synthetic WAVs. No live microphone or macOS tests. Text echo filtering only, no acoustic echo cancellation. Windows audio is unsupported.</td></tr>
+          <tr><th scope="row">Evaluation</th><td>efferent-eval tests stop, cancel, redirect and resume with fixed Chinese text in Isaac via the launcher. One model, DeepSeek V4.1 Flash.</td></tr>
+          <tr><th scope="row">Mobile base</th><td>Python prototype only. Stopping the base needs a separate design.</td></tr>
+          <tr><th scope="row">Real hardware</th><td>Planned. Efferent has not run on a real Unitree robot.</td></tr>
+        </tbody>
+      </table>
+      <p>Research software. Efferent has no safety certification and is unsuitable for production lines.</p>
+    </section>
+    <section class="wrap more">
+      <div>
+        <h2>Roadmap</h2>
+        <ol>
+          <li>Run the same skill on a real Unitree robot by changing configuration. DDS arm control currently works in simulation only.</li>
+          <li>Add realtime speech drivers, acoustic echo cancellation and more languages beyond the offline Chinese pipeline.</li>
+          <li>Reproduce stop, cancel, redirect and resume trials. The evaluator currently uses text in simulation.</li>
+          <li>Explore industrial interfaces such as OPC UA, PLCs and arm controllers. Work has not started.</li>
+        </ol>
+      </div>
+      <div>
+        <h2>Related work</h2>
+        <p><a href="https://ai.google.dev/gemini-api/docs/robotics-streaming">Gemini Robotics streaming</a> voice-driven function calls · <a href="https://arxiv.org/abs/2510.16756">ELLSA</a> full-duplex interaction in simulation · <a href="https://arxiv.org/abs/2502.19417">Hi Robot</a> mid-task policy corrections</p>
+        <p><a href="https://github.com/dimensionalOS/dimos">DimOS</a> robot operating system · <a href="https://github.com/OpenMind/OM1">OM1</a> hardware abstraction</p>
+        <p><a href="https://github.com/dora-rs/dora">dora-rs</a> dataflow middleware · <a href="https://github.com/RobotecAI/rai">RAI</a> ROS 2 agents with voice</p>
+      </div>
+    </section>
+  </main>
+  <footer>
+    <div class="wrap">
+      <a class="brand" href="#top"><img src="assets/mark.svg" alt="">Efferent</a>
+      <a href="https://github.com/ZacharyZcR/efferent/blob/main/LICENSE">Apache-2.0</a>
+      <a href="#top">Back to top ↑</a>
+    </div>
+  </footer>
+</body>
+</html>
