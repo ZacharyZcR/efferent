@@ -106,8 +106,12 @@ pub struct Chat {
     endpoint: Endpoint,
 }
 
+/// Request body fields the driver owns; `extra` may not set them.
+const RESERVED: &[&str] = &["model", "messages", "tools", "stream"];
+
 impl Chat {
     pub fn new(endpoint: Endpoint) -> Result<Chat, Error> {
+        check(&endpoint)?;
         let http = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .connect_timeout(Duration::from_secs(10))
@@ -161,6 +165,33 @@ impl Model for Chat {
             .map_err(|_| Error::new("model: reply is not JSON"))?;
         kept(&reply["choices"][0]["message"], &self.endpoint.keep)
     }
+}
+
+/// A key only goes over https, or plain http to this machine. `extra` cannot
+/// replace what the driver sends.
+fn check(endpoint: &Endpoint) -> Result<(), Error> {
+    let url = reqwest::Url::parse(&endpoint.base_url)
+        .map_err(|_| Error::new("model: base URL is not a URL"))?;
+    let host = url.host_str().unwrap_or("");
+    let ip = host.trim_start_matches('[').trim_end_matches(']');
+    let loopback = host == "localhost"
+        || ip
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback());
+    let plain = match url.scheme() {
+        "https" => false,
+        "http" => true,
+        _ => return Err(Error::new("model: base URL must be http or https")),
+    };
+    if plain && !loopback && endpoint.key.is_some() {
+        return Err(Error::new(
+            "model: a key is only sent over https, or over http to localhost",
+        ));
+    }
+    if let Some(field) = RESERVED.iter().find(|f| endpoint.extra.contains_key(**f)) {
+        return Err(Error::new(format!("model: extra cannot set `{field}`")));
+    }
+    Ok(())
 }
 
 /// Keep only what goes back into the conversation.
@@ -241,6 +272,43 @@ mod tests {
         assert_eq!(deepseek["reasoning_content"], "rc");
         assert!(deepseek.get("reasoning").is_none());
         assert!(kept(&Value::Null, &[]).is_err());
+    }
+
+    #[test]
+    fn a_key_is_only_sent_over_https_or_to_this_machine() {
+        let key = || Some(Key("k".into()));
+        let ok = |url: &str, key| check(&Endpoint::openai(url, "m", key)).is_ok();
+        assert!(ok("https://api.deepseek.com", key()));
+        for local in [
+            "http://127.0.0.1:8000/v1",
+            "http://localhost:8000",
+            "http://[::1]:8000",
+        ] {
+            assert!(ok(local, key()), "{local}");
+        }
+        assert!(!ok("http://api.deepseek.com", key()));
+        assert!(!ok("http://10.1.1.5:8000/v1", key()));
+        assert!(!ok("http://localhost.example.com", key()));
+        assert!(!ok("ftp://127.0.0.1", key()));
+        assert!(
+            ok("http://10.1.1.5:8000/v1", None),
+            "no key, nothing to leak"
+        );
+        let mut deepseek = Endpoint::deepseek(Key("k".into()));
+        deepseek.base_url = "http://example.com".into();
+        assert!(check(&deepseek).is_err());
+    }
+
+    #[test]
+    fn extra_cannot_replace_what_the_driver_sends() {
+        for field in ["model", "messages", "tools", "stream"] {
+            let mut endpoint = Endpoint::openai("https://example.com", "m", None);
+            endpoint.extra.insert(field.into(), json!(true));
+            assert!(check(&endpoint).unwrap_err().to_string().contains(field));
+        }
+        let mut endpoint = Endpoint::openai("https://example.com", "m", None);
+        endpoint.extra.insert("temperature".into(), json!(0.2));
+        assert!(check(&endpoint).is_ok());
     }
 
     #[test]
