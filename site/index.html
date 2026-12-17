@@ -117,7 +117,7 @@
           <p>The Isaac launcher or Unitree DDS driver turns goals into commands and handles hold. Both run in simulation.</p>
         </div>
       </div>
-      <p>The same pick skill works with both simulation drivers. Using the same interface on real hardware is a goal. Efferent has only run in simulation.</p>
+      <p>The same pick skill works with both simulation drivers. The goal is a general agent runner for the physical world: one interruptible agent loop that works with different models, robots and industrial SDKs, with simulators and real hardware on the same driver contract. That is a direction, not the current state. Today Efferent drives one robot family (Unitree G1-D) and has only run in simulation. <a href="https://github.com/ZacharyZcR/efferent/blob/main/docs/architecture.md">Architecture ↗</a></p>
     </section>
 
     <section id="measurements" class="wrap data">
@@ -222,15 +222,17 @@ cargo build --release
       <table class="status">
         <thead><tr><th scope="col">Component</th><th scope="col">Scope and limits</th></tr></thead>
         <tbody>
-          <tr><th scope="row">Core & session</th><td>Rust v0.1, one crate. Jobs, cancellation, hold and progress. One full-duplex simulation run in the v0.1 demo.</td></tr>
+          <tr><th scope="row">Core & session</th><td>Rust v0.2, one crate. Jobs, cancellation, hold and progress. G1-D supermarket tools, prompt, skills and eval scenarios sit behind a pack boundary (<code>src/pack/g1d_supermarket</code>); the core does not depend on them.</td></tr>
           <tr><th scope="row">Skills</th><td>Preemptible pick, reach, home (keeps gripper state), grip, and <code>drive</code> (base, simulation only); <code>resume</code> continues interrupted arm or gripper tasks from the interrupted step.</td></tr>
           <tr><th scope="row">AI driver</th><td>One OpenAI-compatible chat driver implements the Model trait. Tested in simulation with DeepSeek V4.1 Flash and self-hosted Qwen4-35B-A3B (vLLM) in scripted demos and the interrupt evaluation. Session tests use a scripted model. No realtime speech model driver yet.</td></tr>
           <tr><th scope="row">Isaac launcher</th><td>Default Robot driver since v0.1. HTTP over loopback with an allowlist of tools.</td></tr>
+          <tr><th scope="row">Built-in simulator</th><td><code>--robot sim</code>: deterministic, pure Rust, no GPU. Kinematic arms with speed limits, grippers that carry an object grasped within range, and a base with command delay and braking from G1-D measurements. Fault injection for tests: refused cancel, lost robot, unreadable goal status. It does not model contact physics or joints, and has no cameras, so it cannot test vision or grasp dynamics. It checks runtime behaviour, not how well a skill works on a robot.</td></tr>
+          <tr><th scope="row">Driver conformance</th><td><code>src/conformance.rs</code> runs the same checks against any driver: cancel returns only after hold is confirmed; an unknown goal or unreadable status fails closed; a busy or braking robot refuses conflicting starts; cancel by ID leaves other goals alone; an unconfirmed cancel blocks all motion; a lost robot gets no further commands. Run in <code>cargo test</code> against the built-in simulator, the simulator with injected faults, and a test fake. Not yet run against the Isaac launcher or DDS.</td></tr>
           <tr><th scope="row">Unitree DDS</th><td>The optional <code>dds</code> driver (<code>--robot dds</code>) only accepts simulation (domain 1, <code>lo</code>). It uses DDS for motion. Frames come from the launcher or from teleimager over ZMQ, the protocol used on hardware (<code>--camera teleimager:&lt;host&gt;</code>, one simulation run). Object positions come from simulator ground truth, or from vision mode with the camera geometry computed from the calibration file and the driver's own joint state (apple 3/3, tangerine 3/3 in simulation). Both post-fix runs in the driver report picked the tangerine. No collision avoidance. Built and tested weekly and on demand in CI (CycloneDDS 0.10.5 from source).</td></tr>
           <tr><th scope="row">Vision</th><td><code>--objects vision</code>: the head stereo camera finds the object; two wrist camera views refine it. OWLv2 runs as a separate detector process. Launcher backend in simulation: apple 5/5 and tangerine 5/5 picks, against 5/5 each from ground truth. The simulator's peeled tangerine needs an example image. DDS backend: apple 3/3, tangerine 3/3, about 2.3 times slower. Not run on real camera frames.</td></tr>
           <tr><th scope="row">Approval</th><td>Terminal codes, unit-tested. The simulation demo used <code>--no-approval</code>.</td></tr>
           <tr><th scope="row">Offline speech</th><td>Optional <code>speech</code> feature. Chinese on CPU with Silero VAD, Paraformer and MeloTTS. Linux tests and two simulation runs used synthetic WAVs. No live microphone or macOS tests. Text echo filtering only, no acoustic echo cancellation. Windows audio is unsupported.</td></tr>
-          <tr><th scope="row">Evaluation</th><td><code>efferent-eval</code> tests stop, cancel, redirect and resume with fixed Chinese text in Isaac, 4 phases × 4 kinds. Launcher backend: DeepSeek V4.1 Flash (160 trials) and Qwen4-35B-A3B (80). DDS backend: a 12-trial subset. <a href="#evaluation">Results</a></td></tr>
+          <tr><th scope="row">Evaluation</th><td><code>efferent-eval</code> tests stop, cancel, redirect and resume with fixed Chinese text in Isaac, 4 phases × 4 kinds. Launcher backend: DeepSeek V4.1 Flash (160 trials) and Qwen4-35B-A3B (80). DDS backend: a 12-trial subset. <a href="#evaluation">Results</a>. Every CI run also replays 8 interrupts (stop, cancel, redirect, resume × pregrasp, lift) on the built-in simulator with a scripted model. That checks runtime semantics only, not any model.</td></tr>
           <tr><th scope="row">Mobile base</th><td>Simulation only, no obstacle detection, speed ≤ 0.1 m/s. <code>drive</code> turns in place, then goes straight (≤ 0.5 m, ≤ 90° per call) on both backends: through the launcher in velocity segments of at most 0.5 s robot time, or over DDS (<code>rt/cmd_vel_no_limit</code>, closed loop on odometry). A stop or a new drive brakes it. Not while an arm or gripper moves; the arms hold. Tested in one simulator run per backend.</td></tr>
           <tr><th scope="row">Real hardware</th><td>Planned. Efferent has not run on a real Unitree robot.</td></tr>
         </tbody>
@@ -241,11 +243,13 @@ cargo build --release
       <div>
         <h2>Roadmap</h2>
         <ol>
-          <li>Run the same skill on a real Unitree robot by changing configuration. The DDS backend currently works in simulation only.</li>
-          <li>Add realtime speech drivers, acoustic echo cancellation and more languages beyond the offline Chinese pipeline.</li>
-          <li>Expand interrupt evaluation (stop, cancel, redirect, resume) beyond fixed text in simulation.</li>
-          <li>Explore industrial interfaces such as OPC UA, PLCs and arm controllers. Work has not started.</li>
+          <li><strong>External driver protocol (in progress).</strong> Drivers in other languages run as child processes speaking JSON lines over stdio. The first industrial target is a Universal Robots arm, starting on the official URSim offline simulator.</li>
+          <li><strong>Generalise the driver contract</strong> from what G1-D and UR actually need, instead of designing it ahead of a second robot.</li>
+          <li><strong>Real Unitree robot.</strong> Run the same skills on a real Unitree robot by changing configuration. The DDS backend currently works in simulation only.</li>
+          <li><strong>Speech.</strong> Realtime speech, acoustic echo cancellation and more languages beyond the offline Chinese pipeline.</li>
+          <li><strong>More model drivers.</strong> Vendor-native APIs and realtime speech models. VLA models: exploration only.</li>
         </ol>
+        <p>OPC UA and PLCs: later; work has not started. <a href="https://github.com/ZacharyZcR/efferent/blob/main/docs/architecture.md#5-implementation-order-planned">Implementation order ↗</a></p>
       </div>
       <div>
         <h2>Related work</h2>
