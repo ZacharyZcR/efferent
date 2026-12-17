@@ -8,7 +8,7 @@ use tokio::sync::mpsc;
 use efferent::approval::Approver;
 use efferent::log::Log;
 use efferent::model::{Chat, Endpoint, Key, Model};
-use efferent::robot::IsaacLauncher;
+use efferent::robot::{IsaacLauncher, Robot};
 use efferent::runner::Runner;
 use efferent::session::{self, Ctx, Heard, ScriptStep, Session};
 
@@ -39,6 +39,8 @@ enum Command {
         #[arg(long, default_value = "http://127.0.0.1:8090")]
         launcher: String,
         #[command(flatten)]
+        robot: RobotArgs,
+        #[command(flatten)]
         model: ModelArgs,
         #[cfg(feature = "speech")]
         #[command(flatten)]
@@ -50,6 +52,29 @@ enum Command {
         #[command(flatten)]
         speech: speech_cli::Args,
     },
+}
+
+#[derive(Args)]
+struct RobotArgs {
+    /// `launcher`: arms through the launcher's move_ee. `dds`: arms over Unitree DDS (rt/lowcmd), objects and
+    /// cameras still read from the launcher (needs a build with --features dds).
+    #[arg(long, value_enum, default_value_t = RobotKind::Launcher)]
+    robot: RobotKind,
+    /// DDS domain (the simulator: 1).
+    #[arg(long, default_value_t = 1)]
+    dds_domain: u32,
+    /// Network interface of the DDS traffic (the simulator: lo).
+    #[arg(long, default_value = "lo")]
+    dds_iface: String,
+    /// The robot's URDF (G1-D with Dex1), for the DDS driver's kinematics.
+    #[arg(long)]
+    urdf: Option<PathBuf>,
+}
+
+#[derive(Clone, Copy, PartialEq, ValueEnum)]
+enum RobotKind {
+    Launcher,
+    Dds,
 }
 
 #[derive(Args)]
@@ -83,11 +108,12 @@ enum Provider {
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() {
-    let (script, no_approval, launcher, model, speech) = match Cli::parse().command {
+    let (script, no_approval, launcher, robot, model, speech) = match Cli::parse().command {
         Command::Run {
             script,
             no_approval,
             launcher,
+            robot,
             model,
             #[cfg(feature = "speech")]
             speech,
@@ -95,6 +121,7 @@ async fn main() {
             script,
             no_approval,
             launcher,
+            robot,
             model,
             #[cfg(feature = "speech")]
             speech,
@@ -117,7 +144,7 @@ async fn main() {
             std::process::exit(2);
         }
     };
-    if let Err(e) = run(script, no_approval, &launcher, chat, speech).await {
+    if let Err(e) = run(script, no_approval, &launcher, robot, chat, speech).await {
         eprintln!("efferent: {e}");
         std::process::exit(1);
     }
@@ -179,10 +206,10 @@ async fn run(
     script: Option<PathBuf>,
     no_approval: bool,
     launcher: &str,
+    robot: RobotArgs,
     chat: Chat,
-    #[cfg_attr(not(feature = "speech"), allow(unused_variables))] speech: Speech,
+    speech: Speech,
 ) -> Result<(), String> {
-    let robot = Arc::new(IsaacLauncher::new(launcher).map_err(|e| e.to_string())?);
     let steps: Option<Vec<ScriptStep>> = match &script {
         Some(path) => {
             let text =
@@ -211,15 +238,55 @@ async fn run(
         serde_json::json!({
             "launcher": launcher, "model": chat.name(), "approval": !no_approval,
             "script": script.as_ref().map(|p| p.display().to_string()),
+            "robot": if robot.robot == RobotKind::Dds { "dds" } else { "launcher" },
+            "unix_ms": SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis()),
         }),
     );
+    let done = match robot.robot {
+        RobotKind::Launcher => {
+            let r = IsaacLauncher::new(launcher).map_err(|e| e.to_string())?;
+            drive(Arc::new(r), chat, approver, log, steps, speech, &stamp).await
+        }
+        #[cfg(feature = "dds")]
+        RobotKind::Dds => {
+            let urdf = robot.urdf.ok_or("--robot dds needs --urdf")?;
+            let trace_path = PathBuf::from("runs").join(format!("{stamp}-dds.jsonl"));
+            let trace =
+                Log::create(&trace_path).map_err(|e| format!("{}: {e}", trace_path.display()))?;
+            let r = efferent::dds::open_simulator(
+                launcher,
+                robot.dds_domain,
+                &robot.dds_iface,
+                &urdf,
+                Arc::new(trace),
+            )
+            .await
+            .map_err(|e| e.to_string())?;
+            println!("dds trace: {}", trace_path.display());
+            drive(Arc::new(r), chat, approver, log, steps, speech, &stamp).await
+        }
+        #[cfg(not(feature = "dds"))]
+        RobotKind::Dds => Err("--robot dds needs a build with --features dds".into()),
+    };
+    println!("log: {}", log_path.display());
+    done
+}
 
+async fn drive<R: Robot>(
+    robot: Arc<R>,
+    chat: Chat,
+    approver: Approver,
+    log: Log,
+    steps: Option<Vec<ScriptStep>>,
+    #[cfg_attr(not(feature = "speech"), allow(unused_variables))] speech: Speech,
+    #[cfg_attr(not(feature = "speech"), allow(unused_variables))] stamp: &str,
+) -> Result<(), String> {
     let (events_tx, events_rx) = mpsc::unbounded_channel();
     let runner = Arc::new(Runner::new(robot.clone(), events_tx));
     let ctx = Ctx::new(robot, runner.clone(), chat, approver, log);
     let (said_tx, said_rx) = mpsc::channel::<Heard>(16);
     #[cfg(feature = "speech")]
-    let (ctx, play, has_ear) = speech_cli::wire(&speech, ctx, &stamp, steps.as_deref(), &said_tx)?;
+    let (ctx, play, has_ear) = speech_cli::wire(&speech, ctx, stamp, steps.as_deref(), &said_tx)?;
     #[cfg(not(feature = "speech"))]
     let (play, has_ear) = (None, false);
     let ctx = Arc::new(ctx);
@@ -235,7 +302,6 @@ async fn run(
     if let Some(feeder) = feeder {
         feeder.abort();
     }
-    println!("log: {}", log_path.display());
     Ok(())
 }
 

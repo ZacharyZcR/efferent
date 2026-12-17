@@ -116,7 +116,7 @@ pub const ALLOWED_TOOLS: &[&str] = &[
 pub const PERCEPTION_TOOLS: &[&str] = &["scene_get_objects", "release_arms", "sim_status"];
 
 /// Commanded point sits at the finger pad centre (measured, see pick recipe).
-const TCP_OFFSET: f64 = 0.008;
+pub const TCP_OFFSET: f64 = 0.008;
 
 /// The `unitree_sim_isaaclab` launcher over HTTP, on this machine only.
 pub struct IsaacLauncher {
