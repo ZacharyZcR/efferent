@@ -8,7 +8,8 @@
 //! holds the measured pose; lost robot state aborts every goal and freezes the setpoints. Another program
 //! writing rt/lowcmd refuses the start, or stops the driver.
 //!
-//! There is no collision avoidance: the arm moves in joint space between IK solutions.
+//! There is no collision avoidance: the TCP moves on a straight line, but nothing checks what the arm or the
+//! gripper sweeps through.
 
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -156,8 +157,10 @@ impl Motion {
 
 /// Steps along a straight TCP line: at most this far [m] or this much rotation [rad] apart.
 const PATH_STEP: (f64, f64) = (0.005, 0.035);
-/// A joint moving more than this [rad] between two steps: the line passes too close to a singularity.
+/// A joint moving more than this [rad] between two steps: the step is solved again in parts ([`continuous`]).
 const MAX_JOINT_STEP: f64 = 0.2;
+/// A steep step is solved again in this many parts.
+const REFINE: usize = 8;
 
 #[derive(Clone, Copy)]
 struct Grip {
@@ -436,6 +439,28 @@ impl Core {
         Ok(())
     }
 
+    /// IK for the pose at step `k` of `steps` along a line, near the arm's values in `q`; `q` takes the solution.
+    fn reach_on_line(
+        &self,
+        arm: Arm,
+        q: &mut [f64],
+        pose: &Pose,
+        k: usize,
+        steps: usize,
+    ) -> Result<[f64; 7], Error> {
+        let sol = self
+            .body
+            .ik_near(arm, q, pose, self.cfg.limit_margin)
+            .map_err(|e| {
+                Error::new(format!(
+                    "pose out of reach along a straight line ({:.0}% of the way: {:.0} mm / {:.0} deg off): nothing moved",
+                    100.0 * k as f64 / steps as f64, e.pos_mm, e.rot_deg
+                ))
+            })?;
+        self.body.set_arm(q, arm, &sol);
+        Ok(sol)
+    }
+
     fn move_to(&mut self, arm: Arm, target: Pose) -> Result<String, Error> {
         self.ready()?;
         let a = side(arm);
@@ -448,26 +473,34 @@ impl Core {
         let (dist, angle) = start.error_to(&target);
         let steps = ((dist / PATH_STEP.0).max(angle / PATH_STEP.1).ceil() as usize).clamp(1, 400);
         let mut path = vec![q0];
-        let mut largest = 0.0f64;
+        let at = |f: f64| start.interpolate(&target, f / steps as f64);
         for k in 1..=steps {
-            let pose = start.interpolate(&target, k as f64 / steps as f64);
-            let sol = self.body.ik_near(arm, &q, &pose, self.cfg.limit_margin).map_err(|e| {
-                Error::new(format!(
-                    "pose out of reach along a straight line ({:.0}% of the way: {:.0} mm / {:.0} deg off): nothing moved",
-                    100.0 * k as f64 / steps as f64, e.pos_mm, e.rot_deg
-                ))
-            })?;
             let prev = path[path.len() - 1];
-            let step = (0..7).map(|j| (sol[j] - prev[j]).abs()).fold(0.0, f64::max);
-            if step > MAX_JOINT_STEP {
+            let sol = self.reach_on_line(arm, &mut q, &at(k as f64), k, steps)?;
+            if joint_step(&prev, &sol) <= MAX_JOINT_STEP {
+                path.push(sol);
+                continue;
+            }
+            // A steep but continuous stretch (a joint just reached its margin) shrinks when cut finer; a jump to
+            // another branch, or a singularity, does not.
+            self.body.set_arm(&mut q, arm, &prev);
+            let mut fine = Vec::with_capacity(REFINE);
+            for i in 1..=REFINE {
+                let f = (k - 1) as f64 + i as f64 / REFINE as f64;
+                fine.push(self.reach_on_line(arm, &mut q, &at(f), k, steps)?);
+            }
+            if !continuous(&prev, &fine) {
                 return Err(Error::new(format!(
-                    "the straight line passes too close to a singularity ({step:.2} rad in one step): nothing moved"
+                    "the straight line jumps to another arm configuration ({:.2} rad in one step, near a singularity): nothing moved",
+                    joint_step(&prev, &sol)
                 )));
             }
-            largest = largest.max(step);
-            self.body.set_arm(&mut q, arm, &sol);
-            path.push(sol);
+            path.extend(fine);
         }
+        let largest = path
+            .windows(2)
+            .map(|w| joint_step(&w[0], &w[1]))
+            .fold(0.0, f64::max);
         if let Some(old) = self.motion[a].take() {
             self.finish(old.goal, "preempted", "preempted by a newer goal".into());
         }
@@ -476,7 +509,7 @@ impl Core {
         let duration_ms = 1.875e3
             * (dist / cfg.lin_speed)
                 .max(angle / cfg.ang_speed)
-                .max(steps as f64 * largest / cfg.max_speed);
+                .max((path.len() - 1) as f64 * largest / cfg.max_speed);
         let duration_ms = duration_ms.max(300.0);
         let q1 = path[path.len() - 1];
         let id = self.next_goal;
@@ -774,6 +807,22 @@ impl IsaacLauncher {
     }
 }
 
+fn joint_step(a: &[f64; 7], b: &[f64; 7]) -> f64 {
+    a.iter()
+        .zip(b)
+        .map(|(x, y)| (x - y).abs())
+        .fold(0.0, f64::max)
+}
+
+/// A step from `prev`, solved again in parts (`fine`), is continuous when no part keeps half the whole step.
+fn continuous(prev: &[f64; 7], fine: &[[f64; 7]]) -> bool {
+    let whole = joint_step(prev, &fine[fine.len() - 1]);
+    std::iter::once(prev)
+        .chain(fine)
+        .zip(fine)
+        .all(|(a, b)| joint_step(a, b) <= (whole / 2.0).min(MAX_JOINT_STEP))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -791,6 +840,8 @@ mod tests {
         stuck: Vec<usize>,
         /// (slot, offset): the joint settles this far short of its command (friction)
         lag: Vec<(usize, f32)>,
+        lift: f64,
+        waist_pitch: f64,
     }
 
     #[derive(Clone)]
@@ -814,6 +865,7 @@ mod tests {
             Self(Arc::new(Mutex::new(World {
                 q,
                 dq: vec![0.0; MOTORS],
+                lift: 0.1,
                 ..Default::default()
             })))
         }
@@ -850,8 +902,8 @@ mod tests {
                 dq: std::array::from_fn(|i| w.dq[i]),
                 tick: w.tick,
                 mode_machine: 0,
-                lift: 0.1,
-                waist_pitch: 0.0,
+                lift: w.lift,
+                waist_pitch: w.waist_pitch,
             })
         }
         fn send(&mut self, cmd: &LowCmd) -> Result<(), Error> {
@@ -1031,12 +1083,56 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_line_out_of_a_singularity_is_refused() {
-        let bus = FakeBus::with_arms([0.0; 7]); // arm straight down
+    async fn a_line_out_of_a_straight_arm_is_planned() {
+        let bus = FakeBus::with_arms([0.0; 7]); // arm straight down: the first step is steep
         let robot = start(&bus);
         let (p, q) = left_pose(REACH);
-        let err = robot.move_ee(Arm::Left, p, q).await.unwrap_err();
-        assert!(err.to_string().contains("singularity"), "{err}");
+        let id = robot.move_ee(Arm::Left, p, q).await.unwrap();
+        assert_eq!(wait_final(&robot, &id).await.status, "succeeded");
+    }
+
+    #[test]
+    fn a_jump_is_not_continuous_a_steep_stretch_is() {
+        let prev = [0.0; 7];
+        let parts = |f: &dyn Fn(f64) -> f64| -> Vec<[f64; 7]> {
+            (1..=REFINE)
+                .map(|i| {
+                    let mut q = [0.0; 7];
+                    q[4] = f(i as f64 / REFINE as f64);
+                    q
+                })
+                .collect()
+        };
+        assert!(continuous(&prev, &parts(&|t| 0.3 * t)));
+        assert!(continuous(&prev, &parts(&|t| 0.3 * t.sqrt()))); // a joint meeting its limit
+        assert!(!continuous(
+            &prev,
+            &parts(&|t| if t > 0.5 { 0.3 } else { 0.0 })
+        )); // another branch
+        assert!(!continuous(&prev, &parts(&|t| 3.0 * t))); // too fast even in parts
+    }
+
+    /// Needs the G1-D URDF (`EFFERENT_G1D_URDF`). The simulator's left arm at home, reaching for the apple's
+    /// pregrasp pose (instance 0, 2026-12-17): the wrist pitch reaches its margin a third of the way down, and the
+    /// wrist roll then turns 0.27 rad in one step.
+    #[tokio::test]
+    async fn a_steep_stretch_is_planned_finer_instead_of_refused() {
+        let Ok(path) = std::env::var("EFFERENT_G1D_URDF") else {
+            eprintln!("skipped: EFFERENT_G1D_URDF is not set");
+            return;
+        };
+        let body = Body::g1d(&std::fs::read_to_string(path).unwrap(), 0.008).unwrap();
+        let bus = FakeBus::with_arms([0.249, 0.154, -0.125, -0.468, -0.088, -0.07, 0.145]);
+        {
+            let mut w = bus.w();
+            (w.lift, w.waist_pitch, w.q[WAIST_YAW]) = (0.11, 0.341, -0.027);
+        }
+        let robot = DdsRobot::start(Box::new(bus.clone()), body, cfg(), None, None).unwrap();
+        let id = robot
+            .move_ee(Arm::Left, [0.396, 0.152, 0.781], [0.0, 0.5736, 0.0, 0.8192])
+            .await
+            .unwrap();
+        assert_eq!(wait_final(&robot, &id).await.status, "succeeded");
     }
 
     #[tokio::test]

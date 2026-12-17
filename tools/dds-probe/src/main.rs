@@ -295,6 +295,37 @@ fn main() {
         st.mode_machine
     );
 
+    if mode == "watch" {
+        // Read only: print each time the arms start or stop moving (max |dq| over 15..28 against 0.05 rad/s).
+        let secs: f64 = arg(&args, "--secs", 600.0);
+        let t1 = Instant::now();
+        let mut moving = None;
+        while t1.elapsed().as_secs_f64() < secs {
+            if !take_state(reader, &mut st) {
+                std::thread::sleep(Duration::from_micros(200));
+                continue;
+            }
+            let speed = st.motor_state[15..29]
+                .iter()
+                .map(|m| m.dq.abs())
+                .fold(0.0, f32::max);
+            let now = speed > 0.05;
+            if moving != Some(now) {
+                let unix_ms = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_millis();
+                println!(
+                    "{unix_ms} tick {} {} max|dq| {speed:.3}",
+                    st.tick,
+                    if now { "moving" } else { "still" }
+                );
+                moving = Some(now);
+            }
+        }
+        return;
+    }
+
     if mode == "read" {
         let secs: f64 = arg(&args, "--secs", 5.0);
         let (t1, tick0) = (Instant::now(), st.tick);
