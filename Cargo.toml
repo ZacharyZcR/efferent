@@ -2,9 +2,13 @@
 name = "efferent"
 version = "0.1.0"
 edition = "2024"
+rust-version = "1.89"
 license = "Apache-2.0"
 description = "A runtime between AI models and robots where every motion can be interrupted"
 repository = "https://github.com/ZacharyZcR/efferent"
+readme = "README.md"
+keywords = ["robotics", "ai", "runtime", "dds", "unitree"]
+categories = ["science::robotics", "simulation", "command-line-utilities"]
 
 [dependencies]
 clap = { version = "4.5", features = ["derive"] }
