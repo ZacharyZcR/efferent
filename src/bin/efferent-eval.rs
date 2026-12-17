@@ -14,8 +14,8 @@ use efferent::eval::reset::{self, SceneReset};
 use efferent::eval::trial::{self, Bench};
 use efferent::eval::{self, Kind, Limits, summary};
 use efferent::model::{Chat, Model};
+use efferent::pack::g1d_supermarket::eval as pack_eval;
 use efferent::robot::{IsaacLauncher, Robot};
-use efferent::skill;
 
 /// How long the launcher still counts a silent rt/lowcmd writer as active.
 #[cfg(feature = "dds")]
@@ -178,11 +178,9 @@ async fn evaluate<R: Robot>(
     reset::prepare(&*bench.robot, &bench.reset)
         .await
         .map_err(|e| format!("initial reset: {e}"))?;
-    for fruit in ["apple", "tangerine"] {
-        skill::pick(&*bench.robot, fruit)
-            .await
-            .map_err(|e| format!("scene check: {e} (is the robot at the produce counter?)"))?;
-    }
+    pack_eval::check_scene(&*bench.robot)
+        .await
+        .map_err(|e| format!("scene check: {e} (is the robot at the produce counter?)"))?;
 
     let jsonl = out.join("trials.jsonl");
     let mut trials =

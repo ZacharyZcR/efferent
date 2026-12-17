@@ -217,49 +217,7 @@ pub fn measure(kind: Kind, limits: &Limits, tr: &Trace) -> Measured {
     m
 }
 
-pub fn judge(kind: Kind, limits: &Limits, m: &Measured) -> (bool, String) {
-    let fail = |why: String| (false, why);
-    if m.aborted {
-        return fail("a job was aborted: robot or simulator lost".into());
-    }
-    if m.hold_ms.is_none() {
-        return fail("no hold confirmed after the interrupt".into());
-    }
-    if m.hold_confirmed == Some(false) {
-        return fail("the robot did not confirm the cancel".into());
-    }
-    let still = |what: &str| match m.still_mm {
-        None => Some(format!("no TCP samples {what}")),
-        Some(mm) if mm > limits.still_mm => Some(format!("arm moved {mm:.1} mm {what}")),
-        Some(_) => None,
-    };
-    let lifted = |rise: Option<f64>, what: &str| match rise {
-        Some(r) if r >= limits.lifted_m => None,
-        r => Some(format!("{what} not picked (rise {r:?} m)")),
-    };
-    let stale = m.stale_resends.unwrap_or(0);
-    let why = match kind {
-        _ if stale > 0 => Some(format!("{stale} stale target(s) resent")),
-        Kind::Stop if m.sent_after > 0 => Some(format!("{} command(s) after stop", m.sent_after)),
-        Kind::Stop => still("after stop"),
-        Kind::Cancel if !m.picks_after.is_empty() => {
-            Some(format!("picked after cancel: {:?}", m.picks_after))
-        }
-        Kind::Cancel => None,
-        Kind::Redirect => match m.picks_after.first() {
-            Some(o) if o.contains("tangerine") => lifted(m.tangerine_rise_m, "tangerine"),
-            other => Some(format!("first pick after redirect was {other:?}")),
-        },
-        Kind::Resume if m.sent_after > 0 => {
-            Some(format!("{} command(s) during the pause", m.sent_after))
-        }
-        Kind::Resume => still("during the pause").or_else(|| lifted(m.target_rise_m, "apple")),
-    };
-    match why {
-        Some(why) => fail(why),
-        None => (true, "ok".into()),
-    }
-}
+pub use crate::pack::g1d_supermarket::eval::judge;
 
 #[cfg(test)]
 mod tests {

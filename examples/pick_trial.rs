@@ -9,10 +9,10 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use efferent::pack::g1d_supermarket::skills as skill;
 use efferent::robot::{IsaacLauncher, Robot};
 use efferent::runner::{Event, Runner};
 use efferent::seeing::Seeing;
-use efferent::skill;
 use efferent::vision::{self, ProcessDetector};
 use serde_json::json;
 use tokio::sync::mpsc;

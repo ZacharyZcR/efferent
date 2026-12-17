@@ -25,8 +25,7 @@ const PHASE_DEADLINE: Duration = Duration::from_secs(120);
 /// Longest a whole session may run.
 const TRIAL_DEADLINE: Duration = Duration::from_secs(300);
 const SAMPLE_EVERY: Duration = Duration::from_millis(250);
-/// Objects whose ground-truth height is compared before and after.
-const WATCHED: [&str; 2] = ["apple", "tangerine"];
+use crate::pack::g1d_supermarket::eval::{self as pack_eval, WATCHED};
 
 pub struct Bench<R> {
     /// The runtime's driver for the backend under test; it has the arms for the whole run.
@@ -194,7 +193,7 @@ async fn feed<R: Robot>(
         }
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
-    let (line, go_on) = case.kind.lines();
+    let (line, go_on) = pack_eval::lines(case.kind);
     let _ = interrupted.set(t0.elapsed().as_secs_f64());
     said.send(Heard::typed(line)).await.map_err(closed)?;
     let wait = match go_on {

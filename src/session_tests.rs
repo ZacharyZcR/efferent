@@ -7,6 +7,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use super::*;
+use crate::pack::g1d_supermarket::skills;
 use crate::robot::SceneObject;
 use crate::runner::tests::Fake;
 
@@ -845,7 +846,7 @@ async fn resume_requires_approval() {
     let job = runner
         .start(
             0,
-            crate::skill::pick_plan("apple", "apple_b01_00", [0.43, 0.15, 0.67]).unwrap(),
+            skills::pick_plan("apple", "apple_b01_00", [0.43, 0.15, 0.67]).unwrap(),
         )
         .unwrap();
     for _ in 0..400 {

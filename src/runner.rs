@@ -790,8 +790,8 @@ async fn within<T>(
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use crate::pack::g1d_supermarket::skills as skill;
     use crate::robot::{Arm, Camera, GoalState, SceneObject};
-    use crate::skill;
     use tokio::sync::Semaphore;
 
     /// A robot that records every command. Goals run until cancelled;

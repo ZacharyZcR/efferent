@@ -6,8 +6,8 @@ use std::time::Duration;
 use serde_json::Value;
 
 use crate::Error;
+use crate::pack::g1d_supermarket::skills::half_height;
 use crate::robot::{Arm, Camera, GoalState, Robot, SceneObject};
-use crate::skill::half_height;
 use crate::vision::{self, Detector, Query, Snapshot};
 
 pub struct Seeing<R, D> {

@@ -13,10 +13,10 @@ use std::time::{Duration, Instant};
 
 use efferent::dds::{CameraCalib, open_simulator};
 use efferent::log::Log;
+use efferent::pack::g1d_supermarket::skills::{self as skill, Plan};
 use efferent::robot::{Arm, Robot};
 use efferent::runner::{Event, Runner};
 use efferent::seeing::Seeing;
-use efferent::skill::{self, Plan};
 use efferent::vision::{self, ProcessDetector};
 use tokio::sync::mpsc;
 

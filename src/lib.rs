@@ -24,6 +24,7 @@ pub mod eval;
 pub mod kin;
 pub mod log;
 pub mod model;
+pub mod pack;
 pub mod robot;
 pub mod runner;
 pub mod seeing;

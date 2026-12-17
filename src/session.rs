@@ -14,11 +14,11 @@ use tokio::task::JoinHandle;
 use crate::approval::Approver;
 use crate::log::Log;
 use crate::model::{self, Model};
-use crate::robot::{Arm, Camera, Robot, clip};
+use crate::pack::g1d_supermarket::G1dSupermarket;
+use crate::pack::{Pack, ToolCall};
+use crate::robot::{Robot, clip};
 use crate::runner::{Event, Outcome, Runner, Stopped};
-use crate::skill;
 
-const SYSTEM: &str = include_str!("system.md");
 const ROUNDS_PER_TURN: usize = 8;
 /// After a hold on voice onset, how long to wait for words before telling the
 /// model that nothing was understood. The ear closes every onset with an
@@ -61,72 +61,12 @@ pub enum Voice {
     Hush,
 }
 
-/// A tool call from the model, parsed and typed before anything runs.
-#[derive(Debug, Deserialize)]
-#[serde(
-    tag = "name",
-    content = "args",
-    rename_all = "snake_case",
-    deny_unknown_fields
-)]
-pub enum Call {
-    Look {
-        camera: Camera,
-    },
-    Find {
-        query: String,
-    },
-    State {},
-    Pick {
-        object: String,
-    },
-    Reach {
-        arm: Arm,
-        pos: [f64; 3],
-        quat_xyzw: [f64; 4],
-    },
-    Home {
-        arm: Arm,
-    },
-    Grip {
-        arm: Arm,
-        action: GripAction,
-    },
-    Drive {
-        forward_m: f64,
-        turn_deg: f64,
-    },
-    Resume {},
-    Hold {},
-    Say {
-        text: String,
-    },
-}
+/// A validated batch of `(tool_call_id, parsed_call)` pairs from one model reply.
+pub type Batch<C> = Vec<(String, ToolCall<C>)>;
 
-#[derive(Debug, Deserialize, Clone, Copy)]
-#[serde(rename_all = "lowercase")]
-pub enum GripAction {
-    Open,
-    Close,
-}
-
-impl Call {
-    fn is_motion(&self) -> bool {
-        matches!(
-            self,
-            Call::Pick { .. }
-                | Call::Reach { .. }
-                | Call::Home { .. }
-                | Call::Grip { .. }
-                | Call::Drive { .. }
-                | Call::Resume {}
-        )
-    }
-}
-
-/// Parse a whole reply. One bad call, or more than one motion, and none of
-/// it runs.
-pub fn parse_batch(calls: &[Value]) -> Result<Vec<(String, Call)>, String> {
+/// Parse a whole reply through `pack`. One bad call, more than one motion, or
+/// combining `hold` with a motion, and none of it runs.
+pub fn parse_batch<P: Pack>(pack: &P, calls: &[Value]) -> Result<Batch<P::Call>, String> {
     let mut parsed = Vec::new();
     for c in calls {
         let id = c["id"].as_str().ok_or("a tool call has no id")?.to_string();
@@ -137,108 +77,34 @@ pub fn parse_batch(calls: &[Value]) -> Result<Vec<(String, Call)>, String> {
         } else {
             serde_json::from_str(raw).map_err(|_| format!("{name}: arguments are not JSON"))?
         };
-        let call: Call = serde_json::from_value(json!({"name": name, "args": args}))
-            .map_err(|e| format!("{name}: {}", clip(&e.to_string(), 200)))?;
+        let call = pack.parse_call(name, args)?;
         parsed.push((id, call));
     }
-    let motions = parsed.iter().filter(|(_, c)| c.is_motion()).count();
+    let motions = parsed
+        .iter()
+        .filter(|(_, c)| matches!(c, ToolCall::Motion(_) | ToolCall::Resume))
+        .count();
     if motions > 1 {
         return Err("more than one motion in one reply".into());
     }
-    if motions > 0 && parsed.iter().any(|(_, c)| matches!(c, Call::Hold {})) {
+    if motions > 0 && parsed.iter().any(|(_, c)| matches!(c, ToolCall::Hold)) {
         return Err("cannot combine hold with a motion in one reply".into());
     }
     Ok(parsed)
 }
 
-pub fn tools() -> Value {
-    let arm = json!({"type": "string", "enum": ["left", "right"]});
-    let vec = |n: usize| json!({"type": "array", "items": {"type": "number"}, "minItems": n, "maxItems": n});
-    let tool = |name: &str, description: &str, properties: Value, required: Value| {
-        json!({"type": "function", "function": {"name": name, "description": description,
-            "parameters": {"type": "object", "properties": properties, "required": required}}})
-    };
-    json!([
-        tool(
-            "look",
-            "Take a picture with a camera (head: stereo pair side by side; left_wrist; right_wrist). The image is attached to the next message.",
-            json!({"camera": {"type": "string", "enum": ["head", "left_wrist", "right_wrist"]}}),
-            json!(["camera"])
-        ),
-        tool(
-            "find",
-            "Ground-truth positions of scene objects matching a word (e.g. apple, tangerine, basket), in the robot base frame [m]. Simulator only.",
-            json!({"query": {"type": "string"}}),
-            json!(["query"])
-        ),
-        tool(
-            "state",
-            "Current TCP poses of both arms, lift height and waist angles.",
-            json!({}),
-            json!([])
-        ),
-        tool(
-            "pick",
-            "START the pick skill for one object type (apple, tangerine, ...): open gripper, approach from above, grasp, lift 12 cm, using the arm on the object's side. Returns at once; an event reports the result (gripper.holding). Preemptible: if the person speaks, it stops and the arm holds.",
-            json!({"object": {"type": "string"}}),
-            json!(["object"])
-        ),
-        tool(
-            "reach",
-            "START moving one arm's TCP to a pose (the other arm holds). Returns at once; an event reports the result.",
-            json!({"arm": arm, "pos": vec(3), "quat_xyzw": vec(4)}),
-            json!(["arm", "pos", "quat_xyzw"])
-        ),
-        tool(
-            "home",
-            "START bringing one arm back to its rest pose. Keeps the gripper as it is (holds whatever it is carrying); call grip open first to release an object.",
-            json!({"arm": arm}),
-            json!(["arm"])
-        ),
-        tool(
-            "grip",
-            "START opening or closing a gripper. An event reports the measured opening and whether it holds something.",
-            json!({"arm": arm, "action": {"type": "string", "enum": ["open", "close"]}}),
-            json!(["arm", "action"])
-        ),
-        tool(
-            "drive",
-            "START moving the mobile base (simulation only, no obstacle detection): turn in place by turn_deg (positive: left), then drive forward_m straight (negative: backwards). At most 0.5 m and 90 deg per call, at 0.1 m/s. Not while an arm or gripper moves; the arms hold meanwhile. Returns at once; an event reports the result.",
-            json!({"forward_m": {"type": "number"}, "turn_deg": {"type": "number"}}),
-            json!(["forward_m", "turn_deg"])
-        ),
-        tool(
-            "resume",
-            "START resuming the just-interrupted task from the step where it was stopped (for example finishing a close or lift without dropping the object). Valid only when the person asks to continue and no other motion or unrelated speech happened since. A drive cannot be resumed: call drive again for what is left.",
-            json!({}),
-            json!([])
-        ),
-        tool(
-            "hold",
-            "Stop the current motion; the arms hold where they are and the base stops.",
-            json!({}),
-            json!([])
-        ),
-        tool(
-            "say",
-            "Say one short sentence to the person.",
-            json!({"text": {"type": "string"}}),
-            json!(["text"])
-        ),
-    ])
-}
-
-pub struct Ctx<R, M> {
+pub struct Ctx<R, M, P = G1dSupermarket> {
     pub robot: Arc<R>,
     pub runner: Arc<Runner<R>>,
     pub model: M,
+    pub pack: P,
     pub approver: Approver,
     pub log: Arc<Log>,
     pub messages: Mutex<Vec<Value>>,
     mouth: Option<mpsc::UnboundedSender<Voice>>,
 }
 
-impl<R: Robot, M: Model> Ctx<R, M> {
+impl<R: Robot, M: Model> Ctx<R, M, G1dSupermarket> {
     pub fn new(
         robot: Arc<R>,
         runner: Arc<Runner<R>>,
@@ -246,11 +112,27 @@ impl<R: Robot, M: Model> Ctx<R, M> {
         approver: Approver,
         log: Log,
     ) -> Self {
-        let messages = Mutex::new(vec![json!({"role": "system", "content": SYSTEM})]);
+        Self::with_pack(robot, runner, model, G1dSupermarket, approver, log)
+    }
+}
+
+impl<R: Robot, M: Model, P: Pack> Ctx<R, M, P> {
+    pub fn with_pack(
+        robot: Arc<R>,
+        runner: Arc<Runner<R>>,
+        model: M,
+        pack: P,
+        approver: Approver,
+        log: Log,
+    ) -> Self {
+        let messages = Mutex::new(vec![
+            json!({"role": "system", "content": pack.system_prompt()}),
+        ]);
         Ctx {
             robot,
             runner,
             model,
+            pack,
             approver,
             log: Arc::new(log),
             messages,
@@ -277,8 +159,8 @@ impl<R: Robot, M: Model> Ctx<R, M> {
 
 /// One model turn: ask, run the tool calls, ask again, until the model stops
 /// calling tools or a motion has started. Can be aborted at any await.
-async fn turn<R: Robot, M: Model>(ctx: Arc<Ctx<R, M>>, epoch: u64) {
-    let tools = tools();
+async fn turn<R: Robot, M: Model, P: Pack>(ctx: Arc<Ctx<R, M, P>>, epoch: u64) {
+    let tools = ctx.pack.tools();
     for _ in 0..ROUNDS_PER_TURN {
         let messages = ctx.messages.lock().unwrap().clone();
         let asked = Instant::now();
@@ -296,7 +178,7 @@ async fn turn<R: Robot, M: Model>(ctx: Arc<Ctx<R, M>>, epoch: u64) {
         if calls.is_empty() {
             return;
         }
-        let batch = match parse_batch(&calls) {
+        let batch = match parse_batch(&ctx.pack, &calls) {
             Ok(batch) => batch,
             Err(why) => {
                 ctx.log.event("rejected", json!({"why": why}));
@@ -324,28 +206,15 @@ async fn turn<R: Robot, M: Model>(ctx: Arc<Ctx<R, M>>, epoch: u64) {
 }
 
 /// Run one call. Returns the text for the model and whether a motion started.
-async fn run_call<R: Robot, M: Model>(
-    ctx: &Ctx<R, M>,
+async fn run_call<R: Robot, M: Model, P: Pack>(
+    ctx: &Ctx<R, M, P>,
     epoch: u64,
-    call: Call,
+    call: ToolCall<P::Call>,
     images: &mut Vec<Value>,
 ) -> (String, bool) {
-    let text = |r: Result<Value, crate::Error>| match r {
-        Ok(v) => v.to_string(),
-        Err(e) => format!("error: {e}"),
-    };
     let out = match call {
-        Call::Look { camera } => match ctx.robot.image(camera).await {
-            Ok(jpg) => {
-                images.push(json!({"type": "text", "text": camera.name()}));
-                images.push(json!({"type": "image_url", "image_url": {"url": format!("data:image/jpeg;base64,{}", base64(&jpg))}}));
-                "image attached below".into()
-            }
-            Err(e) => format!("error: {e}"),
-        },
-        Call::Find { query } => text(ctx.robot.find(&query).await.map(|objects| json!(objects))),
-        Call::State {} => text(ctx.robot.state().await),
-        Call::Hold {} => match ctx.runner.stop().await {
+        ToolCall::Read(call) => ctx.pack.read(&*ctx.robot, call, images).await,
+        ToolCall::Hold => match ctx.runner.stop().await {
             Some(stopped) => {
                 ctx.log
                     .event("hold", json!({"by": "model", "stopped": stopped}));
@@ -353,20 +222,21 @@ async fn run_call<R: Robot, M: Model>(
             }
             None => "nothing was moving".into(),
         },
-        Call::Say { text } => {
+        ToolCall::Say(text) => {
             ctx.log.event("say", json!({"text": text}));
             ctx.voice(Voice::Say(text));
             "said".into()
         }
-        motion => return motion_call(ctx, epoch, motion).await,
+        ToolCall::Resume => return motion_call(ctx, epoch, None).await,
+        ToolCall::Motion(call) => return motion_call(ctx, epoch, Some(call)).await,
     };
     (out, false)
 }
 
-async fn motion_call<R: Robot, M: Model>(
-    ctx: &Ctx<R, M>,
+async fn motion_call<R: Robot, M: Model, P: Pack>(
+    ctx: &Ctx<R, M, P>,
     epoch: u64,
-    call: Call,
+    call: Option<P::Call>,
 ) -> (String, bool) {
     if let Some(kind) = ctx.runner.busy() {
         return (
@@ -378,22 +248,8 @@ async fn motion_call<R: Robot, M: Model>(
         return (format!("rejected, nothing moved: {e}"), false);
     }
     let (plan, resume_job) = match call {
-        Call::Pick { object } => (skill::pick(&*ctx.robot, &object).await, None),
-        Call::Reach {
-            arm,
-            pos,
-            quat_xyzw,
-        } => (skill::reach(arm, pos, quat_xyzw), None),
-        Call::Home { arm } => (skill::home(arm), None),
-        Call::Grip { arm, action } => (
-            skill::gripper(arm, matches!(action, GripAction::Close)),
-            None,
-        ),
-        Call::Drive {
-            forward_m,
-            turn_deg,
-        } => (skill::drive(forward_m, turn_deg.to_radians()), None),
-        Call::Resume {} => {
+        Some(call) => (ctx.pack.plan(&*ctx.robot, call).await, None),
+        None => {
             if let Err(e) = ctx.robot.state().await {
                 return (format!("not started, nothing moved: {e}"), false);
             }
@@ -402,7 +258,6 @@ async fn motion_call<R: Robot, M: Model>(
                 Err(e) => (Err(e), None),
             }
         }
-        _ => unreachable!("not a motion"),
     };
     let plan = match plan {
         Ok(plan) => plan,
@@ -428,8 +283,8 @@ async fn motion_call<R: Robot, M: Model>(
     }
 }
 
-pub struct Session<R, M> {
-    ctx: Arc<Ctx<R, M>>,
+pub struct Session<R, M, P = G1dSupermarket> {
+    ctx: Arc<Ctx<R, M, P>>,
     turn: Option<JoinHandle<()>>,
     spoke: Option<Instant>,
     last_progress: Option<(u64, &'static str, String)>,
@@ -448,8 +303,8 @@ struct OnsetHold {
     interrupted: bool,
 }
 
-impl<R: Robot, M: Model> Session<R, M> {
-    pub fn new(ctx: Arc<Ctx<R, M>>) -> Self {
+impl<R: Robot, M: Model, P: Pack> Session<R, M, P> {
+    pub fn new(ctx: Arc<Ctx<R, M, P>>) -> Self {
         Session {
             ctx,
             turn: None,
@@ -843,68 +698,7 @@ pub(crate) fn base64(bytes: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn call(id: &str, name: &str, args: &str) -> Value {
-        json!({"id": id, "type": "function", "function": {"name": name, "arguments": args}})
-    }
-
-    #[test]
-    fn a_reply_runs_only_if_every_call_is_valid() {
-        let ok = [
-            call("1", "say", r#"{"text":"ok"}"#),
-            call("2", "pick", r#"{"object":"apple"}"#),
-        ];
-        assert_eq!(parse_batch(&ok).unwrap().len(), 2);
-        let bad_arm = [
-            call("1", "say", r#"{"text":"ok"}"#),
-            call("2", "home", r#"{"arm":"middle"}"#),
-        ];
-        assert!(parse_batch(&bad_arm).is_err());
-        let two_motions = [
-            call("1", "pick", r#"{"object":"apple"}"#),
-            call("2", "home", r#"{"arm":"left"}"#),
-        ];
-        assert!(
-            parse_batch(&two_motions)
-                .unwrap_err()
-                .contains("more than one motion")
-        );
-        let drive_and_home = [
-            call("1", "drive", r#"{"forward_m":-0.2,"turn_deg":30}"#),
-            call("2", "home", r#"{"arm":"left"}"#),
-        ];
-        assert!(parse_batch(&drive_and_home).is_err());
-        let drive = [call("1", "drive", r#"{"forward_m":-0.2,"turn_deg":30}"#)];
-        assert!(matches!(
-            parse_batch(&drive).unwrap()[0].1,
-            Call::Drive { forward_m, turn_deg } if forward_m == -0.2 && turn_deg == 30.0
-        ));
-        let unknown = [call("1", "reset_sim", "{}")];
-        assert!(parse_batch(&unknown).is_err());
-        let extra = [call("1", "pick", r#"{"object":"apple","approve":true}"#)];
-        assert!(parse_batch(&extra).is_err());
-        let short_pos = [call(
-            "1",
-            "reach",
-            r#"{"arm":"left","pos":[0.4,0.1],"quat_xyzw":[0,0,0,1]}"#,
-        )];
-        assert!(parse_batch(&short_pos).is_err());
-        assert!(parse_batch(&[call("1", "hold", "")]).is_ok());
-    }
-
-    #[test]
-    fn parse_batch_rejects_motion_combined_with_hold() {
-        let pick_then_hold = [
-            call("1", "pick", r#"{"object":"apple"}"#),
-            call("2", "hold", "{}"),
-        ];
-        assert!(parse_batch(&pick_then_hold).is_err());
-        let hold_then_pick = [
-            call("1", "hold", "{}"),
-            call("2", "pick", r#"{"object":"apple"}"#),
-        ];
-        assert!(parse_batch(&hold_then_pick).is_err());
-    }
+    use crate::pack::g1d_supermarket::skills as skill;
 
     #[test]
     fn base64_matches_known_values() {

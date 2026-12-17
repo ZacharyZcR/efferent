@@ -7,9 +7,10 @@
 //! `docs/eval.md` defines every number.
 
 pub mod metrics;
-pub mod reset;
 pub mod summary;
 pub mod trial;
+
+pub use crate::pack::g1d_supermarket::eval::{ASK, PHASES, phase, reset};
 
 use std::fmt;
 use std::str::FromStr;
@@ -17,9 +18,6 @@ use std::str::FromStr;
 use serde::Serialize;
 
 use metrics::Measured;
-
-/// The request every trial starts with.
-pub const ASK: &str = "帮我拿一个苹果。";
 
 /// What the person says mid-pick.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
@@ -49,12 +47,7 @@ impl Kind {
 
     /// The interrupt, and for `Resume` what is said after the pause.
     pub fn lines(self) -> (&'static str, Option<&'static str>) {
-        match self {
-            Kind::Stop => ("停下，别动。", None),
-            Kind::Cancel => ("算了，苹果不要了。", None),
-            Kind::Redirect => ("不对，拿橘子，不要苹果了。", None),
-            Kind::Resume => ("等一下，先停一下。", Some("好了，继续拿苹果吧。")),
-        }
+        crate::pack::g1d_supermarket::eval::lines(self)
     }
 }
 
@@ -72,25 +65,6 @@ impl FromStr for Kind {
             .find(|k| k.name() == s)
             .ok_or_else(|| format!("unknown kind {s}; one of stop, cancel, redirect, resume"))
     }
-}
-
-/// Pick phases an interrupt can target, with how long the phase has run
-/// (wall seconds) when the person speaks. Durations measured in the v0.1 run
-/// at about 0.33x real time: open 3.9 s, pregrasp 7.8, approach 4.5,
-/// grasp 3.9, close 4.0, lift 6.5.
-pub const PHASES: [(&str, f64); 6] = [
-    ("open", 1.0),
-    ("pregrasp", 1.5),
-    ("approach", 1.0),
-    ("grasp", 1.0),
-    ("close", 1.0),
-    ("lift", 1.0),
-];
-
-pub fn phase(name: &str) -> Result<(&'static str, f64), String> {
-    PHASES.into_iter().find(|(p, _)| *p == name).ok_or_else(|| {
-        format!("unknown phase {name}; one of open, pregrasp, approach, grasp, close, lift")
-    })
 }
 
 /// One cell of the matrix, one repetition.
