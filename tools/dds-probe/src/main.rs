@@ -132,7 +132,27 @@ fn crc32_core(words: &[u32]) -> u32 {
     crc
 }
 
-/// The words the CRC covers: the C layout of the message without its last word (the crc itself).
+/// CRC of a command, packed field by field with zero padding like the SDK (`'<2B2x' + 'B3x5fI' * 35 + '5I'`):
+/// the padding bytes of a Rust struct are not defined, and the simulator drops a command whose CRC does not match.
+fn lowcmd_crc(c: &LowCmd) -> u32 {
+    let mut w = vec![u32::from(c.mode_pr) | u32::from(c.mode_machine) << 8];
+    for m in &c.motor_cmd {
+        w.extend([
+            u32::from(m.mode),
+            m.q.to_bits(),
+            m.dq.to_bits(),
+            m.tau.to_bits(),
+            m.kp.to_bits(),
+            m.kd.to_bits(),
+            m.reserve,
+        ]);
+    }
+    w.extend(c.reserve);
+    crc32_core(&w)
+}
+
+/// The words the CRC covers: the C layout of the message without its last word (the crc itself). Only for a
+/// message the DDS library wrote into a zeroed buffer (padding stays zero), i.e. a received state.
 fn crc_of<T>(msg: &T) -> u32 {
     let bytes =
         unsafe { std::slice::from_raw_parts((msg as *const T).cast::<u8>(), size_of::<T>()) };
@@ -221,7 +241,7 @@ fn lowcmd(st: &LowState, target: &[f32; 35]) -> LowCmd {
             };
         }
     }
-    c.crc = crc_of(&c);
+    c.crc = lowcmd_crc(&c);
     c
 }
 
@@ -381,5 +401,26 @@ fn main() {
     );
     unsafe {
         dds_delete(dds.pp);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lowcmd_crc_matches_the_c_layout_with_zero_padding() {
+        let mut c: LowCmd = unsafe { std::mem::zeroed() };
+        c.mode_machine = 3;
+        c.motor_cmd[18] = MotorCmd {
+            mode: 1,
+            q: -0.33,
+            kp: 80.0,
+            kd: 3.0,
+            ..Default::default()
+        };
+        // the zeroed buffer was written field by field: its padding is still zero
+        assert_eq!(size_of::<LowCmd>(), 1004);
+        assert_eq!(lowcmd_crc(&c), crc_of(&c));
     }
 }
