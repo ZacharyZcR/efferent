@@ -81,13 +81,14 @@ fn rest(arm: Arm) -> Result<[f64; 3], Error> {
         .ok_or_else(|| Error::new("home has no move"))
 }
 
-/// Bring both arms to rest (opening the grippers drops what they hold), then
-/// reset the objects. An arm already within 1 cm of rest is left alone.
+/// Open both grippers (dropping anything carried) and bring both arms to rest,
+/// then reset the objects. An arm already within 1 cm of rest is not moved.
 pub async fn prepare<R: Robot>(robot: &R, reset: &SceneReset) -> Result<(), Error> {
     for arm in [Arm::Left, Arm::Right] {
+        run_plan(robot, &skill::gripper(arm, false)?, arm).await?;
         let now = tcp(&robot.state().await?, arm)?;
         if super::metrics::dist_mm(now, rest(arm)?) > 10.0 {
-            home(robot, arm).await?;
+            run_plan(robot, &skill::home(arm)?, arm).await?;
         }
     }
     reset.objects().await?;
@@ -96,8 +97,8 @@ pub async fn prepare<R: Robot>(robot: &R, reset: &SceneReset) -> Result<(), Erro
     Ok(())
 }
 
-async fn home<R: Robot>(robot: &R, arm: Arm) -> Result<(), Error> {
-    for step in skill::home(arm)?.steps() {
+async fn run_plan<R: Robot>(robot: &R, plan: &skill::Plan, arm: Arm) -> Result<(), Error> {
+    for step in plan.steps() {
         let id = match step.action {
             Action::Grip { arm, close } => robot.grip(arm, close).await?,
             Action::Move {
@@ -111,7 +112,12 @@ async fn home<R: Robot>(robot: &R, arm: Arm) -> Result<(), Error> {
             g = robot.goal(&id, Duration::from_secs(30)).await?;
         }
         if g.status != "succeeded" {
-            return Err(Error::new(format!("home {}: {}", arm.name(), g.status)));
+            return Err(Error::new(format!(
+                "{} {}: {}",
+                plan.kind(),
+                arm.name(),
+                g.status
+            )));
         }
     }
     Ok(())

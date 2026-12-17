@@ -188,10 +188,7 @@ pub async fn pick<R: Robot>(robot: &R, object: &str) -> Result<Plan, Error> {
 
 pub fn home(arm: Arm) -> Result<Plan, Error> {
     let y = if arm == Arm::Left { 0.15 } else { -0.15 };
-    let steps = vec![
-        grip("open", arm, false),
-        mv("home", arm, [0.42, y, 0.87], REST_QUAT),
-    ];
+    let steps = vec![mv("home", arm, [0.42, y, 0.87], REST_QUAT)];
     Plan::new("home", steps, json!({"arm": arm}))
 }
 
@@ -258,5 +255,21 @@ mod tests {
         assert!(Plan::new("t", vec![], json!({})).is_err());
         assert!(Plan::new("t", vec![good.clone(); 9], json!({})).is_err());
         assert!(Plan::new("t", vec![good], json!({})).is_ok());
+    }
+
+    #[test]
+    fn home_keeps_gripper_as_is() {
+        for arm in [Arm::Left, Arm::Right] {
+            let plan = home(arm).unwrap();
+            assert!(
+                plan.steps()
+                    .iter()
+                    .all(|s| !matches!(s.action, Action::Grip { .. })),
+                "home must not open or close the gripper: {:?}",
+                plan.steps()
+            );
+            assert_eq!(plan.steps().len(), 1);
+            assert_eq!(plan.steps()[0].phase, "home");
+        }
     }
 }
