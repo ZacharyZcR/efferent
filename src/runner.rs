@@ -320,6 +320,12 @@ impl<R: Robot> Runner<R> {
             }
             let outcome = if work.cancelled() {
                 Outcome::Cancelled
+            } else if let Some(why) = work.blocked.lock().unwrap().as_ref().map(|b| b.why.clone()) {
+                Outcome::Failed {
+                    error: format!(
+                        "rejected: {why}; no motion starts until the runtime confirms the robot is safe"
+                    ),
+                }
             } else {
                 let _ = work.events.send(Event::Started {
                     job: id,
@@ -1777,6 +1783,49 @@ pub(crate) mod tests {
             robot.goal_status("g1"),
             "canceled",
             "confirm() must not lose the unconfirmed goal when failed() also calls block()"
+        );
+    }
+
+    #[tokio::test]
+    async fn queued_job_does_not_start_if_previous_job_blocks_before_exiting() {
+        let fake = Fake {
+            alive_gate: Some(Semaphore::new(0)),
+            lost: AtomicBool::new(true),
+            ..Fake::default()
+        };
+        let (robot, runner, mut rx) = setup(fake);
+        let plan = || skill::reach(Arm::Left, [0.4, 0.15, 0.85], [0.0, 0.0, 0.0, 1.0]).unwrap();
+        let job1 = runner.start(runner.epoch(), plan()).unwrap();
+        until(|| robot.alive_called.load(Ordering::SeqCst)).await;
+
+        // stop() returns confirmed=true before job1's alive() finishes; blocked is still None.
+        let stopped = runner.stop().await.unwrap();
+        assert!(stopped.confirmed);
+        assert!(runner.blocked().is_none());
+
+        // A new job starts and waits on tail.await.
+        let job2 = runner.start(runner.epoch(), plan()).unwrap();
+
+        // Now job1's alive() fails and sets blocked, then exits.
+        robot.alive_gate.as_ref().unwrap().add_permits(1);
+        let _ = ended(&mut rx, job1).await;
+        let outcome2 = ended(&mut rx, job2).await;
+
+        assert!(runner.blocked().is_some());
+        assert!(
+            matches!(outcome2, Outcome::Failed { ref error } if error.contains("no motion starts")),
+            "expected queued job to fail once blocked, got {outcome2:?}"
+        );
+        let move_attempts = robot
+            .commands()
+            .iter()
+            .filter(|c| c.starts_with("move_ee"))
+            .count();
+        assert_eq!(
+            move_attempts,
+            1,
+            "queued job must not send a command after previous job blocked: {:?}",
+            robot.commands()
         );
     }
 }
