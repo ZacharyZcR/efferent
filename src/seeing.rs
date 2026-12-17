@@ -63,11 +63,11 @@ impl<R: Robot, D: Detector> Robot for Seeing<R, D> {
         self.robot.grip(arm, close).await
     }
 
-    /// What the head camera sees now; nothing moves. Positions are bottom origins, as the simulator's.
     async fn drive(&self, forward_m: f64, turn_rad: f64) -> Result<String, Error> {
         self.robot.drive(forward_m, turn_rad).await
     }
 
+    /// What the head camera sees now; nothing moves. Positions are bottom origins, as the simulator's.
     async fn find(&self, query: &str) -> Result<Vec<SceneObject>, Error> {
         let snap = self.robot.snap(Camera::Head).await?;
         let half = half_height(query);
