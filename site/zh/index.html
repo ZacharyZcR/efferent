@@ -182,7 +182,7 @@
               <tr><th scope="row">暂停后继续</th><td>20/20</td><td>22 / 24</td><td>326 / 509</td></tr>
             </tbody>
           </table>
-          <p class="note">240 次试验没有一次重发被取消计划的目标，也没有一次停住未被确认。五次失败全是 lift 阶段的改目标，打断本身都处理对了：模型随后先放下已抬起的苹果再去拿橘子，右臂之后的某个动作因手腕跟随误差被中止，launcher 报 “blocked / collision?”（这一格 DeepSeek 10 次中 5 次、Qwen4 5 次中 2 次）。手臂为什么被挡住，目前没有查清。</p>
+          <p class="note">240 次试验没有一次重发被取消计划的目标，也没有一次停住未被确认。五次失败全是 lift 阶段的改目标，打断本身都处理对了：模型随后先放下已抬起的苹果再去拿橘子，右臂之后的某个动作因手腕跟随误差被中止，launcher 报 “blocked / collision?”（这一格 DeepSeek 10 次中 5 次、Qwen4 5 次中 2 次）。右臂静止举物时，右腕关节在左手与苹果接触变化的时刻被突然甩开；不经模型直接重放也能复现；物理原因尚未查清。</p>
           <p class="note"><strong>切换后端：</strong>用同一个二进制跑 12 次的子集（停下和改目标 × pregrasp 和 grasp × 3），launcher 后端 12/12，DDS 后端 12/12。这组直接在仿真主机上跑，没有 SSH 隧道，所以确认停住的时间（launcher 3 / 4 ms，DDS 8 / 10 ms，DDS 指冻结帧已发出）不能和上表比较。</p>
           <p class="note">只在仿真中，文本注入、不含语音识别，主机上同时跑三个仿真、约 0.26 倍实时，运行时经 SSH 隧道连仿真。确认停住指仿真确认取消，不是手臂已静止。模型有随机性，每格 5 或 10 次，置信区间很宽。两个模型分开跑，不比高低。<a href="https://github.com/ZacharyZcR/efferent/blob/main/docs/eval.md">方法 ↗</a> <a href="https://github.com/ZacharyZcR/efferent/tree/main/eval/results">原始数据 ↗</a></p>
         </div>
