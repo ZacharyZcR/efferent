@@ -10,6 +10,7 @@ use serde_json::{Value, json};
 use tokio::sync::Notify;
 
 use crate::Error;
+use crate::base::{self, Cmd, Leg, Odom, Stall};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -97,6 +98,15 @@ pub trait Robot: Send + Sync + 'static {
     fn cancel_goal(&self, id: &str) -> impl Future<Output = Result<String, Error>> + Send;
     /// Start opening or closing a gripper; returns a goal id that can be polled and cancelled.
     fn grip(&self, arm: Arm, close: bool) -> impl Future<Output = Result<String, Error>> + Send;
+    /// Start moving the base: turn in place by `turn_rad`, then drive `forward_m` straight (limits in
+    /// [`crate::base`]). A goal like the others: cancelling it brakes, and a new drive preempts it. Refused
+    /// while an arm or gripper goal runs, and arm and gripper goals are refused while it runs; the arms
+    /// keep holding while the base moves.
+    fn drive(
+        &self,
+        forward_m: f64,
+        turn_rad: f64,
+    ) -> impl Future<Output = Result<String, Error>> + Send;
     /// Objects whose name contains `query`, nearest first.
     fn find(&self, query: &str) -> impl Future<Output = Result<Vec<SceneObject>, Error>> + Send;
     /// TCP poses, lift and waist.
@@ -136,6 +146,67 @@ const GRIP_POLL_STEP: Duration = Duration::from_millis(250);
 const GRIP_TIMEOUT: Duration = Duration::from_secs(30);
 const GRIP_PREFIX: &str = "grip-";
 const KEPT_GRIPS: usize = 64;
+
+const DRIVE_PREFIX: &str = "drive-";
+const KEPT_DRIVES: usize = 16;
+/// Between control steps of a drive.
+const DRIVE_STEP: Duration = Duration::from_millis(100);
+/// After a segment is sent, wait this long for the launcher's 5 Hz snapshot to show it.
+const SEGMENT_SHOWS: Duration = Duration::from_secs(1);
+/// How long a stop may take to be seen in the snapshot before it counts as unconfirmed.
+const STOP_CONFIRM: Duration = Duration::from_secs(3);
+
+#[derive(Default)]
+struct DriveTable {
+    next: u64,
+    goals: BTreeMap<u64, DriveGoal>,
+}
+
+impl DriveTable {
+    fn get(&mut self, id: &str) -> Result<&mut DriveGoal, Error> {
+        id.strip_prefix(DRIVE_PREFIX)
+            .and_then(|n| n.parse().ok())
+            .and_then(|n| self.goals.get_mut(&n))
+            .ok_or_else(|| Error::new(format!("unknown goal {id}")))
+    }
+
+    fn running(&mut self) -> Option<&mut DriveGoal> {
+        self.goals.values_mut().find(|g| !g.is_final())
+    }
+}
+
+struct DriveGoal {
+    start: Odom,
+    legs: Vec<Leg>,
+    leg: usize,
+    stall: Stall,
+    /// When the last segment was sent, until the snapshot shows it running.
+    sent: Option<Instant>,
+    status: String,
+    message: String,
+    result: Value,
+}
+
+impl DriveGoal {
+    fn is_final(&self) -> bool {
+        !matches!(self.status.as_str(), "accepted" | "executing")
+    }
+
+    fn state(&self) -> GoalState {
+        GoalState {
+            status: self.status.clone(),
+            message: self.message.clone(),
+            pos_err_mm: Value::Null,
+            result: self.result.clone(),
+        }
+    }
+
+    fn end(&mut self, status: &str, message: String, at: Odom) {
+        self.status = status.into();
+        self.message = message;
+        self.result = base::report(self.start, at);
+    }
+}
 
 #[derive(Default)]
 struct GripTable {
@@ -194,6 +265,10 @@ pub struct IsaacLauncher {
     http: reqwest::Client,
     tools: &'static [&'static str],
     grips: Mutex<GripTable>,
+    /// Drive goals; held across a control step so that a cancel never interleaves with a new segment.
+    drives: tokio::sync::Mutex<DriveTable>,
+    /// The last move_ee goal, until it is seen final: a drive waits for it.
+    arm_goal: Mutex<Option<String>>,
 }
 
 impl IsaacLauncher {
@@ -225,6 +300,8 @@ impl IsaacLauncher {
             http,
             tools,
             grips: Mutex::default(),
+            drives: tokio::sync::Mutex::default(),
+            arm_goal: Mutex::default(),
         })
     }
 
@@ -257,8 +334,8 @@ impl IsaacLauncher {
         Ok(body["data"].clone())
     }
 
-    /// Read live Dex1 motor angle and launcher activity flags via `GET /api/state?dds=1`.
-    async fn gripper_snapshot(&self, arm: Arm, full_width_m: f64) -> Result<GripSample, Error> {
+    /// The launcher's DDS view (`GET /api/state?dds=1`): activities and a 5 Hz snapshot of each side.
+    async fn dds_state(&self) -> Result<Value, Error> {
         let response = self
             .http
             .get(format!("{}/api/state", self.base))
@@ -275,14 +352,22 @@ impl IsaacLauncher {
         if body["ok"] != true {
             return Err(Error::new("state: launcher reported an error"));
         }
-        let dds = &body["data"]["dds"];
+        let mut body = body;
+        let dds = body["data"]["dds"].take();
+        let sim = &dds["snapshot"]["sides"]["sim"];
+        if let Some(problem) = sim["problem"].as_str().filter(|s| !s.is_empty()) {
+            return Err(Error::new(format!("state: {}", clip(problem, 200))));
+        }
+        Ok(dds)
+    }
+
+    /// Read live Dex1 motor angle and launcher activity flags via `GET /api/state?dds=1`.
+    async fn gripper_snapshot(&self, arm: Arm, full_width_m: f64) -> Result<GripSample, Error> {
+        let dds = &self.dds_state().await?;
         let activities = &dds["activities"];
         let busy = activities.get("gripper").is_some() || activities.get("joints").is_some();
         let snap = &dds["snapshot"];
         let sim = &snap["sides"]["sim"];
-        if let Some(problem) = sim["problem"].as_str().filter(|s| !s.is_empty()) {
-            return Err(Error::new(format!("state: {}", clip(problem, 200))));
-        }
         let robot = snap["robot"].as_str().unwrap_or("");
         let internal_slot = matches!(robot, "g1d" | "r1a7d").then_some(match arm {
             Arm::Left => 31,
@@ -298,6 +383,184 @@ impl IsaacLauncher {
             measured_m,
             busy,
         })
+    }
+
+    /// Odometry, and whether a base command is running in the launcher.
+    async fn base_snapshot(&self) -> Result<(Odom, bool), Error> {
+        let dds = self.dds_state().await?;
+        let odom = Odom::from_json(&dds["snapshot"]["sides"]["sim"]["base"])
+            .ok_or_else(|| Error::new("state: no base odometry from the simulator"))?;
+        Ok((odom, dds["activities"].get("base").is_some()))
+    }
+
+    /// `POST /api/dds/cmd`. Only [`Self::base_segment`] and [`Self::stop_base`] build its body.
+    async fn base_cmd(&self, body: Value) -> Result<(), Error> {
+        if !self.tools.contains(&"move_ee") {
+            return Err(Error::new("this launcher client does not move the base"));
+        }
+        let response = self
+            .http
+            .post(format!("{}/api/dds/cmd", self.base))
+            .json(&body)
+            .timeout(SHORT)
+            .send()
+            .await
+            .map_err(|e| Error::network("base", &e))?;
+        let status = response.status();
+        let answer: Value = response
+            .json()
+            .await
+            .map_err(|_| Error::new(format!("base: launcher answered {status} without JSON")))?;
+        if answer["ok"] != true {
+            let error = answer.get("error").unwrap_or(&answer).to_string();
+            return Err(Error::new(format!("base: {}", clip(&error, 400))));
+        }
+        Ok(())
+    }
+
+    /// One velocity segment to the simulator, at most `MAX_SEGMENT_S` of robot time; the launcher ends it
+    /// with zero velocity.
+    async fn base_segment(&self, lin: f64, ang: f64, secs: f64) -> Result<(), Error> {
+        self.base_cmd(json!({
+            "cmd": "base",
+            "target": "sim",
+            "lin": lin.clamp(-base::MAX_LIN, base::MAX_LIN),
+            "ang": ang.clamp(-base::MAX_ANG, base::MAX_ANG),
+            "lift": 0.0,
+            "duration": secs.min(base::MAX_SEGMENT_S),
+            "robot_time": true,
+        }))
+        .await
+    }
+
+    /// Stop the running segment (the launcher sends zero velocity) and wait until the snapshot shows no base
+    /// command running. Returns the odometry then.
+    async fn stop_base(&self) -> Result<Odom, Error> {
+        let t0 = Instant::now();
+        let mut stopped: Option<Instant> = None;
+        loop {
+            if stopped.is_none_or(|t| t.elapsed() >= SEGMENT_SHOWS) {
+                self.base_cmd(json!({"cmd": "stop_activity", "name": "base"}))
+                    .await?;
+                stopped = Some(Instant::now());
+            }
+            tokio::time::sleep(2 * DRIVE_STEP).await;
+            let (at, busy) = self.base_snapshot().await?;
+            if !busy && t0.elapsed() >= 4 * DRIVE_STEP {
+                return Ok(at);
+            }
+            if t0.elapsed() >= STOP_CONFIRM {
+                return Err(Error::new("the base stop was not confirmed"));
+            }
+        }
+    }
+
+    /// One control step of drive `g`: wait while a segment runs, else send the next one or end the goal.
+    async fn drive_step(&self, g: &mut DriveGoal) -> Result<(), Error> {
+        let (at, busy) = self.base_snapshot().await?;
+        if busy {
+            g.sent = None;
+            return Ok(());
+        }
+        if g.sent.is_some_and(|t| t.elapsed() < SEGMENT_SHOWS) {
+            return Ok(()); // sent, not in the snapshot yet
+        }
+        g.sent = None;
+        while let Some(&leg) = g.legs.get(g.leg) {
+            if let Some(why) = g.stall.blocked(leg, at) {
+                g.end("aborted", why, at);
+                return Ok(());
+            }
+            match leg.command(at) {
+                Cmd::Wait => return Ok(()),
+                Cmd::Arrived => {
+                    g.leg += 1;
+                    g.stall = Stall::default();
+                    if let Some(next) = g.legs.get_mut(g.leg) {
+                        *next = next.restart(at);
+                    }
+                }
+                cmd @ Cmd::Go { lin, ang, secs } => {
+                    if g.stall.count() >= base::MAX_SEGMENTS {
+                        let why = format!(
+                            "{} did not arrive in {} segments",
+                            leg.name(),
+                            base::MAX_SEGMENTS
+                        );
+                        g.end("aborted", why, at);
+                        return Ok(());
+                    }
+                    self.base_segment(lin, ang, secs).await?;
+                    g.stall.sent(cmd, at);
+                    g.sent = Some(Instant::now());
+                    return Ok(());
+                }
+            }
+        }
+        g.end("succeeded", "arrived".into(), at);
+        Ok(())
+    }
+
+    async fn drive_goal(&self, id: &str, wait: Duration) -> Result<GoalState, Error> {
+        let end = Instant::now() + wait;
+        loop {
+            {
+                let mut table = self.drives.lock().await;
+                let g = table.get(id)?;
+                if !g.is_final() {
+                    self.drive_step(g).await?;
+                }
+                if g.is_final() || Instant::now() >= end {
+                    return Ok(g.state());
+                }
+            }
+            tokio::time::sleep(DRIVE_STEP.min(end.saturating_duration_since(Instant::now()))).await;
+        }
+    }
+
+    async fn cancel_drive(&self, id: &str) -> Result<String, Error> {
+        let mut table = self.drives.lock().await;
+        let g = table.get(id)?;
+        if !g.is_final() {
+            let at = self.stop_base().await?;
+            g.end("canceled", "canceled: the base stopped".into(), at);
+        }
+        Ok(g.status.clone())
+    }
+
+    /// A drive waits for the arms and grippers.
+    async fn arms_idle(&self) -> Result<(), Error> {
+        let gripping = self
+            .grips
+            .lock()
+            .unwrap()
+            .goals
+            .values()
+            .any(|g| !g.is_final());
+        if gripping {
+            return Err(Error::new(
+                "drive: a gripper is moving; wait for it or stop it first",
+            ));
+        }
+        let arm_goal = self.arm_goal.lock().unwrap().clone();
+        if let Some(id) = arm_goal
+            && !self.goal(&id, Duration::ZERO).await?.is_final()
+        {
+            return Err(Error::new(
+                "drive: an arm is moving; wait for it or stop it first",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Arm and gripper goals wait for the base.
+    async fn base_idle(&self, what: &str) -> Result<(), Error> {
+        if self.drives.lock().await.running().is_some() {
+            return Err(Error::new(format!(
+                "{what}: the base is driving; wait for it or stop it first"
+            )));
+        }
+        Ok(())
     }
 
     async fn tick_ms(&self) -> Result<u64, Error> {
@@ -425,21 +688,28 @@ const SHORT: Duration = Duration::from_secs(10);
 
 impl Robot for IsaacLauncher {
     async fn move_ee(&self, arm: Arm, pos: [f64; 3], quat_xyzw: [f64; 4]) -> Result<String, Error> {
+        self.base_idle("move_ee").await?;
         let pos = pos.map(|v| (v * 1e4).round() / 1e4);
         let mut args = json!({"wait": false, "tcp_offset": TCP_OFFSET, "target": "sim"});
         args[arm.name()] = json!({"pos": pos, "quat_xyzw": quat_xyzw});
         args[arm.other().name()] = json!("hold");
         let data = self.call("move_ee", args, SHORT).await?;
-        data.get("id")
+        let id = data
+            .get("id")
             .or_else(|| data.get("goal_id"))
             .and_then(Value::as_str)
             .map(str::to_string)
-            .ok_or_else(|| Error::new("move_ee returned no goal id"))
+            .ok_or_else(|| Error::new("move_ee returned no goal id"))?;
+        *self.arm_goal.lock().unwrap() = Some(id.clone());
+        Ok(id)
     }
 
     async fn goal(&self, id: &str, wait: Duration) -> Result<GoalState, Error> {
         if id.starts_with(GRIP_PREFIX) {
             return self.grip_goal(id, wait).await;
+        }
+        if id.starts_with(DRIVE_PREFIX) {
+            return self.drive_goal(id, wait).await;
         }
         let args = json!({"goal_id": id, "wait": wait.as_secs_f64()});
         let g = self.call("get_goal", args, SHORT + wait).await?;
@@ -449,17 +719,27 @@ impl Robot for IsaacLauncher {
             .map(text)
             .find(|s| !s.is_empty())
             .unwrap_or_default();
-        Ok(GoalState {
+        let state = GoalState {
             status: text(&g["status"]),
             message,
             pos_err_mm: g["feedback"]["pos_err_mm"].clone(),
             result: Value::Null,
-        })
+        };
+        if state.is_final() {
+            let mut last = self.arm_goal.lock().unwrap();
+            if last.as_deref() == Some(id) {
+                *last = None;
+            }
+        }
+        Ok(state)
     }
 
     async fn cancel_goal(&self, id: &str) -> Result<String, Error> {
         if id.starts_with(GRIP_PREFIX) {
             return self.cancel_grip(id).await;
+        }
+        if id.starts_with(DRIVE_PREFIX) {
+            return self.cancel_drive(id).await;
         }
         let data = self
             .call("cancel_goal", json!({"goal_id": id}), SHORT)
@@ -472,6 +752,7 @@ impl Robot for IsaacLauncher {
     }
 
     async fn grip(&self, arm: Arm, close: bool) -> Result<String, Error> {
+        self.base_idle("grip").await?;
         let mut args = json!({"wait": false, "duration": GRIP_DURATION_S});
         args[arm.name()] = json!(if close { "close" } else { "open" });
         let data = self.call("set_gripper", args, SHORT).await?;
@@ -518,6 +799,41 @@ impl Robot for IsaacLauncher {
             table.goals.pop_first();
         }
         Ok(id)
+    }
+
+    async fn drive(&self, forward_m: f64, turn_rad: f64) -> Result<String, Error> {
+        base::check(forward_m, turn_rad).map_err(|why| Error::new(format!("drive: {why}")))?;
+        self.arms_idle().await?;
+        let mut table = self.drives.lock().await;
+        if let Some(old) = table.running() {
+            let at = self.stop_base().await?;
+            old.end("preempted", "preempted by a newer drive".into(), at);
+        }
+        let (start, busy) = self.base_snapshot().await?;
+        if busy {
+            return Err(Error::new(
+                "drive: another base command is running in the launcher",
+            ));
+        }
+        table.next += 1;
+        let seq = table.next;
+        table.goals.insert(
+            seq,
+            DriveGoal {
+                start,
+                legs: Leg::plan(start, forward_m, turn_rad),
+                leg: 0,
+                stall: Stall::default(),
+                sent: None,
+                status: "executing".into(),
+                message: String::new(),
+                result: Value::Null,
+            },
+        );
+        while table.goals.len() > KEPT_DRIVES {
+            table.goals.pop_first();
+        }
+        Ok(format!("{DRIVE_PREFIX}{seq}"))
     }
 
     async fn find(&self, query: &str) -> Result<Vec<SceneObject>, Error> {
@@ -681,12 +997,20 @@ mod tests {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         use tokio::net::{TcpListener, TcpStream};
 
+        #[derive(Default)]
         pub struct State {
             pub q_right: f64,
             pub tick_ms: u64,
             pub via: String,
             pub fail_cancel: bool,
             pub calls: Vec<(String, Value)>,
+            /// Base odometry {x, y, yaw, lin, ang}; a base command runs while `base_busy`.
+            pub odom: Value,
+            pub base_busy: bool,
+            /// Bodies posted to /api/dds/cmd.
+            pub dds: Vec<Value>,
+            /// What get_goal answers.
+            pub arm_status: String,
         }
 
         pub async fn serve(state: Arc<Mutex<State>>) -> String {
@@ -737,23 +1061,46 @@ mod tests {
                 let st = state.lock().unwrap();
                 let mut q = vec![0.0; 35];
                 q[33] = st.q_right;
+                let activities = if st.base_busy {
+                    json!({"base": {}})
+                } else {
+                    json!({})
+                };
                 json!({
                     "ok": true,
                     "data": {
                         "dds": {
-                            "activities": {},
+                            "activities": activities,
                             "snapshot": {
                                 "robot": "g1d",
                                 "sides": {
                                     "sim": {
                                         "lowstate": {"q": q},
-                                        "hands": {"rt/dex1/right/state": [st.q_right]}
+                                        "hands": {"rt/dex1/right/state": [st.q_right]},
+                                        "base": st.odom
                                     }
                                 }
                             }
                         }
                     }
                 })
+            } else if first.starts_with("POST /api/dds/cmd") {
+                let body: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
+                let mut st = state.lock().unwrap();
+                match body["cmd"].as_str() {
+                    Some("base") if st.base_busy => json!({"ok": false, "error": "base 正在进行"}),
+                    Some("base") => {
+                        st.base_busy = true;
+                        st.dds.push(body);
+                        json!({"ok": true, "data": {"cmd": "base"}})
+                    }
+                    Some("stop_activity") => {
+                        st.base_busy = false;
+                        st.dds.push(body);
+                        json!({"ok": true, "data": {"cmd": "stop_activity"}})
+                    }
+                    _ => json!({"ok": false, "error": "not allowed"}),
+                }
             } else {
                 let req: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
                 let name = req["name"].as_str().unwrap_or("").to_string();
@@ -789,6 +1136,8 @@ mod tests {
                         }
                     }
                     "get_ee_pose" => json!({"ok": true, "data": {"tick_ms": st.tick_ms}}),
+                    "move_ee" => json!({"ok": true, "data": {"id": "ee-1"}}),
+                    "get_goal" => json!({"ok": true, "data": {"status": st.arm_status}}),
                     _ => json!({"ok": false, "error": "unknown"}),
                 }
             };
@@ -810,6 +1159,7 @@ mod tests {
             via: "move_ee session".into(),
             fail_cancel: false,
             calls: Vec::new(),
+            ..Default::default()
         }));
         let base = fake_launcher::serve(state.clone()).await;
         let launcher = IsaacLauncher::new(&base).unwrap();
@@ -846,6 +1196,7 @@ mod tests {
             via: "move_ee session".into(),
             fail_cancel: false,
             calls: Vec::new(),
+            ..Default::default()
         }));
         let base = fake_launcher::serve(state).await;
         let launcher = IsaacLauncher::new(&base).unwrap();
@@ -867,6 +1218,7 @@ mod tests {
             via: "move_ee session".into(),
             fail_cancel: false,
             calls: Vec::new(),
+            ..Default::default()
         }));
         let base = fake_launcher::serve(state.clone()).await;
         let launcher = Arc::new(IsaacLauncher::new(&base).unwrap());
@@ -906,6 +1258,7 @@ mod tests {
             via: "move_ee session".into(),
             fail_cancel: true,
             calls: Vec::new(),
+            ..Default::default()
         }));
         let base = fake_launcher::serve(state.clone()).await;
         let launcher = IsaacLauncher::new(&base).unwrap();
@@ -919,5 +1272,180 @@ mod tests {
         );
         state.lock().unwrap().fail_cancel = false;
         assert_eq!(launcher.cancel_goal(&id).await.unwrap(), "canceled");
+    }
+
+    fn at_start() -> Value {
+        json!({"x": -0.025, "y": -4.258, "yaw": -0.015, "lin": 0.0, "ang": 0.0})
+    }
+
+    async fn base_launcher() -> (Arc<Mutex<fake_launcher::State>>, IsaacLauncher) {
+        let state = Arc::new(Mutex::new(fake_launcher::State {
+            odom: at_start(),
+            arm_status: "succeeded".into(),
+            ..Default::default()
+        }));
+        let base = fake_launcher::serve(state.clone()).await;
+        (state, IsaacLauncher::new(&base).unwrap())
+    }
+
+    fn dds(state: &Mutex<fake_launcher::State>) -> Vec<Value> {
+        state.lock().unwrap().dds.clone()
+    }
+
+    /// Poll once while the segment runs (the driver sees it), then let it end.
+    async fn finish_segment(state: &Mutex<fake_launcher::State>, l: &IsaacLauncher, id: &str) {
+        assert_eq!(
+            l.goal(id, Duration::ZERO).await.unwrap().status,
+            "executing"
+        );
+        state.lock().unwrap().base_busy = false;
+    }
+
+    #[tokio::test]
+    async fn a_drive_sends_short_capped_segments_to_the_simulator_only() {
+        let (state, l) = base_launcher().await;
+        let id = l.drive(-0.3, 0.0).await.unwrap();
+        assert!(
+            dds(&state).is_empty(),
+            "nothing moves before the first poll"
+        );
+        l.goal(&id, Duration::ZERO).await.unwrap();
+        let sent = dds(&state);
+        assert_eq!(sent.len(), 1);
+        let seg = &sent[0];
+        assert_eq!(seg["cmd"], "base");
+        assert_eq!(seg["target"], "sim");
+        assert_eq!(seg["robot_time"], true);
+        assert_eq!(seg["lin"], -base::MAX_LIN);
+        assert_eq!(seg["ang"], 0.0);
+        assert!(seg["duration"].as_f64().unwrap() <= base::MAX_SEGMENT_S);
+        // While it runs, nothing more is sent.
+        finish_segment(&state, &l, &id).await;
+        assert_eq!(dds(&state).len(), 1);
+        // At the goal and still: done, nothing more sent.
+        state.lock().unwrap().odom =
+            json!({"x": -0.32, "y": -4.258, "yaw": -0.015, "lin": 0.0, "ang": 0.0});
+        let g = l.goal(&id, Duration::ZERO).await.unwrap();
+        assert_eq!(g.status, "succeeded", "{}", g.message);
+        assert!(
+            (g.result["moved_m"].as_f64().unwrap() - 0.295).abs() < 1e-3,
+            "{}",
+            g.result
+        );
+        assert_eq!(dds(&state).len(), 1);
+    }
+
+    #[tokio::test]
+    async fn cancelling_a_drive_brakes_and_then_sends_nothing() {
+        let (state, l) = base_launcher().await;
+        let id = l.drive(-0.2, 0.3).await.unwrap();
+        l.goal(&id, Duration::ZERO).await.unwrap();
+        assert_eq!(dds(&state).last().unwrap()["cmd"], "base");
+        assert_eq!(l.cancel_goal(&id).await.unwrap(), "canceled");
+        let sent = dds(&state);
+        assert_eq!(
+            sent.last().unwrap(),
+            &json!({"cmd": "stop_activity", "name": "base"})
+        );
+        let n = sent.len();
+        for _ in 0..3 {
+            assert_eq!(
+                l.goal(&id, Duration::from_millis(50)).await.unwrap().status,
+                "canceled"
+            );
+        }
+        assert_eq!(
+            dds(&state).len(),
+            n,
+            "nothing after the brake: {:?}",
+            dds(&state)
+        );
+    }
+
+    #[tokio::test]
+    async fn a_new_drive_preempts_the_old_one_with_a_brake_first() {
+        let (state, l) = base_launcher().await;
+        let old = l.drive(-0.2, 0.0).await.unwrap();
+        l.goal(&old, Duration::ZERO).await.unwrap();
+        let new = l.drive(0.0, -0.5).await.unwrap();
+        let sent = dds(&state);
+        assert_eq!(sent.len(), 2);
+        assert_eq!(sent[1]["cmd"], "stop_activity");
+        assert_eq!(
+            l.goal(&old, Duration::ZERO).await.unwrap().status,
+            "preempted"
+        );
+        assert_eq!(dds(&state).len(), 2, "the old drive sends nothing more");
+        l.goal(&new, Duration::ZERO).await.unwrap();
+        let turn = &dds(&state)[2];
+        assert_eq!(
+            (turn["lin"].as_f64(), turn["ang"].as_f64()),
+            (Some(0.0), Some(-base::MAX_ANG))
+        );
+    }
+
+    #[tokio::test]
+    async fn arms_and_grippers_wait_for_the_base() {
+        let (state, l) = base_launcher().await;
+        let id = l.drive(-0.2, 0.0).await.unwrap();
+        let calls = state.lock().unwrap().calls.len();
+        let e = l
+            .move_ee(Arm::Left, [0.42, 0.15, 0.87], [0.0, 0.0, 0.0, 1.0])
+            .await
+            .unwrap_err();
+        assert!(e.to_string().contains("base is driving"), "{e}");
+        let e = l.grip(Arm::Right, true).await.unwrap_err();
+        assert!(e.to_string().contains("base is driving"), "{e}");
+        assert_eq!(
+            state.lock().unwrap().calls.len(),
+            calls,
+            "nothing reached the launcher"
+        );
+        l.cancel_goal(&id).await.unwrap();
+        l.move_ee(Arm::Left, [0.42, 0.15, 0.87], [0.0, 0.0, 0.0, 1.0])
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn the_base_waits_for_the_arms_and_grippers() {
+        let (state, l) = base_launcher().await;
+        state.lock().unwrap().arm_status = "executing".into();
+        l.move_ee(Arm::Left, [0.42, 0.15, 0.87], [0.0, 0.0, 0.0, 1.0])
+            .await
+            .unwrap();
+        let e = l.drive(-0.2, 0.0).await.unwrap_err();
+        assert!(e.to_string().contains("an arm is moving"), "{e}");
+        state.lock().unwrap().arm_status = "succeeded".into();
+        let grip = l.grip(Arm::Right, true).await.unwrap();
+        let e = l.drive(-0.2, 0.0).await.unwrap_err();
+        assert!(e.to_string().contains("gripper is moving"), "{e}");
+        l.cancel_goal(&grip).await.unwrap();
+        l.drive(-0.2, 0.0).await.unwrap();
+        assert!(dds(&state).is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_base_that_does_not_move_is_reported_blocked() {
+        let (state, l) = base_launcher().await;
+        let id = l.drive(-0.4, 0.0).await.unwrap();
+        let mut g = l.goal(&id, Duration::ZERO).await.unwrap();
+        for _ in 0..5 {
+            if g.is_final() {
+                break;
+            }
+            finish_segment(&state, &l, &id).await;
+            g = l.goal(&id, Duration::ZERO).await.unwrap();
+        }
+        assert_eq!(g.status, "aborted");
+        assert!(g.message.starts_with("blocked"), "{}", g.message);
+        assert_eq!(dds(&state).len(), 3);
+    }
+
+    #[tokio::test]
+    async fn the_perception_client_cannot_drive() {
+        let l = IsaacLauncher::perception("http://127.0.0.1:9").unwrap();
+        let e = l.base_segment(-0.1, 0.0, 0.5).await.unwrap_err();
+        assert!(e.to_string().contains("does not move the base"), "{e}");
     }
 }

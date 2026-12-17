@@ -847,6 +847,12 @@ impl Robot for DdsRobot {
         self.core().start_grip(arm, close)
     }
 
+    async fn drive(&self, _forward_m: f64, _turn_rad: f64) -> Result<String, Error> {
+        Err(Error::new(
+            "drive: the DDS backend does not drive the base yet; use --robot launcher",
+        ))
+    }
+
     async fn find(&self, query: &str) -> Result<Vec<SceneObject>, Error> {
         self.perception()?.find(query).await
     }

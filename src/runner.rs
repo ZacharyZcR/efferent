@@ -510,6 +510,7 @@ impl<R: Robot> Work<R> {
 
     async fn run(&self, plan: &Plan) -> Outcome {
         let mut gripper = self.initial_gripper.clone();
+        let mut drove = None;
         for (idx, step) in plan.steps().iter().enumerate() {
             if self.cancelled() {
                 return Outcome::Cancelled;
@@ -527,12 +528,14 @@ impl<R: Robot> Work<R> {
                 pos_err_mm: Value::Null,
             });
             match self.run_goal(step.phase, &step.action).await {
-                Ok(result) => {
-                    if matches!(step.action, Action::Grip { .. }) {
+                Ok(result) => match step.action {
+                    Action::Grip { .. } => {
                         gripper = result.clone();
                         self.status.lock().unwrap().gripper = result;
                     }
-                }
+                    Action::Drive { .. } => drove = Some(result),
+                    Action::Move { .. } => {}
+                },
                 Err(_) if self.cancelled() => return Outcome::Cancelled,
                 Err(e) => return self.failed(e).await,
             }
@@ -540,9 +543,11 @@ impl<R: Robot> Work<R> {
         if self.cancelled() {
             return Outcome::Cancelled;
         }
-        Outcome::Done {
-            result: json!({"plan": plan.info(), "gripper": gripper}),
+        let mut result = json!({"plan": plan.info(), "gripper": gripper});
+        if let Some(drove) = drove {
+            result["base"] = drove;
         }
+        Outcome::Done { result }
     }
 
     async fn run_goal(&self, phase: &'static str, action: &Action) -> Result<Value, Error> {
@@ -554,6 +559,10 @@ impl<R: Robot> Work<R> {
                 quat_xyzw,
             } => self.robot.move_ee(arm, pos, quat_xyzw).await,
             Action::Grip { arm, close } => self.robot.grip(arm, close).await,
+            Action::Drive {
+                forward_m,
+                turn_rad,
+            } => self.robot.drive(forward_m, turn_rad).await,
         };
         let goal = {
             let mut s = self.status.lock().unwrap();
@@ -889,6 +898,21 @@ pub(crate) mod tests {
                 .collect())
         }
 
+        async fn drive(&self, forward_m: f64, turn_rad: f64) -> Result<String, Error> {
+            self.reachable(Some("drive"))?;
+            let id = {
+                let mut goals = self.goals.lock().unwrap();
+                let id = format!(
+                    "d{}",
+                    goals.iter().filter(|g| g.0.starts_with('d')).count() + 1
+                );
+                goals.push((id.clone(), "executing".into(), json!({"moved_m": 0.0})));
+                id
+            };
+            self.record(format!("drive {id} {forward_m} {turn_rad}"));
+            Ok(id)
+        }
+
         async fn state(&self) -> Result<Value, Error> {
             Ok(json!({}))
         }
@@ -957,6 +981,32 @@ pub(crate) mod tests {
             1
         );
         assert!(!runner.finish(job), "a stopped job's end is stale");
+    }
+
+    #[tokio::test]
+    async fn stop_brakes_a_drive_and_sends_nothing_after() {
+        let (robot, runner, mut rx) = setup(Fake::default());
+        let job = runner.start(0, skill::drive(-0.2, 0.0).unwrap()).unwrap();
+        until(|| robot.commands().iter().any(|l| l.starts_with("drive d1"))).await;
+        let stopped = runner.stop().await.unwrap();
+        assert_eq!(stopped.phase, "drive");
+        assert!(stopped.hold.contains("d1 canceled"), "{}", stopped.hold);
+        assert_eq!(ended(&mut rx, job).await, Outcome::Cancelled);
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert_eq!(robot.commands(), ["drive d1 -0.2 0", "cancel_goal d1"]);
+    }
+
+    #[tokio::test]
+    async fn a_finished_drive_reports_where_the_base_went() {
+        let (robot, runner, mut rx) = setup(Fake::default());
+        let job = runner.start(0, skill::drive(0.0, 0.5).unwrap()).unwrap();
+        until(|| robot.commands().iter().any(|l| l.starts_with("drive d1"))).await;
+        robot.set_goal_status("d1", "succeeded");
+        let Outcome::Done { result } = ended(&mut rx, job).await else {
+            panic!("drive did not finish");
+        };
+        assert_eq!(result["base"]["moved_m"], 0.0);
+        assert_eq!(result["plan"]["turn_rad"], 0.5);
     }
 
     #[tokio::test]

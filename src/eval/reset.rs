@@ -76,7 +76,7 @@ fn rest(arm: Arm) -> Result<[f64; 3], Error> {
         .iter()
         .find_map(|s| match s.action {
             Action::Move { pos, .. } => Some(pos),
-            Action::Grip { .. } => None,
+            Action::Grip { .. } | Action::Drive { .. } => None,
         })
         .ok_or_else(|| Error::new("home has no move"))
 }
@@ -118,6 +118,10 @@ async fn run_plan<R: Robot>(robot: &R, plan: &skill::Plan, arm: Arm) -> Result<(
                 pos,
                 quat_xyzw,
             } => robot.move_ee(arm, pos, quat_xyzw).await?,
+            Action::Drive {
+                forward_m,
+                turn_rad,
+            } => robot.drive(forward_m, turn_rad).await?,
         };
         let mut g = robot.goal(&id, Duration::from_secs(30)).await?;
         while !g.is_final() {

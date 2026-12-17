@@ -3,6 +3,7 @@
 //! driver (Isaac Sim through the `unitree_sim_isaaclab` launcher).
 
 pub mod approval;
+pub mod base;
 pub mod cli;
 pub mod dds;
 pub mod eval;

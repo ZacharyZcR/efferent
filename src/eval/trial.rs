@@ -290,6 +290,10 @@ impl<R: Robot> Robot for Recorder<R> {
         self.inner.grip(arm, close).await
     }
 
+    async fn drive(&self, forward_m: f64, turn_rad: f64) -> Result<String, Error> {
+        self.inner.drive(forward_m, turn_rad).await
+    }
+
     async fn find(&self, query: &str) -> Result<Vec<SceneObject>, Error> {
         self.inner.find(query).await
     }

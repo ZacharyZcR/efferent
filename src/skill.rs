@@ -5,6 +5,7 @@ use serde::Serialize;
 use serde_json::{Value, json};
 
 use crate::Error;
+use crate::base;
 use crate::robot::{Arm, Robot};
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -18,6 +19,8 @@ pub enum Action {
     },
     /// Open or close one gripper.
     Grip { arm: Arm, close: bool },
+    /// Turn the base in place, then drive straight (negative: backwards). The arms hold.
+    Drive { forward_m: f64, turn_rad: f64 },
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -90,6 +93,15 @@ impl Plan {
                         arm.name()
                     )
                 }
+                Action::Drive {
+                    forward_m,
+                    turn_rad,
+                } => format!(
+                    "{:<9} turn the base {:.1} deg, then drive {:.3} m",
+                    s.phase,
+                    turn_rad.to_degrees(),
+                    forward_m
+                ),
             };
             out += &format!("  {line}\n");
         }
@@ -98,8 +110,13 @@ impl Plan {
 }
 
 fn check(step: &Step) -> Result<(), String> {
-    let Action::Move { pos, quat_xyzw, .. } = &step.action else {
-        return Ok(());
+    let (pos, quat_xyzw) = match &step.action {
+        Action::Move { pos, quat_xyzw, .. } => (pos, quat_xyzw),
+        Action::Drive {
+            forward_m,
+            turn_rad,
+        } => return base::check(*forward_m, *turn_rad),
+        Action::Grip { .. } => return Ok(()),
     };
     for (axis, (v, (lo, hi))) in pos.iter().zip(WORKSPACE).enumerate() {
         if !(lo..=hi).contains(v) {
@@ -209,6 +226,21 @@ pub fn gripper(arm: Arm, close: bool) -> Result<Plan, Error> {
     )
 }
 
+/// Move the base: turn in place by `turn_rad`, then drive `forward_m` straight. Simulation only.
+pub fn drive(forward_m: f64, turn_rad: f64) -> Result<Plan, Error> {
+    Plan::new(
+        "drive",
+        vec![Step {
+            phase: "drive",
+            action: Action::Drive {
+                forward_m,
+                turn_rad,
+            },
+        }],
+        json!({"forward_m": forward_m, "turn_rad": turn_rad}),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -255,6 +287,14 @@ mod tests {
         assert!(Plan::new("t", vec![], json!({})).is_err());
         assert!(Plan::new("t", vec![good.clone(); 9], json!({})).is_err());
         assert!(Plan::new("t", vec![good], json!({})).is_ok());
+    }
+
+    #[test]
+    fn drives_beyond_the_limits_are_refused() {
+        assert!(drive(-0.3, 0.5).is_ok());
+        for (f, t) in [(0.6, 0.0), (0.0, -2.0), (f64::NAN, 0.0)] {
+            assert!(drive(f, t).is_err(), "{f} {t}");
+        }
     }
 
     #[test]
