@@ -29,8 +29,8 @@ type Vec3 = [f64; 3];
 pub struct View {
     /// fx, fy, cx, cy [px]
     pub k: [f64; 4],
-    /// k1, k2, p1, p2, k3
-    pub dist: [f64; 5],
+    /// k1, k2, p1, p2, k3, k4, k5, k6 (OpenCV's rational model; k4..k6 zero for the plain polynomial)
+    pub dist: [f64; 8],
     /// The optical frame (x right, y down, z forward) in the robot base frame.
     pub pose: Pose,
     /// Where this view starts in the image (side-by-side stereo) and its size.
@@ -65,9 +65,10 @@ fn unit(v: Vec3) -> Vec3 {
 
 impl View {
     fn distort(&self, x: f64, y: f64) -> (f64, f64) {
-        let [k1, k2, p1, p2, k3] = self.dist;
+        let [k1, k2, p1, p2, k3, k4, k5, k6] = self.dist;
         let r2 = x * x + y * y;
-        let radial = 1.0 + r2 * (k1 + r2 * (k2 + r2 * k3));
+        let radial =
+            (1.0 + r2 * (k1 + r2 * (k2 + r2 * k3))) / (1.0 + r2 * (k4 + r2 * (k5 + r2 * k6)));
         (
             x * radial + 2.0 * p1 * x * y + p2 * (r2 + 2.0 * x * x),
             y * radial + p1 * (r2 + 2.0 * y * y) + 2.0 * p2 * x * y,
@@ -641,7 +642,7 @@ pub struct Mount {
     pub link: String,
     pub in_link: Pose,
     pub k: [f64; 4],
-    pub dist: [f64; 5],
+    pub dist: [f64; 8],
     pub width: usize,
     pub height: usize,
 }
@@ -656,7 +657,7 @@ impl Calibration {
         Ok(Self(v))
     }
 
-    fn intrinsics(&self, name: &str) -> Result<([f64; 4], [f64; 5], usize, usize), Error> {
+    fn intrinsics(&self, name: &str) -> Result<([f64; 4], [f64; 8], usize, usize), Error> {
         let c = &self.0["intrinsics"][name];
         let i = &c["intrinsic"];
         let f = |k: &str| {
@@ -674,7 +675,16 @@ impl Calibration {
         let size = |k: &str| c["resolution"][k].as_u64().map(|v| v as usize).unwrap_or(0);
         Ok((
             [f("fx")?, f("fy")?, f("cx")?, f("cy")?],
-            [f("k1")?, f("k2")?, f("p1")?, f("p2")?, f("k3")?],
+            [
+                f("k1")?,
+                f("k2")?,
+                f("p1")?,
+                f("p2")?,
+                f("k3")?,
+                i["k4"].as_f64().unwrap_or(0.0),
+                i["k5"].as_f64().unwrap_or(0.0),
+                i["k6"].as_f64().unwrap_or(0.0),
+            ],
             size("width"),
             size("height"),
         ))
@@ -753,6 +763,32 @@ impl Calibration {
     }
 }
 
+impl Calibration {
+    /// A wrist camera (`side`: "left" or "right"): the hand-eye result `handeye.<side>_arm` (the optical frame in
+    /// its `reference_link`) and the intrinsics `<side>_wrist`.
+    pub fn wrist(&self, side: &str) -> Result<Mount, Error> {
+        let h = &self.0["handeye"][format!("{side}_arm")];
+        let link = h["reference_link"].as_str().ok_or_else(|| {
+            Error::new(format!(
+                "calibration: handeye.{side}_arm has no reference_link"
+            ))
+        })?;
+        let in_link = Self::matrix(
+            &h["T_wrist_cam"],
+            &format!("handeye.{side}_arm.T_wrist_cam"),
+        )?;
+        let (k, dist, width, height) = self.intrinsics(&format!("{side}_wrist"))?;
+        Ok(Mount {
+            link: link.to_string(),
+            in_link,
+            k,
+            dist,
+            width,
+            height,
+        })
+    }
+}
+
 fn rodrigues(w: Vec3) -> [[f64; 3]; 3] {
     let t = dot(w, w).sqrt();
     if t < 1e-12 {
@@ -769,6 +805,17 @@ fn rodrigues(w: Vec3) -> [[f64; 3]; 3] {
 }
 
 impl Mount {
+    /// The same camera described on `link`, given where the mount's link sits in `link` (`old_in_new`, e.g. from
+    /// the fixed joints of the robot the calibration was made on): a gripper calibrated on one arm keeps its
+    /// camera on another.
+    pub fn moved_to(&self, link: &str, old_in_new: &Pose) -> Mount {
+        Mount {
+            link: link.to_string(),
+            in_link: old_in_new.mul(&self.in_link),
+            ..self.clone()
+        }
+    }
+
     /// The view of this mount when its link is at `link_pose` (base frame).
     pub fn view(&self, link_pose: &Pose, x_offset: usize) -> View {
         View {
@@ -819,7 +866,7 @@ pub fn view_from_launcher(v: &Value) -> Result<View, Error> {
             num(&k[0][2])?,
             num(&k[1][2])?,
         ],
-        dist: [dist("k1"), dist("k2"), dist("p1"), dist("p2"), dist("k3")],
+        dist: ["k1", "k2", "p1", "p2", "k3", "k4", "k5", "k6"].map(dist),
         pose: Pose::from_xyzw(
             pos.try_into().map_err(|_| bad())?,
             quat.try_into().map_err(|_| bad())?,
@@ -869,7 +916,7 @@ mod tests {
     fn camera(p: Vec3, r: [[f64; 3]; 3]) -> View {
         View {
             k: [273.0, 273.0, 320.0, 240.0],
-            dist: [-0.28, 0.08, 0.001, -0.0005, -0.01],
+            dist: [-0.28, 0.08, 0.001, -0.0005, -0.01, 0.0, 0.0, 0.0],
             pose: Pose { p, r },
             x_offset: 0,
             width: 640,
@@ -990,6 +1037,41 @@ mod tests {
         let no_right = calibration([0.0; 3], [0.0; 3])
             .replace("\"name\":\"head_right\"", "\"name\":\"other\"");
         assert!(Calibration::parse(&no_right).unwrap().head().is_err());
+    }
+
+    #[test]
+    fn a_rational_lens_round_trips() {
+        // the simulator's wrist lens: OpenCV's rational model (k4 in the denominator)
+        let mut v = camera([0.05, 0.03, 0.85], FORWARD);
+        v.dist = [0.21, 0.0, 0.0033, -0.0007, 0.0, 0.61, 0.0, 0.0];
+        let p = [0.45, 0.25, 0.70];
+        let (o, d) = v.ray(v.project(p));
+        let along = dot(sub(p, o), d);
+        assert!(close([0, 1, 2].map(|i| o[i] + along * d[i]), p, 1e-6));
+    }
+
+    #[test]
+    fn a_wrist_camera_moves_with_its_gripper() {
+        let mut c: Value = serde_json::from_str(&calibration([0.0; 3], [60.0, 0.0, 0.0])).unwrap();
+        c["intrinsics"]["left_wrist"] = c["intrinsics"]["head_left"].clone();
+        c["intrinsics"]["left_wrist"]["intrinsic"]["k4"] = json!(0.6);
+        c["handeye"]["left_arm"] = json!({"reference_link": "left_wrist_yaw_link", "T_wrist_cam": [
+            [0.0, 0.0, 1.0, 0.12], [-1.0, 0.0, 0.0, -0.01], [0.0, -1.0, 0.0, 0.05], [0.0, 0.0, 0.0, 1.0],
+        ]});
+        let c = Calibration::parse(&c.to_string()).unwrap();
+        let m = c.wrist("left").unwrap();
+        assert_eq!(m.link, "left_wrist_yaw_link");
+        assert_eq!(m.dist[5], 0.6);
+        // the gripper base sits 0.05 m along the wrist link's x
+        let wrist_in_gripper = Pose {
+            p: [-0.05, 0.0, 0.0],
+            ..Pose::IDENTITY
+        };
+        let g = m.moved_to("left_dex1_base_link", &wrist_in_gripper);
+        assert_eq!(g.link, "left_dex1_base_link");
+        assert!(close(g.in_link.p, [0.07, -0.01, 0.05], 1e-12));
+        assert_eq!(g.in_link.r, m.in_link.r);
+        assert!(c.wrist("right").is_err());
     }
 
     #[test]
