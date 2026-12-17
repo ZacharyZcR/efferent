@@ -3,11 +3,13 @@ use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
+
+use efferent::cli::{self, RobotArgs, RobotKind};
 use tokio::sync::mpsc;
 
 use efferent::approval::Approver;
 use efferent::log::Log;
-use efferent::model::{Chat, Endpoint, Key, Model};
+use efferent::model::{Chat, Endpoint, Model};
 use efferent::robot::{IsaacLauncher, Robot};
 use efferent::runner::Runner;
 use efferent::session::{self, Ctx, Heard, ScriptStep, Session};
@@ -52,47 +54,6 @@ enum Command {
         #[command(flatten)]
         speech: speech_cli::Args,
     },
-}
-
-#[derive(Args)]
-struct RobotArgs {
-    /// `launcher`: arms through the launcher's move_ee. `dds`: arms over Unitree DDS (rt/lowcmd), objects
-    /// still read from the launcher (needs a build with --features dds).
-    #[arg(long, value_enum, default_value_t = RobotKind::Launcher)]
-    robot: RobotKind,
-    /// Where `look` gets its frames with `--robot dds`: `launcher`, or `teleimager:<host>` for Unitree's image
-    /// server (ZMQ, config port 60000), as on the real robot.
-    #[arg(long, default_value = "launcher", value_parser = camera_source)]
-    camera: CameraSource,
-    /// DDS domain (the simulator: 1).
-    #[arg(long, default_value_t = 1)]
-    dds_domain: u32,
-    /// Network interface of the DDS traffic (the simulator: lo).
-    #[arg(long, default_value = "lo")]
-    dds_iface: String,
-    /// The robot's URDF (G1-D with Dex1), for the DDS driver's kinematics.
-    #[arg(long)]
-    urdf: Option<PathBuf>,
-}
-
-#[derive(Clone)]
-enum CameraSource {
-    Launcher,
-    Teleimager(String),
-}
-
-fn camera_source(s: &str) -> Result<CameraSource, String> {
-    match s.split_once(':') {
-        None if s == "launcher" => Ok(CameraSource::Launcher),
-        Some(("teleimager", host)) if !host.is_empty() => Ok(CameraSource::Teleimager(host.into())),
-        _ => Err("expected `launcher` or `teleimager:<host>`".into()),
-    }
-}
-
-#[derive(Clone, Copy, PartialEq, ValueEnum)]
-enum RobotKind {
-    Launcher,
-    Dds,
 }
 
 #[derive(Args)]
@@ -173,7 +134,7 @@ fn endpoint(args: ModelArgs) -> Result<Endpoint, String> {
         Provider::Deepseek => "auth:deepseek",
         Provider::Openai => "none",
     };
-    let key = key(args.key.as_deref().unwrap_or(default_key))?;
+    let key = cli::key(args.key.as_deref().unwrap_or(default_key))?;
     let mut endpoint = match args.provider {
         Provider::Deepseek => Endpoint::deepseek(key.ok_or("deepseek needs a key")?),
         Provider::Openai => Endpoint::openai("", "", key),
@@ -206,20 +167,6 @@ fn endpoint(args: ModelArgs) -> Result<Endpoint, String> {
     Ok(endpoint)
 }
 
-/// `auth:<entry>`, `env:<VAR>` or `none`. The key itself is never printed.
-fn key(source: &str) -> Result<Option<Key>, String> {
-    let key = match source.split_once(':') {
-        Some(("auth", entry)) => {
-            let home = std::env::var_os("HOME").ok_or("HOME is not set")?;
-            Key::from_auth_file(&PathBuf::from(home).join(".pi/agent/auth.json"), entry)
-        }
-        Some(("env", var)) => Key::from_env(var),
-        None if source == "none" => return Ok(None),
-        _ => return Err("--key must be auth:<entry>, env:<VAR> or none".into()),
-    };
-    key.map(Some).map_err(|e| e.to_string())
-}
-
 async fn run(
     script: Option<PathBuf>,
     no_approval: bool,
@@ -228,13 +175,7 @@ async fn run(
     chat: Chat,
     speech: Speech,
 ) -> Result<(), String> {
-    let teleimager = match &robot.camera {
-        CameraSource::Teleimager(_) if robot.robot != RobotKind::Dds => {
-            return Err("--camera teleimager:<host> needs --robot dds".into());
-        }
-        CameraSource::Teleimager(host) => Some(host.clone()),
-        CameraSource::Launcher => None,
-    };
+    let teleimager = robot.teleimager()?;
     let steps: Option<Vec<ScriptStep>> = match &script {
         Some(path) => {
             let text =
@@ -263,7 +204,7 @@ async fn run(
         serde_json::json!({
             "launcher": launcher, "model": chat.name(), "approval": !no_approval,
             "script": script.as_ref().map(|p| p.display().to_string()),
-            "robot": if robot.robot == RobotKind::Dds { "dds" } else { "launcher" },
+            "robot": robot.name(),
             "camera": teleimager.as_ref().map_or("launcher".into(), |h| format!("teleimager:{h}")),
             "unix_ms": SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis()),
         }),
@@ -275,20 +216,8 @@ async fn run(
         }
         #[cfg(feature = "dds")]
         RobotKind::Dds => {
-            let urdf = robot.urdf.ok_or("--robot dds needs --urdf")?;
             let trace_path = PathBuf::from("runs").join(format!("{stamp}-dds.jsonl"));
-            let trace =
-                Log::create(&trace_path).map_err(|e| format!("{}: {e}", trace_path.display()))?;
-            let r = efferent::dds::open_simulator(
-                launcher,
-                teleimager.as_deref(),
-                robot.dds_domain,
-                &robot.dds_iface,
-                &urdf,
-                Arc::new(trace),
-            )
-            .await
-            .map_err(|e| e.to_string())?;
+            let r = robot.open_dds(launcher, &trace_path).await?;
             println!("dds trace: {}", trace_path.display());
             drive(Arc::new(r), chat, approver, log, steps, speech, &stamp).await
         }
