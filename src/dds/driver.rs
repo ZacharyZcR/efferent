@@ -389,8 +389,8 @@ impl Core {
                 "aborted",
                 "another program publishes rt/cmd_vel_no_limit: the drive stopped".into(),
             );
-            self.brake = None;
         }
+        self.brake = None;
     }
 
     /// The base part of a cycle: brake, or drive, or publish nothing.
@@ -1987,6 +1987,25 @@ mod tests {
         assert!(
             robot.core().brake.is_none(),
             "arm motion started while the base was still braking"
+        );
+    }
+
+    #[tokio::test]
+    async fn foreign_base_command_during_brake_stops_publishing_zero_twist() {
+        let bus = FakeBus::new();
+        let robot = start(&bus);
+        let id = robot.drive(-0.4, 0.0).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert_eq!(robot.cancel_goal(&id).await.unwrap(), "canceled");
+        // Now drive is None, brake is active (~500 ms robot time = ~50 ms here).
+        bus.w().foreign_base = 1;
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        let after_conflict = base_sent(&bus).len();
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert_eq!(
+            base_sent(&bus).len(),
+            after_conflict,
+            "driver kept publishing zero twist during brake after foreign_base"
         );
     }
 
