@@ -114,11 +114,15 @@ const RESERVED: &[&str] = &["model", "messages", "tools", "stream"];
 
 impl Chat {
     pub fn new(endpoint: Endpoint) -> Result<Chat, Error> {
-        check(&endpoint)?;
-        let http = reqwest::Client::builder()
+        let loopback = check(&endpoint)?;
+        let mut builder = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .connect_timeout(Duration::from_secs(10))
-            .timeout(Duration::from_secs(90))
+            .timeout(Duration::from_secs(90));
+        if loopback {
+            builder = builder.no_proxy();
+        }
+        let http = builder
             .build()
             .map_err(|_| Error::new("cannot build the HTTP client"))?;
         Ok(Chat {
@@ -170,9 +174,18 @@ impl Model for Chat {
     }
 }
 
-/// A key only goes over https, or plain http to this machine. `extra` cannot
-/// replace what the driver sends.
-fn check(endpoint: &Endpoint) -> Result<(), Error> {
+fn is_auth_header(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "authorization" | "proxy-authorization" | "x-api-key" | "api-key" | "cookie"
+    ) || lower.ends_with("-api-key")
+        || lower.ends_with("-token")
+}
+
+/// Keys and credential headers only go over https, or plain http to this machine.
+/// `extra` cannot replace what the driver sends. Returns whether the endpoint is loopback.
+fn check(endpoint: &Endpoint) -> Result<bool, Error> {
     let url = reqwest::Url::parse(&endpoint.base_url)
         .map_err(|_| Error::new("model: base URL is not a URL"))?;
     let host = url.host_str().unwrap_or("");
@@ -186,15 +199,27 @@ fn check(endpoint: &Endpoint) -> Result<(), Error> {
         "http" => true,
         _ => return Err(Error::new("model: base URL must be http or https")),
     };
-    if plain && !loopback && endpoint.key.is_some() {
+    let has_secret =
+        endpoint.key.is_some() || endpoint.headers.iter().any(|(n, _)| is_auth_header(n));
+    if plain && !loopback && has_secret {
         return Err(Error::new(
-            "model: a key is only sent over https, or over http to localhost",
+            "model: a key or credential header is only sent over https, or over http to localhost",
+        ));
+    }
+    if endpoint.key.is_some()
+        && endpoint
+            .headers
+            .iter()
+            .any(|(n, _)| n.eq_ignore_ascii_case("authorization"))
+    {
+        return Err(Error::new(
+            "model: cannot set both a key and an Authorization header",
         ));
     }
     if let Some(field) = RESERVED.iter().find(|f| endpoint.extra.contains_key(**f)) {
         return Err(Error::new(format!("model: extra cannot set `{field}`")));
     }
-    Ok(())
+    Ok(loopback)
 }
 
 /// The assistant message of a reply that finished normally. A truncated,
@@ -375,6 +400,36 @@ mod tests {
         let mut deepseek = Endpoint::deepseek(Key("k".into()));
         deepseek.base_url = "http://example.com".into();
         assert!(check(&deepseek).is_err());
+    }
+
+    #[test]
+    fn auth_headers_require_https_or_loopback_and_cannot_duplicate_key() {
+        for name in ["Authorization", "x-api-key", "api-key", "X-Auth-Token"] {
+            let mut plain_remote = Endpoint::openai("http://10.1.1.5:8000/v1", "m", None);
+            plain_remote.headers.push((name.into(), "secret".into()));
+            assert!(
+                check(&plain_remote).is_err(),
+                "{name} must be refused over plain non-loopback HTTP"
+            );
+
+            let mut https = Endpoint::openai("https://api.example.com/v1", "m", None);
+            https.headers.push((name.into(), "secret".into()));
+            assert!(check(&https).is_ok(), "{name} over https");
+
+            let mut local = Endpoint::openai("http://127.0.0.1:8000/v1", "m", None);
+            local.headers.push((name.into(), "secret".into()));
+            assert!(check(&local).is_ok(), "{name} over loopback");
+        }
+        // Non-credential headers remain allowed over plain HTTP.
+        let mut benign = Endpoint::openai("http://10.1.1.5:8000/v1", "m", None);
+        benign.headers.push(("X-Request-Id".into(), "123".into()));
+        assert!(check(&benign).is_ok());
+
+        // Cannot send both a bearer key and an Authorization header.
+        let mut dup = Endpoint::openai("https://api.example.com/v1", "m", Some(Key("k".into())));
+        dup.headers
+            .push(("Authorization".into(), "Bearer other".into()));
+        assert!(check(&dup).is_err());
     }
 
     #[test]
