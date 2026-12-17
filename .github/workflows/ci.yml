@@ -1,0 +1,122 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+  schedule:
+    # Weekly on Monday at 04:00 UTC (runs optional speech and dds checks too).
+    - cron: "0 4 * * 1"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  check:
+    name: fmt, clippy, test
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          components: rustfmt, clippy
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      - name: Check formatting
+        run: cargo fmt --check
+
+      - name: Clippy
+        run: cargo clippy --all-targets -- -D warnings
+
+      - name: Test
+        run: cargo test
+
+  speech:
+    name: clippy (speech)
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          components: clippy
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      - name: Clippy (speech feature)
+        run: cargo clippy --features speech --all-targets -- -D warnings
+
+  dds:
+    name: clippy, test (dds)
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      CYCLONEDDS_VERSION: "0.10.5"
+      CYCLONEDDS_SHA: "2cdd114cbd18340c606573b4cc8dc20cc161ec5a"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          components: clippy
+
+      - name: Set CYCLONEDDS_HOME
+        run: echo "CYCLONEDDS_HOME=$HOME/.local/cyclonedds-$CYCLONEDDS_VERSION" >> "$GITHUB_ENV"
+
+      - name: Cache CycloneDDS
+        id: cyclonedds-cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ env.CYCLONEDDS_HOME }}
+          key: cyclonedds-ubuntu-24.04-${{ runner.arch }}-${{ env.CYCLONEDDS_SHA }}
+
+      - name: Build CycloneDDS from source
+        if: steps.cyclonedds-cache.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          work=$(mktemp -d)
+          trap 'rm -rf "$work"' EXIT
+          git init "$work/src"
+          git -C "$work/src" fetch --depth 1 https://github.com/eclipse-cyclonedds/cyclonedds.git "$CYCLONEDDS_SHA"
+          git -C "$work/src" checkout --detach FETCH_HEAD
+          cmake -S "$work/src" -B "$work/build" \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_INSTALL_PREFIX="$CYCLONEDDS_HOME" \
+            -DBUILD_EXAMPLES=OFF \
+            -DBUILD_TESTING=OFF \
+            -DENABLE_SECURITY=OFF \
+            -DENABLE_SSL=OFF \
+            -DENABLE_SHM=OFF \
+            -DBUILD_IDLC=ON \
+            -DBUILD_DDSPERF=OFF
+          cmake --build "$work/build" --parallel "$(nproc)" --target install
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          env-vars: CYCLONEDDS_SHA
+
+      - name: Clippy (dds feature)
+        run: cargo clippy --features dds --all-targets -- -D warnings
+
+      - name: Test (dds feature)
+        run: cargo test --features dds
