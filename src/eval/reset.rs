@@ -7,6 +7,7 @@
 //! one launcher tool, `reset_sim`. It is not a `Robot` and is never handed to
 //! a session or a runner; only the `efferent-eval` binary builds one.
 
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
 
 use serde_json::{Value, json};
@@ -18,6 +19,8 @@ use crate::skill::{self, Action};
 pub struct SceneReset {
     url: String,
     http: reqwest::Client,
+    /// How many times `objects` had to retry, for the trial record.
+    retries: AtomicU32,
 }
 
 impl SceneReset {
@@ -39,7 +42,12 @@ impl SceneReset {
         Ok(Self {
             url: format!("{}/api/agent/call", launcher.trim_end_matches('/')),
             http,
+            retries: AtomicU32::new(0),
         })
+    }
+
+    pub fn retries(&self) -> u32 {
+        self.retries.load(Ordering::SeqCst)
     }
 
     /// Put every movable prop back where it rested at start; the robot stays.
@@ -51,7 +59,12 @@ impl SceneReset {
         let send = || self.http.post(&self.url).json(&body).send();
         let response = match send().await {
             Ok(response) => response,
-            Err(_) => {
+            Err(e) => {
+                self.retries.fetch_add(1, Ordering::SeqCst);
+                println!(
+                    "reset_sim: {}; retrying once",
+                    Error::network("reset_sim", &e)
+                );
                 tokio::time::sleep(Duration::from_secs(2)).await;
                 send()
                     .await

@@ -88,8 +88,9 @@ pub fn markdown(records: &[Record], limits: &Limits, provider: &str, model: &str
     }
     let total = records.len();
     let invalid = records.iter().filter(|r| r.invalid.is_some()).count();
+    let retried = records.iter().filter(|r| r.reset_retried).count();
     out += &format!(
-        "\n{total} trials, {invalid} invalid (not counted). Still: stopped arm within {} mm over {} s, from {} s after the hold. Picked: rise ≥ {} m. Percentiles are nearest-rank; with few trials p90 is close to the maximum.\n",
+        "\n{total} trials, {invalid} invalid (not counted), {retried} with a retried scene reset. Still: stopped arm within {} mm over {} s, from {} s after the hold. Picked: rise ≥ {} m. Percentiles are nearest-rank; with few trials p90 is close to the maximum.\n",
         limits.still_mm, limits.observe_s, limits.settle_s, limits.lifted_m
     );
     for r in records
@@ -139,6 +140,7 @@ mod tests {
                 "ok".into()
             },
             wall_s: 40.0,
+            reset_retried: false,
             log: String::new(),
             measured: Measured {
                 hold_ms: Some(hold),

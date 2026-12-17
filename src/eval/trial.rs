@@ -49,13 +49,17 @@ pub async fn run<R: Robot>(bench: &Bench<R>, n: usize, case: Case) -> Record {
         kind: case.kind,
         rep: case.rep,
         invalid: None,
+        reset_retried: false,
         ok: None,
         why: String::new(),
         wall_s: 0.0,
         log: log.display().to_string(),
         measured: Default::default(),
     };
-    let evidence = match reset::prepare(&*bench.robot, &bench.reset).await {
+    let retries = bench.reset.retries();
+    let prepared = reset::prepare(&*bench.robot, &bench.reset).await;
+    record.reset_retried = bench.reset.retries() > retries;
+    let evidence = match prepared {
         Ok(()) => session(bench, case, &log).await,
         Err(e) => Err(format!("prepare: {e}")),
     };

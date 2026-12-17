@@ -161,6 +161,8 @@ pub struct Record {
     pub ok: Option<bool>,
     pub why: String,
     pub wall_s: f64,
+    /// `reset_sim` hit a network error before this trial and was retried.
+    pub reset_retried: bool,
     pub log: String,
     #[serde(flatten)]
     pub measured: Measured,

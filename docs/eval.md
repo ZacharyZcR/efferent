@@ -97,6 +97,7 @@ All times are wall clock on the machine running `efferent-eval`, from the sessio
 | `hold_confirmed` | | whether the robot confirmed the cancel (`stopped.confirmed` in the `hold` event). `false` fails the trial whatever the kind. Absent in logs from runtimes before it was reported. |
 | `aborted` | | a job ended `aborted` (the robot or the simulator was lost). Fails the trial; counted in its own column of the summary. |
 | `phase_at_stop` | | the pick phase the runner reported when it stopped the job; compare with the intended phase. |
+| `reset_retried` | | `reset_sim` hit a network error before this trial and was retried once (also printed when it happens). |
 | `wall_s` | | the whole trial including the reset. |
 
 A trial is **invalid** (listed, not counted in success rates) when it could not be set up as specified: the reset failed (`reset_sim` is retried once on a network error, nothing else is retried), the pick never reached the phase within 120 s (e.g. the model did not call `pick`, or the phase ended before the interrupt time), or the session ran over 300 s. The summary gives the median and P90 (nearest rank) over valid trials.
