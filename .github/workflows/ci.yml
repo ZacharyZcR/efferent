@@ -45,6 +45,7 @@ jobs:
         run: cargo test
 
       - name: Runtime interrupt eval (built-in sim, scripted model)
+        timeout-minutes: 5
         run: |
           out=$(mktemp -d)
           trap 'rm -rf "$out"' EXIT
