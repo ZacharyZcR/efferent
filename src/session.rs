@@ -141,8 +141,12 @@ pub fn parse_batch(calls: &[Value]) -> Result<Vec<(String, Call)>, String> {
             .map_err(|e| format!("{name}: {}", clip(&e.to_string(), 200)))?;
         parsed.push((id, call));
     }
-    if parsed.iter().filter(|(_, c)| c.is_motion()).count() > 1 {
+    let motions = parsed.iter().filter(|(_, c)| c.is_motion()).count();
+    if motions > 1 {
         return Err("more than one motion in one reply".into());
+    }
+    if motions > 0 && parsed.iter().any(|(_, c)| matches!(c, Call::Hold {})) {
+        return Err("cannot combine hold with a motion in one reply".into());
     }
     Ok(parsed)
 }
@@ -886,6 +890,20 @@ mod tests {
         )];
         assert!(parse_batch(&short_pos).is_err());
         assert!(parse_batch(&[call("1", "hold", "")]).is_ok());
+    }
+
+    #[test]
+    fn parse_batch_rejects_motion_combined_with_hold() {
+        let pick_then_hold = [
+            call("1", "pick", r#"{"object":"apple"}"#),
+            call("2", "hold", "{}"),
+        ];
+        assert!(parse_batch(&pick_then_hold).is_err());
+        let hold_then_pick = [
+            call("1", "hold", "{}"),
+            call("2", "pick", r#"{"object":"apple"}"#),
+        ];
+        assert!(parse_batch(&hold_then_pick).is_err());
     }
 
     #[test]
