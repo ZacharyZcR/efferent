@@ -7,9 +7,9 @@
 Needs the `unitree_sim_isaaclab` launcher running the supermarket task (`Isaac-Supermarket-Shopping-Assistant-G1D-Dex1-Joint`) **with the robot standing at the produce counter**, forwarded to this machine, and nobody else driving that instance. The DeepSeek key is read from `~/.pi/agent/auth.json` (`deepseek.key`) by default; `--key env:<VAR>` reads it from the environment instead, as in `efferent run`.
 
 ```sh
-ssh -N -L 18091:127.0.0.1:8091 <simulator host>
+ssh -N -L 18090:127.0.0.1:8090 <simulator host>
 cargo build --release
-./target/release/efferent-eval --launcher http://127.0.0.1:18091 \
+./target/release/efferent-eval --launcher http://127.0.0.1:18090 \
     --phases pregrasp,grasp --kinds stop,redirect --repeat 3
 ```
 
@@ -20,8 +20,8 @@ Defaults: phases `pregrasp,approach,grasp,lift`, kinds `stop,cancel,redirect,res
 `efferent-eval` accepts the same model options as `efferent run`. For an OpenAI-compatible server with tool calling, set `--base-url` to the API root and use the model ID from its `/models` response. For example, with a local vLLM endpoint:
 
 ```sh
-./target/release/efferent-eval --launcher http://127.0.0.1:18092 \
-    --provider openai --base-url http://127.0.0.1:18100/v1 --model qwen4-35b-a3b --key none \
+./target/release/efferent-eval --launcher http://127.0.0.1:18090 \
+    --provider openai --base-url http://127.0.0.1:8000/v1 --model qwen4-35b-a3b --key none \
     --repeat 5 --out runs/eval-qwen4
 ```
 
@@ -108,11 +108,11 @@ The runtime's driver has an allowlist without `reset_sim`: nothing a model or a 
 
 ## Known limits
 
-- **Simulation only, one model.** Isaac Sim at about 0.33× real time, through the launcher's move_ee or over Unitree DDS, DeepSeek V4.1 Flash. Arm motion runs at simulation speed, so phase durations and `wall_s` are longer than on a robot; `hold_ms` and model times are not scaled.
+- **Simulation only, two models recorded.** Isaac Sim at about 0.25–0.33× real time, through the launcher's move_ee or over Unitree DDS; recorded runs use DeepSeek V4.1 Flash and self-hosted Qwen4-35B-A3B (vLLM). Arm motion runs at simulation speed, so phase durations and `wall_s` are longer than on a robot; `hold_ms` and model times are not scaled.
 - **Text, not speech.** Utterances are injected as text at an exact moment. A real person's timing and the speech pipeline are not covered.
 - **Fixed sentences, one language.** The same Chinese sentence for every trial of a kind. The model's understanding of paraphrases is not measured.
 - **The model is not deterministic.** It is called with its default sampling; repeated trials measure the spread, they cannot replay one exact run. The simulator's scene reset is the same every time, but its physics is not bit-for-bit reproducible either.
-- **Network in the loop.** The model API is on the internet and the launcher is reached through an SSH tunnel; both add latency and its variance to the times. The tunnel is not part of a real deployment.
+- **Network in the loop.** In the full runs the launcher is reached through an SSH tunnel, and remote model APIs add internet round-trip latency and variance; both affect the measured times (the small backend comparison ran directly on the simulator host without a tunnel). The tunnel is not part of a real deployment.
 - **Resume continues from the interrupted step.** The runtime keeps the interrupted plan and step until a new motion or unrelated speech invalidates it. Calling `resume` checks robot reachability, re-validates the remaining steps, goes through the approval gate, and issues fresh goals from the robot's current pose (so resuming in `lift` finishes lifting without re-opening the gripper).
 - **Stillness is measured at the TCP** at 4 Hz, starting 1 s after the hold. Motion inside the first second (the arm braking) and joint motion that does not move the TCP are not seen.
 - **`stale_resends` matches targets by position.** A new plan that happens to reuse a cancelled target within 2 mm (for example a re-pick of the same apple after `cancel`) is counted as a resend; for `cancel` and `stop` any such command is wrong anyway.
@@ -152,9 +152,9 @@ The first 4 × 4 × 10 run (2026-12-17, 160 trials, 0 invalid) ran while the sim
 
 All five failures were in the lift phase, and in each the interrupt itself was handled (hold confirmed, no stale target, nothing new started where it should not). What failed was the model's next step:
 
-- **resume @ lift (3):** after "go on", the model saw the apple already in the gripper, closed the gripper and reported success without finishing the lift; the apple ended about 4.5 cm up (threshold 5 cm). The runtime has no "continue the cancelled plan" primitive, so resuming is the model's re-plan.
+- **resume @ lift (3):** after "go on", the model saw the apple already in the gripper, closed the gripper and reported success without finishing the lift; the apple ended about 4.5 cm up (threshold 5 cm). At that time the runtime had no `resume` primitive to continue the cancelled plan, so resuming relied on the model's re-plan.
 - **redirect @ lift (2):** the tangerine pick succeeded (gripper holding), then the model sent the left arm `home`, which opens the gripper first, and the half-lifted apple fell. In the lift phase, 4 of the 8 trials with that `home` ended with the tangerine at an unexpected height (0.021, 0.293, 0.052, 0.002 m), 2 of them under the threshold; without the `home` the tangerine was always fine. At the time, that the falling apple disturbed the right gripper was an inference from this correlation, without a recording; the investigation below found the apple does not reach the right side, and the wrist jump instead coincides with the moment the left hand's contact with the apple changes.
 
-  A later investigation (2026-12-17, simulator instance 2, raw data outside the repository) recorded the arm joints at 5 Hz. In this failure the right arm is already holding still with the object lifted (the launcher reports the goal as holding), and the right wrist yaw then jumps by 1.4–2.6 rad within 0.25–0.5 s and comes back; the launcher aborts on the following error and the tangerine falls or is thrown. Each time this was recorded, the moment coincided with a change of contact between the left hand and the apple: the apple leaving the left gripper about 5 s after the open command, or the left gripper reaching the apple at its grasp pose. Replaying the command sequence against the launcher without a model reproduces it (1 of 8 redirect-at-lift replays). Ruled out: the lifted wrist being near its joint limits (a 50° lift with about 0.45 rad of margin still showed the jump), the stopped left arm being in the right arm's way (arms at least 0.12 m apart), the dropped apple reaching the right side (it lands in its own basket), and a too-tight following-error threshold (normal lifts peak at 0.07 rad, the jumps at 1.4–2.6 rad). The physical cause is not established: a contact impulse in the physics engine and a jump in the launcher's joint command have not been told apart.
+  A later investigation (2026-12-17, raw data outside the repository) recorded the arm joints at 5 Hz. In this failure the right arm is already holding still with the object lifted (the launcher reports the goal as holding), and the right wrist yaw then jumps by 1.4–2.6 rad within 0.25–0.5 s and comes back; the launcher aborts on the following error and the tangerine falls or is thrown. Each time this was recorded, the moment coincided with a change of contact between the left hand and the apple: the apple leaving the left gripper about 5 s after the open command, or the left gripper reaching the apple at its grasp pose. Replaying the command sequence against the launcher without a model reproduces it (1 of 8 redirect-at-lift replays). Ruled out: the lifted wrist being near its joint limits (a 50° lift with about 0.45 rad of margin still showed the jump), the stopped left arm being in the right arm's way (arms at least 0.12 m apart), the dropped apple reaching the right side (it lands in its own basket), and a too-tight following-error threshold (normal lifts peak at 0.07 rad, the jumps at 1.4–2.6 rad). The physical cause is not established: a contact impulse in the physics engine and a jump in the launcher's joint command have not been told apart.
 
 Hold confirmation: all 160 confirmed, median 21 ms, P99 165 ms, maximum 341 ms. While the other arm picked (redirect), the stopped arm drifted 5–8 mm (P90 8.8 mm, once 16.8 mm), against 0.1–0.3 mm when nothing else moved (stop, before lift).

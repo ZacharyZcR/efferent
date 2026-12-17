@@ -114,7 +114,7 @@ On 2026-12-17: apple 3/3 and tangerine 3/3 vision picks, the wrist estimate with
 - No collision avoidance (above).
 - Only straight lines: a goal that is reachable, but not along a straight line from where the arm is, is refused.
 - The lift is not driven; the waist is held where it is.
-- The base has no obstacle detection, and `rt/cmd_vel_no_limit` has none either (below).
+- The base has no obstacle detection, and `rt/cmd_vel_no_limit` has none either ([above](#base)).
 
 ## URDF and license
 

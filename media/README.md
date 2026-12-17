@@ -30,7 +30,7 @@ Model: DeepSeek V4.1 Flash. Approval off (`--no-approval`). Before every run: `r
 ./target/release/efferent run --launcher http://127.0.0.1:18092 --script examples/demo.json --no-approval
 ```
 
-Instance 2 (GPU2, launcher reached over the SSH tunnel at 18092), efferent on Bifrost WSL. Log [`runs/20261217-083026.jsonl`](runs/20261217-083026.jsonl).
+Recorded with efferent on a workstation (WSL2), reaching the simulator launcher over an SSH tunnel. Log [`runs/20261217-083026.jsonl`](runs/20261217-083026.jsonl).
 
 | log t (s) | |
 |---|---|
@@ -50,7 +50,7 @@ cargo build --release --features speech
 ./target/release/efferent run --launcher http://127.0.0.1:18092 --script examples/demo-voice.json --no-approval --mouth
 ```
 
-Instance 2, efferent on Bifrost WSL, ear and mouth on its CPU. The person's lines are the synthetic recordings `tests/data/apple.wav` and `tests/data/tangerine.wav`, played into the ear in real time (no microphone). No player (`--mouth-cmd`) was given, so the robot's lines were only written to wav files; the video's sound track puts the recordings and those files where the log says they started. Default hold (when the words arrive, not `--hold-on-onset`). Log [`runs/20261217-083159.jsonl`](runs/20261217-083159.jsonl).
+Recorded with efferent on a workstation (WSL2) over an SSH tunnel, ear and mouth on its CPU. The person's lines are the synthetic recordings `tests/data/apple.wav` and `tests/data/tangerine.wav`, played into the ear in real time (no microphone). No player (`--mouth-cmd`) was given, so the robot's lines were only written to wav files; the video's sound track puts the recordings and those files where the log says they started. Default hold (when the words arrive, not `--hold-on-onset`). Log [`runs/20261217-083159.jsonl`](runs/20261217-083159.jsonl).
 
 | log t (s) | |
 |---|---|
@@ -73,7 +73,7 @@ cargo build --release --features dds
     --urdf .../g1_d_with_dex1_1.urdf
 ```
 
-Instance 0 (GPU0, host network), efferent on the simulator's machine (DDS on `lo`); motion over Unitree DDS, objects and cameras from the launcher. The recorder ran there too. Hand-back afterwards with `/data/unitree/kei-dds/restore.sh` (objects reset, arms home under the launcher's hold). Log [`runs/20261217-084722.jsonl`](runs/20261217-084722.jsonl), driver trace [`runs/20261217-084722-dds.jsonl`](runs/20261217-084722-dds.jsonl).
+Recorded with efferent and the recorder running on the simulator host itself (DDS on `lo`); motion over Unitree DDS, objects and cameras from the launcher. Afterwards the arms were handed back to the launcher (objects reset, arms moved home under the launcher's hold). Log [`runs/20261217-084722.jsonl`](runs/20261217-084722.jsonl), driver trace [`runs/20261217-084722-dds.jsonl`](runs/20261217-084722-dds.jsonl).
 
 | log t (s) | |
 |---|---|
@@ -86,7 +86,7 @@ Instance 0 (GPU0, host network), efferent on the simulator's machine (DDS on `lo
 
 After the run the tangerine was 0.122 m higher than the other one (z 0.791) and had moved sideways in the grasp (y −0.074; after a reset it rests at y −0.127); both apples were where they started.
 
-**This was the second DDS attempt.** In the first ([`runs/20261217-083631.jsonl`](runs/20261217-083631.jsonl)), the hold also took 2 ms, but the tangerine pick was refused at its first line ("pose out of reach along a straight line (74% of the way: 1 mm / 0 deg off): nothing moved"); the model then tried reaches and grips of its own for ten minutes without lifting the tangerine, and the run was stopped with Ctrl-C. Same code, same starting procedure.
+**This was the second DDS attempt.** In the first ([`runs/20261217-083631.jsonl`](runs/20261217-083631.jsonl)), the hold also took 2 ms, but the tangerine pick was refused at its first line ("pose out of reach along a straight line (74% of the way: 1 mm / 0 deg off): nothing moved"); the model then tried reaches and grips of its own for ten minutes without lifting the tangerine, and the run was stopped with Ctrl-C. Same code and starting procedure at the time of recording; the cause—IK stepping a wrist joint pinned on its limit margin—was later fixed (see [docs/dds.md](../docs/dds.md#measured)).
 
 ## How they were made
 
