@@ -10,12 +10,15 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use clap::Parser;
 
 use efferent::cli::{ModelArgs, RobotArgs, RobotKind};
-use efferent::eval::reset::{self, SceneReset};
-use efferent::eval::trial::{self, Bench};
-use efferent::eval::{self, Kind, Limits, summary};
-use efferent::model::{Chat, Model};
+#[cfg(feature = "dds")]
+use efferent::eval::reset;
+use efferent::eval::reset::SceneReset;
+use efferent::eval::trial::{self, Bench, Resetter};
+use efferent::eval::{self, Kind, Limits, ScriptedModel, summary};
+use efferent::model::Model;
 use efferent::pack::g1d_supermarket::eval as pack_eval;
 use efferent::robot::{IsaacLauncher, Robot};
+use efferent::sim::SimRobot;
 
 /// How long the launcher still counts a silent rt/lowcmd writer as active.
 #[cfg(feature = "dds")]
@@ -25,8 +28,9 @@ const LAUNCHER_WRITER_WINDOW: std::time::Duration = std::time::Duration::from_se
 #[command(version, about = "Reproducible interrupt evaluation in simulation")]
 struct Cli {
     /// The simulator launcher, on this machine (forward a remote one with ssh -L).
+    /// Required for `--robot launcher` and `--robot dds`; not used with `--robot sim`.
     #[arg(long)]
-    launcher: String,
+    launcher: Option<String>,
     /// Pick phases to interrupt in.
     #[arg(
         long,
@@ -56,6 +60,9 @@ struct Cli {
     /// Pause between "wait" and "go on" in resume trials [s].
     #[arg(long, default_value_t = Limits::default().pause_s)]
     pause_s: f64,
+    /// Use the deterministic scripted model (for CI/runtime tests only; does not evaluate a real model).
+    #[arg(long)]
+    scripted: bool,
     #[command(flatten)]
     model: ModelArgs,
     #[command(flatten)]
@@ -83,7 +90,6 @@ async fn run(cli: Cli) -> Result<(), String> {
         ..Limits::default()
     };
     let cases = eval::matrix(&phases, &cli.kinds, cli.repeat);
-    let chat = cli.model.chat()?;
     let out = cli.out.clone().unwrap_or_else(|| {
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -91,32 +97,88 @@ async fn run(cli: Cli) -> Result<(), String> {
         PathBuf::from("runs").join(format!("eval-{now}"))
     });
     std::fs::create_dir_all(&out).map_err(|e| format!("{}: {e}", out.display()))?;
-    let launcher = || IsaacLauncher::new(&cli.launcher).map_err(|e| e.to_string());
+
+    if cli.scripted {
+        dispatch(
+            &cli,
+            ScriptedModel::default(),
+            "scripted",
+            cases,
+            limits,
+            &out,
+            true,
+        )
+        .await
+    } else {
+        let chat = cli.model.chat()?;
+        dispatch(&cli, chat, cli.model.provider(), cases, limits, &out, false).await
+    }
+}
+
+async fn dispatch<M: Model + Clone>(
+    cli: &Cli,
+    chat: M,
+    provider: &'static str,
+    cases: Vec<eval::Case>,
+    limits: Limits,
+    out: &Path,
+    strict: bool,
+) -> Result<(), String> {
+    let launcher_url = || {
+        cli.launcher
+            .as_deref()
+            .ok_or_else(|| format!("--robot {} needs --launcher", cli.robot.name()))
+    };
     match cli.robot.robot {
+        RobotKind::Sim if cli.scripted => {
+            evaluate_sim_parallel(chat, provider, cases, &limits, out, strict).await
+        }
+        RobotKind::Sim => {
+            let sim = Arc::new(SimRobot::supermarket());
+            let bench = Bench {
+                robot: sim.clone(),
+                backend: cli.robot.name(),
+                reset: Resetter::Sim(sim),
+                provider,
+                chat,
+                limits,
+                out: out.to_path_buf(),
+            };
+            evaluate(bench, cases, &limits, strict).await
+        }
         RobotKind::Launcher => {
-            evaluate(
-                bench(&cli, chat, Arc::new(launcher()?), limits, &out)?,
-                cases,
-                &limits,
-            )
-            .await
+            let url = launcher_url()?;
+            let robot = Arc::new(IsaacLauncher::new(url).map_err(|e| e.to_string())?);
+            let reset = Resetter::Launcher(SceneReset::new(url).map_err(|e| e.to_string())?);
+            let bench = Bench {
+                robot,
+                backend: cli.robot.name(),
+                reset,
+                provider,
+                chat,
+                limits,
+                out: out.to_path_buf(),
+            };
+            evaluate(bench, cases, &limits, strict).await
         }
         #[cfg(feature = "dds")]
         RobotKind::Dds => {
+            let url = launcher_url()?;
             // The DDS driver takes the arms from the launcher (release_arms) and keeps them for the whole
             // run, homing them between trials itself. Afterwards it must stop commanding before the launcher
             // moves them home again and holds them, as it did before the run.
-            let dds = Arc::new(
-                cli.robot
-                    .open_dds(&cli.launcher, &out.join("dds.jsonl"))
-                    .await?,
-            );
-            let done = evaluate(
-                bench(&cli, chat, dds.clone(), limits, &out)?,
-                cases,
-                &limits,
-            )
-            .await;
+            let dds = Arc::new(cli.robot.open_dds(url, &out.join("dds.jsonl")).await?);
+            let reset = Resetter::Launcher(SceneReset::new(url).map_err(|e| e.to_string())?);
+            let bench = Bench {
+                robot: dds.clone(),
+                backend: cli.robot.name(),
+                reset,
+                provider,
+                chat,
+                limits,
+                out: out.to_path_buf(),
+            };
+            let done = evaluate(bench, cases, &limits, strict).await;
             let Some(dds) = Arc::into_inner(dds) else {
                 return Err("the DDS driver is still in use; the arms were not handed back".into());
             };
@@ -124,42 +186,89 @@ async fn run(cli: Cli) -> Result<(), String> {
             // The launcher counts a command writer as another program's until it has been silent for 2 s
             // (its WRITER_WINDOW), and refuses to move the arms while one is.
             tokio::time::sleep(LAUNCHER_WRITER_WINDOW + std::time::Duration::from_secs(1)).await;
-            let back = reset::hand_back(
-                &launcher()?,
-                &SceneReset::new(&cli.launcher).map_err(|e| e.to_string())?,
-            )
-            .await;
+            let launcher = IsaacLauncher::new(url).map_err(|e| e.to_string())?;
+            let back =
+                reset::hand_back(&launcher, &SceneReset::new(url).map_err(|e| e.to_string())?)
+                    .await;
             done?;
             back.map_err(|e| format!("handing the arms back to the launcher: {e}"))
         }
         #[cfg(not(feature = "dds"))]
         RobotKind::Dds => Err("--robot dds needs a build with --features dds".into()),
-        RobotKind::Sim => Err("efferent-eval with --robot sim is not wired yet".into()),
     }
 }
 
-fn bench<R>(
-    cli: &Cli,
-    chat: Chat,
-    robot: Arc<R>,
-    limits: Limits,
-    out: &Path,
-) -> Result<Bench<R>, String> {
-    Ok(Bench {
-        robot,
-        backend: cli.robot.name(),
-        reset: SceneReset::new(&cli.launcher).map_err(|e| e.to_string())?,
-        provider: cli.model.provider(),
-        chat,
-        limits,
-        out: out.to_path_buf(),
-    })
-}
-
-async fn evaluate<R: Robot>(
-    bench: Bench<R>,
+/// Run scripted trials concurrently on isolated `SimRobot` instances so CI matrices
+/// finish in ~20 s with full default observation and pause windows.
+async fn evaluate_sim_parallel<M: Model + Clone>(
+    chat: M,
+    provider: &'static str,
     cases: Vec<eval::Case>,
     limits: &Limits,
+    out: &Path,
+    strict: bool,
+) -> Result<(), String> {
+    let check_sim = SimRobot::supermarket();
+    pack_eval::check_scene(&check_sim)
+        .await
+        .map_err(|e| format!("scene check: {e}"))?;
+
+    let total = cases.len();
+    let model_name = chat.name().to_string();
+    let mut handles = Vec::with_capacity(total);
+    for (i, case) in cases.into_iter().enumerate() {
+        let sim = Arc::new(SimRobot::supermarket());
+        let bench = Bench {
+            robot: sim.clone(),
+            backend: "sim",
+            reset: Resetter::Sim(sim),
+            provider,
+            chat: chat.clone(),
+            limits: *limits,
+            out: out.to_path_buf(),
+        };
+        handles.push(tokio::spawn(async move {
+            trial::run(&bench, i + 1, case).await
+        }));
+    }
+
+    let jsonl = out.join("trials.jsonl");
+    let mut trials =
+        std::fs::File::create(&jsonl).map_err(|e| format!("{}: {e}", jsonl.display()))?;
+    let mut records = Vec::with_capacity(total);
+    for (i, handle) in handles.into_iter().enumerate() {
+        let record = handle
+            .await
+            .map_err(|e| format!("trial {} task panicked: {e}", i + 1))?;
+        println!(
+            "== trial {} / {}: {} @ {} (rep {}) -> {:?} {} {}",
+            record.trial,
+            total,
+            record.kind,
+            record.phase,
+            record.rep,
+            record.ok,
+            record.why,
+            record.invalid.as_deref().unwrap_or("")
+        );
+        let line = serde_json::to_string(&record).map_err(|e| e.to_string())?;
+        writeln!(trials, "{line}").map_err(|e| e.to_string())?;
+        records.push(record);
+    }
+
+    let md = summary::markdown(&records, limits, provider, &model_name);
+    let path = out.join("summary.md");
+    std::fs::write(&path, &md).map_err(|e| format!("{}: {e}", path.display()))?;
+    println!("{md}");
+    println!("results: {}", out.display());
+    check_strict(&records, strict)
+}
+
+async fn evaluate<R: Robot, M: Model + Clone>(
+    bench: Bench<R, M>,
+    cases: Vec<eval::Case>,
+    limits: &Limits,
+    strict: bool,
 ) -> Result<(), String> {
     let out = bench.out.clone();
     let total = cases.len();
@@ -176,7 +285,9 @@ async fn evaluate<R: Robot>(
 
     // The scene must be the demo's: robot at the produce counter, both
     // fruits plannable. Fail before the first trial, not in every trial.
-    reset::prepare(&*bench.robot, &bench.reset)
+    bench
+        .reset
+        .prepare(&*bench.robot)
         .await
         .map_err(|e| format!("initial reset: {e}"))?;
     pack_eval::check_scene(&*bench.robot)
@@ -227,10 +338,29 @@ async fn evaluate<R: Robot>(
         }
     }
     // Leave the scene as we found it.
-    reset::prepare(&*bench.robot, &bench.reset)
+    bench
+        .reset
+        .prepare(&*bench.robot)
         .await
         .map_err(|e| format!("final reset: {e}"))?;
     println!("{}", markdown(&records));
     println!("results: {}", out.display());
+    check_strict(&records, strict)
+}
+
+fn check_strict(records: &[eval::Record], strict: bool) -> Result<(), String> {
+    if !strict {
+        return Ok(());
+    }
+    let bad = records
+        .iter()
+        .filter(|r| r.invalid.is_some() || r.ok != Some(true))
+        .count();
+    if bad > 0 {
+        return Err(format!(
+            "{bad} of {} scripted trial(s) failed or were invalid",
+            records.len()
+        ));
+    }
     Ok(())
 }

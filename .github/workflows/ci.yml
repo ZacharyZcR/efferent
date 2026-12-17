@@ -44,6 +44,17 @@ jobs:
       - name: Test
         run: cargo test
 
+      - name: Runtime interrupt eval (built-in sim, scripted model)
+        run: |
+          out=$(mktemp -d)
+          trap 'rm -rf "$out"' EXIT
+          cargo run --bin efferent-eval -- \
+            --robot sim --scripted \
+            --phases pregrasp,lift \
+            --kinds stop,cancel,redirect,resume \
+            --repeat 1 \
+            --out "$out"
+
   speech:
     name: clippy (speech)
     if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'

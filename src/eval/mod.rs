@@ -10,7 +10,7 @@ pub mod metrics;
 pub mod summary;
 pub mod trial;
 
-pub use crate::pack::g1d_supermarket::eval::{ASK, PHASES, phase, reset};
+pub use crate::pack::g1d_supermarket::eval::{ASK, PHASES, ScriptedModel, phase, reset};
 
 use std::fmt;
 use std::str::FromStr;

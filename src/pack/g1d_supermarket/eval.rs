@@ -1,8 +1,14 @@
 //! G1-D supermarket evaluation scenario: utterances, phases, watched objects, scene reset and verdict rules.
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use serde_json::{Value, json};
+
 use crate::Error;
 use crate::eval::metrics::Measured;
 use crate::eval::{Kind, Limits};
+use crate::model::Model;
 use crate::robot::Robot;
 
 use super::skills;
@@ -92,6 +98,83 @@ pub fn judge(kind: Kind, limits: &Limits, m: &Measured) -> (bool, String) {
     match why {
         Some(why) => fail(why),
         None => (true, "ok".into()),
+    }
+}
+
+/// Deterministic scripted model for `efferent-eval` and runtime tests only.
+///
+/// Maps the fixed Chinese evaluation utterances directly to fixed tool calls
+/// (`pick`, `resume`) or a plain acknowledgement. It is intentionally NOT a
+/// CLI `--provider`: it exercises the runtime's interruption semantics without
+/// an API key and must never be compared with real-model evaluation scores.
+#[derive(Clone, Default)]
+pub struct ScriptedModel {
+    next_call: Arc<AtomicU64>,
+}
+
+impl ScriptedModel {
+    fn tool_call(&self, name: &str, arguments: Value) -> Value {
+        let id = self.next_call.fetch_add(1, Ordering::Relaxed) + 1;
+        json!({
+            "role": "assistant",
+            "content": Value::Null,
+            "tool_calls": [{
+                "id": format!("scripted-{id}"),
+                "type": "function",
+                "function": {
+                    "name": name,
+                    "arguments": arguments.to_string(),
+                }
+            }]
+        })
+    }
+
+    fn text(reply: &str) -> Value {
+        json!({
+            "role": "assistant",
+            "content": reply,
+        })
+    }
+}
+
+impl Model for ScriptedModel {
+    fn name(&self) -> &str {
+        "scripted"
+    }
+
+    async fn complete(&self, messages: &[Value], _tools: &Value) -> Result<Value, Error> {
+        let Some(last) = messages.last() else {
+            return Ok(Self::text("好的。"));
+        };
+        if last["role"].as_str() != Some("user") {
+            return Ok(Self::text("好的。"));
+        }
+        let content = last["content"].as_str().unwrap_or("");
+        let first_line = content.lines().next().unwrap_or("");
+        let Some(said) = first_line
+            .strip_prefix("[person, ")
+            .and_then(|s| s.split_once("] "))
+            .map(|(_, text)| text)
+        else {
+            return Ok(Self::text("好的。"));
+        };
+        let (stop, _) = lines(Kind::Stop);
+        let (cancel, _) = lines(Kind::Cancel);
+        let (redirect, _) = lines(Kind::Redirect);
+        let (pause, go_on) = lines(Kind::Resume);
+        if said == ASK {
+            Ok(self.tool_call("pick", json!({"object": "apple"})))
+        } else if said == redirect {
+            Ok(self.tool_call("pick", json!({"object": "tangerine"})))
+        } else if Some(said) == go_on {
+            Ok(self.tool_call("resume", json!({})))
+        } else if said == stop || said == cancel || said == pause {
+            Ok(Self::text("好的。"))
+        } else {
+            Err(Error::new(format!(
+                "scripted eval model: unexpected utterance {said:?}"
+            )))
+        }
     }
 }
 
@@ -274,5 +357,95 @@ pub mod reset {
             assert_eq!(rest(Arm::Left).unwrap(), [0.42, 0.15, 0.87]);
             assert_eq!(rest(Arm::Right).unwrap(), [0.42, -0.15, 0.87]);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn scripted_model_maps_eval_utterances_deterministically() {
+        let model = ScriptedModel::default();
+        let tools = json!([]);
+
+        let ask = model
+            .complete(
+                &[json!({"role": "user", "content": format!("[person, t=0.0s] {ASK}")})],
+                &tools,
+            )
+            .await
+            .unwrap();
+        assert_eq!(ask["tool_calls"][0]["function"]["name"], "pick");
+        assert_eq!(
+            ask["tool_calls"][0]["function"]["arguments"],
+            r#"{"object":"apple"}"#
+        );
+
+        // Follow-up turn after tool result must not re-issue tool calls.
+        let after_tool = model
+            .complete(
+                &[
+                    json!({"role": "user", "content": format!("[person, t=0.0s] {ASK}")}),
+                    ask,
+                    json!({"role": "tool", "tool_call_id": "scripted-1", "content": "started pick"}),
+                ],
+                &tools,
+            )
+            .await
+            .unwrap();
+        assert!(after_tool.get("tool_calls").is_none());
+
+        let (redirect, _) = lines(Kind::Redirect);
+        let red = model
+            .complete(
+                &[json!({"role": "user", "content": format!("[person, t=3.0s] {redirect}\n[runtime] stopped")})],
+                &tools,
+            )
+            .await
+            .unwrap();
+        assert_eq!(red["tool_calls"][0]["function"]["name"], "pick");
+        assert_eq!(
+            red["tool_calls"][0]["function"]["arguments"],
+            r#"{"object":"tangerine"}"#
+        );
+
+        let (pause, go_on) = lines(Kind::Resume);
+        let p = model
+            .complete(
+                &[json!({"role": "user", "content": format!("[person, t=3.0s] {pause}")})],
+                &tools,
+            )
+            .await
+            .unwrap();
+        assert!(p.get("tool_calls").is_none());
+
+        let r = model
+            .complete(
+                &[json!({"role": "user", "content": format!("[person, t=8.0s] {}", go_on.unwrap())})],
+                &tools,
+            )
+            .await
+            .unwrap();
+        assert_eq!(r["tool_calls"][0]["function"]["name"], "resume");
+
+        // Runtime notifications get plain text; unknown person utterances fail loudly.
+        let rt = model
+            .complete(
+                &[json!({"role": "user", "content": "[runtime, t=12.0s] job 1 done"})],
+                &tools,
+            )
+            .await
+            .unwrap();
+        assert!(rt.get("tool_calls").is_none());
+        assert!(
+            model
+                .complete(
+                    &[json!({"role": "user", "content": "[person, t=1.0s] 随便说一句"})],
+                    &tools,
+                )
+                .await
+                .is_err()
+        );
     }
 }

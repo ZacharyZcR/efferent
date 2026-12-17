@@ -19,6 +19,7 @@ use crate::model::{Chat, Model};
 use crate::robot::{Arm, Camera, GoalState, Robot, SceneObject};
 use crate::runner::Runner;
 use crate::session::{Ctx, Heard, Session};
+use crate::sim::SimRobot;
 
 /// Longest wait for the pick to reach the case's phase.
 const PHASE_DEADLINE: Duration = Duration::from_secs(120);
@@ -27,19 +28,44 @@ const TRIAL_DEADLINE: Duration = Duration::from_secs(300);
 const SAMPLE_EVERY: Duration = Duration::from_millis(250);
 use crate::pack::g1d_supermarket::eval::{self as pack_eval, WATCHED};
 
-pub struct Bench<R> {
+/// How an evaluation bench resets the scene between trials.
+pub enum Resetter {
+    Launcher(SceneReset),
+    Sim(Arc<SimRobot>),
+}
+
+impl Resetter {
+    pub fn retries(&self) -> u32 {
+        match self {
+            Resetter::Launcher(r) => r.retries(),
+            Resetter::Sim(_) => 0,
+        }
+    }
+
+    pub async fn prepare<R: Robot>(&self, robot: &R) -> Result<(), Error> {
+        match self {
+            Resetter::Launcher(r) => reset::prepare(robot, r).await,
+            Resetter::Sim(sim) => {
+                sim.reset_scene();
+                Ok(())
+            }
+        }
+    }
+}
+
+pub struct Bench<R, M = Chat> {
     /// The runtime's driver for the backend under test; it has the arms for the whole run.
     pub robot: Arc<R>,
-    /// `launcher` or `dds`, noted in every trial log.
+    /// `launcher`, `dds` or `sim`, noted in every trial log.
     pub backend: &'static str,
-    pub reset: SceneReset,
+    pub reset: Resetter,
     pub provider: &'static str,
-    pub chat: Chat,
+    pub chat: M,
     pub limits: Limits,
     pub out: PathBuf,
 }
 
-pub async fn run<R: Robot>(bench: &Bench<R>, n: usize, case: Case) -> Record {
+pub async fn run<R: Robot, M: Model + Clone>(bench: &Bench<R, M>, n: usize, case: Case) -> Record {
     let began = Instant::now();
     let log = bench.out.join(format!("trial-{n:03}.jsonl"));
     let mut record = Record {
@@ -56,7 +82,7 @@ pub async fn run<R: Robot>(bench: &Bench<R>, n: usize, case: Case) -> Record {
         measured: Default::default(),
     };
     let retries = bench.reset.retries();
-    let prepared = reset::prepare(&*bench.robot, &bench.reset).await;
+    let prepared = bench.reset.prepare(&*bench.robot).await;
     record.reset_retried = bench.reset.retries() > retries;
     let evidence = match prepared {
         Ok(()) => session(bench, case, &log).await,
@@ -87,8 +113,8 @@ struct Evidence {
     rise: BTreeMap<String, f64>,
 }
 
-async fn session<R: Robot>(
-    bench: &Bench<R>,
+async fn session<R: Robot, M: Model + Clone>(
+    bench: &Bench<R, M>,
     case: Case,
     log_path: &Path,
 ) -> Result<Evidence, String> {

@@ -41,6 +41,20 @@ Who has the arms: at start the DDS driver asks the launcher to `release_arms` an
 
 The phase timings below are wall seconds into a phase on either backend. DDS motions are slower, so the same 1.5 s into `pregrasp` finds the DDS arm much earlier on its way (see [dds.md](dds.md)).
 
+### On the built-in simulator (`--robot sim`, CI)
+
+The built-in pure-Rust kinematic simulator (`--robot sim`) implements the same `Robot` driver contract without Isaac Sim, a GPU, or `--launcher`. You can evaluate a real model against it with the usual `--provider` options, or run the runtime-only CI matrix with `--scripted` (no API key):
+
+```sh
+cargo run --bin efferent-eval -- \
+    --robot sim --scripted \
+    --phases pregrasp,lift --kinds stop,cancel,redirect,resume --repeat 1
+```
+
+`--scripted` is an evaluation-only flag (not a CLI `--provider` for `efferent run`) backed by a deterministic rule table that maps the fixed Chinese evaluation utterances straight to fixed tool calls (`pick`, `resume`, or a plain reply). It runs in CI on every push and pull request (4 kinds × 2 phases × 1 repetition, ~22 s wall time with the default observation and pause windows) and exits non-zero if any trial fails or is invalid.
+
+**Important:** `--scripted` tests **runtime** interruption semantics (cancel confirmation, hold stillness, stale-target suppression, redirect, and resume from the interrupted step), **not** model capability or language understanding. Do not compare `--scripted` pass rates or latencies with real-model results on Isaac Sim or DDS.
+
 Before the first trial it homes both arms, resets the objects and checks that an apple and a tangerine can be planned; if not (robot not at the counter) it stops. After the last trial it homes and resets again. Ctrl-C ends the trial in progress the normal way (stop, hold) and starts no new one. Three invalid trials in a row stop the run.
 
 Output in the run directory:
