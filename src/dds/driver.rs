@@ -126,8 +126,9 @@ struct Goal {
     arm: usize,
     status: &'static str,
     message: String,
-    target: Pose,
+    target: Option<Pose>,
     err: Option<(f64, f64)>,
+    result: Value,
 }
 
 /// A straight TCP line as joint waypoints (IK at evenly spaced poses), timed by a quintic (minimum-jerk) profile
@@ -172,11 +173,11 @@ const REFINE: usize = 8;
 
 #[derive(Clone, Copy)]
 struct Grip {
+    goal: u64,
     from: f64,
     to: f64,
     t0: u32,
     still_since: Option<u32>,
-    done: bool,
 }
 
 /// After a cancel: when did the arm stop moving?
@@ -290,6 +291,9 @@ impl Core {
             if let Some(m) = self.motion[arm].take() {
                 self.finish(m.goal, "aborted", why.into());
             }
+            if let Some(g) = self.grip[arm].take() {
+                self.finish(g.goal, "aborted", why.into());
+            }
         }
         self.fault = Some(why.into());
         self.events
@@ -317,6 +321,15 @@ impl Core {
                         );
                         self.events
                             .push(("dds_stale", json!({"goal": goal_id(m.goal)})));
+                    }
+                    if let Some(g) = self.grip[arm].take() {
+                        self.finish(
+                            g.goal,
+                            "aborted",
+                            "robot state lost: holding the last setpoint".into(),
+                        );
+                        self.events
+                            .push(("dds_stale", json!({"goal": goal_id(g.goal)})));
                     }
                 }
             }
@@ -376,7 +389,7 @@ impl Core {
         if elapsed < m.duration_ms {
             return;
         }
-        let target = self.goals[&m.goal].target;
+        let target = self.goals[&m.goal].target.unwrap();
         let (pos, rot) = self.tcp_error(arm, &target);
         if let Some(g) = self.goals.get_mut(&m.goal) {
             g.err = Some((pos, rot));
@@ -404,20 +417,38 @@ impl Core {
             let Some(mut grip) = self.grip[g] else {
                 continue;
             };
-            if grip.done {
-                continue;
-            }
             let t = tick.wrapping_sub(grip.t0);
             let s = (f64::from(t) / f64::from(self.cfg.grip_ramp_ms)).min(1.0);
             self.grip_q[g] = grip.from + s * (grip.to - grip.from);
+            let mut done = false;
             if s >= 1.0 && self.state.dq[slot].abs() < STILL {
                 let since = *grip.still_since.get_or_insert(tick);
-                grip.done = tick.wrapping_sub(since) >= self.cfg.grip_still_ms;
+                done = tick.wrapping_sub(since) >= self.cfg.grip_still_ms;
             } else {
                 grip.still_since = None;
             }
-            grip.done |= t > self.cfg.grip_ramp_ms + self.cfg.grip_timeout_ms;
-            self.grip[g] = Some(grip);
+            done |= t > self.cfg.grip_ramp_ms + self.cfg.grip_timeout_ms;
+            if done {
+                let width = |q: f64| (q / DEX1_OPEN_Q * DEX1_FULL_WIDTH * 1e4).round() / 1e4;
+                let measured = width(f64::from(self.state.q[slot]));
+                let commanded = width(grip.to);
+                let result = json!({
+                    "commanded_m": commanded,
+                    "measured_m": measured,
+                    "holding": measured - commanded > 0.003,
+                });
+                if let Some(goal) = self.goals.get_mut(&grip.goal) {
+                    goal.result = result;
+                }
+                self.finish(
+                    grip.goal,
+                    "succeeded",
+                    format!("gripper at {measured:.4} m"),
+                );
+                self.grip[g] = None;
+            } else {
+                self.grip[g] = Some(grip);
+            }
         }
     }
 
@@ -545,8 +576,9 @@ impl Core {
                 arm: a,
                 status: "executing",
                 message: String::new(),
-                target,
+                target: Some(target),
                 err: None,
+                result: Value::Null,
             },
         );
         while self.goals.len() > KEPT_GOALS {
@@ -555,7 +587,7 @@ impl Core {
         Ok(goal_id(id))
     }
 
-    /// Freeze the goal's arm at its current setpoint. Returns the final status and the frame count to wait for.
+    /// Freeze the goal's arm or gripper at its current setpoint. Returns the final status and the frame count to wait for.
     fn cancel(&mut self, id: u64, now: Instant) -> Result<(&'static str, u64), Error> {
         let g = self
             .goals
@@ -575,6 +607,17 @@ impl Core {
                 "dds_freeze",
                 json!({"goal": goal_id(id), "tick": self.state.tick}),
             ));
+        } else if self.grip[arm].as_ref().is_some_and(|gr| gr.goal == id) {
+            self.grip[arm] = None; // grip_q stays where the last frame put it
+            self.finish(
+                id,
+                "canceled",
+                "canceled: the gripper holds where it is".into(),
+            );
+            self.events.push((
+                "dds_freeze",
+                json!({"goal": goal_id(id), "tick": self.state.tick, "grip_q": (self.grip_q[arm] * 1e3).round() / 1e3}),
+            ));
         }
         Ok((self.goals[&id].status, self.sent))
     }
@@ -591,35 +634,45 @@ impl Core {
                 Value::Null,
                 |(mm, _)| json!({ARMS[g.arm].name(): (mm * 100.0).round() / 100.0}),
             ),
+            result: g.result.clone(),
         })
     }
 
-    fn start_grip(&mut self, arm: Arm, close: bool) -> Result<(), Error> {
+    fn start_grip(&mut self, arm: Arm, close: bool) -> Result<String, Error> {
         self.ready()?;
         let g = side(arm);
+        if let Some(old) = self.grip[g].take() {
+            self.finish(
+                old.goal,
+                "preempted",
+                "preempted by a newer grip goal".into(),
+            );
+        }
+        let id = self.next_goal;
+        self.next_goal += 1;
         let to = if close { 0.0 } else { DEX1_OPEN_Q };
         self.grip[g] = Some(Grip {
+            goal: id,
             from: self.grip_q[g],
             to,
             t0: self.state.tick,
             still_since: None,
-            done: false,
         });
-        Ok(())
-    }
-
-    fn grip_result(&self, arm: Arm) -> Option<Value> {
-        let g = side(arm);
-        let grip = self.grip[g]?;
-        if !grip.done {
-            return None;
+        self.goals.insert(
+            id,
+            Goal {
+                arm: g,
+                status: "executing",
+                message: String::new(),
+                target: None,
+                err: None,
+                result: Value::Null,
+            },
+        );
+        while self.goals.len() > KEPT_GOALS {
+            self.goals.pop_first();
         }
-        let width = |q: f64| (q / DEX1_OPEN_Q * DEX1_FULL_WIDTH * 1e4).round() / 1e4;
-        let measured = width(f64::from(self.state.q[DEX1[g]]));
-        let commanded = width(grip.to);
-        Some(
-            json!({"commanded_m": commanded, "measured_m": measured, "holding": measured - commanded > 0.003}),
-        )
+        Ok(goal_id(id))
     }
 
     fn pose_state(&self) -> Value {
@@ -790,18 +843,8 @@ impl Robot for DdsRobot {
         Ok(status.to_string())
     }
 
-    async fn grip(&self, arm: Arm, close: bool) -> Result<Value, Error> {
-        self.core().start_grip(arm, close)?;
-        loop {
-            {
-                let c = self.core();
-                if let Some(r) = c.grip_result(arm) {
-                    return Ok(r);
-                }
-                c.ready()?;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
+    async fn grip(&self, arm: Arm, close: bool) -> Result<String, Error> {
+        self.core().start_grip(arm, close)
     }
 
     async fn find(&self, query: &str) -> Result<Vec<SceneObject>, Error> {
@@ -1291,18 +1334,59 @@ mod tests {
     async fn grippers_report_the_measured_opening() {
         let bus = FakeBus::new();
         let robot = start(&bus);
-        let r = robot.grip(Arm::Right, true).await.unwrap();
+        let id = robot.grip(Arm::Right, true).await.unwrap();
+        let g = wait_final(&robot, &id).await;
+        assert_eq!(g.status, "succeeded");
         assert_eq!(
-            r,
+            g.result,
             json!({"commanded_m": 0.0, "measured_m": 0.0, "holding": false})
         );
         bus.w().stuck.push(DEX1[0]); // something between the left fingers
         bus.w().q[DEX1[0]] = 2.7;
-        let r = robot.grip(Arm::Left, true).await.unwrap();
-        assert_eq!(r["holding"], true, "{r}");
-        assert_eq!(r["measured_m"], 0.041);
-        let r = robot.grip(Arm::Right, false).await.unwrap();
-        assert_eq!(r["commanded_m"], 0.082);
+        let id = robot.grip(Arm::Left, true).await.unwrap();
+        let g = wait_final(&robot, &id).await;
+        assert_eq!(g.status, "succeeded");
+        assert_eq!(g.result["holding"], true, "{}", g.result);
+        assert_eq!(g.result["measured_m"], 0.041);
+        let id = robot.grip(Arm::Right, false).await.unwrap();
+        let g = wait_final(&robot, &id).await;
+        assert_eq!(g.status, "succeeded");
+        assert_eq!(g.result["commanded_m"], 0.082);
+    }
+
+    #[tokio::test]
+    async fn cancel_grip_freezes_at_current_opening() {
+        let bus = FakeBus::new();
+        let robot = start(&bus);
+        let id = robot.grip(Arm::Right, true).await.unwrap();
+        // Wait until the right gripper has ramped partway from DEX1_OPEN_Q (5.4) toward 0.0.
+        for _ in 0..200 {
+            if f64::from(bus.w().q[DEX1[1]]) < 4.0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        assert_eq!(robot.cancel_goal(&id).await.unwrap(), "canceled");
+        let frozen = bus.w().sent.last().unwrap().motor_cmd[DEX1[1]].q;
+        assert!(
+            frozen > 0.5 && frozen < 5.0,
+            "expected mid-stroke freeze, got q={frozen}"
+        );
+        let before = bus.w().sent.len();
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        let later = bus.w().sent[before..].to_vec();
+        assert!(!later.is_empty());
+        for cmd in &later {
+            assert!(
+                (cmd.motor_cmd[DEX1[1]].q - frozen).abs() < 1e-4,
+                "gripper kept closing after cancel: {} vs {frozen}",
+                cmd.motor_cmd[DEX1[1]].q
+            );
+        }
+        assert_eq!(
+            robot.goal(&id, Duration::ZERO).await.unwrap().status,
+            "canceled"
+        );
     }
 
     #[test]

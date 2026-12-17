@@ -22,7 +22,7 @@ use std::time::{Duration, Instant};
 
 use serde::Serialize;
 use serde_json::{Value, json};
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{Notify, mpsc, oneshot};
 use tokio::task::JoinHandle;
 
 use crate::Error;
@@ -105,6 +105,7 @@ struct Job {
     kind: &'static str,
     info: Value,
     cancel: Arc<AtomicBool>,
+    cancel_notify: Arc<Notify>,
     status: Arc<Mutex<Status>>,
     handle: JoinHandle<()>,
 }
@@ -200,6 +201,7 @@ impl<R: Robot> Runner<R> {
         inner.next_id += 1;
         let id = inner.next_id;
         let cancel = Arc::new(AtomicBool::new(false));
+        let cancel_notify = Arc::new(Notify::new());
         let status = Arc::new(Mutex::new(Status::default()));
         let tail = inner.tail.take();
         let (kind, info) = (plan.kind(), plan.info().clone());
@@ -208,6 +210,7 @@ impl<R: Robot> Runner<R> {
             robot: self.robot.clone(),
             events: self.events.clone(),
             cancel: cancel.clone(),
+            cancel_notify: cancel_notify.clone(),
             status: status.clone(),
             blocked: self.blocked.clone(),
             cancel_timeout: self.cancel_timeout,
@@ -232,6 +235,7 @@ impl<R: Robot> Runner<R> {
             kind,
             info,
             cancel,
+            cancel_notify,
             status,
             handle,
         });
@@ -264,10 +268,12 @@ impl<R: Robot> Runner<R> {
                 kind,
                 info,
                 cancel,
+                cancel_notify,
                 status,
                 handle,
             } = inner.current.take()?;
             cancel.store(true, Ordering::SeqCst);
+            cancel_notify.notify_one();
             let (goal, in_flight, phase, progress) = {
                 let mut s = status.lock().unwrap();
                 (s.goal.take(), s.in_flight, s.phase, s.progress.clone())
@@ -368,6 +374,7 @@ struct Work<R> {
     robot: Arc<R>,
     events: mpsc::UnboundedSender<Event>,
     cancel: Arc<AtomicBool>,
+    cancel_notify: Arc<Notify>,
     status: Arc<Mutex<Status>>,
     blocked: Block,
     cancel_timeout: Duration,
@@ -395,18 +402,12 @@ impl<R: Robot> Work<R> {
                 status: "started".into(),
                 pos_err_mm: Value::Null,
             });
-            let done = match &step.action {
-                Action::Grip { arm, close } => {
-                    self.robot.grip(*arm, *close).await.map(|g| gripper = g)
+            match self.run_goal(step.phase, &step.action).await {
+                Ok(result) => {
+                    if matches!(step.action, Action::Grip { .. }) {
+                        gripper = result;
+                    }
                 }
-                Action::Move {
-                    arm,
-                    pos,
-                    quat_xyzw,
-                } => self.reach(step.phase, *arm, *pos, *quat_xyzw).await,
-            };
-            match done {
-                Ok(()) => {}
                 Err(_) if self.cancelled() => return Outcome::Cancelled,
                 Err(e) => return self.failed(e).await,
             }
@@ -419,15 +420,16 @@ impl<R: Robot> Work<R> {
         }
     }
 
-    async fn reach(
-        &self,
-        phase: &'static str,
-        arm: crate::robot::Arm,
-        pos: [f64; 3],
-        quat: [f64; 4],
-    ) -> Result<(), Error> {
+    async fn run_goal(&self, phase: &'static str, action: &Action) -> Result<Value, Error> {
         self.status.lock().unwrap().in_flight = true;
-        let sent = self.robot.move_ee(arm, pos, quat).await;
+        let sent = match *action {
+            Action::Move {
+                arm,
+                pos,
+                quat_xyzw,
+            } => self.robot.move_ee(arm, pos, quat_xyzw).await,
+            Action::Grip { arm, close } => self.robot.grip(arm, close).await,
+        };
         let goal = {
             let mut s = self.status.lock().unwrap();
             let goal = match sent {
@@ -446,7 +448,7 @@ impl<R: Robot> Work<R> {
             }
         };
         if let Some(goal) = goal {
-            // Stopped while move_ee was in flight: cancel exactly this goal.
+            // Stopped while the start command was in flight: cancel exactly this goal.
             self.cancel_own(&goal).await;
             return Err(Error::new("cancelled"));
         }
@@ -455,7 +457,11 @@ impl<R: Robot> Work<R> {
             let Some(id) = id else {
                 return Err(Error::new("cancelled")); // stop() took the goal and cancelled it
             };
-            let g = self.robot.goal(&id, POLL).await;
+            let g = tokio::select! {
+                biased;
+                () = self.cancel_notify.notified() => Err(Error::new("cancelled")),
+                g = self.robot.goal(&id, POLL) => g,
+            };
             if self.cancelled() {
                 let mine = {
                     let mut s = self.status.lock().unwrap();
@@ -479,7 +485,7 @@ impl<R: Robot> Work<R> {
             if g.is_final() {
                 self.status.lock().unwrap().goal = None;
                 return match g.status.as_str() {
-                    "succeeded" => Ok(()),
+                    "succeeded" => Ok(g.result),
                     other => Err(Error::new(format!("{phase}: {other} {}", g.message))),
                 };
             }
@@ -578,7 +584,7 @@ pub(crate) mod tests {
         pub gate: Option<Semaphore>,
         /// When set, holds `cancel_goal` in flight.
         pub cancel_gate: Option<Semaphore>,
-        pub goals: Mutex<Vec<(String, String)>>,
+        pub goals: Arc<Mutex<Vec<(String, String, Value)>>>,
         pub objects: Vec<SceneObject>,
         /// How long `find` takes.
         pub find_delay: Duration,
@@ -589,6 +595,8 @@ pub(crate) mod tests {
         pub lost: AtomicBool,
         /// The next this many `goal` polls fail; the goal keeps running.
         pub goal_errors: std::sync::atomic::AtomicUsize,
+        /// How long a grip motion runs before completing on its own.
+        pub grip_delay: Duration,
     }
 
     impl Fake {
@@ -605,6 +613,23 @@ pub(crate) mod tests {
 
         pub fn commands(&self) -> Vec<String> {
             self.log.lock().unwrap().clone()
+        }
+
+        pub fn goal_status(&self, id: &str) -> String {
+            self.goals
+                .lock()
+                .unwrap()
+                .iter()
+                .find(|g| g.0 == id)
+                .unwrap()
+                .1
+                .clone()
+        }
+
+        pub fn set_goal_status(&self, id: &str, status: &str) {
+            for g in self.goals.lock().unwrap().iter_mut().filter(|g| g.0 == id) {
+                g.1 = status.into();
+            }
         }
 
         fn reachable(&self, command: Option<&str>) -> Result<(), Error> {
@@ -627,12 +652,18 @@ pub(crate) mod tests {
     impl Robot for Fake {
         async fn move_ee(&self, arm: Arm, pos: [f64; 3], _q: [f64; 4]) -> Result<String, Error> {
             self.reachable(Some("move_ee"))?;
-            let id = format!("g{}", self.goals.lock().unwrap().len() + 1);
+            let id = {
+                let mut goals = self.goals.lock().unwrap();
+                let n = goals
+                    .iter()
+                    .filter(|g| g.0.starts_with('g') && !g.0.starts_with("grip"))
+                    .count()
+                    + 1;
+                let id = format!("g{n}");
+                goals.push((id.clone(), "executing".into(), Value::Null));
+                id
+            };
             self.record(format!("move_ee {id} {} {pos:?}", arm.name()));
-            self.goals
-                .lock()
-                .unwrap()
-                .push((id.clone(), "executing".into()));
             self.pass().await;
             self.record(format!("move_ee {id} returned"));
             Ok(id)
@@ -646,19 +677,19 @@ pub(crate) mod tests {
                 self.goal_errors.store(errors - 1, Ordering::SeqCst);
                 return Err(Error::new("get_goal: launcher answered 500 without JSON"));
             }
-            let status = self
+            let (status, result) = self
                 .goals
                 .lock()
                 .unwrap()
                 .iter()
                 .find(|g| g.0 == id)
-                .unwrap()
-                .1
-                .clone();
+                .map(|g| (g.1.clone(), g.2.clone()))
+                .unwrap();
             Ok(GoalState {
                 status,
                 message: String::new(),
                 pos_err_mm: Value::Null,
+                result,
             })
         }
 
@@ -678,8 +709,20 @@ pub(crate) mod tests {
             Ok("canceled".into())
         }
 
-        async fn grip(&self, arm: Arm, close: bool) -> Result<Value, Error> {
+        async fn grip(&self, arm: Arm, close: bool) -> Result<String, Error> {
             self.reachable(Some("grip"))?;
+            let id = {
+                let mut goals = self.goals.lock().unwrap();
+                let n = goals.iter().filter(|g| g.0.starts_with("grip")).count() + 1;
+                let id = format!("grip{n}");
+                let status = if self.grip_delay.is_zero() {
+                    "succeeded"
+                } else {
+                    "executing"
+                };
+                goals.push((id.clone(), status.into(), json!({"holding": close})));
+                id
+            };
             self.record(format!(
                 "grip {} {}",
                 arm.name(),
@@ -687,7 +730,20 @@ pub(crate) mod tests {
             ));
             self.pass().await;
             self.record("grip returned".into());
-            Ok(json!({"holding": close}))
+            if !self.grip_delay.is_zero() {
+                let goals = self.goals.clone();
+                let id_bg = id.clone();
+                let delay = self.grip_delay;
+                tokio::spawn(async move {
+                    tokio::time::sleep(delay).await;
+                    for g in goals.lock().unwrap().iter_mut().filter(|g| g.0 == id_bg) {
+                        if g.1 == "executing" {
+                            g.1 = "succeeded".into();
+                        }
+                    }
+                });
+            }
+            Ok(id)
         }
 
         async fn find(&self, query: &str) -> Result<Vec<SceneObject>, Error> {
@@ -799,10 +855,14 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn a_new_job_waits_until_the_stopped_one_has_exited() {
         let (robot, runner, mut rx) = setup(Fake::gated());
+        let runner = Arc::new(runner);
         let old = runner.start(0, apple()).unwrap();
-        until(|| robot.commands() == ["grip left open"]).await; // old job blocked in a grip
-        let stopped = runner.stop().await.unwrap();
-        assert!(stopped.hold.contains("no arm goal"));
+        until(|| robot.commands() == ["grip left open"]).await; // old job blocked with grip in flight
+        let stopping = tokio::spawn({
+            let runner = runner.clone();
+            async move { runner.stop().await }
+        });
+        until(|| runner.busy().is_none()).await;
         let new = runner.start(0, tangerine()).unwrap();
         tokio::time::sleep(Duration::from_millis(30)).await;
         assert_eq!(
@@ -811,6 +871,8 @@ pub(crate) mod tests {
             "new job must not send while the old one is in flight"
         );
         robot.gate.as_ref().unwrap().add_permits(10);
+        let stopped = stopping.await.unwrap().unwrap();
+        assert!(stopped.hold.contains("grip1 canceled"), "{}", stopped.hold);
         assert_eq!(ended(&mut rx, old).await, Outcome::Cancelled);
         until(|| {
             robot
@@ -821,8 +883,13 @@ pub(crate) mod tests {
         .await;
         let log = robot.commands();
         assert_eq!(
-            &log[..3],
-            ["grip left open", "grip returned", "grip right open"]
+            &log[..4],
+            [
+                "grip left open",
+                "grip returned",
+                "cancel_goal grip1",
+                "grip right open"
+            ]
         );
         assert!(
             !log.iter().any(|l| l.contains(" left [")),
@@ -857,7 +924,7 @@ pub(crate) mod tests {
         runner.drain().await;
         let log = robot.commands();
         assert_eq!(log.last().unwrap(), "cancel_goal g1", "{log:?}");
-        assert_eq!(robot.goals.lock().unwrap()[0].1, "canceled");
+        assert_eq!(robot.goal_status("g1"), "canceled");
     }
 
     #[tokio::test]
@@ -908,7 +975,7 @@ pub(crate) mod tests {
         assert!(runner.start(0, tangerine()).is_err());
         robot.refuse_cancel.store(false, Ordering::SeqCst);
         runner.confirm().await.unwrap();
-        assert_eq!(robot.goals.lock().unwrap()[0].1, "canceled");
+        assert_eq!(robot.goal_status("g1"), "canceled");
         runner.start(0, tangerine()).unwrap();
         runner.stop().await;
     }
@@ -938,7 +1005,7 @@ pub(crate) mod tests {
             "goal still executing, cancel hangs"
         );
         // The late goal ends on its own; the runner sees it and lets go.
-        robot.goals.lock().unwrap()[0].1 = "succeeded".into();
+        robot.set_goal_status("g1", "succeeded");
         runner.confirm().await.unwrap();
         runner.start(0, tangerine()).unwrap();
         robot.cancel_gate.as_ref().unwrap().add_permits(10);
@@ -994,7 +1061,7 @@ pub(crate) mod tests {
         robot.lost.store(false, Ordering::SeqCst);
         runner.confirm().await.unwrap();
         assert_eq!(
-            robot.goals.lock().unwrap()[0].1,
+            robot.goal_status("g1"),
             "canceled",
             "the goal left running was cancelled once the robot was back"
         );
@@ -1011,7 +1078,7 @@ pub(crate) mod tests {
         let outcome = ended(&mut rx, job).await;
         assert!(matches!(outcome, Outcome::Failed { .. }), "{outcome:?}");
         assert_eq!(robot.commands().last().unwrap(), "cancel_goal g1");
-        assert_eq!(robot.goals.lock().unwrap()[0].1, "canceled");
+        assert_eq!(robot.goal_status("g1"), "canceled");
         assert!(runner.finish(job));
         runner.start(0, tangerine()).unwrap();
         runner.stop().await;
@@ -1034,7 +1101,7 @@ pub(crate) mod tests {
         assert!(refused.contains("not confirmed"), "{refused}");
         robot.refuse_cancel.store(false, Ordering::SeqCst);
         runner.confirm().await.unwrap();
-        assert_eq!(robot.goals.lock().unwrap()[0].1, "canceled");
+        assert_eq!(robot.goal_status("g1"), "canceled");
         runner.start(0, tangerine()).unwrap();
         runner.stop().await;
     }
@@ -1053,5 +1120,74 @@ pub(crate) mod tests {
         let (robot, _runner, _rx) = setup(fake);
         assert!(skill::pick(&*robot, "apple").await.is_err());
         assert_eq!(robot.commands(), ["find apple"]);
+    }
+
+    #[tokio::test]
+    async fn stop_during_grip_cancels_immediately_and_next_job_does_not_wait() {
+        let fake = Fake {
+            grip_delay: Duration::from_secs(2),
+            ..Fake::default()
+        };
+        let (robot, runner, mut rx) = setup(fake);
+        let old = runner
+            .start(0, skill::gripper(Arm::Right, true).unwrap())
+            .unwrap();
+        until(|| robot.commands().iter().any(|l| l.starts_with("grip "))).await;
+        let t0 = Instant::now();
+        let stopped = runner.stop().await.unwrap();
+        assert!(stopped.confirmed);
+        assert!(
+            t0.elapsed() < Duration::from_millis(500),
+            "stop waited {:?}",
+            t0.elapsed()
+        );
+        assert_eq!(ended(&mut rx, old).await, Outcome::Cancelled);
+        assert!(
+            t0.elapsed() < Duration::from_millis(500),
+            "old grip job did not exit promptly: {:?}",
+            t0.elapsed()
+        );
+        assert!(
+            robot
+                .commands()
+                .iter()
+                .any(|l| l.starts_with("cancel_goal ")),
+            "grip was never cancelled: {:?}",
+            robot.commands()
+        );
+        let new = runner.start(0, skill::home(Arm::Left).unwrap()).unwrap();
+        until(|| robot.commands().iter().any(|l| l.contains("left open"))).await;
+        assert!(
+            t0.elapsed() < Duration::from_millis(500),
+            "new job waited for the old grip: {:?}",
+            t0.elapsed()
+        );
+        runner.stop().await;
+        let _ = new;
+    }
+
+    #[tokio::test]
+    async fn a_refused_grip_cancel_is_unconfirmed_and_blocks_motion_until_confirmed() {
+        let fake = Fake {
+            grip_delay: Duration::from_secs(2),
+            refuse_cancel: AtomicBool::new(true),
+            ..Fake::default()
+        };
+        let (robot, runner, mut rx) = setup(fake);
+        let job = runner
+            .start(0, skill::gripper(Arm::Right, true).unwrap())
+            .unwrap();
+        until(|| robot.commands().iter().any(|l| l == "grip returned")).await;
+        let stopped = runner.stop().await.unwrap();
+        assert!(!stopped.confirmed);
+        assert!(stopped.hold.contains("not confirmed"), "{}", stopped.hold);
+        assert_eq!(ended(&mut rx, job).await, Outcome::Cancelled);
+        assert!(runner.start(0, skill::home(Arm::Left).unwrap()).is_err());
+        assert!(runner.confirm().await.is_err());
+        robot.refuse_cancel.store(false, Ordering::SeqCst);
+        runner.confirm().await.unwrap();
+        assert_eq!(robot.goal_status("grip1"), "canceled");
+        runner.start(0, skill::home(Arm::Left).unwrap()).unwrap();
+        runner.stop().await;
     }
 }

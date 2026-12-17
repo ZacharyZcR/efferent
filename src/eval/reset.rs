@@ -92,24 +92,20 @@ pub async fn prepare<R: Robot>(robot: &R, reset: &SceneReset) -> Result<(), Erro
 
 async fn home<R: Robot>(robot: &R, arm: Arm) -> Result<(), Error> {
     for step in skill::home(arm)?.steps() {
-        match step.action {
-            Action::Grip { arm, close } => {
-                robot.grip(arm, close).await?;
-            }
+        let id = match step.action {
+            Action::Grip { arm, close } => robot.grip(arm, close).await?,
             Action::Move {
                 arm,
                 pos,
                 quat_xyzw,
-            } => {
-                let id = robot.move_ee(arm, pos, quat_xyzw).await?;
-                let mut g = robot.goal(&id, Duration::from_secs(30)).await?;
-                while !g.is_final() {
-                    g = robot.goal(&id, Duration::from_secs(30)).await?;
-                }
-                if g.status != "succeeded" {
-                    return Err(Error::new(format!("home {}: {}", arm.name(), g.status)));
-                }
-            }
+            } => robot.move_ee(arm, pos, quat_xyzw).await?,
+        };
+        let mut g = robot.goal(&id, Duration::from_secs(30)).await?;
+        while !g.is_final() {
+            g = robot.goal(&id, Duration::from_secs(30)).await?;
+        }
+        if g.status != "succeeded" {
+            return Err(Error::new(format!("home {}: {}", arm.name(), g.status)));
         }
     }
     Ok(())

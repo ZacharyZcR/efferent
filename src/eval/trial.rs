@@ -275,7 +275,7 @@ impl<R: Robot> Robot for Recorder<R> {
         self.inner.cancel_goal(id).await
     }
 
-    async fn grip(&self, arm: Arm, close: bool) -> Result<Value, Error> {
+    async fn grip(&self, arm: Arm, close: bool) -> Result<String, Error> {
         self.note(if close { "close" } else { "open" }, arm, None);
         self.inner.grip(arm, close).await
     }

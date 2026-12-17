@@ -610,3 +610,47 @@ async fn a_lost_robot_aborts_the_job_and_the_model_is_told() {
         h.timeline()
     );
 }
+
+#[tokio::test]
+async fn speaking_during_grip_stops_immediately_and_replans() {
+    let fake = Fake {
+        grip_delay: Duration::from_secs(2),
+        ..fruit()
+    };
+    let h = Harness::start(
+        fake,
+        vec![
+            (
+                0,
+                calls(&[("c1", "grip", json!({"arm": "right", "action": "close"}))]),
+            ),
+            (0, calls(&[("c2", "home", json!({"arm": "left"}))])),
+        ],
+    );
+    h.say("close the right gripper").await;
+    h.until("grip returned").await;
+    let t0 = Instant::now();
+    h.say("stop, home the left arm instead").await;
+    h.until("grip left open").await;
+    assert!(
+        t0.elapsed() < Duration::from_millis(500),
+        "replan after interrupting a grip waited {:?}",
+        t0.elapsed()
+    );
+    let cancel = h.at("cancel_goal grip1").expect("grip1 was cancelled");
+    let next = h.at("grip left open").unwrap();
+    assert!(
+        cancel < next,
+        "old grip cancelled before new job starts: {:?}",
+        h.timeline()
+    );
+    assert_eq!(
+        h.timeline()
+            .iter()
+            .filter(|l| l.starts_with("grip right "))
+            .count(),
+        1,
+        "no further right-gripper commands after cancel: {:?}",
+        h.timeline()
+    );
+}
