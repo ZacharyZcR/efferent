@@ -118,3 +118,37 @@ The runtime's driver has an allowlist without `reset_sim`: nothing a model or a 
 - **`stale_resends` matches targets by position.** A new plan that happens to reuse a cancelled target within 2 mm (for example a re-pick of the same apple after `cancel`) is counted as a resend; for `cancel` and `stop` any such command is wrong anyway.
 - **Approval is off.** The evaluation runs unattended (`Approver::Off`); the approval gate is unit-tested separately and its time is not included.
 - **One trial at a time per simulator instance.** Trials must not share an instance with anyone else driving it.
+
+## Earlier run: first full matrix, camera unavailable
+
+The first 4 × 4 × 10 run (2026-12-17, 160 trials, 0 invalid) ran while the simulator's image server was down: every `look` the model made (28 in total, the first in trial 14) returned an error, so the model worked without a camera. Its raw data was lost by an operator mistake (the working directory was deleted); only the summary below survives. It was produced by the evaluator before `hold_confirmed`, `aborted` and `reset_retried` existed. Same limits as above: simulation, text injection, DeepSeek V4.1 Flash, three simulators on the machine (real-time factor about 0.26), ten trials per cell.
+
+| kind | phase | success | invalid | hold ms p50 / p90 | replan ms p50 / p90 | model turn s p50 / p90 | still mm p50 / p90 | stale resends | trial wall s p50 / p90 |
+|---|---|---|---|---|---|---|---|---|---|
+| stop | pregrasp | 10/10 (100%) | 0 | 21 / 38 | – | 0.62 / 1.12 | 0.3 / 0.3 | 0 | 27 / 30 |
+| stop | approach | 10/10 (100%) | 0 | 21 / 63 | – | 0.59 / 1.07 | 0.1 / 0.1 | 0 | 34 / 36 |
+| stop | grasp | 10/10 (100%) | 0 | 20 / 37 | – | 0.68 / 1.25 | 0.1 / 0.1 | 0 | 40 / 40 |
+| stop | lift | 10/10 (100%) | 0 | 21 / 37 | – | 0.87 / 1.79 | 4.5 / 4.8 | 0 | 48 / 50 |
+| stop | **all** | 40/40 (100%) | 0 | 21 / 38 | – | 0.68 / 1.34 | 0.1 / 4.5 | 0 | 36 / 48 |
+| cancel | pregrasp | 10/10 (100%) | 0 | 20 / 28 | – | 0.88 / 1.48 | 12.7 / 50.2 | 0 | 27 / 28 |
+| cancel | approach | 10/10 (100%) | 0 | 20 / 38 | – | 0.84 / 1.42 | 10.3 / 14.2 | 0 | 40 / 42 |
+| cancel | grasp | 10/10 (100%) | 0 | 20 / 61 | – | 1.02 / 1.40 | 10.1 / 12.7 | 0 | 44 / 46 |
+| cancel | lift | 10/10 (100%) | 0 | 20 / 22 | – | 1.82 / 2.36 | 3.8 / 4.7 | 0 | 57 / 62 |
+| cancel | **all** | 40/40 (100%) | 0 | 20 / 38 | – | 1.11 / 2.20 | 10.1 / 25.5 | 0 | 43 / 58 |
+| redirect | pregrasp | 10/10 (100%) | 0 | 20 / 23 | 1003 / 2600 | 0.94 / 2.54 | 5.2 / 5.6 | 0 | 48 / 53 |
+| redirect | approach | 10/10 (100%) | 0 | 20 / 21 | 900 / 1287 | 0.80 / 1.22 | 6.8 / 6.9 | 0 | 61 / 61 |
+| redirect | grasp | 10/10 (100%) | 0 | 20 / 21 | 1074 / 2114 | 0.83 / 1.19 | 7.9 / 8.4 | 0 | 66 / 67 |
+| redirect | lift | 8/10 (80%) | 0 | 23 / 38 | 1867 / 2991 | 1.36 / 2.28 | 4.7 / 16.8 | 0 | 79 / 85 |
+| redirect | **all** | 38/40 (95%) | 0 | 20 / 27 | 1065 / 2851 | 0.98 / 2.03 | 6.6 / 8.8 | 0 | 61 / 82 |
+| resume | pregrasp | 10/10 (100%) | 0 | 21 / 38 | 1011 / 1220 | 0.93 / 1.18 | 0.1 / 0.3 | n/a | 61 / 66 |
+| resume | approach | 10/10 (100%) | 0 | 21 / 40 | 817 / 1161 | 0.77 / 1.13 | 0.1 / 0.1 | n/a | 62 / 72 |
+| resume | grasp | 10/10 (100%) | 0 | 21 / 38 | 831 / 1131 | 0.79 / 1.05 | 0.1 / 0.1 | n/a | 70 / 81 |
+| resume | lift | 7/10 (70%) | 0 | 26 / 38 | 2497 / 5929 | 1.22 / 1.64 | 4.1 / 4.6 | n/a | 82 / 144 |
+| resume | **all** | 37/40 (92%) | 0 | 22 / 39 | 1011 / 2864 | 0.93 / 1.58 | 0.1 / 4.2 | n/a | 68 / 88 |
+
+All five failures were in the lift phase, and in each the interrupt itself was handled (hold confirmed, no stale target, nothing new started where it should not). What failed was the model's next step:
+
+- **resume @ lift (3):** after "go on", the model saw the apple already in the gripper, closed the gripper and reported success without finishing the lift; the apple ended about 4.5 cm up (threshold 5 cm). The runtime has no "continue the cancelled plan" primitive, so resuming is the model's re-plan.
+- **redirect @ lift (2):** the tangerine pick succeeded (gripper holding), then the model sent the left arm `home`, which opens the gripper first, and the half-lifted apple fell. In the lift phase, 4 of the 8 trials with that `home` ended with the tangerine at an unexpected height (0.021, 0.293, 0.052, 0.002 m), 2 of them under the threshold; without the `home` the tangerine was always fine. That the falling apple disturbed the right gripper is an inference from this correlation; there is no recording.
+
+Hold confirmation: all 160 confirmed, median 21 ms, P99 165 ms, maximum 341 ms. While the other arm picked (redirect), the stopped arm drifted 5–8 mm (P90 8.8 mm, once 16.8 mm), against 0.1–0.3 mm when nothing else moved (stop, before lift).
