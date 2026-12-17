@@ -83,6 +83,8 @@ h1 span { color: var(--mint) }
 .sequence.paused span, .sequence.paused i::after { animation-play-state: paused }
 .demo { background: #12151c }
 .split { display: grid; grid-template-columns: 58% 36%; justify-content: space-between; align-items: start }
+.tabs[hidden] { display: none }
+.recording:not([hidden]) + .recording { margin-top: 24px }
 .tabs { gap: 26px; margin-bottom: 20px }
 .tabs button { font-size: 16px; color: var(--muted); border-bottom: 2px solid transparent; padding-bottom: 8px }
 .tabs button[aria-pressed=true], .tabs button:hover { color: var(--mint); border-color: currentColor }
@@ -120,7 +122,6 @@ tbody tr + tr { border-top: 1px solid var(--edge) }
 .measured table { margin-top: 20px; table-layout: fixed }
 .measured tr > :first-child { width: 41% }
 .measured td { font-variant-numeric: tabular-nums; color: var(--mint) }
-.measured td small { display: block; font-size: 14px; color: var(--muted) }
 .begin { align-items: start }
 pre { white-space: pre-wrap; background: #101319; border: 1px solid var(--edge); border-radius: 10px; padding: 24px; color: #e0f1f2; margin-block: 12px 28px }
 pre code { font-size: inherit }
@@ -151,13 +152,15 @@ h1:lang(zh-CN) { font-size: clamp(46px, 4.8vw, 70px) }
   .btn { padding-inline: 17px }
 }
 @media (max-width: 900px) {
-  nav div:first-of-type { display: none }
+  nav { flex-wrap: wrap; padding-top: 16px; row-gap: 5px }
+  nav div:first-of-type { order: 1; width: 100%; justify-content: space-between; gap: 6px }
+  nav div:first-of-type a { padding-block: 12px }
   .hero, .split, .data, .begin, .more { grid-template-columns: 100%; gap: 36px }
   .wrap { width: min(88%, 680px) }
   .hero p { max-width: 490px }
   h1 { font-size: clamp(46px, 9vw, 76px) }
   h1:lang(zh-CN) { font-size: clamp(38px, 8.8vw, 64px) }
-  .scene { width: 106%; margin-left: -3% }
+  .scene { width: 100%; margin-left: 0 }
   .steps { margin-top: 0 }
   .steps li:last-child { padding-bottom: 0 }
   .diagram { grid-template-columns: 100%; justify-items: center }
@@ -170,19 +173,21 @@ h1:lang(zh-CN) { font-size: clamp(46px, 4.8vw, 70px) }
 @media (max-width: 540px) {
   body { font-size: 16px }
   .wrap { width: 89% }
-  nav, footer .wrap { min-height: 66px; gap: 14px }
+  nav, footer .wrap { min-height: 66px; column-gap: 14px }
+  nav div:first-of-type a { font-size: 13px }
   nav .tools { gap: 14px }
   .tools a + a { padding-left: 14px }
   .brand { gap: 8px; font-size: 22px }
   .brand img { width: 27px }
-  .hero { padding-block: 47px 40px; gap: 18px }
+  .hero { padding-block: 37px 34px; gap: 18px }
   .eyebrow { font-size: 11px }
   h1 { font-size: 11.2vw; margin-block: 20px }
   h1:lang(zh-CN) { font-size: 9.6vw }
   .hero p { max-width: 100%; font-size: 17px }
   .actions { gap: 10px; margin-top: 25px }
   .btn { min-height: 47px; padding: 0 14px; gap: 8px; font-size: 15px }
-  .scene { width: 110%; margin-left: -5% }
+  .hero.wrap { width: 96% }
+  .intro { margin-inline: 3.5vw }
   .sequence { gap: 9px; font-size: 12px }
   .sequence i { width: 7vw }
   .sequence button { margin-left: 2px }
@@ -190,7 +195,7 @@ h1:lang(zh-CN) { font-size: clamp(46px, 4.8vw, 70px) }
   .tabs button { font-size: 15px }
   th, td { padding: 12px 6px }
   table { font-size: 14px }
-  thead th, .measured td small { font-size: 13px }
+  thead th { font-size: 13px }
   .measured tr > :first-child { width: 36% }
   .status th:first-child { width: 31% }
   .status td { font-size: 15px }
@@ -205,4 +210,5 @@ h1:lang(zh-CN) { font-size: clamp(46px, 4.8vw, 70px) }
   .tabs { gap: 10px }
   .tabs button { font-size: 14px }
   .sequence { gap: 6px }
+  nav div:first-of-type a { font-size: 12px }
 }

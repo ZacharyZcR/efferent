@@ -57,7 +57,7 @@
         <h2>从苹果到橘子</h2>
         <div class="split">
           <div>
-            <div class="tabs" role="group" aria-label="仿真演示">
+            <div class="tabs" hidden role="group" aria-label="仿真演示">
               <button aria-pressed="true" aria-controls="redirect">文本打断</button>
               <button aria-pressed="false" aria-controls="voice">语音</button>
               <button aria-pressed="false" aria-controls="dds">宇树 DDS</button>
@@ -66,11 +66,11 @@
               <div class="screen">仿真录像待补</div>
               <figcaption>在 Isaac Sim 中注入文本，把抓取目标从苹果改为橘子。</figcaption>
             </figure>
-            <figure class="recording" id="voice" hidden>
+            <figure class="recording" id="voice">
               <div class="screen">仿真录像待补</div>
               <figcaption>用合成 WAV 文件输入离线中文语音，在仿真中改变抓取目标。</figcaption>
             </figure>
-            <figure class="recording" id="dds" hidden>
+            <figure class="recording" id="dds">
               <div class="screen">仿真录像待补</div>
               <figcaption>同一份抓取技能经 DDS 控制仿真手臂，物体位置仍取自仿真真值。</figcaption>
             </figure>
@@ -142,7 +142,7 @@
           <h3>语音回放 · v0.2</h3>
           <p>在第二个仿真实例上每种模式各跑一次，三个实例共用主机，约 0.26 倍实时。两句话均为 MeloTTS 合成的 WAV，按实时节奏播放，没有真人或麦克风。机器人的回答也由语音合成。语音在 WSL2 下的 Intel Core Ultra 9 285K CPU 上运行。</p>
           <table>
-            <thead><tr><th scope="col">测量区间</th><th scope="col">收到文字（默认）</th><th scope="col">检测到开口</th></tr></thead>
+            <thead><tr><th scope="col">区间或结果</th><th scope="col">收到文字（默认）</th><th scope="col">检测到开口</th></tr></thead>
             <tbody>
               <tr><th scope="row">说完 → 文本到达</th><td>495 ms</td><td>498 ms</td></tr>
               <tr><th scope="row">开口 → 确认保持</th><td>2.92 s</td><td>261 ms</td></tr>
@@ -167,12 +167,15 @@
       </div>
       <div>
         <p>远程仿真请替换 SSH 地址，在单独的终端保持隧道开启。</p>
-        <pre><code>ssh -N -L 18090:127.0.0.1:8090 user@sim-host</code></pre>
+        <pre><code>ssh -N -L 18090:127.0.0.1:8090 \
+  user@sim-host</code></pre>
         <p>编译后每行输入一句话，在控制终端用每次新生成的四位码批准动作。</p>
-        <pre><code>git clone https://github.com/ZacharyZcR/efferent.git
+        <pre><code>git clone \
+  https://github.com/ZacharyZcR/efferent
 cd efferent
 cargo build --release
-./target/release/efferent run --launcher http://127.0.0.1:18090</code></pre>
+./target/release/efferent run \
+  --launcher http://127.0.0.1:18090</code></pre>
         <p class="note">本地 launcher 使用实际的回环端口，默认为 8090。 <a href="https://github.com/ZacharyZcR/efferent/blob/main/README.zh-CN.md">剧本演示与模型配置 ↗</a></p>
         <div class="resources">
           <a href="https://github.com/ZacharyZcR/efferent/blob/main/docs/speech.md">语音 ↗</a>

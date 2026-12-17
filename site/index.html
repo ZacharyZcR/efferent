@@ -57,7 +57,7 @@
         <h2>From apple to tangerine</h2>
         <div class="split">
           <div>
-            <div class="tabs" role="group" aria-label="Simulation demos">
+            <div class="tabs" hidden role="group" aria-label="Simulation demos">
               <button aria-pressed="true" aria-controls="redirect">Text redirect</button>
               <button aria-pressed="false" aria-controls="voice">Voice</button>
               <button aria-pressed="false" aria-controls="dds">Unitree DDS</button>
@@ -66,11 +66,11 @@
               <div class="screen">Simulation recording pending</div>
               <figcaption>A text correction redirects the pick from an apple to a tangerine in Isaac Sim.</figcaption>
             </figure>
-            <figure class="recording" id="voice" hidden>
+            <figure class="recording" id="voice">
               <div class="screen">Simulation recording pending</div>
               <figcaption>Offline Chinese speech from synthetic WAV files drives the simulated pick.</figcaption>
             </figure>
-            <figure class="recording" id="dds" hidden>
+            <figure class="recording" id="dds">
               <div class="screen">Simulation recording pending</div>
               <figcaption>The same pick skill moves the simulated arms over DDS. Object positions come from simulator ground truth.</figcaption>
             </figure>
@@ -142,7 +142,7 @@
           <h3>Recorded speech · v0.2</h3>
           <p>One run per mode on a second simulator instance. Three instances shared the host at about 0.26× real time. Both lines were synthetic MeloTTS WAVs played in real time, without a person or microphone. The robot’s replies were synthesised too. Speech ran on an Intel Core Ultra 9 285K CPU under WSL2.</p>
           <table>
-            <thead><tr><th scope="col">Interval</th><th scope="col">On text (default)</th><th scope="col">On voice onset</th></tr></thead>
+            <thead><tr><th scope="col">Interval or result</th><th scope="col">On text (default)</th><th scope="col">On voice onset</th></tr></thead>
             <tbody>
               <tr><th scope="row">Speech end → text arrives</th><td>495 ms</td><td>498 ms</td></tr>
               <tr><th scope="row">Speech start → hold confirmed</th><td>2.92 s</td><td>261 ms</td></tr>
@@ -167,12 +167,15 @@
       </div>
       <div>
         <p>For a remote simulator, replace the SSH destination and keep the tunnel open in a separate terminal.</p>
-        <pre><code>ssh -N -L 18090:127.0.0.1:8090 user@sim-host</code></pre>
+        <pre><code>ssh -N -L 18090:127.0.0.1:8090 \
+  user@sim-host</code></pre>
         <p>Build and type one utterance per line. Approve each motion with the new four-digit code in the controlling terminal.</p>
-        <pre><code>git clone https://github.com/ZacharyZcR/efferent.git
+        <pre><code>git clone \
+  https://github.com/ZacharyZcR/efferent
 cd efferent
 cargo build --release
-./target/release/efferent run --launcher http://127.0.0.1:18090</code></pre>
+./target/release/efferent run \
+  --launcher http://127.0.0.1:18090</code></pre>
         <p class="note">For a local launcher, use its loopback port (default 8090). <a href="https://github.com/ZacharyZcR/efferent/blob/main/README.md">Scripted demo and model configuration ↗</a></p>
         <div class="resources">
           <a href="https://github.com/ZacharyZcR/efferent/blob/main/docs/speech.md">Speech ↗</a>
