@@ -115,6 +115,17 @@ impl Body {
         self.kin.ik(&self.arms[side(arm)], q, target, margin)
     }
 
+    /// Index of a link of the URDF.
+    pub fn link(&self, name: &str) -> Result<usize, Error> {
+        self.kin.link(name)
+    }
+
+    /// Poses (base frame) of the links `links` at the joint values `q`.
+    pub fn link_poses(&self, q: &[f64], links: &[usize]) -> Vec<Pose> {
+        let frames = self.kin.forward(q);
+        links.iter().map(|&l| frames.links[l]).collect()
+    }
+
     /// Joint torques that hold both arms against gravity (left, right).
     pub fn gravity(&self, q: &[f64]) -> [[f64; 7]; 2] {
         let frames = self.kin.forward(q);

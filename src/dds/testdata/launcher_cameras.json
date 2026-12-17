@@ -1,0 +1,378 @@
+[
+ {
+  "goal": "succeeded",
+  "joints": {
+   "waist_yaw": 0.0376,
+   "waist_pitch": 0.3497,
+   "left_shoulder_pitch": 0.2078,
+   "right_shoulder_pitch": 0.2742,
+   "left_shoulder_roll": 0.1469,
+   "right_shoulder_roll": -0.163,
+   "left_shoulder_yaw": -0.1681,
+   "right_shoulder_yaw": 0.1237,
+   "left_elbow": -0.4584,
+   "right_elbow": -0.4975,
+   "left_wrist_roll": -0.0805,
+   "right_wrist_roll": 0.093,
+   "left_wrist_pitch": -0.0498,
+   "right_wrist_pitch": -0.0736,
+   "left_wrist_yaw": 0.1256,
+   "right_wrist_yaw": -0.1526
+  },
+  "lift": 0.11,
+  "cameras": {
+   "head": [
+    {
+     "eye": "left",
+     "pose_base": {
+      "pos": [
+       0.29592,
+       0.0337,
+       1.21235
+      ],
+      "quat_xyzw": [
+       0.701764,
+       -0.687669,
+       0.125741,
+       -0.137217
+      ]
+     }
+    },
+    {
+     "eye": "right",
+     "pose_base": {
+      "pos": [
+       0.29718,
+       -0.02639,
+       1.21196
+      ],
+      "quat_xyzw": [
+       0.700846,
+       -0.688792,
+       0.131532,
+       -0.130687
+      ]
+     }
+    }
+   ],
+   "left_wrist": [
+    {
+     "eye": "mono",
+     "pose_base": {
+      "pos": [
+       0.38788,
+       0.14422,
+       0.9189
+      ],
+      "quat_xyzw": [
+       -0.621749,
+       0.624061,
+       -0.324769,
+       0.34424
+      ]
+     }
+    }
+   ],
+   "right_wrist": [
+    {
+     "eye": "mono",
+     "pose_base": {
+      "pos": [
+       0.38604,
+       -0.15737,
+       0.92517
+      ],
+      "quat_xyzw": [
+       0.626891,
+       -0.621654,
+       0.324753,
+       -0.339248
+      ]
+     }
+    }
+   ]
+  }
+ },
+ {
+  "goal": "succeeded",
+  "joints": {
+   "waist_yaw": 0.037,
+   "waist_pitch": 0.3488,
+   "left_shoulder_pitch": -0.949,
+   "right_shoulder_pitch": -0.7279,
+   "left_shoulder_roll": 0.6866,
+   "right_shoulder_roll": -0.8941,
+   "left_shoulder_yaw": -0.1276,
+   "right_shoulder_yaw": 0.0342,
+   "left_elbow": 0.3848,
+   "right_elbow": 0.2293,
+   "left_wrist_roll": -1.101,
+   "right_wrist_roll": 1.2152,
+   "left_wrist_pitch": 1.3988,
+   "right_wrist_pitch": 1.3958,
+   "left_wrist_yaw": 0.422,
+   "right_wrist_yaw": -0.3895
+  },
+  "lift": 0.11,
+  "cameras": {
+   "head": [
+    {
+     "eye": "left",
+     "pose_base": {
+      "pos": [
+       0.29554,
+       0.03367,
+       1.21253
+      ],
+      "quat_xyzw": [
+       0.701551,
+       -0.687777,
+       0.12613,
+       -0.137406
+      ]
+     }
+    },
+    {
+     "eye": "right",
+     "pose_base": {
+      "pos": [
+       0.29678,
+       -0.02643,
+       1.21215
+      ],
+      "quat_xyzw": [
+       0.70063,
+       -0.688902,
+       0.131919,
+       -0.130875
+      ]
+     }
+    }
+   ],
+   "left_wrist": [
+    {
+     "eye": "mono",
+     "pose_base": {
+      "pos": [
+       0.53167,
+       0.21449,
+       0.84898
+      ],
+      "quat_xyzw": [
+       -0.697087,
+       0.711555,
+       0.068573,
+       -0.055289
+      ]
+     }
+    }
+   ],
+   "right_wrist": [
+    {
+     "eye": "mono",
+     "pose_base": {
+      "pos": [
+       0.51693,
+       -0.25722,
+       0.85217
+      ],
+      "quat_xyzw": [
+       -0.70314,
+       0.70474,
+       0.073917,
+       -0.058924
+      ]
+     }
+    }
+   ]
+  }
+ },
+ {
+  "goal": "succeeded",
+  "joints": {
+   "waist_yaw": 0.0141,
+   "waist_pitch": 0.3489,
+   "left_shoulder_pitch": 0.8357,
+   "right_shoulder_pitch": -1.055,
+   "left_shoulder_roll": 1.2048,
+   "right_shoulder_roll": -0.0135,
+   "left_shoulder_yaw": 0.9374,
+   "right_shoulder_yaw": 0.0814,
+   "left_elbow": -0.9152,
+   "right_elbow": 0.2764,
+   "left_wrist_roll": -1.3722,
+   "right_wrist_roll": 0.7774,
+   "left_wrist_pitch": 0.6296,
+   "right_wrist_pitch": 1.1164,
+   "left_wrist_yaw": 0.6159,
+   "right_wrist_yaw": -1.3301
+  },
+  "lift": 0.11,
+  "cameras": {
+   "head": [
+    {
+     "eye": "left",
+     "pose_base": {
+      "pos": [
+       0.29629,
+       0.03214,
+       1.21226
+      ],
+      "quat_xyzw": [
+       -0.694636,
+       0.694805,
+       -0.130266,
+       0.133255
+      ]
+     }
+    },
+    {
+     "eye": "right",
+     "pose_base": {
+      "pos": [
+       0.29623,
+       -0.02797,
+       1.21235
+      ],
+      "quat_xyzw": [
+       -0.693678,
+       0.695898,
+       -0.135989,
+       0.126665
+      ]
+     }
+    }
+   ],
+   "left_wrist": [
+    {
+     "eye": "mono",
+     "pose_base": {
+      "pos": [
+       0.38038,
+       0.26901,
+       1.00031
+      ],
+      "quat_xyzw": [
+       -0.658894,
+       0.684578,
+       0.023663,
+       0.310889
+      ]
+     }
+    }
+   ],
+   "right_wrist": [
+    {
+     "eye": "mono",
+     "pose_base": {
+      "pos": [
+       0.5659,
+       -0.0899,
+       0.91268
+      ],
+      "quat_xyzw": [
+       -0.597777,
+       0.77678,
+       -0.18946,
+       -0.058144
+      ]
+     }
+    }
+   ]
+  }
+ },
+ {
+  "goal": "succeeded",
+  "joints": {
+   "waist_yaw": 0.0152,
+   "waist_pitch": 0.3491,
+   "left_shoulder_pitch": 0.2007,
+   "right_shoulder_pitch": 0.255,
+   "left_shoulder_roll": 0.3014,
+   "right_shoulder_roll": -0.2156,
+   "left_shoulder_yaw": -0.2485,
+   "right_shoulder_yaw": 0.1695,
+   "left_elbow": -0.4541,
+   "right_elbow": -0.4867,
+   "left_wrist_roll": -0.1667,
+   "right_wrist_roll": 0.1206,
+   "left_wrist_pitch": -0.096,
+   "right_wrist_pitch": -0.0736,
+   "left_wrist_yaw": 0.2828,
+   "right_wrist_yaw": -0.1993
+  },
+  "lift": 0.11,
+  "cameras": {
+   "head": [
+    {
+     "eye": "left",
+     "pose_base": {
+      "pos": [
+       0.29634,
+       0.03222,
+       1.21223
+      ],
+      "quat_xyzw": [
+       0.694992,
+       -0.694473,
+       0.129999,
+       -0.133397
+      ]
+     }
+    },
+    {
+     "eye": "right",
+     "pose_base": {
+      "pos": [
+       0.29634,
+       -0.02789,
+       1.2123
+      ],
+      "quat_xyzw": [
+       -0.694036,
+       0.695566,
+       -0.135725,
+       0.12681
+      ]
+     }
+    }
+   ],
+   "left_wrist": [
+    {
+     "eye": "mono",
+     "pose_base": {
+      "pos": [
+       0.38769,
+       0.14433,
+       0.91819
+      ],
+      "quat_xyzw": [
+       -0.621939,
+       0.623398,
+       -0.32502,
+       0.344862
+      ]
+     }
+    }
+   ],
+   "right_wrist": [
+    {
+     "eye": "mono",
+     "pose_base": {
+      "pos": [
+       0.38514,
+       -0.15772,
+       0.92427
+      ],
+      "quat_xyzw": [
+       0.627561,
+       -0.622924,
+       0.323009,
+       -0.337339
+      ]
+     }
+    }
+   ]
+  }
+ }
+]

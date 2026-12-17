@@ -27,12 +27,14 @@ use super::msg::{
     self, DEX1, DEX1_FULL_WIDTH, DEX1_OPEN_Q, LEFT_ARM, LowCmd, MOTORS, RIGHT_ARM, Targets,
     WAIST_YAW,
 };
+use super::rig::{Rig, moved};
 use crate::Error;
 use crate::base::{self, Cmd, Leg, Odom, Stall};
 use crate::kin::Pose;
 use crate::log::Log;
 use crate::robot::{Arm, Camera, GoalState, IsaacLauncher, Robot, SceneObject};
 use crate::teleimager::Teleimager;
+use crate::vision::Snapshot;
 
 /// The robot's state as the driver needs it.
 #[derive(Clone, Copy, Debug)]
@@ -915,6 +917,16 @@ impl Core {
         Ok(goal_id(id))
     }
 
+    /// The measured joint values (all URDF joints) and the state's tick, if the state is fresh.
+    fn measured(&self) -> Result<(Arc<Body>, Vec<f64>, u32), Error> {
+        self.ready()?;
+        let q = self.body.q(
+            &posture(&self.state),
+            &[arm_q(&self.state, 0), arm_q(&self.state, 1)],
+        );
+        Ok((self.body.clone(), q, self.state.tick))
+    }
+
     fn pose_state(&self) -> Value {
         let p = posture(&self.state);
         let q = self
@@ -935,7 +947,13 @@ pub struct DdsRobot {
     thread: Option<JoinHandle<()>>,
     perception: Option<IsaacLauncher>,
     camera: Option<Teleimager>,
+    rig: Option<Rig>,
 }
+
+/// A frame counts as taken from one camera pose when the camera moved less than this between the joint states read
+/// before and after it (optical centre [m], optical axis [rad]); the launcher's check uses the same 2 mm.
+const SNAP_SHIFT: f64 = 0.002;
+const SNAP_TURN: f64 = 0.005;
 
 impl DdsRobot {
     /// Take over the arms: wait for the robot's state, make sure nobody else writes rt/lowcmd, hold the measured
@@ -989,6 +1007,7 @@ impl DdsRobot {
             thread: Some(thread),
             perception,
             camera: None,
+            rig: None,
         })
     }
 
@@ -996,6 +1015,38 @@ impl DdsRobot {
     pub fn with_camera(mut self, camera: Option<Teleimager>) -> Self {
         self.camera = camera;
         self
+    }
+
+    /// Compute each frame's camera geometry from this rig and the measured joints (with teleimager frames)
+    /// instead of asking the launcher.
+    pub fn with_rig(mut self, rig: Option<Rig>) -> Self {
+        self.rig = rig;
+        self
+    }
+
+    /// A teleimager frame with its geometry from the rig at the joints measured just before and just after it.
+    async fn own_snapshot(
+        &self,
+        rig: &Rig,
+        teleimager: &Teleimager,
+        camera: Camera,
+    ) -> Result<Snapshot, Error> {
+        let (body, before, t0) = self.core().measured()?;
+        let jpeg = teleimager.frame(camera).await?;
+        let (_, after, t1) = self.core().measured()?;
+        let views = rig.views(&body, &after, camera);
+        let (shift, turn) = moved(&rig.views(&body, &before, camera), &views);
+        self.core().events.push((
+            "snap",
+            json!({"camera": camera.name(), "tick_before": t0, "tick_after": t1,
+                   "shift_mm": (shift * 1e4).round() / 10.0, "turn_deg": (turn.to_degrees() * 100.0).round() / 100.0}),
+        ));
+        if shift > SNAP_SHIFT || turn > SNAP_TURN {
+            return Err(Error::new(
+                "camera: the camera moved while the frame was taken",
+            ));
+        }
+        Ok(Snapshot { jpeg, views })
     }
 
     fn core(&self) -> std::sync::MutexGuard<'_, Core> {
@@ -1111,8 +1162,11 @@ impl Robot for DdsRobot {
         Ok(c.pose_state())
     }
 
-    async fn snap(&self, camera: Camera) -> Result<crate::vision::Snapshot, Error> {
-        self.perception()?.snapshot(camera).await
+    async fn snap(&self, camera: Camera) -> Result<Snapshot, Error> {
+        match (&self.rig, &self.camera) {
+            (Some(rig), Some(teleimager)) => self.own_snapshot(rig, teleimager, camera).await,
+            _ => self.perception()?.snapshot(camera).await,
+        }
     }
 
     async fn image(&self, camera: Camera) -> Result<Vec<u8>, Error> {

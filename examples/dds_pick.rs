@@ -2,16 +2,22 @@
 //! cancelled `--cancel-after <s>` into the pick. Simulator only.
 //!
 //!   cargo run --release --features dds --example dds_pick -- --urdf <g1_d_with_dex1_1.urdf> tangerine
+//!
+//! Vision mode (objects from the cameras): `--detector-cmd <cmd> [--example o=img.jpg]`, with frames from
+//! teleimager (`--teleimager <host>`) and, for geometry from the calibration file instead of the launcher,
+//! `--camera-calib <file> [--wrist-calib <file> --wrist-calib-urdf <urdf>]`.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use efferent::dds::open_simulator;
+use efferent::dds::{CameraCalib, open_simulator};
 use efferent::log::Log;
 use efferent::robot::{Arm, Robot};
 use efferent::runner::{Event, Runner};
+use efferent::seeing::Seeing;
 use efferent::skill::{self, Plan};
+use efferent::vision::{self, ProcessDetector};
 use tokio::sync::mpsc;
 
 #[tokio::main(flavor = "current_thread")]
@@ -29,16 +35,60 @@ async fn main() -> Result<(), String> {
     let object = args
         .last()
         .filter(|a| !a.starts_with("--") && !a.ends_with(".urdf"))
+        .filter(|_| args.len() < 2 || !args[args.len() - 2].starts_with("--"))
         .cloned();
+    let (calib, wrist, wrist_urdf) = (
+        flag("--camera-calib"),
+        flag("--wrist-calib"),
+        flag("--wrist-calib-urdf"),
+    );
+    let calib = CameraCalib {
+        file: calib.as_deref().map(Path::new),
+        wrist: wrist
+            .as_deref()
+            .map(Path::new)
+            .zip(wrist_urdf.as_deref().map(Path::new)),
+    };
 
     let trace = Arc::new(
         Log::create(&PathBuf::from("runs/dds_pick-trace.jsonl")).map_err(|e| e.to_string())?,
     );
-    let robot = Arc::new(
-        open_simulator(&launcher, None, 1, "lo", &urdf, trace)
-            .await
-            .map_err(|e| e.to_string())?,
-    );
+    let teleimager = flag("--teleimager");
+    let robot = open_simulator(
+        &launcher,
+        teleimager.as_deref(),
+        calib,
+        1,
+        "lo",
+        &urdf,
+        trace,
+    )
+    .await
+    .map_err(|e| e.to_string())?;
+    match flag("--detector-cmd") {
+        None => run(Arc::new(robot), object, cancel_after).await,
+        Some(cmd) => {
+            let examples: Vec<String> = args
+                .windows(2)
+                .filter(|w| w[0] == "--example")
+                .map(|w| w[1].clone())
+                .collect();
+            let detector =
+                ProcessDetector::start(&cmd, Duration::from_secs(300), Duration::from_secs(30))
+                    .await
+                    .map_err(|e| e.to_string())?;
+            let examples = vision::examples(&examples).map_err(|e| e.to_string())?;
+            let seeing = Seeing::new(robot, detector, examples);
+            run(Arc::new(seeing), object, cancel_after).await
+        }
+    }
+}
+
+async fn run<R: Robot + 'static>(
+    robot: Arc<R>,
+    object: Option<String>,
+    cancel_after: Option<f64>,
+) -> Result<(), String> {
     println!("state: {}", robot.state().await.map_err(|e| e.to_string())?);
     let (tx, mut rx) = mpsc::unbounded_channel();
     let runner = Runner::new(robot.clone(), tx);
@@ -79,6 +129,7 @@ async fn main() -> Result<(), String> {
                     println!("[{:7.2}] {e:?}", t0.elapsed().as_secs_f64());
                     if let (Event::Progress { status, .. }, Some(object)) = (&e, &object)
                         && status == "started"
+                        && !robot.sees()
                         && let Ok(found) = robot.find(object).await
                     {
                         let near: Vec<_> = found

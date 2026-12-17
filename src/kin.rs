@@ -110,6 +110,14 @@ impl Pose {
         }
     }
 
+    pub fn inverse(&self) -> Pose {
+        let r = transpose(&self.r);
+        Pose {
+            p: scale(mat_vec(&r, self.p), -1.0),
+            r,
+        }
+    }
+
     pub fn from_xyzw(p: Vec3, q: [f64; 4]) -> Pose {
         let n = q.iter().map(|v| v * v).sum::<f64>().sqrt().max(1e-12);
         let [x, y, z, w] = q.map(|v| v / n);

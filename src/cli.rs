@@ -28,6 +28,16 @@ pub struct RobotArgs {
     /// The robot's URDF (G1-D with Dex1), for the DDS driver's kinematics.
     #[arg(long)]
     pub urdf: Option<PathBuf>,
+    /// The camera calibration file (uniclib) for `--robot dds` with teleimager frames: each frame's geometry is
+    /// then computed from it and the joints on rt/lowstate instead of asked from the launcher.
+    #[arg(long, requires = "urdf")]
+    pub camera_calib: Option<PathBuf>,
+    /// Take the wrist cameras' hand-eye result from this calibration file (made on another robot with the same
+    /// gripper), carried over by that robot's URDF (`--wrist-calib-urdf`), as the simulator does for the G1-D.
+    #[arg(long, requires_all = ["camera_calib", "wrist_calib_urdf"])]
+    pub wrist_calib: Option<PathBuf>,
+    #[arg(long, requires = "wrist_calib")]
+    pub wrist_calib_urdf: Option<PathBuf>,
 }
 
 #[derive(Clone)]
@@ -79,9 +89,21 @@ impl RobotArgs {
         let urdf = self.urdf.as_ref().ok_or("--robot dds needs --urdf")?;
         let log =
             crate::log::Log::create(trace).map_err(|e| format!("{}: {e}", trace.display()))?;
+        let teleimager = self.teleimager()?;
+        if self.camera_calib.is_some() && teleimager.is_none() {
+            return Err("--camera-calib needs --camera teleimager:<host>".into());
+        }
+        let calib = crate::dds::CameraCalib {
+            file: self.camera_calib.as_deref(),
+            wrist: self
+                .wrist_calib
+                .as_deref()
+                .zip(self.wrist_calib_urdf.as_deref()),
+        };
         crate::dds::open_simulator(
             launcher,
-            self.teleimager()?.as_deref(),
+            teleimager.as_deref(),
+            calib,
             self.dds_domain,
             &self.dds_iface,
             urdf,
