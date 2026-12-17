@@ -1,6 +1,6 @@
 # DDS backend
 
-`--robot dds` moves the arms over Unitree's low-level DDS interface (`rt/lowcmd`, `rt/lowstate`), the messages the real robot takes, instead of the launcher's `move_ee`. Camera images can come from Unitree's image server, teleimager, over ZMQ as on the real robot (`--camera teleimager:<host>`, [below](#camera)); otherwise they come from the launcher. Object positions come from the launcher (the simulator's ground truth) by default; `--objects vision` ([docs/vision.md](vision.md)) has not been run on this backend yet, and it still takes the camera geometry from the launcher. The skills (pick, reach, home, grip) are the same code for both backends.
+`--robot dds` moves the arms over Unitree's low-level DDS interface (`rt/lowcmd`, `rt/lowstate`), the messages the real robot takes, instead of the launcher's `move_ee`. Camera images can come from Unitree's image server, teleimager, over ZMQ as on the real robot (`--camera teleimager:<host>`, [below](#camera)); otherwise they come from the launcher. Object positions come from the launcher (the simulator's ground truth) by default, or from the cameras with `--objects vision` ([docs/vision.md](vision.md)). With teleimager frames and `--camera-calib`, the camera geometry is computed from the calibration file and this driver's own joint state, and nothing about the cameras comes from the launcher ([below](#vision)). The skills (pick, reach, home, grip) are the same code for both backends.
 
 This version only drives the simulator (`unitree_sim_isaaclab`, G1-D with Dex1 grippers). It refuses any DDS domain other than 1 and any interface other than `lo`; there is no switch to drive a real robot.
 
@@ -15,11 +15,11 @@ cargo build --release --features dds
     --script examples/demo.json --no-approval
 ```
 
-The runtime must run on the simulator's machine (DDS on `lo`); the launcher is reached at `--launcher` as before. Options: `--dds-domain` (1), `--dds-iface` (`lo`), `--urdf`, `--camera` (`launcher` or `teleimager:<host>`). A trace of the driver (goals with start and end joints, freezes, stillness) goes to `runs/<UTC time>-dds.jsonl` next to the session log.
+The runtime must run on the simulator's machine (DDS on `lo`); the launcher is reached at `--launcher` as before. Options: `--dds-domain` (1), `--dds-iface` (`lo`), `--urdf`, `--camera` (`launcher` or `teleimager:<host>`), `--camera-calib`, `--wrist-calib` and `--wrist-calib-urdf` (camera geometry, [docs/vision.md](vision.md#camera-geometry)). A trace of the driver (goals with start and end joints, freezes, stillness) goes to `runs/<UTC time>-dds.jsonl` next to the session log.
 
 The feature `dds` is off by default. It is built and tested weekly and on demand in CI (CycloneDDS 0.10.5 from source). Everything that does not touch DDS (message layout and CRC, kinematics, the driver against a simulated bus) is outside the feature and runs in the normal `cargo test`.
 
-`examples/dds_pick.rs` runs one skill without a model, for checking the driver: `cargo run --release --features dds --example dds_pick -- --urdf <urdf> tangerine`.
+`examples/dds_pick.rs` runs one skill without a model, for checking the driver: `cargo run --release --features dds --example dds_pick -- --urdf <urdf> tangerine`. With `--detector-cmd` it picks in vision mode (options in the file).
 
 ## What happens at start
 
@@ -102,9 +102,14 @@ The demo ran twice on the DDS backend after the fix, both picked the tangerine; 
 
 On 2026-12-17, the same setup (simulator instance on its own GPU, about 0.3× real time) ran once with `--camera teleimager:127.0.0.1`, the demo preceded by "look at the counter with the head camera and tell me which fruit you see". The model called `look` (head); the frame came back 0.1 s later and the model described the baskets. Packet capture on the simulator's loopback during the run: one connection to 60000 at start, one to 55555 at the `look`, no `/api/camera` request to the launcher. The rest of the demo went as above: the reach to the apple held 6 ms after the interrupt, the right arm lifted the tangerine 0.119 m, the apples were not moved.
 
+## Vision
+
+`--objects vision` works on this backend as on the launcher's ([docs/vision.md](vision.md)). With `--camera teleimager:<host> --camera-calib <file>` (and, for the simulator's G1-D, `--wrist-calib` / `--wrist-calib-urdf`), each frame's geometry is computed from the calibration file and the URDF at the joints this driver reads on `rt/lowstate`, just before and just after the frame; a frame during which the camera moved more than 2 mm or 0.3° is refused. Each check goes to the trace (`snap`: the shift, the turn and both ticks). Nothing about the cameras is asked from the launcher then, and nothing falls back to it. Without `--camera-calib` the launcher gives the frame and its geometry, as before.
+
+On 2026-12-17: apple 3/3 and tangerine 3/3 vision picks, the wrist estimate within 5.1 mm of the true centre, and the redirect demo picked the tangerine ([docs/vision.md](vision.md#dds-backend)). A vision pick took 116–119 s against 50–52 s on the launcher backend.
+
 ## What it does not do
 
-- No visual localisation: objects are found from the simulator's ground truth even when the camera is read over ZMQ.
 - No real robot. A real G1 needs at least gain ramps at takeover, an operator confirmation and the real network interface; none of that is here.
 - No collision avoidance (above).
 - Only straight lines: a goal that is reachable, but not along a straight line from where the arm is, is refused.

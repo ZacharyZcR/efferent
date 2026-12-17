@@ -1,6 +1,6 @@
 # Vision mode
 
-`--objects vision` finds objects with the robot's cameras and an object detector instead of the simulator's ground truth. The default, `--objects truth`, is unchanged. Vision mode has run in the simulator only (Isaac, G1-D with Dex1 grippers, the launcher backend).
+`--objects vision` finds objects with the robot's cameras and an object detector instead of the simulator's ground truth. The default, `--objects truth`, is unchanged. Vision mode has run in the simulator only (Isaac, G1-D with Dex1 grippers), on both backends.
 
 ```sh
 ./target/release/efferent run --launcher http://127.0.0.1:18090 --objects vision \
@@ -28,9 +28,36 @@ The plan carries what to do after each `locate` step. When the position comes ba
 
 ## Camera geometry
 
-Both backends take the frame and each view's geometry (intrinsics, OpenCV radial-tangential distortion, optical frame in the robot base frame) from the launcher's `get_camera_image(info=true)`. The launcher computes it from the robot's calibration file and the URDF at the current joint state.
+Each frame comes with each view's geometry: intrinsics, lens distortion (OpenCV's pinhole model, radial-tangential, with the rational terms k4–k6) and the optical frame in the robot base frame.
 
-The geometry code is pure Rust and outside any feature: projection, undistortion (fixed-point iteration as OpenCV's `undistortPoints`), least-squares ray intersection, normalised cross-correlation with subpixel refinement, and a parser for the calibration file (uniclib format: intrinsics, head stereo extrinsics, hand-eye). The parser gives the head pair's mounts on `head_link`. It is not wired in yet: the DDS backend still asks the launcher for the geometry rather than computing it from the calibration file and its own joint state.
+**Launcher backend**, and the DDS backend without `--camera-calib`: frame and geometry come from the launcher's `get_camera_image(info=true)`. The launcher computes the geometry from the robot's calibration file and the URDF at the joint state it reads around the frame, and flags a frame during which the camera moved more than 2 mm.
+
+**DDS backend with `--camera teleimager:<host> --camera-calib <file>`**: nothing comes from the launcher. The frame comes from teleimager over ZMQ ([docs/dds.md](dds.md#camera)); the geometry is computed by the runtime:
+
+- Intrinsics and distortion from the calibration file (uniclib format, as Unitree's calibration writes it).
+- Mounts from the same file: the head pair from `handeye.head` (left eye on its `parent_link`, right eye by the stereo extrinsic), each wrist camera from `handeye.<side>_arm` (`T_wrist_cam` on its `reference_link`).
+- Where those links are: forward kinematics of the URDF at the joint values on `rt/lowstate` (lift, waist, arms), the driver's own state.
+
+The simulator's G1-D does not use its own file's wrist hand-eye (calibrated on a URDF without the Dex1 grippers). It mounts the R1-D's wrist cameras on the Dex1 base link instead: the same gripper. `--wrist-calib <R1-D file> --wrist-calib-urdf <R1-D URDF>` does the same: the R1-D hand-eye is carried to `<side>_dex1_base_link` by the R1-D URDF's fixed joints, and keeps the G1-D's wrist intrinsics. With the simulator's files:
+
+```sh
+S=/path/to/unitree_sim_isaaclab
+./target/release/efferent run --robot dds --urdf $S/assets/urdf/g1_d_description/g1_d_with_dex1_1.urdf \
+    --camera teleimager:127.0.0.1 --camera-calib $S/calib/uniclib_calibration_g1_d.json \
+    --wrist-calib $S/calib/uniclib_calibration_r1_d.json \
+    --wrist-calib-urdf $S/assets/urdf/r1_d_description/r1_d_with_dex1_1.urdf \
+    --objects vision --detector-cmd "python3 tools/detector/owlv2.py" --example tangerine=tangerine.jpg
+```
+
+Checked against the launcher: at four arm poses (home, both grippers pitched down 70°, two others), the camera poses computed this way matched the launcher's within 0.36 mm and 0.10° for all four views (test `camera_poses_match_the_launcher`, data in `src/dds/testdata/launcher_cameras.json`; it runs when `EFFERENT_SIM_ROOT` points at `unitree_sim_isaaclab`). The rest is the joint noise between the launcher's two reads.
+
+**Frame and joints at the same instant.** The runtime reads the joint state just before it asks teleimager for a frame and again when the frame has arrived, and computes the views at both. If any optical centre moved more than 2 mm or any optical axis turned more than 0.3° in between, the frame is refused ("the camera moved while the frame was taken"); otherwise it carries the views of the second read. The pick plan takes its frames with the arm settled (`look`, `snap_a`, `snap_b` follow a finished motion). In the DDS runs below the camera moved at most 0.2 mm and 0.03° between the two reads, which were at most 30 ms of robot time apart. Every check is written to the driver's trace (`snap`).
+
+**No fallback.** With `--camera-calib`, a frame or geometry that cannot be had is an error; the runtime does not ask the launcher instead, so a run never mixes the two sources. Without `--camera-calib` everything is as before (launcher), which also needs no calibration files.
+
+The wrist lenses of the G1-D file have a strong radial polynomial that folds back near the image corners. The simulator renders them with a rational fit of it (`monotonic_radial_fit` in its `camera_calibration.py`); the runtime uses the polynomial of the file. Within 300 px of the image centre the two differ by under 0.01° of viewing direction; the objects a pick looks at are near the centre. The launcher reports the fitted terms (k4, k5); they are now read (they were dropped before this change, which put a left wrist ray about 0.4 px off at 50 px from the image centre and 3.5 px off at 100 px).
+
+The geometry code is pure Rust and outside any feature: projection, undistortion (fixed-point iteration as OpenCV's `undistortPoints`), least-squares ray intersection, normalised cross-correlation with subpixel refinement, and the parser for the calibration file.
 
 JPEG frames are decoded with [zune-jpeg](https://crates.io/crates/zune-jpeg) (MIT/Apache-2.0/Zlib). It is pure Rust, a decoder only, and adds two crates (`zune-jpeg`, `zune-core`). The `image` crate would bring encoders and formats the runtime does not use; libjpeg bindings would need a C toolchain.
 
@@ -76,10 +103,33 @@ Two failures came up on the way and are fixed: straight from the clear pose the 
 
 **The redirect demo in vision mode** (`examples/demo-vision.json`: the same two lines as `demo.json`, the correction spoken 1.5 s into `view_a`, as there is no `pregrasp` step in a vision pick), one run with DeepSeek V4.1 Flash and `--no-approval`: hold was confirmed 3 ms after the correction arrived, the model answered in 1.46 s, and the right arm located and picked the tangerine (wrist estimate minus true centre (−4.9, −0.9, −5.9) mm; lifted 0.111 m). The apple stayed in place.
 
+### DDS backend
+
+On 2026-12-17, same simulator and scene (instance at about 0.3× real time), DDS backend with teleimager frames and the geometry from the calibration file as above (`--camera-calib`, R1-D wrist hand-eye), OWLv2 on the simulator instance's own GPU. Picks with `examples/dds_pick.rs` (no model), each from the launcher's home pose with fresh objects, judged as above:
+
+| Object | `--objects vision`, DDS backend | Pick time (DDS) | Pick time (launcher backend, above) |
+|---|---|---|---|
+| apple (`"apple"`) | 3/3 | 117–119 s | 50–52 s |
+| tangerine (example image) | 3/3 | 116–118 s | 50–51 s |
+
+Pick time is from the start of the plan to the end of the lift. The DDS backend's motions are slower (its speed limits, [docs/dds.md](dds.md#how-it-moves)); its truth-mode pick took 58 s against the launcher's 30 s.
+
+Wrist estimate minus the true centre over these picks, in mm (x forward, y left, z up):
+
+| Object | mean (x, y, z) | largest \|error\| |
+|---|---|---|
+| apple | (−4.0, −5.0, −1.6) | (4.0, 5.1, 1.9) |
+| tangerine | (−3.6, −0.9, −1.5) | (3.6, 1.0, 1.6) |
+
+Apple x and y are as on the launcher backend. The tangerine sat 1.5 mm low here against 7.2 mm there: the launcher backend's runs had the wrist lens's rational terms dropped (see [Camera geometry](#camera-geometry)), and the right wrist, which picks the tangerine, has the larger ones. One scene layout; not separated further.
+
+The redirect demo (`examples/demo-vision.json`, DeepSeek V4.1 Flash, `--no-approval`), one run on the DDS backend with the same options: hold was confirmed 4 ms after the correction arrived (the arm still 3 ms after the cancel), the model answered in 1.08 s, and the right arm located and picked the tangerine (wrist estimate minus true centre (−3.6, −0.8, −1.1) mm; lifted 0.112 m). The apple stayed in place. Closing the gripper on the tangerine took 33 s in this run against about 5 s in the picks above; not investigated.
+
 ## Limits
 
 - Simulator only. Not run on a real robot or real camera frames.
 - The tangerine needs an example image; we cut ours from a wrist camera frame of the simulator.
 - The head estimate sits low by up to about 15 mm; the wrist views carry the pick. A pick fails rather than guess when the two disagree by more than 30 mm.
-- The DDS backend still takes camera geometry from the launcher (see above).
+- The DDS backend computes the geometry itself only with teleimager frames and `--camera-calib`; otherwise it asks the launcher. The simulator's G1-D needs the R1-D's wrist hand-eye and URDF (`--wrist-calib`, `--wrist-calib-urdf`), as the simulator itself does.
+- The calibration file's joint offsets (`joint_offsets_rad`, real-robot encoder zeros) are not applied; the simulator's joints have none.
 - No collision avoidance, as in truth mode.
