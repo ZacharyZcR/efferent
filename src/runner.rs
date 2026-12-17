@@ -641,11 +641,9 @@ pub(crate) mod tests {
         async fn goal(&self, id: &str, _wait: Duration) -> Result<GoalState, Error> {
             tokio::time::sleep(Duration::from_millis(5)).await;
             self.reachable(None)?;
-            if self
-                .goal_errors
-                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
-                .is_ok()
-            {
+            let errors = self.goal_errors.load(Ordering::SeqCst);
+            if errors > 0 {
+                self.goal_errors.store(errors - 1, Ordering::SeqCst);
                 return Err(Error::new("get_goal: launcher answered 500 without JSON"));
             }
             let status = self
