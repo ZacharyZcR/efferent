@@ -16,6 +16,10 @@ use efferent::eval::{self, Kind, Limits, summary};
 use efferent::robot::{IsaacLauncher, Robot};
 use efferent::skill;
 
+/// How long the launcher still counts a silent rt/lowcmd writer as active.
+#[cfg(feature = "dds")]
+const LAUNCHER_WRITER_WINDOW: std::time::Duration = std::time::Duration::from_secs(2);
+
 #[derive(Parser)]
 #[command(version, about = "Reproducible interrupt evaluation in simulation")]
 struct Cli {
@@ -116,6 +120,9 @@ async fn run(cli: Cli) -> Result<(), String> {
                 return Err("the DDS driver is still in use; the arms were not handed back".into());
             };
             drop(dds);
+            // The launcher counts a command writer as another program's until it has been silent for 2 s
+            // (its WRITER_WINDOW), and refuses to move the arms while one is.
+            tokio::time::sleep(LAUNCHER_WRITER_WINDOW + std::time::Duration::from_secs(1)).await;
             let back = reset::hand_back(
                 &launcher()?,
                 &SceneReset::new(&cli.launcher).map_err(|e| e.to_string())?,
