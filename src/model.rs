@@ -11,6 +11,7 @@ use std::time::Duration;
 use serde_json::{Value, json};
 
 use crate::Error;
+use crate::robot::clip;
 
 /// The AI side of the runtime. Messages and the reply use the OpenAI chat
 /// format (`role`, `content`, `tool_calls`, `tool_call_id`).
@@ -163,7 +164,7 @@ impl Model for Chat {
             .json()
             .await
             .map_err(|_| Error::new("model: reply is not JSON"))?;
-        kept(&reply["choices"][0]["message"], &self.endpoint.keep)
+        message(&reply, &self.endpoint.keep)
     }
 }
 
@@ -192,6 +193,23 @@ fn check(endpoint: &Endpoint) -> Result<(), Error> {
         return Err(Error::new(format!("model: extra cannot set `{field}`")));
     }
     Ok(())
+}
+
+/// The assistant message of a reply that finished normally. A truncated,
+/// filtered or failed reply is refused as a whole, so none of its tool calls
+/// can run.
+fn message(reply: &Value, keep: &[String]) -> Result<Value, Error> {
+    let choice = &reply["choices"][0];
+    if !reply["error"].is_null() || !choice["error"].is_null() {
+        return Err(Error::new("model: the provider reported an error"));
+    }
+    match choice["finish_reason"].as_str() {
+        Some("stop" | "tool_calls") => kept(&choice["message"], keep),
+        other => Err(Error::new(format!(
+            "model: reply incomplete (finish_reason {}); nothing in it ran",
+            clip(other.unwrap_or("missing"), 40)
+        ))),
+    }
 }
 
 /// Keep only what goes back into the conversation.
@@ -237,6 +255,64 @@ pub fn repair(messages: &mut Vec<Value>) {
         let added = missing.len();
         messages.splice(end..end, missing);
         i = end + added;
+    }
+}
+
+/// A chat completions server on loopback for tests: each request gets the
+/// next reply.
+#[cfg(test)]
+pub(crate) mod fake_api {
+    use serde_json::Value;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::{TcpListener, TcpStream};
+
+    pub async fn serve(replies: Vec<Value>) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            for reply in replies {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    return;
+                };
+                read_request(&mut socket).await;
+                let body = reply.to_string();
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = socket.write_all(head.as_bytes()).await;
+                let _ = socket.write_all(body.as_bytes()).await;
+            }
+        });
+        base
+    }
+
+    async fn read_request(socket: &mut TcpStream) {
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 4096];
+        loop {
+            let Ok(n) = socket.read(&mut chunk).await else {
+                return;
+            };
+            if n == 0 {
+                return;
+            }
+            buf.extend_from_slice(&chunk[..n]);
+            let text = String::from_utf8_lossy(&buf);
+            if let Some(end) = text.find("\r\n\r\n") {
+                let length = text[..end]
+                    .lines()
+                    .find_map(|l| {
+                        l.to_ascii_lowercase()
+                            .strip_prefix("content-length:")
+                            .map(|v| v.trim().parse::<usize>().unwrap_or(0))
+                    })
+                    .unwrap_or(0);
+                if buf.len() >= end + 4 + length {
+                    return;
+                }
+            }
+        }
     }
 }
 
@@ -309,6 +385,50 @@ mod tests {
         let mut endpoint = Endpoint::openai("https://example.com", "m", None);
         endpoint.extra.insert("temperature".into(), json!(0.2));
         assert!(check(&endpoint).is_ok());
+    }
+
+    fn pick_reply(finish: Value) -> Value {
+        json!({"choices": [{"finish_reason": finish, "message": {"role": "assistant", "content": null,
+            "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "pick", "arguments": "{\"object\":\"apple\"}"}}]}}]})
+    }
+
+    #[test]
+    fn only_a_finished_reply_reaches_the_session() {
+        assert!(message(&pick_reply(json!("tool_calls")), &[]).is_ok());
+        assert!(message(&pick_reply(json!("stop")), &[]).is_ok());
+        for finish in [
+            json!("length"),
+            json!("content_filter"),
+            json!("function_call"),
+            Value::Null,
+        ] {
+            let err = message(&pick_reply(finish.clone()), &[]).unwrap_err();
+            assert!(err.to_string().contains("incomplete"), "{finish}: {err}");
+        }
+        let mut with_error = pick_reply(json!("tool_calls"));
+        with_error["error"] = json!({"message": "overloaded"});
+        assert!(message(&with_error, &[]).is_err());
+        let mut choice_error = pick_reply(json!("tool_calls"));
+        choice_error["choices"][0]["error"] = json!({"message": "upstream failed"});
+        assert!(message(&choice_error, &[]).is_err());
+        assert!(message(&json!({"error": {"message": "overloaded"}}), &[]).is_err());
+    }
+
+    #[tokio::test]
+    async fn chat_refuses_a_truncated_or_failed_reply() {
+        let replies = vec![
+            pick_reply(json!("length")),
+            pick_reply(json!("content_filter")),
+            json!({"error": {"message": "overloaded", "code": 529}}),
+            pick_reply(json!("tool_calls")),
+        ];
+        let base = fake_api::serve(replies).await;
+        let chat = Chat::new(Endpoint::openai(&base, "m", None)).unwrap();
+        for _ in 0..3 {
+            assert!(chat.complete(&[], &json!([])).await.is_err());
+        }
+        let ok = chat.complete(&[], &json!([])).await.unwrap();
+        assert_eq!(ok["tool_calls"][0]["id"], "c1");
     }
 
     #[test]

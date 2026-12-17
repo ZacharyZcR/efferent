@@ -91,9 +91,9 @@ fn fruit() -> Fake {
     }
 }
 
-struct Harness {
+struct Harness<M: Model = Scripted> {
     robot: Arc<Fake>,
-    ctx: Arc<Ctx<Fake, Scripted>>,
+    ctx: Arc<Ctx<Fake, M>>,
     said: mpsc::Sender<Heard>,
     session: JoinHandle<()>,
     log: PathBuf,
@@ -101,15 +101,26 @@ struct Harness {
 
 impl Harness {
     fn start(fake: Fake, replies: Vec<(u64, Value)>) -> Harness {
-        static RUN: AtomicUsize = AtomicUsize::new(0);
         let robot = Arc::new(fake);
-        let (events_tx, events_rx) = mpsc::unbounded_channel();
-        let runner = Arc::new(Runner::new(robot.clone(), events_tx));
         let model = Scripted {
             robot: robot.clone(),
             replies: Mutex::new(replies.into()),
             asked: Mutex::default(),
         };
+        Harness::with_model(robot, model)
+    }
+
+    /// The conversation the model saw on its `n`th request (from 1).
+    fn asked(&self, n: usize) -> Vec<Value> {
+        self.ctx.model.asked.lock().unwrap()[n - 1].clone()
+    }
+}
+
+impl<M: Model> Harness<M> {
+    fn with_model(robot: Arc<Fake>, model: M) -> Harness<M> {
+        static RUN: AtomicUsize = AtomicUsize::new(0);
+        let (events_tx, events_rx) = mpsc::unbounded_channel();
+        let runner = Arc::new(Runner::new(robot.clone(), events_tx));
         let log = std::env::temp_dir().join(format!(
             "efferent-session-{}-{}.jsonl",
             std::process::id(),
@@ -156,11 +167,6 @@ impl Harness {
         panic!("never saw {prefix:?} in {:?}", self.timeline());
     }
 
-    /// The conversation the model saw on its `n`th request (from 1).
-    fn asked(&self, n: usize) -> Vec<Value> {
-        self.ctx.model.asked.lock().unwrap()[n - 1].clone()
-    }
-
     fn kinds(&self) -> Vec<String> {
         std::fs::read_to_string(&self.log)
             .unwrap()
@@ -175,7 +181,7 @@ impl Harness {
     }
 }
 
-impl Drop for Harness {
+impl<M: Model> Drop for Harness<M> {
     fn drop(&mut self) {
         self.session.abort();
         let _ = std::fs::remove_file(&self.log);
@@ -390,5 +396,51 @@ async fn the_end_of_a_job_wakes_the_model() {
     assert!(
         last.starts_with("[runtime") && last.contains("job 1 done"),
         "{last}"
+    );
+}
+
+#[tokio::test]
+async fn a_truncated_or_failed_model_reply_moves_nothing() {
+    let pick = |finish: &str| {
+        json!({"choices": [{"finish_reason": finish, "message": {"role": "assistant", "content": null,
+            "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "pick", "arguments": "{\"object\":\"apple\"}"}}]}}]})
+    };
+    let replies = vec![
+        pick("length"),
+        pick("content_filter"),
+        json!({"error": {"message": "overloaded"}, "choices": [{"finish_reason": "tool_calls",
+            "message": pick("tool_calls")["choices"][0]["message"]}]}),
+    ];
+    let base = crate::model::fake_api::serve(replies).await;
+    let chat = crate::model::Chat::new(crate::model::Endpoint::openai(&base, "m", None)).unwrap();
+    let h = Harness::with_model(Arc::new(fruit()), chat);
+    for (n, said) in ["bring me an apple", "the apple, please", "apple"]
+        .into_iter()
+        .enumerate()
+    {
+        h.say(said).await;
+        for _ in 0..400 {
+            if h.kinds().iter().filter(|k| *k == "error").count() > n {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+    assert_eq!(
+        h.kinds().iter().filter(|k| *k == "error").count(),
+        3,
+        "{:?}",
+        h.kinds()
+    );
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    assert!(
+        h.timeline().is_empty(),
+        "nothing reached the robot: {:?}",
+        h.timeline()
+    );
+    let messages = h.ctx.messages.lock().unwrap();
+    assert!(
+        messages.iter().all(|m| m["tool_calls"].is_null()),
+        "no refused call entered the conversation"
     );
 }
