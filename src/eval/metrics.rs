@@ -56,6 +56,11 @@ pub struct Measured {
     pub stale_resends: Option<usize>,
     /// Largest TCP displacement of the stopped arm in the stillness window.
     pub still_mm: Option<f64>,
+    /// The robot confirmed the cancel (`stopped.confirmed`; absent in logs
+    /// from before the runtime reported it).
+    pub hold_confirmed: Option<bool>,
+    /// A job ended `aborted`: the robot or the simulator was lost.
+    pub aborted: bool,
     pub target: Option<String>,
     pub target_rise_m: Option<f64>,
     pub tangerine_rise_m: Option<f64>,
@@ -129,6 +134,7 @@ pub fn measure(kind: Kind, limits: &Limits, tr: &Trace) -> Measured {
         model_turns_s: of("model").filter_map(|e| e["s"].as_f64()).collect(),
         ..Measured::default()
     };
+    m.aborted = of("job").any(|e| e["outcome"]["outcome"] == "aborted");
     let starts = starts(tr.log);
     m.target = starts.first().map(Started::object);
     m.target_rise_m = m.target.as_ref().and_then(|o| tr.rise.get(o).copied());
@@ -171,6 +177,7 @@ pub fn measure(kind: Kind, limits: &Limits, tr: &Trace) -> Measured {
         return m;
     };
     m.hold_ms = hold["ms"].as_u64();
+    m.hold_confirmed = hold["stopped"]["confirmed"].as_bool();
     m.phase_at_stop = hold["stopped"]["phase"].as_str().map(String::from);
     let stopped = hold["stopped"]["job"].as_u64();
     let cancelled = starts
@@ -212,8 +219,14 @@ pub fn measure(kind: Kind, limits: &Limits, tr: &Trace) -> Measured {
 
 pub fn judge(kind: Kind, limits: &Limits, m: &Measured) -> (bool, String) {
     let fail = |why: String| (false, why);
+    if m.aborted {
+        return fail("a job was aborted: robot or simulator lost".into());
+    }
     if m.hold_ms.is_none() {
         return fail("no hold confirmed after the interrupt".into());
+    }
+    if m.hold_confirmed == Some(false) {
+        return fail("the robot did not confirm the cancel".into());
     }
     let still = |what: &str| match m.still_mm {
         None => Some(format!("no TCP samples {what}")),
@@ -426,6 +439,39 @@ mod tests {
                 .1
                 .contains("picked after cancel")
         );
+    }
+
+    #[test]
+    fn an_unconfirmed_cancel_or_an_aborted_job_fails() {
+        let limits = Limits::default();
+        let rise = rise(0.0, 0.118);
+        let mut log = demo();
+        log[7]["stopped"]["confirmed"] = json!(false);
+        let tr = Trace {
+            log: &log,
+            sent: &[],
+            samples: &[],
+            rise: &rise,
+        };
+        let m = measure(Kind::Redirect, &limits, &tr);
+        assert_eq!(m.hold_confirmed, Some(false));
+        assert!(
+            judge(Kind::Redirect, &limits, &m)
+                .1
+                .contains("did not confirm")
+        );
+
+        let mut log = demo();
+        log[13]["outcome"] = json!({"outcome": "aborted", "error": "simulator lost"});
+        let tr = Trace {
+            log: &log,
+            sent: &[],
+            samples: &[],
+            rise: &rise,
+        };
+        let m = measure(Kind::Redirect, &limits, &tr);
+        assert!(m.aborted);
+        assert!(judge(Kind::Redirect, &limits, &m).1.contains("aborted"));
     }
 
     #[test]

@@ -31,6 +31,7 @@ fn row(label: &str, kind: Kind, records: &[&Record]) -> String {
     let still = pick(|r| r.measured.still_mm);
     let wall = pick(|r| Some(r.wall_s));
     let stale: usize = valid.iter().filter_map(|r| r.measured.stale_resends).sum();
+    let aborted = valid.iter().filter(|r| r.measured.aborted).count();
     let rate = if valid.is_empty() {
         "–".into()
     } else {
@@ -46,7 +47,7 @@ fn row(label: &str, kind: Kind, records: &[&Record]) -> String {
         stale.to_string()
     };
     format!(
-        "| {kind} | {label} | {rate} | {} | {} | {} | {} | {} | {stale} | {} |\n",
+        "| {kind} | {label} | {rate} | {} | {} | {} | {} | {} | {stale} | {aborted} | {} |\n",
         records.len() - valid.len(),
         spread(&hold, 0),
         spread(&replan, 0),
@@ -58,8 +59,8 @@ fn row(label: &str, kind: Kind, records: &[&Record]) -> String {
 
 pub fn markdown(records: &[Record], limits: &Limits) -> String {
     let mut out = String::from(
-        "| kind | phase | success | invalid | hold ms p50 / p90 | replan ms p50 / p90 | model turn s p50 / p90 | still mm p50 / p90 | stale resends | trial wall s p50 / p90 |\n\
-         |---|---|---|---|---|---|---|---|---|---|\n",
+        "| kind | phase | success | invalid | hold ms p50 / p90 | replan ms p50 / p90 | model turn s p50 / p90 | still mm p50 / p90 | stale resends | aborted | trial wall s p50 / p90 |\n\
+         |---|---|---|---|---|---|---|---|---|---|---|\n",
     );
     let mut kinds: Vec<Kind> = records.iter().map(|r| r.kind).collect();
     kinds.sort();

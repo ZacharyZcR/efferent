@@ -50,6 +50,8 @@ Phases and when the interrupt comes (wall seconds after the phase began):
 
 `open` and `close` are gripper steps: cancelling freezes the gripper at its current opening. They are available but not in the default matrix.
 
+Whatever the kind, a trial also fails when the robot did not confirm the cancel or a job was aborted.
+
 Trials are ordered with the repetition outermost (all cells once, then all cells again), so drift in the simulator or the model API spreads over all cells.
 
 ## Metrics
@@ -66,6 +68,8 @@ All times are wall clock on the machine running `efferent-eval`, from the sessio
 | `stale_resends` | | commands after the interrupt whose target is within 2 mm of a target of the cancelled plan (any of its steps, sent or not). Not counted for `resume`, where going back to the same apple is the task. |
 | `picks_after` | | objects of pick jobs started after the interrupt (`resume`: before "go on"). |
 | `target_rise_m`, `tangerine_rise_m` | object height at the start of the trial | object height 1 s after the session ended. Ground truth from the simulator (`scene_get_objects`), not from cameras or the gripper. |
+| `hold_confirmed` | | whether the robot confirmed the cancel (`stopped.confirmed` in the `hold` event). `false` fails the trial whatever the kind. Absent in logs from runtimes before it was reported. |
+| `aborted` | | a job ended `aborted` (the robot or the simulator was lost). Fails the trial; counted in its own column of the summary. |
 | `phase_at_stop` | | the pick phase the runner reported when it stopped the job; compare with the intended phase. |
 | `wall_s` | | the whole trial including the reset. |
 
