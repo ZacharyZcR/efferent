@@ -1,6 +1,6 @@
 # DDS backend
 
-`--robot dds` moves the arms over Unitree's low-level DDS interface (`rt/lowcmd`, `rt/lowstate`), the messages the real robot takes, instead of the launcher's `move_ee`. Motion over Unitree DDS; perception still read from the simulator: object positions and camera images still come from the launcher. The skills (pick, reach, home, grip) are the same code for both backends.
+`--robot dds` moves the arms over Unitree's low-level DDS interface (`rt/lowcmd`, `rt/lowstate`), the messages the real robot takes, instead of the launcher's `move_ee`. Camera images can come from Unitree's image server, teleimager, over ZMQ as on the real robot (`--camera teleimager:<host>`, [below](#camera)); otherwise they come from the launcher. Object positions always come from the launcher (the simulator's ground truth): there is no visual localisation. The skills (pick, reach, home, grip) are the same code for both backends.
 
 This version only drives the simulator (`unitree_sim_isaaclab`, G1-D with Dex1 grippers). It refuses any DDS domain other than 1 and any interface other than `lo`; there is no switch to drive a real robot.
 
@@ -15,21 +15,35 @@ cargo build --release --features dds
     --script examples/demo.json --no-approval
 ```
 
-The runtime must run on the simulator's machine (DDS on `lo`); the launcher is reached at `--launcher` as before. Options: `--dds-domain` (1), `--dds-iface` (`lo`), `--urdf`. A trace of the driver (goals with start and end joints, freezes, stillness) goes to `runs/<UTC time>-dds.jsonl` next to the session log.
+The runtime must run on the simulator's machine (DDS on `lo`); the launcher is reached at `--launcher` as before. Options: `--dds-domain` (1), `--dds-iface` (`lo`), `--urdf`, `--camera` (`launcher` or `teleimager:<host>`). A trace of the driver (goals with start and end joints, freezes, stillness) goes to `runs/<UTC time>-dds.jsonl` next to the session log.
 
-The feature `dds` is off by default. It has only been built on a machine with libddsc (the simulator host); there is no CI for it yet. Everything that does not touch DDS (message layout and CRC, kinematics, the driver against a simulated bus) is outside the feature and runs in the normal `cargo test`.
+The feature `dds` is off by default. It is built and tested weekly and on demand in CI (CycloneDDS 0.10.5 from source). Everything that does not touch DDS (message layout and CRC, kinematics, the driver against a simulated bus) is outside the feature and runs in the normal `cargo test`.
 
 `examples/dds_pick.rs` runs one skill without a model, for checking the driver: `cargo run --release --features dds --example dds_pick -- --urdf <urdf> tangerine`.
 
 ## What happens at start
 
-1. Domain and interface are checked (simulator only).
+1. Domain and interface are checked (simulator only). With `--camera teleimager:<host>`, the camera configuration is read from `<host>:60000`; no answer within 2 s and the runtime does not start.
 2. The URDF is read; joints, limits, masses and the TCP (Dex1 base + 0.113 m along x) come from it.
 3. The launcher is asked to `release_arms`: it stops publishing its own hold. The DDS backend's launcher client may only call `scene_get_objects`, the camera, `release_arms` and `sim_status`; it can never call `move_ee` or `set_gripper`. The launcher backend's own list does not include `release_arms`.
 4. The driver listens on `rt/lowcmd` for one second. If any other program is publishing there, it refuses to start ("not taking over").
 5. The fast loop starts: one command per robot state (about 88 states/s in the simulator), holding the measured pose.
 
 If another `rt/lowcmd` writer appears while running, the driver stops commanding and every goal reports the conflict, as the launcher does with `CONTROL_CONFLICT`.
+
+## Camera
+
+`look` reads a frame the same way on the simulator and on the robot: teleimager publishes each camera on a ZeroMQ PUB socket, one message per frame, the bytes of one JPEG, no topic. Its REP socket on port 60000 answers any request with the camera configuration (JSON); the runtime takes each camera's port from it, so it does not assume the simulator's ports:
+
+| Camera (`look`) | Topic in the configuration | Simulator port | Image |
+|---|---|---|---|
+| `head` | `head_stereo_camera` | 55555 | left and right eye side by side, 1280×480 |
+| `left_wrist` | `wrist_left_camera` | 55556 | 640×480 |
+| `right_wrist` | `wrist_right_camera` | 55557 | 640×480 |
+
+A camera matches by topic name (`head…`; `wrist` with `left` or `right`), and must have ZMQ enabled (`enable_color_zmq`, or `enable_zmq` in TeleImager 2.0). Each `look` connects, subscribes, takes the first frame and closes; no frame within 2 s is an error for the model, like a launcher error. The launcher's `/api/camera` hands on the same teleimager frame unchanged, so the model sees the same image either way.
+
+The client is a minimal ZMTP 3.0 implementation (`src/teleimager.rs`, NULL security, SUB and REQ only) on tokio, which the runtime already uses; no ZeroMQ library is linked. Its tests replay bytes recorded from the simulator's teleimager (pyzmq on libzmq 4.3.5). It has only been run against the simulator; a real robot's teleimager uses the same protocol, but this has not been tried. CURVE-encrypted image servers are refused.
 
 ## How it moves
 
@@ -71,8 +85,11 @@ Before these runs one more DDS run failed: the left arm's lines toward the apple
 
 The demo ran twice on the DDS backend after the fix, both picked the tangerine; the table shows the second.
 
+On 2026-12-17, the same setup (simulator instance on its own GPU, about 0.3× real time) ran once with `--camera teleimager:127.0.0.1`, the demo preceded by "look at the counter with the head camera and tell me which fruit you see". The model called `look` (head); the frame came back 0.1 s later and the model described the baskets. Packet capture on the simulator's loopback during the run: one connection to 60000 at start, one to 55555 at the `look`, no `/api/camera` request to the launcher. The rest of the demo went as above: the reach to the apple held 6 ms after the interrupt, the right arm lifted the tangerine 0.119 m, the apples were not moved.
+
 ## What it does not do
 
+- No visual localisation: objects are found from the simulator's ground truth even when the camera is read over ZMQ.
 - No real robot. A real G1 needs at least gain ramps at takeover, an operator confirmation and the real network interface; none of that is here.
 - No collision avoidance (above).
 - Only straight lines: a goal that is reachable, but not along a straight line from where the arm is, is refused.

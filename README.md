@@ -135,7 +135,7 @@ In interactive mode the person and the approval prompt share one terminal; when 
 | Isaac Sim backend (`unitree_sim_isaaclab`) | Rust v0.1, through its HTTP launcher (loopback only, allowlisted tools) |
 | Rust runtime core (jobs, cancel, hold, progress) | v0.1, a single crate |
 | Driver interface, robot side | A Rust trait with two drivers: the Isaac launcher, and Unitree DDS (next row) |
-| DDS backend (`--robot dds`, optional feature `dds`) | Motion over Unitree DDS; perception still read from the simulator. Simulator only, refuses anything else. The demo script ran in simulation, two runs after the last fix: the same pick skill picked the tangerine. DDS backend: no collision avoidance. Built only on a machine with libddsc; no CI for it yet. See [docs/dds.md](docs/dds.md) |
+| DDS backend (`--robot dds`, optional feature `dds`) | Motion over Unitree DDS. Camera frames over teleimager's ZMQ streams, the protocol the real robot uses (`--camera teleimager:<host>`; one simulator run), or from the launcher; object positions still from the simulator's ground truth. Simulator only, refuses anything else. The demo script ran in simulation, two runs after the last fix: the same pick skill picked the tangerine. DDS backend: no collision avoidance. Built and tested weekly and on demand in CI (CycloneDDS 0.10.5 from source). See [docs/dds.md](docs/dds.md) |
 | Driver interface, AI side | A Rust trait (`Model`) with one driver for OpenAI-compatible chat APIs, configured from the command line. The demo script ran in simulation through it with DeepSeek V4.1 Flash and with a self-hosted Qwen4-35B-A3B (vLLM), one run each. Session flow is unit-tested against a scripted model. No realtime speech driver yet |
 | Per-action approval | Implemented (terminal code); unit-tested, not used in the simulator run (`--no-approval`) |
 | Driving the base | Python prototype only; its stop needs its own design |
@@ -154,7 +154,7 @@ Not for speed. Latency in this loop is dominated by the model and by speech paus
 ## Roadmap
 
 1. Rust core: job model, cancellation, hold, progress stream, approval gate. (v0.1 done for the Isaac backend.)
-2. Isaac Sim backend over Unitree DDS, so the simulator and the robot speak the same protocol. (v0.2: arm motion in the simulator; perception still from the launcher.)
+2. Isaac Sim backend over Unitree DDS, so the simulator and the robot speak the same protocol. (v0.2: arm motion in the simulator; camera frames over teleimager ZMQ or from the launcher; object positions still from the launcher.)
 3. Same skill on a real Unitree robot, switched by configuration.
 4. Realtime speech drivers. (v0.2: offline Chinese ear and mouth; echo cancellation and more languages are open.)
 5. A reproducible interrupt evaluation: stop, cancel, redirect, resume.
