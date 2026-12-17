@@ -320,6 +320,20 @@ impl Core {
         }
     }
 
+    fn prune_goals(&mut self) {
+        while self.goals.len() > KEPT_GOALS {
+            let Some(&id) = self
+                .goals
+                .iter()
+                .find(|(_, g)| g.status != "executing")
+                .map(|(k, _)| k)
+            else {
+                break;
+            };
+            self.goals.remove(&id);
+        }
+    }
+
     fn tcp_error(&self, arm: usize, target: &Pose) -> (f64, f64) {
         let q = self.body.q(
             &posture(&self.state),
@@ -521,9 +535,7 @@ impl Core {
                 result: Value::Null,
             },
         );
-        while self.goals.len() > KEPT_GOALS {
-            self.goals.pop_first();
-        }
+        self.prune_goals();
         Ok(goal_id(id))
     }
 
@@ -824,9 +836,7 @@ impl Core {
                 result: Value::Null,
             },
         );
-        while self.goals.len() > KEPT_GOALS {
-            self.goals.pop_first();
-        }
+        self.prune_goals();
         Ok(goal_id(id))
     }
 
@@ -930,9 +940,7 @@ impl Core {
                 result: Value::Null,
             },
         );
-        while self.goals.len() > KEPT_GOALS {
-            self.goals.pop_first();
-        }
+        self.prune_goals();
         Ok(goal_id(id))
     }
 
@@ -2058,6 +2066,30 @@ mod tests {
             commanded <= 0.002,
             "coasting wait time inflated commanded distance to {commanded:.4} m"
         );
+    }
+
+    #[tokio::test]
+    async fn pruning_old_goals_keeps_active_motion_alive() {
+        let bus = FakeBus::new();
+        let robot = DdsRobot::start(
+            Box::new(bus.clone()),
+            test_body(),
+            Config {
+                max_speed: 0.5,
+                ..cfg()
+            },
+            None,
+            None,
+        )
+        .unwrap();
+        let (p, q) = left_pose(REACH);
+        let left_id = robot.move_ee(Arm::Left, p, q).await.unwrap();
+        // Trigger > KEPT_GOALS newer goals on the right gripper while the left arm is still moving.
+        for i in 0..(KEPT_GOALS + 5) {
+            let _ = robot.grip(Arm::Right, i % 2 == 0).await.unwrap();
+        }
+        let g = wait_final(&robot, &left_id).await;
+        assert_eq!(g.status, "succeeded", "{g:?}");
     }
 
     #[test]
