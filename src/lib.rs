@@ -3,7 +3,9 @@
 //! driver (Isaac Sim through the `unitree_sim_isaaclab` launcher).
 
 pub mod approval;
+pub mod dds;
 pub mod eval;
+pub mod kin;
 pub mod log;
 pub mod model;
 pub mod robot;

@@ -1,0 +1,14 @@
+// Messages of the Unitree G1 / G1-D body, field for field as in unitree_sdk2 / unitree_sdk2_python.
+module unitree_hg { module msg { module dds_ {
+  @final struct MotorCmd_ { octet mode; float q; float dq; float tau; float kp; float kd; unsigned long reserve; };
+  @final struct LowCmd_ { octet mode_pr; octet mode_machine; MotorCmd_ motor_cmd[35]; unsigned long reserve[4]; unsigned long crc; };
+  @final struct IMUState_ { float quaternion[4]; float gyroscope[3]; float accelerometer[3]; float rpy[3]; short temperature; };
+  @final struct MotorState_ { octet mode; float q; float dq; float ddq; float tau_est; short temperature[2]; float vol;
+                              unsigned long sensor[2]; unsigned long motorstate; unsigned long reserve[4]; };
+  @final struct LowState_ { unsigned long version[2]; octet mode_pr; octet mode_machine; unsigned long tick; IMUState_ imu_state;
+                            MotorState_ motor_state[35]; octet wireless_remote[40]; unsigned long reserve[4]; unsigned long crc; };
+}; }; };
+// rt/hispeed_state of the G1-D: y = lift height [m].
+module geometry_msgs { module msg { module dds_ {
+  @final struct Point32_ { float x; float y; float z; };
+}; }; };
