@@ -175,6 +175,16 @@ const KEPT_DRIVES: usize = 16;
 const DRIVE_STEP: Duration = Duration::from_millis(100);
 /// After a segment is sent, wait this long for the launcher's 5 Hz snapshot to show it.
 const SEGMENT_SHOWS: Duration = Duration::from_secs(1);
+/// A cancelled arm goal is held once both TCPs moved less than `STILL_MM` over `STILL_MS` of robot time, within
+/// `SETTLE_MS` of robot time (and `SETTLE_WALL` of wall time, for a stalled simulator).
+const STILL_MM: f64 = 0.2;
+const STILL_MS: u64 = 50;
+const SETTLE_MS: u64 = 1000;
+const SETTLE_WALL: Duration = Duration::from_secs(5);
+const SETTLE_POLL: Duration = Duration::from_millis(20);
+/// A stopped base: odometry speeds below these [m/s, rad/s].
+const BASE_STILL_LIN: f64 = 0.01;
+const BASE_STILL_ANG: f64 = 0.02;
 
 #[derive(Default)]
 struct DriveTable {
@@ -325,17 +335,23 @@ impl IsaacLauncher {
             .connect_timeout(Duration::from_secs(5))
             .build()
             .map_err(|_| Error::new("cannot build the HTTP client"))?;
+        // A drive's cancel returns only after the base is still (`base_still`): no braking window follows it.
+        let mut caps = g1d_capabilities(
+            "launcher",
+            vec!["state".into(), "find".into(), "image".into(), "snap".into()],
+            false,
+        );
+        // The launcher runs one move_ee goal for both arms: a goal for the other arm preempts it.
+        if let Some(probe) = caps.probe.as_mut() {
+            probe.independent = None;
+        }
         Ok(Self {
             tx: Transport {
                 base: url.trim_end_matches('/').to_string(),
                 http,
                 tools,
             },
-            caps: g1d_capabilities(
-                "launcher",
-                vec!["state".into(), "find".into(), "image".into(), "snap".into()],
-                true,
-            ),
+            caps,
             grips: Mutex::default(),
             drives: Arc::default(),
             arm_goal: Mutex::default(),
@@ -443,10 +459,29 @@ impl IsaacLauncher {
         let mut table = self.drives.lock().await;
         let g = table.get(id)?;
         if !g.is_final() {
-            let at = self.stop_base().await?;
+            self.stop_base().await?;
+            let at = self.base_still().await?;
             g.end("canceled", "canceled: the base stopped".into(), at);
         }
         Ok(g.status.clone())
+    }
+
+    /// After a stop the launcher still sends zero velocity for a moment: the cancel is confirmed once the base
+    /// command has ended and the odometry shows the base still, so no braking outlives it.
+    async fn base_still(&self) -> Result<Odom, Error> {
+        let end = Instant::now() + SETTLE_WALL;
+        loop {
+            let (at, busy) = self.tx.base_snapshot().await?;
+            if !busy && at.lin.abs() < BASE_STILL_LIN && at.ang.abs() < BASE_STILL_ANG {
+                return Ok(at);
+            }
+            if Instant::now() >= end {
+                return Err(Error::new(
+                    "cancel not confirmed: the base did not come to rest after the stop",
+                ));
+            }
+            tokio::time::sleep(SETTLE_POLL).await;
+        }
     }
 
     /// A drive waits for the arms and grippers.
@@ -734,6 +769,20 @@ impl Transport {
 
 const SHORT: Duration = Duration::from_secs(10);
 
+fn moved_mm(a: &[[f64; 3]; 2], b: &[[f64; 3]; 2]) -> f64 {
+    a.iter()
+        .zip(b)
+        .map(|(p, q)| {
+            p.iter()
+                .zip(q)
+                .map(|(x, y)| (x - y).powi(2))
+                .sum::<f64>()
+                .sqrt()
+                * 1e3
+        })
+        .fold(0.0, f64::max)
+}
+
 impl IsaacLauncher {
     pub(crate) async fn move_ee(
         &self,
@@ -802,6 +851,9 @@ impl IsaacLauncher {
             .or(data["summary"].as_str())
             .unwrap_or("?")
             .to_string();
+        if status == "canceled" {
+            self.arms_still().await?;
+        }
         if !matches!(status.as_str(), "accepted" | "executing") {
             let mut last = self.arm_goal.lock().unwrap();
             if last.as_deref() == Some(id) {
@@ -809,6 +861,44 @@ impl IsaacLauncher {
             }
         }
         Ok(status)
+    }
+
+    /// The launcher's cancel only marks the goal: its next control step commands the measured joints, and arms
+    /// that were moving still settle under that hold (in Isaac Sim 2.8 mm within 30 ms of robot time). Confirm the
+    /// hold by watching both TCPs come to rest.
+    async fn arms_still(&self) -> Result<(), Error> {
+        let wall_end = Instant::now() + SETTLE_WALL;
+        let first = self.tcps().await?;
+        let mut rest = first;
+        loop {
+            tokio::time::sleep(SETTLE_POLL).await;
+            let now = self.tcps().await?;
+            if now.0 < rest.0 || moved_mm(&rest.1, &now.1) >= STILL_MM {
+                rest = now;
+            } else if now.0 - rest.0 >= STILL_MS {
+                return Ok(());
+            }
+            if now.0.saturating_sub(first.0) > SETTLE_MS || Instant::now() >= wall_end {
+                return Err(Error::new(
+                    "cancel not confirmed: the arms did not come to rest after the launcher's cancel",
+                ));
+            }
+        }
+    }
+
+    /// Robot time [ms] and both TCP positions [m].
+    async fn tcps(&self) -> Result<(u64, [[f64; 3]; 2]), Error> {
+        let d = self
+            .call("get_ee_pose", json!({"target": "sim"}), SHORT)
+            .await?;
+        let pos = |arm: &str| -> Result<[f64; 3], Error> {
+            serde_json::from_value(d[arm]["pos"].clone())
+                .map_err(|_| Error::new(format!("get_ee_pose returned no {arm} position")))
+        };
+        let tick = d["tick_ms"]
+            .as_u64()
+            .ok_or_else(|| Error::new("get_ee_pose returned no tick_ms"))?;
+        Ok((tick, [pos("left")?, pos("right")?]))
     }
 
     pub(crate) async fn grip(&self, arm: Arm, close: bool) -> Result<String, Error> {
@@ -1160,6 +1250,11 @@ mod tests {
             /// When set, `POST /api/dds/cmd` ("base") signals `base_entered` and waits on `base_gate` before recording.
             pub base_entered: Option<Arc<tokio::sync::Notify>>,
             pub base_gate: Option<Arc<tokio::sync::Notify>>,
+            /// Each get_ee_pose advances robot time by `tick_step`; while `ee_moves` > 0 it also moves the left TCP
+            /// 1 mm along x.
+            pub tick_step: u64,
+            pub ee_moves: usize,
+            pub ee_left: [f64; 3],
         }
 
         pub async fn serve(state: Arc<Mutex<State>>) -> String {
@@ -1296,7 +1391,18 @@ mod tests {
                             })
                         }
                     }
-                    "get_ee_pose" => json!({"ok": true, "data": {"tick_ms": st.tick_ms}}),
+                    "get_ee_pose" => {
+                        st.tick_ms += st.tick_step;
+                        if st.ee_moves > 0 {
+                            st.ee_moves -= 1;
+                            st.ee_left[0] += 0.001;
+                        }
+                        json!({"ok": true, "data": {
+                            "tick_ms": st.tick_ms,
+                            "left": {"pos": st.ee_left},
+                            "right": {"pos": [0.42, -0.15, 0.87]},
+                        }})
+                    }
                     "move_ee" => json!({"ok": true, "data": {"id": "ee-1"}}),
                     "cancel_goal" => json!({"ok": true, "data": {"status": "canceled"}}),
                     "get_goal" if st.arm_status == "unknown" => {
@@ -1447,6 +1553,8 @@ mod tests {
         let state = Arc::new(Mutex::new(fake_launcher::State {
             odom: at_start(),
             arm_status: "succeeded".into(),
+            tick_step: 20,
+            ee_left: [0.42, 0.15, 0.87],
             ..Default::default()
         }));
         let base = fake_launcher::serve(state.clone()).await;
@@ -1672,5 +1780,79 @@ mod tests {
         l.drive(-0.1, 0.0)
             .await
             .expect("drive should succeed after arm goal was already cancelled");
+    }
+
+    fn ee_reads(state: &Mutex<fake_launcher::State>) -> usize {
+        let st = state.lock().unwrap();
+        st.calls.iter().filter(|(n, _)| n == "get_ee_pose").count()
+    }
+
+    #[tokio::test]
+    async fn an_arm_cancel_returns_once_the_arms_are_at_rest() {
+        let (state, l) = base_launcher().await;
+        let id = l
+            .move_ee(Arm::Left, [0.42, 0.15, 0.87], [0.0, 0.0, 0.0, 1.0])
+            .await
+            .unwrap();
+        state.lock().unwrap().ee_moves = 5;
+        assert_eq!(l.cancel_goal(&id).await.unwrap(), "canceled");
+        assert_eq!(state.lock().unwrap().ee_moves, 0, "returned while moving");
+        // The last move, then STILL_MS of robot time (20 ms per read) without one.
+        assert!(ee_reads(&state) > 5 + 2, "{}", ee_reads(&state));
+    }
+
+    #[tokio::test]
+    async fn an_arm_cancel_that_never_comes_to_rest_is_unconfirmed() {
+        let (state, l) = base_launcher().await;
+        let id = l
+            .move_ee(Arm::Left, [0.42, 0.15, 0.87], [0.0, 0.0, 0.0, 1.0])
+            .await
+            .unwrap();
+        {
+            let mut st = state.lock().unwrap();
+            st.ee_moves = usize::MAX;
+            st.tick_step = 100;
+        }
+        let e = l.cancel_goal(&id).await.unwrap_err();
+        assert!(e.to_string().contains("cancel not confirmed"), "{e}");
+    }
+
+    #[tokio::test]
+    async fn a_drive_cancel_waits_for_the_base_to_come_to_rest() {
+        let (state, l) = base_launcher().await;
+        let id = l.drive(-0.2, 0.0).await.unwrap();
+        state.lock().unwrap().odom["lin"] = json!(-0.15); // still rolling after the stop
+        let stopper = tokio::spawn({
+            let state = state.clone();
+            async move {
+                tokio::time::sleep(Duration::from_millis(150)).await;
+                state.lock().unwrap().odom["lin"] = json!(0.0);
+            }
+        });
+        let t = Instant::now();
+        assert_eq!(l.cancel_goal(&id).await.unwrap(), "canceled");
+        assert!(
+            t.elapsed() >= Duration::from_millis(150),
+            "{:?}",
+            t.elapsed()
+        );
+        stopper.await.unwrap();
+        // Nothing brakes after the cancel: an arm goal starts at once.
+        l.move_ee(Arm::Left, [0.42, 0.15, 0.87], [0.0, 0.0, 0.0, 1.0])
+            .await
+            .unwrap();
+    }
+
+    #[test]
+    fn the_launcher_declares_no_braking_and_no_concurrent_arm_goals() {
+        let probe = IsaacLauncher::new("http://127.0.0.1:8090")
+            .unwrap()
+            .caps
+            .probe
+            .unwrap();
+        assert!(!probe.brakes);
+        assert!(probe.independent.is_none());
+        assert!(probe.conflict.is_some());
+        assert_eq!(probe.hold_pos.as_deref(), Some("/left/pos"));
     }
 }
