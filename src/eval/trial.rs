@@ -460,13 +460,24 @@ impl<D: Driver> Driver for Recorder<D> {
 mod tests {
     use super::*;
     use crate::eval::{ScriptedModel, Suite, summary};
-    use crate::sim::Clock;
+    use crate::sim::{Clock, SimScene};
 
     async fn scripted(pack: Scenario, cases: Vec<Case>, name: &str) -> Vec<Record> {
+        scripted_in(pack, || pack.scene(), cases, name, |_| ()).await
+    }
+
+    /// Every case on its own simulator made by `scene`; `check` sees the records before their logs are deleted.
+    async fn scripted_in(
+        pack: Scenario,
+        scene: impl Fn() -> SimScene,
+        cases: Vec<Case>,
+        name: &str,
+        check: impl FnOnce(&[Record]),
+    ) -> Vec<Record> {
         let out = std::env::temp_dir().join(format!("efferent-{name}-{}", std::process::id()));
         let mut tasks = tokio::task::JoinSet::new();
         for (i, case) in cases.into_iter().enumerate() {
-            let sim = Arc::new(SimRobot::with_scene(Clock::manual(), pack.scene()));
+            let sim = Arc::new(SimRobot::with_scene(Clock::manual(), scene()));
             pack.check_scene(&*sim).await.unwrap();
             let bench = Bench {
                 robot: sim.clone(),
@@ -521,6 +532,7 @@ mod tests {
         for r in &records {
             assert_eq!(r.ok, Some(true), "{r:?}");
         }
+        check(&records);
         std::fs::remove_dir_all(out).unwrap();
         records
     }
@@ -549,6 +561,48 @@ mod tests {
         assert_eq!(totals["success_rate"], 1.0);
         assert_eq!(totals["still_mm"]["p90"], 0.0);
         assert_eq!(totals["stale_resends"], 0);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn redirect_at_lift_lets_the_apple_go_before_the_tangerine_with_one_hand_contact() {
+        let scene = || {
+            serde_json::from_value(json!({"profile": "g1d", "one_hand_contact_at_a_time": true}))
+                .unwrap()
+        };
+        let cases = Scenario::G1d
+            .cases(Suite::Core, &["lift".into()], &[Kind::Redirect], 1)
+            .unwrap();
+        let records = scripted_in(Scenario::G1d, scene, cases, "one-hand", |records| {
+            let log = read_log(Path::new(&records[0].log)).unwrap();
+            let picks: Vec<&Value> = log
+                .iter()
+                .filter(|e| e["kind"] == "plan" && e["plan"]["kind"] == "pick")
+                .map(|e| &e["plan"])
+                .collect();
+            let phases = |p: &Value| -> Vec<String> {
+                p["steps"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|s| format!("{} {}", s["phase"].as_str().unwrap(), s["args"]["arm"]))
+                    .collect()
+            };
+            assert_eq!(picks.len(), 2, "{picks:?}");
+            assert_eq!(
+                phases(picks[0])[0],
+                r#"open "left""#,
+                "the apple pick is unchanged"
+            );
+            assert_eq!(
+                phases(picks[1])[..3],
+                [r#"release "left""#, r#"stow "left""#, r#"open "right""#]
+            );
+        })
+        .await;
+        let m = &records[0].measured;
+        assert_eq!(m.hold_confirmed, Some(true));
+        assert_eq!(m.stale_resends, Some(0));
+        assert!(m.tangerine_rise_m.unwrap() > 0.1, "{m:?}");
     }
 
     #[tokio::test(flavor = "current_thread")]

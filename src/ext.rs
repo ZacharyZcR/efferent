@@ -100,6 +100,7 @@ fn parse_hello(v: &Value) -> Result<Hello, Error> {
         commands: parsed_caps.commands,
         observations: parsed_caps.observations,
         probe: parsed_caps.probe,
+        one_hand_contact_at_a_time: false,
     };
     Ok(Hello {
         driver,

@@ -152,18 +152,56 @@ fn arm_for(y: f64) -> Arm {
 
 /// Pick plan from the object's bottom origin (pick_recipe.md, measured 6/6).
 pub fn pick_plan(object: &str, name: &str, bottom: [f64; 3]) -> Result<Plan, Error> {
+    pick_after(Vec::new(), object, name, bottom)
+}
+
+/// [`pick_plan`] with `first` run before it.
+fn pick_after(
+    mut steps: Vec<Step>,
+    object: &str,
+    name: &str,
+    bottom: [f64; 3],
+) -> Result<Plan, Error> {
     let arm = arm_for(bottom[1]);
     let g = [bottom[0], bottom[1], bottom[2] + half_height(object)];
     let back = |k: f64| [0, 1, 2].map(|i| g[i] - k * APPROACH[i]);
-    let steps = vec![
+    steps.extend([
         grip("open", arm, false),
         mv("pregrasp", arm, back(0.08), Q70),
         mv("approach", arm, back(0.04), Q70),
         mv("grasp", arm, g, Q70),
         grip("close", arm, true),
         mv("lift", arm, [g[0], g[1], g[2] + 0.12], Q60),
-    ];
+    ]);
     plan("pick", steps, json!({"object": name, "arm": arm}))
+}
+
+/// A TCP further than this from its home position [m] may be holding or touching an object.
+const AWAY_FROM_HOME_M: f64 = 0.02;
+
+fn tcp_pos(tcp: &Value) -> Option<[f64; 3]> {
+    serde_json::from_value(tcp["pos"].clone()).ok()
+}
+
+/// Whether `arm` may be holding or touching something: away from home, or its position unknown.
+fn away_from_home(state: &Value, arm: Arm) -> bool {
+    let home = home_pos(arm);
+    tcp_pos(&state[arm.name()]).is_none_or(|p| {
+        (0..3).map(|i| (p[i] - home[i]).powi(2)).sum::<f64>().sqrt() > AWAY_FROM_HOME_M
+    })
+}
+
+/// One gripper in contact at a time (`Capabilities::one_hand_contact_at_a_time`): before `arm` picks, the other
+/// arm, if it is away from home, opens and goes home. The object it let go has settled long before `arm` closes.
+fn let_go_first(state: &Value, arm: Arm) -> Vec<Step> {
+    let other = arm.other();
+    if !away_from_home(state, other) {
+        return Vec::new();
+    }
+    vec![
+        grip("release", other, false),
+        mv("stow", other, home_pos(other), REST_QUAT),
+    ]
 }
 
 /// Arm poses that keep the grippers out of the head camera's view of the counter.
@@ -189,11 +227,17 @@ fn out_of_view(tcp: &Value) -> bool {
     matches!(p.as_slice(), [_, y, z] if y.abs() >= 0.25 || *z >= 0.95)
 }
 
-/// Vision, first stage: move the arms that hide the counter out of the way, take a head picture, find the object.
-fn head_view(object: &str, hiding: &[Arm]) -> Result<Plan, Error> {
-    let mut steps: Vec<Step> = hiding
+/// Vision, first stage: open the `releasing` grippers, move the arms that hide the counter out of the way, take a
+/// head picture, find the object.
+fn head_view(object: &str, releasing: &[Arm], hiding: &[Arm]) -> Result<Plan, Error> {
+    let mut steps: Vec<Step> = releasing
         .iter()
-        .map(|&arm| mv("clear", arm, LOOK[arm as usize], LOOK_QUAT))
+        .map(|&arm| grip("release", arm, false))
+        .chain(
+            hiding
+                .iter()
+                .map(|&arm| mv("clear", arm, LOOK[arm as usize], LOOK_QUAT)),
+        )
         .collect();
     steps.push(snap("look", Camera::Head));
     steps.push(locate(object));
@@ -281,15 +325,26 @@ pub async fn pick<D: Driver>(driver: &D, object: &str) -> Result<Plan, Error> {
             "pick: object must be a lowercase name such as apple or tangerine",
         ));
     }
-    let sees = driver.capabilities().supports_observation("locate");
+    let caps = driver.capabilities();
+    let sees = caps.supports_observation("locate");
+    let one_hand = caps.one_hand_contact_at_a_time;
+    let state = if sees || one_hand {
+        driver.observe("state", json!({})).await?.into_json()?
+    } else {
+        Value::Null
+    };
     if sees {
-        let state = driver.observe("state", json!({})).await?.into_json()?;
-        let hiding: Vec<Arm> = [Arm::Left, Arm::Right]
-            .into_iter()
+        let arms = [Arm::Left, Arm::Right].into_iter();
+        let hiding: Vec<Arm> = arms
+            .clone()
             .filter(|a| !out_of_view(&state[a.name()]))
             .collect();
-        if !hiding.is_empty() {
-            return head_view(object, &hiding);
+        // which arm picks is known only once the head has seen the object: every arm away from home lets go
+        let releasing: Vec<Arm> = arms
+            .filter(|&a| one_hand && away_from_home(&state, a))
+            .collect();
+        if !hiding.is_empty() || !releasing.is_empty() {
+            return head_view(object, &releasing, &hiding);
         }
     }
     let found_val = driver
@@ -308,7 +363,12 @@ pub async fn pick<D: Driver>(driver: &D, object: &str) -> Result<Plan, Error> {
         let b = target.pos_base;
         return wrist_views(object, [b[0], b[1], b[2] + half_height(object)]);
     }
-    pick_plan(object, &target.name, target.pos_base)
+    let first = if one_hand {
+        let_go_first(&state, arm_for(target.pos_base[1]))
+    } else {
+        Vec::new()
+    };
+    pick_after(first, object, &target.name, target.pos_base)
 }
 
 fn home_pos(arm: Arm) -> [f64; 3] {
@@ -366,6 +426,7 @@ pub fn drive(forward_m: f64, turn_rad: f64) -> Result<Plan, Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::sim::{Clock, SimRobot, SimScene};
 
     #[allow(non_snake_case)]
     mod Plan {
@@ -430,6 +491,67 @@ mod tests {
         for (f, t) in [(0.6, 0.0), (0.0, -2.0), (f64::NAN, 0.0)] {
             assert!(drive(f, t).is_err(), "{f} {t}");
         }
+    }
+
+    /// Where the left arm stops when a pick of the near apple is interrupted in its lift.
+    const LEFT_LIFTED: [f64; 3] = [0.4258, 0.1474, 0.8256];
+
+    fn sim(one_hand: bool, left: [f64; 3]) -> SimRobot {
+        let scene: SimScene = serde_json::from_value(json!({
+            "profile": "g1d",
+            "one_hand_contact_at_a_time": one_hand,
+            "arms": [{"pos": left, "quat_xyzw": REST_QUAT}, {"pos": home_pos(Arm::Right), "quat_xyzw": REST_QUAT}],
+        }))
+        .unwrap();
+        SimRobot::with_scene(Clock::manual(), scene)
+    }
+
+    fn phases(plan: &crate::skill::Plan) -> Vec<&'static str> {
+        plan.steps().iter().map(|s| s.phase).collect()
+    }
+
+    #[tokio::test]
+    async fn one_hand_contact_lets_the_other_arm_go_first() {
+        let usual = pick(&sim(false, home_pos(Arm::Left)), "tangerine")
+            .await
+            .unwrap();
+        let recipe = ["open", "pregrasp", "approach", "grasp", "close", "lift"];
+        assert_eq!(phases(&usual), recipe);
+        // Without the capability nothing changes, wherever the other arm is.
+        let lifted = pick(&sim(false, LEFT_LIFTED), "tangerine").await.unwrap();
+        assert_eq!(lifted.steps(), usual.steps());
+        // With it, the other arm at home: nothing to let go.
+        let at_home = pick(&sim(true, home_pos(Arm::Left)), "tangerine")
+            .await
+            .unwrap();
+        assert_eq!(at_home.steps(), usual.steps());
+
+        // The other arm away: it opens and goes home before the right arm starts.
+        let plan = pick(&sim(true, LEFT_LIFTED), "tangerine").await.unwrap();
+        assert_eq!(phases(&plan)[..2], ["release", "stow"]);
+        assert_eq!(plan.steps()[2..], *usual.steps());
+        assert_eq!(plan.steps()[..2], let_go_first(&json!({}), Arm::Right));
+        let (_, release) = plan.steps()[0].command_call().unwrap();
+        assert_eq!(release, json!({"arm": "left", "close": false}));
+        let (_, stow) = plan.steps()[1].command_call().unwrap();
+        assert_eq!(stow["arm"], "left");
+        assert_eq!(stow["pos"], json!(home_pos(Arm::Left)));
+        assert_eq!(plan.info(), usual.info());
+    }
+
+    #[test]
+    fn with_vision_every_arm_away_from_home_lets_go_before_the_head_looks() {
+        let plan = head_view("apple", &[Arm::Left], &[Arm::Right]).unwrap();
+        assert_eq!(phases(&plan), ["release", "clear", "look", "locate"]);
+        assert_eq!(
+            plan.steps()[0].command_call().unwrap().1,
+            json!({"arm": "left", "close": false})
+        );
+        let state = json!({"left": {"pos": LEFT_LIFTED}, "right": {"pos": home_pos(Arm::Right)}});
+        assert!(away_from_home(&state, Arm::Left));
+        assert!(!away_from_home(&state, Arm::Right));
+        // An arm whose position is unknown may hold something.
+        assert!(away_from_home(&json!({}), Arm::Right));
     }
 
     #[test]

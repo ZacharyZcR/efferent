@@ -2232,6 +2232,7 @@ pub(crate) mod tests {
             }],
             observations: vec!["state".into()],
             probe: None,
+            one_hand_contact_at_a_time: false,
         };
         let (robot, runner, _rx) = setup(Fake {
             caps: single_arm,
@@ -2266,6 +2267,7 @@ pub(crate) mod tests {
             }],
             observations: vec!["state".into()],
             probe: None,
+            one_hand_contact_at_a_time: false,
         };
         let (robot, runner, mut rx) = setup(Fake {
             caps,

@@ -1093,6 +1093,8 @@ pub struct DdsRobot {
     perception: Option<IsaacLauncher>,
     camera: Option<Teleimager>,
     rig: Option<Rig>,
+    /// Driving the simulator (no hardware-mode workspace), not a real robot.
+    simulator: bool,
 }
 
 /// A frame counts as taken from one camera pose when the camera moved less than this between the joint states read
@@ -1110,6 +1112,7 @@ impl DdsRobot {
         perception: Option<IsaacLauncher>,
         trace: Option<Arc<Log>>,
     ) -> Result<Self, Error> {
+        let simulator = cfg.workspace.is_none();
         let t0 = Instant::now();
         let mut state = None;
         while state.is_none() {
@@ -1154,6 +1157,7 @@ impl DdsRobot {
             perception,
             camera: None,
             rig: None,
+            simulator,
         };
         robot.refresh_caps();
         Ok(robot)
@@ -1173,6 +1177,8 @@ impl DdsRobot {
             obs.push("snap".into());
         }
         self.caps = g1d_capabilities("dds", obs, true);
+        // The simulated Dex1 has two separately driven fingers (docs/eval.md); the real one moves both with one motor.
+        self.caps.one_hand_contact_at_a_time = self.simulator;
     }
 
     /// Read camera frames from teleimager instead of the launcher (`None`: from the launcher).
@@ -1804,6 +1810,17 @@ mod tests {
         assert_eq!(report.passed().len(), 7, "{report:?}");
         let id = robot.move_ee(Arm::Left, p, q).await.unwrap();
         assert_eq!(wait_final(&robot, &id).await.status, "succeeded");
+    }
+
+    #[test]
+    fn only_the_simulator_limits_contact_to_one_hand() {
+        assert!(start(&FakeBus::new()).caps.one_hand_contact_at_a_time);
+        let hardware = HardwareGuardrails::CONSERVATIVE.apply(cfg()).unwrap();
+        let robot =
+            DdsRobot::start(Box::new(FakeBus::new()), test_body(), hardware, None, None).unwrap();
+        assert!(!robot.caps.one_hand_contact_at_a_time);
+        // refreshing the capabilities (here for a camera) keeps it
+        assert!(!robot.with_camera(None).caps.one_hand_contact_at_a_time);
     }
 
     #[tokio::test]

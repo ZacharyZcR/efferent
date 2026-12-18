@@ -95,6 +95,7 @@ mod tests {
             }],
             observations: vec!["state".into()],
             probe: None,
+            one_hand_contact_at_a_time: false,
         };
         let err = G1dSupermarket.check_driver(&ur).unwrap_err().to_string();
         assert!(err.contains("requires command `grip`"), "{err}");

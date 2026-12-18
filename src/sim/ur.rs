@@ -47,6 +47,7 @@ pub(super) fn capabilities() -> Capabilities {
             brakes: false,
             hold_pos: Some("/tcp/pos".into()),
         }),
+        one_hand_contact_at_a_time: false,
     }
 }
 

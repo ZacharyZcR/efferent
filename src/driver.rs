@@ -114,7 +114,7 @@ pub struct ProbeSpec {
 }
 
 /// Static description of what a [`Driver`] supports.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Capabilities {
     pub driver: String,
     pub robot: String,
@@ -122,6 +122,11 @@ pub struct Capabilities {
     pub observations: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub probe: Option<ProbeSpec>,
+    /// Only one gripper may be in contact with objects at a time: the backend's physics is not reliable when
+    /// one gripper's contacts change while another holds an object (a simulator artefact, not a property of the
+    /// real robot). A pack then has one gripper let go and move away before another one grasps.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub one_hand_contact_at_a_time: bool,
 }
 
 impl Capabilities {
@@ -267,12 +272,30 @@ mod tests {
                 brakes: false,
                 hold_pos: Some("/tcp/pos".into()),
             }),
+            one_hand_contact_at_a_time: false,
         };
         let ur_back: Capabilities =
             serde_json::from_str(&serde_json::to_string(&ur).unwrap()).unwrap();
         assert_eq!(ur_back, ur);
         assert!(!ur_back.supports_command("grip"));
         assert!(!ur_back.supports_command("drive"));
+    }
+
+    #[test]
+    fn one_hand_contact_is_off_unless_declared() {
+        assert!(!Capabilities::default().one_hand_contact_at_a_time);
+        let hello = json!({"driver": "ext", "robot": "arm", "commands": [], "observations": []});
+        let caps: Capabilities = serde_json::from_value(hello.clone()).unwrap();
+        assert!(!caps.one_hand_contact_at_a_time);
+        // Off is not written, so capabilities serialize as before.
+        assert_eq!(serde_json::to_value(&caps).unwrap(), hello);
+        let on = Capabilities {
+            one_hand_contact_at_a_time: true,
+            ..caps
+        };
+        let back: Capabilities =
+            serde_json::from_str(&serde_json::to_string(&on).unwrap()).unwrap();
+        assert!(back.one_hand_contact_at_a_time);
     }
 
     #[tokio::test]

@@ -29,6 +29,8 @@ pub(super) struct G1d {
     pub grip_duration_s: f64,
     pub grippers: bool,
     pub base: bool,
+    /// Declare `Capabilities::one_hand_contact_at_a_time`, as the Isaac Sim backends do.
+    pub one_hand_contact_at_a_time: bool,
     pub objects: Vec<SimObject>,
 }
 
@@ -50,6 +52,7 @@ impl G1d {
             grip_duration_s: 1.5,
             grippers: true,
             base: true,
+            one_hand_contact_at_a_time: false,
             objects,
         }
     }
@@ -182,6 +185,7 @@ impl SimScene {
             return ur::capabilities();
         };
         let mut caps = g1d_capabilities("sim", vec!["state".into(), "find".into()], g.base);
+        caps.one_hand_contact_at_a_time = g.one_hand_contact_at_a_time;
         if !g.grippers {
             caps.commands.retain(|c| c.name != "grip");
         }

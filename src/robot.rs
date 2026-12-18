@@ -131,6 +131,7 @@ pub fn g1d_capabilities(
             brakes,
             hold_pos: Some("/left/pos".into()),
         }),
+        one_hand_contact_at_a_time: false,
     }
 }
 
@@ -345,6 +346,9 @@ impl IsaacLauncher {
         if let Some(probe) = caps.probe.as_mut() {
             probe.independent = None;
         }
+        // In Isaac Sim the two Dex1 fingers are separate joints: a gripper holding an object can be kicked out
+        // when the other gripper's contacts change (docs/eval.md).
+        caps.one_hand_contact_at_a_time = true;
         Ok(Self {
             tx: Transport {
                 base: url.trim_end_matches('/').to_string(),
@@ -1175,6 +1179,13 @@ mod tests {
     async fn an_unreachable_launcher_is_not_alive() {
         let launcher = IsaacLauncher::new("http://127.0.0.1:1").unwrap();
         assert!(launcher.alive().await.is_err());
+    }
+
+    #[test]
+    fn the_launcher_limits_contact_to_one_hand() {
+        let launcher = IsaacLauncher::new("http://127.0.0.1:18090").unwrap();
+        assert!(launcher.caps.one_hand_contact_at_a_time);
+        assert!(!g1d_capabilities("sim", vec![], true).one_hand_contact_at_a_time);
     }
 
     #[test]

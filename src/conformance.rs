@@ -865,6 +865,7 @@ mod tests {
                 brakes: false,
                 hold_pos: Some("/left/pos".into()),
             }),
+            one_hand_contact_at_a_time: false,
         };
         let drv = Arc::new(OverrideCaps {
             inner: sim,

@@ -105,6 +105,7 @@ mod tests {
                 .collect(),
             observations: vec!["state".into()],
             probe: None,
+            one_hand_contact_at_a_time: false,
         }
     }
 
