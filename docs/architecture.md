@@ -2,7 +2,7 @@
 
 Efferent aims to be a minimal agent runner for physical systems that is not tied to one model or one robot: the agent loop and interrupt/steer workflow of a coding agent, paired with the deterministic execution, cancellation, hold and approval guarantees required when commands move physical hardware.
 
-Simulation is meant to be a **first-class backend** on the same contract as real hardware and industrial SDKs: the same session, runner, skills, approval checks and interruption evaluation (`efferent-eval`) should run against a simulator or a real backend by changing configuration. Today only simulators have run; v0.2 drives one robot family (Unitree G1-D) and has not run on real hardware.
+Simulation is meant to be a **first-class backend** on the same contract as real hardware and industrial SDKs: the same session, runner, skills, approval checks and interruption evaluation (`efferent-eval`) should run against a simulator or a real backend by changing configuration. Today only simulators have run—Unitree G1-D (Isaac Sim, Unitree DDS, built-in simulator) and Universal Robots e-Series (URSim, single-arm linear moves only)—and Efferent has not run on real hardware.
 
 > **Design rule:** Abstractions follow the second real user, never imagined hardware. Every section below marks what is **Implemented** today (`v0.2`) versus **Planned**.
 
@@ -28,8 +28,8 @@ Person (text / offline speech)
         ▼                 ▼                 ▼                 ▼                   ▼
   Built-in sim      Isaac launcher     Unitree DDS     External drivers     Native industrial
   (deterministic)   (HTTP loopback)    (rt/lowcmd)     (stdio JSONL, e.g.   SDKs (Rust FFI,
-  [Implemented]     [Implemented]      [Implemented]    URSim / ROS 2)      OPC UA / PLC)
-                                                       [Planned]            [Planned]
+  [Implemented]     [Implemented]      [Implemented]    URSim)               OPC UA / PLC)
+                                                       [Implemented]        [Planned]
 ```
 
 | Layer | Responsibility | Status |
@@ -39,7 +39,7 @@ Person (text / offline speech)
 | **Pack** (`src/pack/`) | Robot- and task-specific tool schemas, system prompt, workspace bounds, skill recipes and eval scenarios. The G1-D supermarket reference pack lives in `src/pack/g1d_supermarket`; the core reaches it only through the `Pack` trait. `src/skill.rs` keeps the generic `Action`/`Step`/`Plan`. | Implemented (one pack) |
 | **Runner** (`src/runner.rs`) | Runs at most one preemptible background job at a time. Owns epochs, cancel-by-id, tail serialisation, `blocked` lockout on unconfirmed stops or robot loss, `paused`/`resume` state, and JSONL event reporting. | Implemented |
 | **Driver contract** (`src/robot.rs`) | The goal protocol between `Runner` and any backend (`start -> id`, `goal(id, wait)`, `cancel_goal(id)`, `alive()`, plus read-only perception). Currently typed around G1-D primitives (`move_ee`, `grip`, `drive`); planned to generalise once a second distinct robot family is integrated. | Implemented (G1-D typed) / Planned (generic) |
-| **Backends & simulation layer** | Concrete implementations of the driver contract: built-in deterministic simulator (`src/sim/`, `--robot sim`), Isaac Sim launcher (`src/robot.rs`), Unitree DDS (`src/dds/`), vision wrapper (`src/seeing.rs`, `src/vision.rs`), and the driver conformance suite (`src/conformance.rs`). Planned: stdio JSONL external drivers (first target: Universal Robots URSim) and native FFI industrial SDKs. | Implemented (built-in sim, Isaac, DDS, vision, conformance) / Planned (external, industrial) |
+| **Backends & simulation layer** | Concrete implementations of the driver contract: built-in deterministic simulator (`src/sim/`, `--robot sim`), Isaac Sim launcher (`src/robot.rs`), Unitree DDS (`src/dds/`), vision wrapper (`src/seeing.rs`, `src/vision.rs`), stdio JSONL external drivers (`src/ext.rs`, `--robot ext`, Python stdlib reference driver and Universal Robots `ur_rtde` driver verified on URSim), and the driver conformance suite (`src/conformance.rs`). Planned: native FFI industrial SDKs. | Implemented (built-in sim, Isaac, DDS, vision, conformance, external stdio JSONL + URSim) / Planned (native industrial FFI) |
 
 ---
 
@@ -64,7 +64,7 @@ These are hard runtime assertions, not guidelines. Tests and the conformance sui
 - **Loopback / simulator guards:** The launcher client only connects to loopback HTTP and restricts calls to an explicit allowlist (`PERCEPTION_TOOLS` for DDS cannot move anything). The DDS driver refuses anything other than domain 1 on `lo` in `v0.2`.
 - **Mutual exclusion and braking:** Arms/grippers and mobile base never run simultaneously; every end of a base drive brakes to zero velocity, and arm/gripper starts wait for the DDS brake window to finish.
 - **Conflict yield (DDS):** Another writer on `rt/lowcmd` stops commanding immediately; another writer on `rt/cmd_vel_no_limit` stops driving and clears any active brake so the driver never fights another sender.
-- **Deadman switch (Planned, external drivers):** An external driver must stop and hold the device on its own if no heartbeat arrives from the runtime within `N` ms, mirroring the `0.5 s` robot-time cap on launcher base segments.
+- **Deadman switch (Implemented, external drivers):** An external driver must stop and hold the device on its own if no heartbeat arrives from the runtime within `deadman_ms` or if `stdin` hits `EOF`, mirroring the `0.5 s` robot-time cap on launcher base segments.
 
 ---
 
@@ -87,25 +87,25 @@ This generalisation is intentionally deferred until the second backend exists so
 ### First-class simulation layer and conformance suite
 Simulation serves two roles on the exact same driver contract:
 1. **Built-in deterministic simulator (Implemented, `--robot sim`):** Pure Rust, no GPU, modelling kinematic arm speed limits, box objects with grasp checks, and a planar base with measured delay and deceleration (`0.14 s`, `1.2 m/s²` from G1-D sysid), with a manually stepped clock for deterministic tests and fault injection. No contact physics, joints or cameras. Every CI run replays 8 interrupts on it with a scripted model; that checks runtime semantics only, not a model. The full matrix with real models still runs in Isaac Sim (about 2.5 h on a GPU host).
-2. **High-fidelity physics / vendor simulators:** Isaac Sim (Implemented) and vendor offline simulators such as URSim or MuJoCo (Planned) for vision, contact dynamics and sim-to-real verification.
+2. **High-fidelity physics / vendor simulators:** Isaac Sim (Implemented), Universal Robots URSim via the external `ur_rtde` driver (Implemented, single-arm linear moves only; proprietary software governed by UR's own license terms), and MuJoCo (Planned) for vision, contact dynamics and sim-to-real verification.
 
-**Driver conformance suite (Implemented, `src/conformance.rs`):** A backend-independent test suite, generic over any driver, meant to run identically against the built-in simulator, Isaac, DDS, external drivers and real hardware. Today it runs in `cargo test` against the built-in simulator (also with injected faults) and a test fake; not yet against Isaac or DDS. It verifies: cancel does not return before hold confirmation; ambiguous state fails closed; robot loss stops all outgoing commands; braking/holding blocks conflicting starts; cancel-by-id never cancels another goal. A driver must pass this suite before it is permitted to drive real hardware.
+**Driver conformance suite (Implemented, `src/conformance.rs`):** A backend-independent test suite, generic over any driver, meant to run identically against the built-in simulator, Isaac, DDS, external drivers and real hardware. Today it runs in `cargo test` against the built-in simulator (also with injected faults), a test fake, and the Python reference external driver, and applicable checks have run against URSim (`tests/ur_conformance.rs`, ignored by default); not yet against Isaac or DDS. It verifies: cancel does not return before hold confirmation; ambiguous state fails closed; robot loss stops all outgoing commands; braking/holding blocks conflicting starts; cancel-by-id never cancels another goal. A driver must pass this suite before it is permitted to drive real hardware.
 
-### External driver protocol draft — stdio JSONL (Planned)
-Following `ProcessDetector` (`src/vision.rs`), non-Rust drivers (Python SDKs, ROS 2 bridges, vendor simulators) will run as child processes speaking newline-delimited JSON on stdin/stdout, with no listening socket required:
+### External driver protocol — stdio JSONL v1 (Implemented, `docs/driver-protocol.md`)
+Sharing the cancellation-safe child-process JSONL transport (`src/stdio.rs`) with `ProcessDetector`, non-Rust drivers run as child processes (`--robot ext --driver-cmd '<cmd>'`, `src/ext.rs`) speaking newline-delimited JSON on stdin/stdout, with no listening socket required:
 
 | Message | Direction | Purpose |
 | --- | --- | --- |
-| `hello` / `capabilities` | driver → runtime (startup) | Declares protocol version, robot/driver identity, heartbeat timeout (`deadman_ms`), commands and resource locks. |
-| `start` | runtime → driver | `{id, op: "start", command, args}` → `{id, goal_id}` or `{id, error}`. |
-| `goal` | runtime → driver | `{id, op: "goal", goal_id, wait_ms}` → `{id, status, message, progress, result}`. |
+| `hello` | driver → runtime (startup) | Declares protocol version (`1`), robot/driver identity, deadman timeout (`deadman_ms`) and advisory capabilities. |
+| `move_ee`, `grip`, `drive` | runtime → driver | Start an asynchronous motion and return `{id, goal_id}` or `{id, error}` (unsupported ops return `unsupported: ...`; planned to consolidate behind `start(command, args)` in Step 4). |
+| `goal` | runtime → driver | `{id, op: "goal", goal_id, wait_ms}` → `{id, status, message, pos_err_mm, result}` (unknown ID fails closed). |
 | `cancel` | runtime → driver | `{id, op: "cancel", goal_id}` → `{id, status}` **only after the device confirms hold/brake**; otherwise `{id, error}`. |
-| `alive` / heartbeat | runtime → driver | `{id, op: "alive"}` → `{id, ok: true}`; sent periodically so the driver's deadman timer resets. |
-| `observe` | runtime → driver | `{id, op: "observe", what, args}` → read-only state, object or camera frame queries. |
+| `alive` / heartbeat | runtime → driver | `{id, op: "alive"}` → `{id, ok: true}`; sent every `deadman_ms / 2` by an independent heartbeat task so the driver's deadman timer resets. |
+| `find`, `state` | runtime → driver | Read-only object and pose/mode queries. |
 
-Every request carries a monotonically increasing `id` echoed by the answer so cancelled waits never misread a late reply. Native high-rate C/C++ industrial SDKs (such as Unitree DDS, `libfranka`, or EtherCAT controllers) continue to use direct Rust FFI where bounded jitter matters.
+Every request carries a monotonically increasing `id` echoed by the answer so cancelled waits never misread a late reply, and torn writes recover with a trailing newline and id-less error. Native high-rate C/C++ industrial SDKs (such as Unitree DDS, `libfranka`, or EtherCAT controllers) continue to use direct Rust FFI where bounded jitter matters.
 
-First planned industrial integration: **Universal Robots via URSim** (official `universalrobots/ursim_e-series` Docker simulator, CPU-only, same RTDE/Dashboard protocol as physical e-Series arms, driven via a Python `ur_rtde` external driver using `stopj`/`stopl` for confirmed interrupts).
+First industrial integration (Implemented on URSim, `docs/ur.md`): **Universal Robots via URSim** (`universalrobots/ursim_e-series:5.15`, CPU-only Docker, proprietary software governed by UR's own license terms, driven via `tools/drivers/ur_rtde_driver.py` using `moveL` and confirmed `stopL`; single-arm linear moves only, never run on a physical UR arm). Concrete contract mismatches observed between G1-D and UR are recorded in `docs/ur.md` §6 as input for Step 4.
 
 ---
 
@@ -126,7 +126,7 @@ The pack is a crate-internal module, not a separate crate; its extraction change
 
 1. **Done: extract reference pack (`src/pack/g1d_supermarket`)** — move G1-D supermarket skills, prompt and tool definitions behind a pack boundary inside the crate; all existing tests pass unchanged.
 2. **Done: built-in deterministic simulator + driver conformance suite** — conformance tests and a scripted `efferent-eval` run on every CI push in about a minute.
-3. **In progress: stdio JSONL external driver protocol + URSim driver** — prove a second robot family and industrial protocol end-to-end (including deadman timeout and confirmed `stopj`/`stopl`).
+3. **Done: stdio JSONL external driver protocol + URSim driver** — `src/stdio.rs`, `src/ext.rs`, `tools/drivers/fake_arm.py`, `tools/drivers/ur_rtde_driver.py` and `docs/ur.md` prove a second robot family and industrial protocol end-to-end on URSim (including deadman timeout and confirmed `stopL`).
 4. **Planned: generalise the driver contract** — unify command dispatch and resource locks using concrete requirements from both G1-D and UR.
 
 ---

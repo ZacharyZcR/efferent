@@ -6,7 +6,7 @@
 
 **An open runtime between AI models and robots. Interrupt a skill by voice or text while the robot moves.**
 
-The goal is a general agent runner for the physical world: one interruptible agent loop that works with different models, robots and industrial SDKs, with simulators and real hardware on the same driver contract. That is a direction, not the current state. Today Efferent drives one robot family (Unitree G1-D) and has only run in simulation. See [docs/architecture.md](docs/architecture.md).
+The goal is a general agent runner for the physical world: one interruptible agent loop that works with different models, robots and industrial SDKs, with simulators and real hardware on the same driver contract. That is a direction, not the current state. Today Efferent has only run in simulation—Unitree G1-D (Isaac Sim, Unitree DDS, built-in simulator) and Universal Robots e-Series (URSim, single-arm linear moves only). See [docs/architecture.md](docs/architecture.md).
 
 “Bring me an apple.” The left arm starts reaching. “No, the tangerine.” The arm holds, the model replans and the right arm picks the tangerine.
 
@@ -159,7 +159,8 @@ The download is about 420 MB and SHA-256 checked. This replay also disables appr
 | AI driver | One OpenAI-compatible chat driver implements the Model trait. Tested in simulation with DeepSeek V4.1 Flash and self-hosted Qwen4-35B-A3B (vLLM) in scripted demos and the interrupt evaluation. Session tests use a scripted model. No realtime speech model driver yet. |
 | Isaac launcher | Default Robot driver since v0.1. HTTP over loopback with an allowlist of tools. |
 | Built-in simulator (`--robot sim`) | Deterministic, pure Rust, no GPU. Kinematic arms with speed limits, grippers that carry an object grasped within range, and a base with command delay and braking from G1-D measurements. Fault injection for tests: refused cancel, lost robot, unreadable goal status. It does not model contact physics or joints, and has no cameras, so it cannot test vision or grasp dynamics. It checks runtime behaviour, not how well a skill works on a robot. |
-| Driver conformance | `src/conformance.rs` runs the same checks against any driver: cancel returns only after hold is confirmed; an unknown goal or unreadable status fails closed; a busy or braking robot refuses conflicting starts; cancel by ID leaves other goals alone; an unconfirmed cancel blocks all motion; a lost robot gets no further commands. Run in `cargo test` against the built-in simulator, the simulator with injected faults, and a test fake. Not yet run against the Isaac launcher or DDS. |
+| Driver conformance | `src/conformance.rs` runs the same checks against any driver: cancel returns only after hold is confirmed; an unknown goal or unreadable status fails closed; a busy or braking robot refuses conflicting starts; cancel by ID leaves other goals alone; an unconfirmed cancel blocks all motion; a lost robot gets no further commands. Run in `cargo test` against the built-in simulator, the simulator with injected faults, a test fake, and the Python reference external driver; applicable checks also ran against URSim (`tests/ur_conformance.rs`, ignored by default). Not yet run against the Isaac launcher or DDS. |
+| External driver (`--robot ext`) & UR (URSim) | Child-process driver protocol over stdio JSONL v1 ([docs/driver-protocol.md](docs/driver-protocol.md)) with confirmed-hold `cancel` and a `deadman_ms / 2` heartbeat. A Python stdlib reference driver (`tools/drivers/fake_arm.py`) passes conformance and deadman tests in `cargo test`. The Universal Robots `ur_rtde` driver (`tools/drivers/ur_rtde_driver.py`) has only run on URSim 5.15.2 (UR5, proprietary software governed by UR's own license terms), never on a physical UR arm: single-arm linear `moveL` only (`grip`/`drive`/`find` refused as unsupported); 5-trial mid-motion `cancel` (`stopL`) median 107.1 ms (99.3–126.0 ms) with 0.0000 mm drift over 1 s; deadman (`deadman_ms = 500`) stopped the arm in 78.5 ms after runtime `SIGKILL` and 670.3 ms on runtime stall. See [docs/ur.md](docs/ur.md). |
 | DDS backend (`--robot dds`, optional feature `dds`) | Motion over Unitree DDS. Camera frames over teleimager's ZMQ streams, the protocol the real robot uses (`--camera teleimager:<host>`, one simulator run), or from the launcher. Object positions from the simulator's ground truth, or vision mode with the camera geometry from the calibration file and the driver's own joint state (apple 3/3, tangerine 3/3 in simulation). Simulator only (domain 1, `lo`); refuses anything else. In the two post-fix runs in [the driver report](docs/dds.md#measured), the same pick skill picked the tangerine. No collision avoidance. Built and tested weekly and on demand in CI (CycloneDDS 0.10.5 from source). See [docs/dds.md](docs/dds.md) |
 | Vision (`--objects vision`) | Head stereo camera finds the object; two wrist camera views refine it. OWLv2 runs as a separate detector process (`tools/detector/`). Launcher backend in simulation: apple 5/5 and tangerine 5/5 picks, against 5/5 each from ground truth. The simulator's peeled tangerine needs an example image. DDS backend: apple 3/3, tangerine 3/3, about 2.3 times slower. Not run on real camera frames. See [docs/vision.md](docs/vision.md) |
 | Approval | Terminal codes, unit-tested. The simulation demo used `--no-approval`. |
@@ -178,11 +179,10 @@ The model and speech pauses dominate latency. The driver loop needs bounded jitt
 
 Implementation order, and what is already done: [docs/architecture.md](docs/architecture.md#5-implementation-order).
 
-1. **External driver protocol (in progress).** Drivers in other languages run as child processes speaking JSON lines over stdio. The first industrial target is a Universal Robots arm, starting on the official URSim offline simulator.
-2. **Generalise the driver contract** from what G1-D and UR actually need, instead of designing it ahead of a second robot.
-3. **Real Unitree robot.** Run the same skills on a real Unitree robot by changing configuration. The DDS backend currently works in simulation only.
-4. **Speech.** Realtime speech, acoustic echo cancellation and more languages beyond the offline Chinese pipeline.
-5. **More model drivers.** Vendor-native APIs and realtime speech models. VLA models: exploration only.
+1. **Generalise the driver contract** from what G1-D and UR actually need, instead of designing it ahead of a second robot.
+2. **Real Unitree robot.** Run the same skills on a real Unitree robot by changing configuration. The DDS backend currently works in simulation only.
+3. **Speech.** Realtime speech, acoustic echo cancellation and more languages beyond the offline Chinese pipeline.
+4. **More model drivers.** Vendor-native APIs and realtime speech models. VLA models: exploration only.
 
 OPC UA and PLCs: later; work has not started.
 
