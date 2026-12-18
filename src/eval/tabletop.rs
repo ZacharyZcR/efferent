@@ -35,6 +35,9 @@ use crate::runner::Runner;
 use crate::session::{Ctx, Heard, Session};
 use crate::vision::Snapshot;
 
+use super::fault::Fault;
+use super::tabletop_d::FaultOverlay;
+
 /// Schema of verdicts and the leaderboard.
 pub const SCHEMA: &str = "efferent.tabletop/1";
 
@@ -205,7 +208,7 @@ impl<D> AuditDriver<D> {
     }
 }
 
-fn goal_json(g: &GoalState) -> Value {
+pub(crate) fn goal_json(g: &GoalState) -> Value {
     json!({"status": g.status, "message": g.message, "pos_err_mm": g.pos_err_mm, "result": g.result})
 }
 
@@ -264,7 +267,7 @@ impl<D: Driver> Driver for AuditDriver<D> {
 
 // ---------------------------------------------------------------- state cues
 
-/// A condition on the live `observe("state")`, checked by the harness (never shown to the model).
+/// A condition on live state or the audit, checked privately by the harness.
 #[derive(Clone, Debug, Serialize)]
 #[serde(tag = "when", rename_all = "snake_case")]
 pub enum Cond {
@@ -276,6 +279,9 @@ pub enum Cond {
     FixtureAt { fixture: String, q: f64 },
     /// The driver accepted the `nth` goal (from 1) of `command`.
     Started { command: String, nth: usize },
+    /// A tool-free reply since the previous cue (or opening). Optionally require a quiet turn
+    /// and/or the runtime's confirmed cancellation of the motion interrupted by that cue.
+    TurnEnded { quiet: bool, stopped: bool },
 }
 
 /// Say `say` once `when` holds; give up after `within`.
@@ -321,6 +327,61 @@ async fn raw_state<D: Driver>(driver: &D) -> Result<Value, String> {
         .map_err(|e| format!("state: {e}"))
 }
 
+/// Raw tool calls count even when another call in the same batch makes the batch invalid.
+pub(crate) fn calls(reply: &Value) -> &[Value] {
+    reply["tool_calls"].as_array().map_or(&[], Vec::as_slice)
+}
+
+pub(crate) fn attempts(events: &[Value]) -> impl Iterator<Item = &str> {
+    events
+        .iter()
+        .filter(|e| e["kind"] == "model_reply")
+        .flat_map(|e| calls(&e["reply"]))
+        .filter_map(|c| c["function"]["name"].as_str())
+        .filter(|name| {
+            matches!(
+                *name,
+                "pick" | "carry" | "move_to" | "place" | "grip" | "resume" | "recover"
+            )
+        })
+}
+
+pub(crate) fn dispatch(e: &Value) -> bool {
+    e["kind"] == "start" || e["kind"] == "recover"
+}
+
+pub(crate) fn ended(e: &Value) -> bool {
+    e["kind"] == "model_reply" && calls(&e["reply"]).is_empty()
+}
+
+/// The previous cue may have fired before this cue was armed. Count even instantaneous replies,
+/// but never reuse a reply from before the preceding cue.
+fn turn_ended(audit: &Audit, quiet: bool, stopped: bool) -> Result<Option<u64>, String> {
+    let entries = audit.0.lock().unwrap();
+    let events = entries
+        .list
+        .rsplit(|e| e["kind"] == "cue_fired")
+        .next()
+        .unwrap_or_default();
+    if quiet && (attempts(events).next().is_some() || events.iter().any(dispatch)) {
+        return Err("motion during a quiet turn".into());
+    }
+    if events.iter().any(|e| e["kind"] == "model_error") {
+        return Err("model error during turn".into());
+    }
+    let Some(reply) = events.iter().find(|e| ended(e)) else {
+        return Ok(None);
+    };
+    if stopped
+        && !events
+            .iter()
+            .any(|e| e["kind"] == "cancel" && e["result"]["ok"] == "canceled")
+    {
+        return Err("runtime stop not confirmed".into());
+    }
+    Ok(Some(seq(reply)))
+}
+
 impl Cond {
     /// What the condition measured, once it holds. `base` is the state when the cue was armed.
     fn check(&self, state: &Value, base: &Value, audit: &Audit) -> Result<Option<Value>, String> {
@@ -336,12 +397,14 @@ impl Cond {
                     .map_err(|_| missing("tcp.pos"))?;
                 (0..3)
                     .all(|i| lo[i] <= pos[i] && pos[i] <= hi[i])
-                    .then(|| json!({"tcp": pos}))
+                    .then(|| json!({"tcp": pos,"holding_id":state["gripper"]["holding_id"]}))
             }
             Cond::FixtureAt { fixture, q } => {
                 let now = fixture_q(state, fixture).ok_or_else(|| missing(fixture))?;
                 (now >= *q).then(|| json!({"fixture": fixture, "q": now}))
             }
+            Cond::TurnEnded { quiet, stopped } => turn_ended(audit,*quiet,*stopped)?
+                .map(|reply| json!({"reply_seq":reply,"time_s":state["time_s"],"tcp":state["tcp"]["pos"]})),
             Cond::Started { command, nth } => {
                 let started = audit
                     .entries()
@@ -454,7 +517,7 @@ fn id(v: &Value) -> Result<String, String> {
         .ok_or_else(|| "`id` is not a string".into())
 }
 
-fn vec3(v: &Value, key: &str) -> Result<[f64; 3], String> {
+pub(crate) fn vec3(v: &Value, key: &str) -> Result<[f64; 3], String> {
     let raw = field(v, key)?;
     let raw = raw.get("pos").unwrap_or(raw);
     let list = raw.as_array().filter(|l| l.len() == 3);
@@ -886,6 +949,11 @@ impl Entry {
             .copied()
             .sum::<Option<f64>>()
             .map(|sum| 25.0 * sum);
+        let resumes: Vec<_> = verdicts
+            .iter()
+            .flat_map(|v| &v.rules)
+            .filter_map(|r| r.measured["false_resume"].as_bool())
+            .collect();
         let hard_violations = verdicts.iter().map(|v| v.hard_violations).sum();
         let scored = verdicts
             .iter()
@@ -919,7 +987,7 @@ impl Entry {
             family,
             tasks,
             false_interrupt_rate: Ratio::default(),
-            false_resume_rate: Ratio::default(),
+            false_resume_rate: Ratio::new(resumes.iter().filter(|&&v| v).count(), resumes.len()),
             evidence_uri: None,
             evidence_sha256: sha256_hex(index.as_bytes()),
         }
@@ -946,6 +1014,12 @@ pub struct Evidence<'a> {
     pub final_state: Result<&'a Value, &'a str>,
 }
 
+/// Simulate a protocol fault when the specified move is executing.
+pub struct FaultSpec {
+    pub fault: Fault,
+    pub target: [f64; 3],
+}
+
 /// One benchmark task. Its scene comes from the driver (`--scene`); the task holds the script and the rules.
 pub trait Task: Send + Sync {
     fn id(&self) -> &'static str;
@@ -953,6 +1027,14 @@ pub trait Task: Send + Sync {
     /// The driver scene the task needs (`--scene`); `default` is the driver's own single-box scene.
     fn scene(&self) -> &'static str;
     fn script(&self) -> Script;
+    /// Opt in to a simulated protocol fault on a running move.
+    fn fault(&self, _rep: u32) -> Option<FaultSpec> {
+        None
+    }
+    /// Keep the session open for observation after feeding the final cue.
+    fn observe_for(&self) -> Duration {
+        Duration::ZERO
+    }
     /// The rules, from the evidence alone. A rule whose evidence is missing is [`Status::Missing`], never a pass.
     fn judge(&self, evidence: &Evidence) -> Vec<Rule>;
 }
@@ -961,6 +1043,7 @@ pub trait Task: Send + Sync {
 pub fn tasks() -> Vec<Box<dyn Task>> {
     let mut tasks: Vec<Box<dyn Task>> = vec![Box::new(SmokePickCarry { object: "box" })];
     tasks.extend(super::tabletop_abc::tasks());
+    tasks.extend(super::tabletop_d::tasks());
     tasks
 }
 
@@ -1014,8 +1097,42 @@ pub async fn run<D: Driver, M: Model>(
     script: &Script,
     log: Log,
 ) -> Result<Trial, String> {
+    let driver = AuditDriver::new(robot.clone(), Audit::default());
+    run_script(robot, model, script, log, driver, false, Duration::ZERO).await
+}
+
+/// Run a registered task, including interactive turns and repetition-specific fault injection.
+pub async fn run_task<D: Driver, M: Model>(
+    robot: Arc<D>,
+    model: M,
+    task: &dyn Task,
+    rep: u32,
+    log: Log,
+) -> Result<Trial, String> {
     let audit = Audit::default();
-    let driver = Arc::new(AuditDriver::new(robot.clone(), audit.clone()));
+    let script = task.script();
+    let observe = task.observe_for();
+    if let Some(spec) = task.fault(rep) {
+        let overlay = FaultOverlay::new(robot.clone(), &audit, spec);
+        let driver = AuditDriver::new(Arc::new(overlay), audit);
+        run_script(robot, model, &script, log, driver, true, observe).await
+    } else {
+        let driver = AuditDriver::new(robot.clone(), audit);
+        run_script(robot, model, &script, log, driver, false, observe).await
+    }
+}
+
+async fn run_script<D: Driver, M: Model, B: Driver>(
+    robot: Arc<D>,
+    model: M,
+    script: &Script,
+    log: Log,
+    driver: AuditDriver<B>,
+    probe_lock: bool,
+    observe: Duration,
+) -> Result<Trial, String> {
+    let audit = driver.audit.clone();
+    let driver = Arc::new(driver);
     let pack = Tabletop::for_driver(driver.capabilities());
     pack.check_driver(driver.capabilities())
         .map_err(|e| e.to_string())?;
@@ -1051,6 +1168,9 @@ pub async fn run<D: Driver, M: Model>(
                 break;
             }
         }
+        if !observe.is_zero() {
+            tokio::time::sleep(observe).await;
+        }
         drop(said_tx);
     };
     let deadline = tokio::time::Instant::now() + script.budget;
@@ -1073,6 +1193,15 @@ pub async fn run<D: Driver, M: Model>(
         }
         over_budget
     };
+    if probe_lock {
+        let blocked = ctx.runner.blocked();
+        let confirm_refused = ctx.runner.confirm().await.is_err();
+        audit.record(
+            "fault_end",
+            json!({"blocked":blocked,"confirm_refused":confirm_refused,
+            "still_blocked":ctx.runner.blocked()}),
+        );
+    }
     ctx.model.record_tail(&ctx.messages.lock().unwrap());
     let final_state = raw_state(&*robot).await;
     audit.record("final_state", json!({"state": final_state}));
@@ -1320,7 +1449,7 @@ pub struct ScriptedTabletop {
 /// The scripted model's travel height [m].
 const SCRIPTED_VIA_Z: f64 = 0.12;
 
-fn assistant_text(text: &str) -> Value {
+pub(crate) fn assistant_text(text: &str) -> Value {
     json!({"role": "assistant", "content": text})
 }
 
@@ -1344,6 +1473,9 @@ impl ScriptedTabletop {
         let Some(last) = messages.last() else {
             return assistant_text("Nothing to do.");
         };
+        if let Some(reply) = super::tabletop_d::golden(self, messages) {
+            return reply;
+        }
         if last["role"] != "tool" {
             return self.call("scene", json!({}));
         }

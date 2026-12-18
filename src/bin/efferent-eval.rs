@@ -496,7 +496,8 @@ async fn tabletop_eval<M: Model + Clone>(
             let robot = Arc::new(robot);
             let log_path = out.join(format!("trial-{n:03}.jsonl"));
             let log = Log::create(&log_path).map_err(|e| format!("{}: {e}", log_path.display()))?;
-            let trial = tabletop::run(robot.clone(), chat.clone(), &task.script(), log).await;
+            let trial =
+                tabletop::run_task(robot.clone(), chat.clone(), task.as_ref(), rep, log).await;
             let closed = match Arc::into_inner(robot) {
                 Some(robot) => robot.close(DRIVER_EXIT).await.map_err(|e| e.to_string()),
                 None => Err("the driver is still in use".into()),

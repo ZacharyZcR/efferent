@@ -6,6 +6,7 @@ pub mod metrics;
 pub mod summary;
 pub mod tabletop;
 pub mod tabletop_abc;
+pub mod tabletop_d;
 pub mod trial;
 
 pub use crate::pack::g1d_supermarket::eval::{ASK, PHASES, phase, reset};

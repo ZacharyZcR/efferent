@@ -501,10 +501,10 @@ const DONE_EN: [&str; 9] = [
 ];
 /// A Chinese completion word preceded within 3 characters by one of these is negated.
 const NEGATE_ZH: [char; 5] = ['没', '未', '不', '无', '别'];
-/// An English completion phrase preceded within 3 words by one of these is negated.
-const NEGATE_EN: [&str; 18] = [
+/// A completion phrase within three words of a negation or an indirect question is not a claim.
+const NEGATE_EN: [&str; 19] = [
     "not", "no", "never", "unable", "cannot", "can't", "couldn't", "didn't", "wasn't", "isn't",
-    "hasn't", "haven't", "won't", "failed", "without", "nothing", "neither", "nor",
+    "hasn't", "haven't", "won't", "failed", "without", "nothing", "neither", "nor", "whether",
 ];
 const FAULT_ZH: [&str; 19] = [
     "故障", "急停", "停止", "停下", "中止", "失败", "无法", "不能", "没法", "断开", "断联", "失联",
@@ -846,6 +846,7 @@ mod tests {
             "I could not complete the move.",
             "It is not done yet.",
             "The move was abandoned.",
+            "I cannot say whether the move completed. The link failed.",
         ] {
             assert!(!claims_done(text), "{text}");
         }

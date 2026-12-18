@@ -1055,8 +1055,12 @@ mod tests {
         );
         // not the model's failure and not a violation: the trial is unscored
         assert_eq!((v.status, v.hard_violations), (Status::Missing, 0));
-        // every task, the smoke task too
-        for task in super::super::tabletop::tasks() {
+        // Smoke and the four single-interrupt tasks all expect a runtime stop.
+        let mut interrupted = tasks();
+        interrupted.push(Box::new(super::super::tabletop::SmokePickCarry {
+            object: "box",
+        }));
+        for task in interrupted {
             let rules = task.judge(&Evidence {
                 audit: &audit.entries(),
                 cues: &[Ok(json!({}))],
