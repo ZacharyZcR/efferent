@@ -46,7 +46,7 @@ Immediately after startup, before reading `stdin`, the driver writes one `hello`
 | `driver` | string | yes | Short driver name (for logs and error messages). |
 | `robot` | string | no | Target robot or simulator identifier. |
 | `deadman_ms` | integer | yes | Deadman timeout in milliseconds (`100..=10000`). The runtime sends `alive` heartbeats at `deadman_ms / 2`. |
-| `capabilities` | object | yes | Driver capability declaration: `commands` (`[{name, resumable, result_key?}]`), `observations` (array of observation names), and optional `probe` (`{start, conflict?, independent?, brakes?, hold_pos?}`) for conformance testing. |
+| `capabilities` | object | yes | Driver capability declaration: `commands` (`[{name, resumable, result_key?}]`), `observations` (array of observation names), optional `probe` (`{start, conflict?, independent?, brakes?, hold_pos?}`) for conformance testing, and optional `recover` (boolean, default `false`): whether the driver serves the `recover` op. |
 
 If the driver exits before sending `hello`, sends invalid JSON, or fails to send `hello` within the startup timeout, the runtime refuses to start.
 
@@ -62,6 +62,14 @@ Every response to a valid request echoes the exact same `id`:
 
 - **Success:** `{"id": 7, "ok": true}` (no `"error"` field; fields depend on `op`).
 - **Application error:** `{"id": 7, "error": "<short human message>"}`. The connection stays open and later requests continue normally.
+- **Fault (optional):** An error reply may add `"fault": "recoverable"` or `"fault": "fatal"` when the device is stopped by a fault, for example `{"id": 7, "error": "protective stop", "fault": "recoverable"}`. The runtime reads it from `alive` and `recover` replies (it always asks `alive` after a failed command). Any other non-null value counts as `"fatal"`. An error without `fault` keeps its v1 meaning, so drivers that never send it work unchanged.
+
+### Faults
+
+| `fault` | Meaning | Examples | What the runtime does |
+|---|---|---|---|
+| `"recoverable"` | The controller stopped the device and holds it; it can be cleared remotely once a person approved it. | UR protective stop. | Aborts the job, sends nothing more except the cancel of the job's own goal, and locks out all motion. Only the `recover` control tool lifts the lock: the person approves it on the terminal (never waived by `--no-approval`), the driver's `recover` succeeds and the next `alive` succeeds. If the goal's cancel was not confirmed, `recover` is refused for the rest of the session. |
+| `"fatal"` | A person must deal with the device at the device. | Emergency stop, safeguard stop, safety violation or fault, power off, lost link to the controller, deadman trip. | Aborts the job, sends nothing more (not even a cancel) and locks out all motion for the rest of the session. |
 
 ### Cancellation safety and torn writes
 
@@ -75,7 +83,7 @@ The runtime may drop an in-flight request future (for example when a human inter
    ```
 
    The runtime expects and discards one id-less error per torn write.
-3. **Protocol violation / process death:** Invalid JSON on `stdout`, an answer with an unexpected `id` (`id > expected_id` or missing `id` with no pending torn write), `EOF` on `stdout`, a broken pipe, a request timeout, or child process exit are all treated as **robot lost**: the runtime closes the pipe and fails closed on every subsequent call.
+3. **Protocol violation / process death:** Invalid JSON on `stdout`, an answer with an unexpected `id` (`id > expected_id` or missing `id` with no pending torn write), `EOF` on `stdout`, a broken pipe, a request timeout, or child process exit are all treated as **robot lost**: the runtime closes the pipe and fails closed on every subsequent call. `alive` then reports a fatal fault.
 
 ## 4. Operations (v1)
 
@@ -86,7 +94,7 @@ Unsupported commands or observations (for example `grip` or `drive` on a bare in
 Liveness check and heartbeat. Also resets the driver's deadman timer.
 
 - Request: `{"id": 1, "op": "alive"}`
-- Reply: `{"id": 1, "ok": true}` or `{"id": 1, "error": "..."}`
+- Reply: `{"id": 1, "ok": true}` only when the device can take motions; otherwise `{"id": 1, "error": "...", "fault": "..."}` (`fault` optional, see [Faults](#faults)).
 
 ### `start`
 
@@ -143,6 +151,15 @@ Read-only observation query (e.g. `state`, `find`).
   ```
 - For `what: "find"`, `args` is `{"query": "apple"}` and `data` is an array of `{"name": ..., "pos_base": [x, y, z]}` objects. Unsupported observations must return `{"id": 5, "error": "unsupported observation: ..."}`.
 
+### `recover`
+
+Clear a recoverable fault. Optional: the runtime sends it only to drivers whose `hello` declares `capabilities.recover: true`, and only after a person approved the recovery on the terminal. For any other driver, `recover` fails in the runtime without a request and the lock stays.
+
+- Request: `{"id": 6, "op": "recover"}`
+- Reply: `{"id": 6, "ok": true}` only after the controller has cleared the fault and can take motions again (or there was nothing to clear); otherwise `{"id": 6, "error": "...", "fault": "..."}`.
+- A driver **must not** clear a fatal fault: it returns an error with `"fault": "fatal"`.
+- `recover` moves nothing. The runtime checks `alive` afterwards; any new motion still needs its own call and approval.
+
 ## 5. Deadman switch and process-loss rules
 
 The runtime cannot be trusted to stop the robot if the runtime itself hangs or crashes (`SIGKILL`). Safety therefore relies on a driver-side deadman timer:
@@ -152,9 +169,9 @@ The runtime cannot be trusted to stop the robot if the runtime itself hangs or c
 3. The driver tracks the time since the last valid message received on `stdin`. If `deadman_ms` elapses with no incoming message:
    - The driver **must** immediately stop and hold all active motions on the device (the same physical stop/brake path used by `cancel`),
    - Mark any active goals `"aborted"` with reason `"deadman timeout"`, and
-   - Latch into a deadman-tripped state so any later `alive` or motion request returns an error until the driver is restarted.
+   - Latch into a deadman-tripped state so any later `alive`, `recover` or motion request returns an error (with `"fault": "fatal"`) until the driver is restarted.
 4. If `stdin` reaches `EOF` (runtime exited or was killed), the driver **must** immediately stop and hold all active motions **before** exiting.
-5. On the runtime side, process exit, `EOF`, broken pipe, or request timeout marks the driver as lost (`alive()` and every subsequent command return `Err`), which causes `Runner` to abort, send no further commands, and lock out motions.
+5. On the runtime side, process exit, `EOF`, broken pipe, or request timeout marks the driver as lost (`alive()` and every subsequent command return `Err`, and `alive()` reports a fatal fault), which causes `Runner` to abort, send no further commands, and lock out motions for the rest of the session.
 
 ## 6. Mutual exclusion
 
