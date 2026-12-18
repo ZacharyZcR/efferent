@@ -159,3 +159,51 @@ The runtime cannot be trusted to stop the robot if the runtime itself hangs or c
 ## 6. Mutual exclusion
 
 If a driver controls mutually exclusive resources (such as arms/grippers and a mobile base), it must reject conflicting starts while the conflicting resource is active or braking, returning `{"id": <id>, "error": "..."}`. Every driver must pass the generic driver conformance suite (`src/conformance.rs`) before driving real hardware.
+
+## 7. Run conformance checks
+
+Use a simulator first. **This command runs the driver's declared probe motions without
+interactive approval and intentionally stops heartbeats.** It needs no model, pack or
+API key. From the repository root, with `efferent` on `PATH`, run
+
+```sh
+efferent conformance --driver-cmd 'python3 tools/drivers/fake_arm.py'
+efferent conformance --driver-cmd 'python3 tools/drivers/starter_python.py' --json
+
+cargo build --locked --manifest-path tools/drivers/starter_rust/Cargo.toml
+efferent conformance --driver-cmd 'tools/drivers/starter_rust/target/debug/starter-rust'
+```
+
+The default report lists `PASS`, `SKIP` or `FAIL` per check, reasons for skipped
+or failed checks, and total elapsed time. `--json` writes one object with
+`elapsed_ms` and a `checks` array of `{check, status, reason?}` to stdout.
+The command exits 0 if every applicable check passes. A startup error or failed
+check stops the run and exits 1. For example, add `--refuse-cancel` inside the
+quoted `fake_arm.py` command to see a failure.
+
+After startup and liveness checks, the command runs the generic driver suite.
+Declare a safe, repeatable `probe.start` that stays active long enough for both
+cancellation and a full `deadman_ms` interval. The final check starts that probe
+again, stops sending requests for `deadman_ms` plus 100 ms of scheduling margin,
+then checks two things.
+
+- `deadman_latch` requires application errors on two consecutive `alive` requests. A timeout, malformed
+  reply or process exit fails the check. This check runs even without a probe.
+- `deadman_stop` checks that the active goal reports `aborted`. It is skipped
+  when there is no probe or when the latched driver refuses all goal queries
+  (as `fake_arm.py` does). A skip leaves the stop unverified. Protocol replies
+  alone cannot establish physical stopping time or drift after a deadman trip.
+
+## 8. Start a driver
+
+[Python](../tools/drivers/starter_python.py) uses only the standard library.
+[Rust](../tools/drivers/starter_rust/src/main.rs) is a standalone crate with
+`serde_json` as its only direct dependency. Both simulate one axis with a
+two-second `move` to an absolute `x` in metres, report its position at `/pos`
+in `state`, and keep goal status readable after a watchdog trip.
+
+To adapt a starter, update the capabilities and probe, validate the device's
+workspace before starting a motion, and replace interpolation with device
+feedback. Use the same confirmed stop path for cancel, timeout and EOF.
+Keep blocking SDK operations out of the watchdog's critical section so it can
+stop motion even when a request stalls.

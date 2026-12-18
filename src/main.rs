@@ -21,6 +21,7 @@ use efferent::session::{self, Ctx, Heard, ScriptStep, Session};
 use efferent::sim::SimRobot;
 use efferent::vision::{self, ProcessDetector};
 
+mod conformance_cli;
 #[cfg(feature = "speech")]
 mod speech_cli;
 
@@ -60,6 +61,15 @@ enum Command {
         #[cfg(feature = "speech")]
         #[command(flatten)]
         speech: speech_cli::Args,
+    },
+    /// Test a stdio JSONL driver. Runs its probe motions and trips its deadman.
+    Conformance {
+        /// Driver command to launch via sh -c.
+        #[arg(long)]
+        driver_cmd: String,
+        /// Print one JSON report on stdout.
+        #[arg(long)]
+        json: bool,
     },
     /// Only the ear: print what it hears, with timings. No robot, no model.
     #[cfg(feature = "speech")]
@@ -123,6 +133,12 @@ async fn main() {
                 #[cfg(not(feature = "speech"))]
                 (),
             ),
+            Command::Conformance { driver_cmd, json } => {
+                if !conformance_cli::run(&driver_cmd, json).await {
+                    std::process::exit(1);
+                }
+                return;
+            }
             #[cfg(feature = "speech")]
             Command::Listen { speech } => {
                 if let Err(e) = speech_cli::listen(speech, &stamp()).await {

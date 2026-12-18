@@ -11,6 +11,7 @@ use serde_json::{Value, json};
 use tokio::task::JoinHandle;
 
 use crate::Error;
+use crate::conformance::CheckOutcome;
 use crate::driver::{Capabilities, CommandSpec, Driver, Observation, ProbeSpec};
 use crate::robot::GoalState;
 use crate::stdio::JsonlProcess;
@@ -176,7 +177,63 @@ impl ExtRobot {
         self.commands.lock().unwrap().clone()
     }
 
-    #[cfg(test)]
+    /// Final external conformance check. Trip the watchdog intentionally, then
+    /// verify the latch and, if still readable, the probe's terminal state.
+    pub async fn check_deadman(&self) -> Result<CheckOutcome, Error> {
+        self.alive().await?;
+        let id = if let Some(probe) = &self.capabilities().probe {
+            let id = self
+                .start(&probe.start.command, probe.start.args.clone())
+                .await?;
+            if self.goal(&id, Duration::ZERO).await?.is_final() {
+                return Err(Error::new("deadman probe ended before heartbeat stopped"));
+            }
+            Some(id)
+        } else {
+            None
+        };
+        self.stop_heartbeat();
+        // Leave a margin for the driver's watchdog tick. Require two
+        // application errors so the first request cannot reset the latch.
+        tokio::time::sleep(Duration::from_millis(self.hello.deadman_ms + 100)).await;
+        for _ in 0..2 {
+            match self.proc.ask(json!({"op": "alive"})).await {
+                Err(e) if self.proc.is_dead() => return Err(e),
+                Err(_) => continue,
+                Ok(_) => {
+                    if let Some(id) = &id {
+                        self.cancel_goal(id).await?;
+                    }
+                    return Err(Error::new("driver accepted alive after deadman timeout"));
+                }
+            }
+        }
+
+        let check = "deadman_stop";
+        let Some(id) = id else {
+            return Ok(CheckOutcome::Skipped {
+                check,
+                reason: "driver declared no conformance probe",
+            });
+        };
+        match self
+            .proc
+            .ask(json!({"op": "goal", "goal_id": id, "wait_ms": 0}))
+            .await
+        {
+            Ok(reply) if reply["status"] == "aborted" => Ok(CheckOutcome::Passed(check)),
+            Ok(reply) => Err(Error::new(format!(
+                "expected aborted after deadman timeout, got {}",
+                reply["status"]
+            ))),
+            Err(e) if self.proc.is_dead() => Err(e),
+            Err(_) => Ok(CheckOutcome::Skipped {
+                check,
+                reason: "driver refuses goal queries after deadman timeout",
+            }),
+        }
+    }
+
     fn stop_heartbeat(&self) {
         if let Some(h) = self.heartbeat.lock().unwrap().take() {
             h.abort();
