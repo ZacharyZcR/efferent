@@ -340,7 +340,10 @@ async fn drive<D: Driver>(
             )
             .await
         }
-        PackKind::Ur => drive_pack(robot, UrArm, chat, approver, log, steps, speech, stamp).await,
+        PackKind::Ur => {
+            let pack = UrArm::for_driver(robot.capabilities());
+            drive_pack(robot, pack, chat, approver, log, steps, speech, stamp).await
+        }
     }
 }
 

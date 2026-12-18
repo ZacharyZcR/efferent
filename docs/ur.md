@@ -2,7 +2,7 @@
 
 `tools/drivers/ur_rtde_driver.py` connects Efferent to a Universal Robots e-Series arm or the official **URSim** offline simulator over the stdio JSONL v1 protocol ([driver-protocol.md](driver-protocol.md)) using [`ur_rtde`](https://sdurobotics.gitlab.io/ur_rtde/).
 
-> **Status:** Tested against URSim 5.15.2 (UR5) in local CPU-only Docker, both directly (conformance) and model-driven through the `ur_arm` pack (`--pack ur`). **Not** run on a physical UR robot.
+> **Status:** Arm motion tested against URSim 5.15.2 (UR5) in local CPU-only Docker, both directly (conformance) and model-driven through the `ur_arm` pack (`--pack ur`). The optional gripper has only been tested with mock RTDE interfaces. No physical robot or gripper has been tested.
 
 ## Built-in UR scene
 
@@ -88,12 +88,58 @@ cargo run -- run --pack ur --robot ext --driver-cmd "..." --script examples/demo
 cargo test --test ur_conformance -- --ignored --nocapture
 ```
 
+### 2.4 Optional tool digital output
+
+The default `--gripper none` opens no RTDE IO connection. It advertises only
+`move_ee` and `move_j` and rejects `grip`. To opt in, append the following
+flags **inside** the quoted `--driver-cmd` in §2.3.
+
+```sh
+--gripper tool-do --gripper-pin 0
+```
+
+Select Tool DO 0 (default) or 1. By default `close` sets the output high and
+`open` sets it low. Add `--gripper-invert` to reverse the levels. The driver
+does not change tool power, wiring modes or the initial output level.
+
+With `tool-do`, the driver appends
+`{"name":"grip","resumable":false,"result_key":"gripper"}` to the handshake.
+The UR pack exposes `grip` only for drivers declaring it. It takes exactly
+`{"action":"open"}` or `{"action":"close"}` and follows the same approval
+and one-motion-per-reply rules as arm moves. The driver refuses concurrent
+arm and gripper goals, including a second grip. The conformance probe
+continues to move only the arm.
+
+The driver issues one `RTDEIOInterface.setToolDigitalOut` write and waits for
+a newer controller sample with a matching [digital output bit](https://docs.universal-robots.com/tutorials/communication-protocol-tutorials/rtde-guide.html)
+(16 or 17). Both the goal result and `state.gripper` report the output as
+`{"open":false,"holding":null}` for close. **This confirms only the controller
+output.** There is no jaw sensor, motion completion signal or grasp detection.
+A jaw may still be moving after the goal ends.
+
+Cancel can discard a queued write. Once issued, a binary output has no
+mid-stroke stop. Cancel returns the completed status if confirmed and an
+error while confirmation is pending. A write failure or missing confirmation
+within two seconds aborts the goal and blocks motion until driver restart.
+Deadman and EOF abort active goals and discard queued writes. They retain
+the arm stop and stillness checks. The driver never issues a reverse write on
+stop. An in-flight write can still take effect.
+
+Run the mock tests from the repository root. They exercise the driver and
+pack without a controller. The URSim measurements below cover the arm only.
+
+```sh
+python3 -m unittest tools.drivers.test_ur_rtde_driver
+cargo test --lib pack::ur_arm
+cargo test --test ur_gripper
+```
+
 ## 3. Protocol mapping
 
 | Protocol op | UR `ur_rtde` mapping | Notes |
 |---|---|---|
-| `hello` | Startup capability & probe declaration | Declares `commands: [{"name": "move_ee", "resumable": true}, {"name": "move_j", "resumable": true}]`, `observations: ["state"]`, and a live `probe` whose `start` target is selected relative to `getActualTCPPose()` by checking `isPoseWithinSafetyLimits` and `getInverseKinematicsHasSolution` over candidate Cartesian offsets (`±0.15 m` X/Y, `±0.12 m` Z), with `hold_pos: "/tcp/pos"`, `conflict: null`, `independent: null`, `brakes: false`. |
-| `start` (`move_ee`) | `RTDEControlInterface.moveL(..., asynchronous=True)` | Accepts `args: {"pos": [x, y, z], "quat_xyzw": [x, y, z, w]}` (no arm selector). Checks `isPoseWithinSafetyLimits` and `getInverseKinematicsHasSolution` first; converts `quat_xyzw` to UR axis-angle rotation vector `[rx, ry, rz]`. Any other command (such as `grip`, `drive`) returns `{"error": "unsupported command: ..."}`. |
+| `hello` | Startup capability & probe declaration | By default declares `commands: [{"name": "move_ee", "resumable": true}, {"name": "move_j", "resumable": true}]`, `observations: ["state"]`, and a live `probe` whose `start` target is selected relative to `getActualTCPPose()` by checking `isPoseWithinSafetyLimits` and `getInverseKinematicsHasSolution` over candidate Cartesian offsets (`±0.15 m` X/Y, `±0.12 m` Z), with `hold_pos: "/tcp/pos"`, `conflict: null`, `independent: null`, `brakes: false`. |
+| `start` (`move_ee`) | `RTDEControlInterface.moveL(..., asynchronous=True)` | Accepts `args: {"pos": [x, y, z], "quat_xyzw": [x, y, z, w]}` (no arm selector). Checks `isPoseWithinSafetyLimits` and `getInverseKinematicsHasSolution` first; converts `quat_xyzw` to UR axis-angle rotation vector `[rx, ry, rz]`. Undeclared commands (including `grip` by default) return `{"error": "unsupported command: ..."}`. |
 | `start` (`move_j`) | `RTDEControlInterface.moveJ(q, joint_speed, joint_accel, asynchronous=True)` | Accepts `args: {"q": [6 joint angles, rad]}`, each finite and within ±2π; checks `isJointsWithinSafetyLimits` first. Arrival is judged in joint space (every joint within 0.005 rad, TCP still); `pos_err_mm` stays `null`. Defaults: `--joint-speed 0.3` rad/s, `--joint-accel 0.8` rad/s². |
 | `goal` | `getAsyncOperationProgress()` + `getActualTCPPose()` / `getActualTCPSpeed()` | Reports scalar `pos_err_mm` and detects safety/controller faults (`robot_mode != 7` or `safety_mode not in {1, 2}`). Unknown IDs fail closed. |
 | `cancel` | `stopL(stop_decel)` for `move_ee`, `stopJ(stop_joint_decel)` for `move_j`, + speed verification | Waits for the stop **and** polls `getActualTCPSpeed()` / `getActualQd()` until linear speed ≤ 2 mm/s, angular speed ≤ 0.01 rad/s and every joint ≤ 0.01 rad/s before replying `{"status": "canceled"}`. Fails closed if stillness is not confirmed within 2 s. The deadman and `stdin` EOF use the same stop. |
@@ -156,7 +202,7 @@ Arm moving linearly (`moveL`) at 80–84 mm/s before `cancel` (`stopL`, 2.0 m/s�
 - **Joint targets are not checked in Cartesian space:** for `move_j` (and `home`) the pack and driver check joint limits only; the TCP path is not a straight line and relies on the controller's own safety planes and tool limits. (`getForwardKinematics(q)` with an explicit `q` returned inconsistent poses on URSim 5.15.2 with `ur_rtde 1.6.6`, so the driver does not use it.)
 - **No collision avoidance:** `move_ee` maps to `moveL` and `move_j` to `moveJ`, without planning around obstacles.
 - **Safety confirmation on first URSim boot:** Fresh URSim containers require one manual click on **Confirm Safety Configuration** in PolyScope before `RTDEControlInterface` can sync.
-- **No built-in gripper or camera:** Tool/gripper control (e.g. Robotiq over RS-485/Modbus or Tool IO) and external vision cameras are not part of the base UR RTDE driver.
+- **Peripheral limits:** Only the optional single Tool DO output in §2.4 is supported. No Robotiq RS-485/Modbus protocol or camera integration is provided.
 
 ## 6. Observed contract differences: Unitree G1-D vs Universal Robots (resolved in Contract v1)
 

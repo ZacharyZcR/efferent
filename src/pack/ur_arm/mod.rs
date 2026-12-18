@@ -12,9 +12,19 @@ use crate::skill::Plan;
 
 const SYSTEM: &str = include_str!("system.md");
 
-/// UR single-arm pack: absolute, relative and joint-space moves, home and state.
+/// UR single-arm pack: absolute, relative and joint-space moves, home, state and an optional gripper.
 #[derive(Clone, Copy, Debug, Default)]
-pub struct UrArm;
+pub struct UrArm {
+    gripper: bool,
+}
+
+impl UrArm {
+    pub fn for_driver(caps: &Capabilities) -> Self {
+        Self {
+            gripper: caps.supports_command("grip"),
+        }
+    }
+}
 
 impl Pack for UrArm {
     type Call = tools::Call;
@@ -42,7 +52,7 @@ impl Pack for UrArm {
     }
 
     fn tools(&self) -> Value {
-        tools::tools()
+        tools::tools(self.gripper)
     }
 
     fn resume_description(&self) -> &'static str {
@@ -54,6 +64,9 @@ impl Pack for UrArm {
     }
 
     fn parse_call(&self, name: &str, args: Value) -> Result<ToolCall<Self::Call>, String> {
+        if name == "grip" && !self.gripper {
+            return Err("grip: driver has no gripper".into());
+        }
         tools::parse_call(name, args)
     }
 
@@ -96,18 +109,63 @@ mod tests {
 
     #[test]
     fn check_driver_accepts_ur_and_rejects_g1d_and_linear_only_drivers() {
-        assert!(UrArm.check_driver(&caps(&["move_ee", "move_j"])).is_ok());
-        let err = UrArm
+        let pack = UrArm::default();
+        assert!(pack.check_driver(&caps(&["move_ee", "move_j"])).is_ok());
+        let err = pack
             .check_driver(&caps(&["move_ee"]))
             .unwrap_err()
             .to_string();
         assert!(err.contains("requires command `move_j`"), "{err}");
         let g1d = g1d_capabilities("sim", vec!["state".into(), "find".into()], true);
-        assert!(UrArm.check_driver(&g1d).is_err());
+        assert!(pack.check_driver(&g1d).is_err());
         let mut blind = caps(&["move_ee", "move_j"]);
         blind.observations.clear();
-        let err = UrArm.check_driver(&blind).unwrap_err().to_string();
+        let err = pack.check_driver(&blind).unwrap_err().to_string();
         assert!(err.contains("observation `state`"), "{err}");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn grip_requires_a_declared_peripheral_and_plans_one_motion() {
+        let mut robot = ur_at([-0.4, -0.2, 0.3]);
+        let bare = UrArm::for_driver(robot.capabilities());
+        bare.check_driver(robot.capabilities()).unwrap();
+        let has_grip = |pack: &UrArm| {
+            crate::pack::tools(pack)
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|t| t["function"]["name"] == "grip")
+        };
+        assert!(!has_grip(&bare));
+        let grip = tools::Call::Grip {
+            action: tools::GripAction::Open,
+        };
+        assert!(bare.plan(&robot, grip).await.is_err());
+        assert!(bare.parse_call("grip", json!({"action":"open"})).is_err());
+
+        robot.caps = caps(&["move_ee", "move_j", "grip"]);
+        let pack = UrArm::for_driver(robot.capabilities());
+        pack.check_driver(robot.capabilities()).unwrap();
+        assert!(has_grip(&pack));
+        for args in [
+            json!({}),
+            json!(["open"]),
+            json!({"action":true}),
+            json!({"action":"release"}),
+            json!({"action":{"open":null}}),
+            json!({"action":"close","arm":"left"}),
+        ] {
+            assert!(pack.parse_call("grip", args).is_err());
+        }
+        for action in ["open", "close"] {
+            let args = json!({"action": action});
+            let ToolCall::Motion(call) = pack.parse_call("grip", args.clone()).unwrap() else {
+                panic!("grip needs motion approval");
+            };
+            let plan = pack.plan(&robot, call).await.unwrap();
+            assert_eq!(plan.steps().len(), 1);
+            assert_eq!(plan.steps()[0].command_call(), Some(("grip", args)));
+        }
     }
 
     /// A UR driver that only answers `state`; nothing here may start a motion.
@@ -149,7 +207,8 @@ mod tests {
 
     #[tokio::test(flavor = "current_thread")]
     async fn move_rel_plans_from_the_measured_tcp_and_fails_closed() {
-        let plan = UrArm
+        let pack = UrArm::default();
+        let plan = pack
             .plan(
                 &ur_at([-0.4, -0.2, 0.3]),
                 tools::Call::MoveRel {
@@ -164,7 +223,7 @@ mod tests {
         assert_eq!(args["quat_xyzw"], json!([1.0, 0.0, 0.0, 0.0]));
 
         // out of reach after the offset: refused before anything moves
-        let err = UrArm
+        let err = pack
             .plan(
                 &ur_at([-0.7, -0.2, 0.3]),
                 tools::Call::MoveRel {
@@ -181,7 +240,7 @@ mod tests {
             caps: caps(&["move_ee", "move_j"]),
             state: json!({"q": vec![0.0; 6]}),
         };
-        let err = UrArm
+        let err = pack
             .plan(
                 &no_tcp,
                 tools::Call::MoveRel {
@@ -201,8 +260,9 @@ mod tests {
             pos: [0.0, -0.9, 0.3],
             quat_xyzw: [1.0, 0.0, 0.0, 0.0],
         };
-        assert!(UrArm.plan(&robot, far).await.is_err());
-        let plan = UrArm.plan(&robot, tools::Call::Home {}).await.unwrap();
+        let pack = UrArm::default();
+        assert!(pack.plan(&robot, far).await.is_err());
+        let plan = pack.plan(&robot, tools::Call::Home {}).await.unwrap();
         assert_eq!(plan.steps()[0].command_name(), Some("move_j"));
     }
 }

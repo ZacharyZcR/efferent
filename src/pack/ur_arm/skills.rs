@@ -129,6 +129,18 @@ pub fn move_j(kind: &'static str, q: [f64; 6]) -> Result<Plan, Error> {
     checked(kind, step, check_joints(q))
 }
 
+/// Set the optional gripper output.
+pub fn grip(close: bool) -> Result<Plan, Error> {
+    let action = if close { "close" } else { "open" };
+    let step = command(
+        "grip",
+        "grip",
+        json!({"action": action}),
+        format!("{action} gripper"),
+    );
+    checked("grip", step, Ok(()))
+}
+
 /// Bring the arm back to [`HOME_Q`].
 pub fn home() -> Result<Plan, Error> {
     move_j("home", HOME_Q)

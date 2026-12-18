@@ -24,6 +24,14 @@ pub enum Call {
     MoveRel { offset: [f64; 3] },
     MoveJ { q: [f64; 6] },
     Home {},
+    Grip { action: GripAction },
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum GripAction {
+    Open,
+    Close,
 }
 
 /// `resume` on a UR arm, for the core-owned schema.
@@ -32,6 +40,9 @@ pub const RESUME: &str = "START resuming the just-interrupted motion: the arm co
 pub const HOLD: &str = "Stop the current motion; the arm decelerates and holds where it is.";
 
 pub fn parse_call(name: &str, args: Value) -> Result<ToolCall<Call>, String> {
+    if name == "grip" && !args["action"].is_string() {
+        return Err("grip: expected a string action".into());
+    }
     let call: Call = serde_json::from_value(json!({"name": name, "args": args}))
         .map_err(|e| format!("{name}: {}", clip(&e.to_string(), 200)))?;
     Ok(match call {
@@ -75,45 +86,60 @@ pub async fn plan<D: Driver>(driver: &D, call: Call) -> Result<Plan, Error> {
         }
         Call::MoveJ { q } => skills::move_j("move_j", q),
         Call::Home {} => skills::home(),
+        Call::Grip { action } => {
+            if !driver.capabilities().supports_command("grip") {
+                return Err(Error::new("grip: driver has no gripper"));
+            }
+            skills::grip(matches!(action, GripAction::Close))
+        }
         Call::State {} => unreachable!("not a motion call"),
     }
 }
 
 /// The pack's own tools; core appends `resume`, `hold` and `say` (see [`crate::pack::tools`]).
-pub fn tools() -> Value {
+pub fn tools(gripper: bool) -> Value {
     let vec = |n: usize| json!({"type": "array", "items": {"type": "number"}, "minItems": n, "maxItems": n});
-    json!([
+    let mut tools = vec![
         tool(
             "state",
             "Current TCP pose (base frame: pos [m], quat_xyzw and UR rotvec), TCP speed, joint angles q [rad], robot_mode and safety_mode.",
             json!({}),
-            json!([])
+            json!([]),
         ),
         tool(
             "move_ee",
             "START a straight-line TCP move to an absolute pose in the base frame. Returns at once; an event reports the result.",
             json!({"pos": vec(3), "quat_xyzw": vec(4)}),
-            json!(["pos", "quat_xyzw"])
+            json!(["pos", "quat_xyzw"]),
         ),
         tool(
             "move_rel",
             "START a straight-line TCP move by offset [dx, dy, dz] metres in the base frame from where the TCP is now, keeping its orientation. At most 0.3 m per call. Returns at once; an event reports the result.",
             json!({"offset": vec(3)}),
-            json!(["offset"])
+            json!(["offset"]),
         ),
         tool(
             "move_j",
             "START a joint-space move of all six joints to q [rad] (base, shoulder, elbow, wrist 1, wrist 2, wrist 3). The TCP path is not a straight line. Returns at once; an event reports the result.",
             json!({"q": vec(6)}),
-            json!(["q"])
+            json!(["q"]),
         ),
         tool(
             "home",
             "START a joint-space move back to the safe reference pose (upper arm up, forearm level, tool pointing down).",
             json!({}),
-            json!([])
+            json!([]),
         ),
-    ])
+    ];
+    if gripper {
+        tools.push(tool(
+            "grip",
+            "START opening or closing the gripper. This motion cannot resume. Output readback alone cannot confirm a grasp or jaw position.",
+            json!({"action": {"type": "string", "enum": ["open", "close"]}}),
+            json!(["action"]),
+        ));
+    }
+    Value::Array(tools)
 }
 
 #[cfg(test)]
@@ -128,18 +154,19 @@ mod tests {
 
     #[test]
     fn ur_calls_are_typed_and_batches_follow_core_rules() {
+        let pack = UrArm::default();
         let ok = [
             call("1", "say", r#"{"text":"ok"}"#),
             call("2", "move_rel", r#"{"offset":[0,0,0.05]}"#),
         ];
-        let batch = parse_batch(&UrArm, &ok).unwrap();
+        let batch = parse_batch(&pack, &ok).unwrap();
         assert!(matches!(batch[0].1, ToolCall::Say(_)));
         assert!(matches!(
             batch[1].1,
             ToolCall::Motion(Call::MoveRel { offset }) if offset == [0.0, 0.0, 0.05]
         ));
         assert!(matches!(
-            parse_batch(&UrArm, &[call("1", "state", "")]).unwrap()[0].1,
+            parse_batch(&pack, &[call("1", "state", "")]).unwrap()[0].1,
             ToolCall::Read(Call::State {})
         ));
         for bad in [
@@ -152,23 +179,23 @@ mod tests {
             call("1", "grip", r#"{"arm":"left","action":"close"}"#),
             call("1", "pick", r#"{"object":"apple"}"#),
         ] {
-            assert!(parse_batch(&UrArm, &[bad]).is_err());
+            assert!(parse_batch(&pack, &[bad]).is_err());
         }
         let two = [
             call("1", "home", ""),
             call("2", "move_rel", r#"{"offset":[0,0,0.05]}"#),
         ];
-        let Err(why) = parse_batch(&UrArm, &two) else {
+        let Err(why) = parse_batch(&pack, &two) else {
             panic!("two motions in one reply must be refused");
         };
         assert!(why.contains("more than one motion"), "{why}");
         let hold_and_move = [call("1", "hold", ""), call("2", "home", "")];
-        assert!(parse_batch(&UrArm, &hold_and_move).is_err());
+        assert!(parse_batch(&pack, &hold_and_move).is_err());
     }
 
     #[test]
     fn the_tool_table_is_the_pack_tools_then_core_controls() {
-        let tools = crate::pack::tools(&UrArm);
+        let tools = crate::pack::tools(&UrArm::default());
         let names: Vec<&str> = tools
             .as_array()
             .unwrap()
