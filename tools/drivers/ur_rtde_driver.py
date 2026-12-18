@@ -1,0 +1,460 @@
+#!/usr/bin/env python3
+"""Universal Robots e-Series / URSim external driver (stdio JSONL v1).
+
+Speaks docs/driver-protocol.md over stdin/stdout using ur_rtde
+(RTDEControlInterface + RTDEReceiveInterface).
+
+Install ur_rtde in a virtualenv outside the repository, for example:
+    python3 -m venv ~/.local/share/efferent-ur
+    ~/.local/share/efferent-ur/bin/pip install ur-rtde
+
+Then run via Efferent:
+    efferent run --robot ext \\
+      --driver-cmd "$HOME/.local/share/efferent-ur/bin/python tools/drivers/ur_rtde_driver.py --host 127.0.0.1"
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import os
+import sys
+import threading
+import time
+from typing import Any
+
+import rtde_control
+import rtde_receive
+
+PROTOCOL_VERSION = 1
+STILL_LIN_MPS = 0.002  # 2 mm/s
+STILL_ANG_RPS = 0.01  # 0.01 rad/s
+STOP_CONFIRM_TIMEOUT_S = 2.0
+REACHED_TOL_M = 0.005  # 5 mm
+MIN_EXEC_GRACE_S = 0.08
+WATCHDOG_POLL_S = 0.02
+
+# UR RTDE robot_mode / safety_mode constants
+ROBOT_MODE_RUNNING = 7
+SAFETY_MODES_OK = (1, 2)  # NORMAL, REDUCED
+
+
+def quat_xyzw_to_rotvec(q: list[float]) -> list[float]:
+    qx, qy, qz, qw = (float(v) for v in q)
+    norm = math.sqrt(qx * qx + qy * qy + qz * qz + qw * qw)
+    if not math.isfinite(norm) or norm < 1e-9:
+        raise ValueError("quaternion has zero or non-finite norm")
+    qx, qy, qz, qw = qx / norm, qy / norm, qz / norm, qw / norm
+    if qw < 0.0:
+        qx, qy, qz, qw = -qx, -qy, -qz, -qw
+    v_norm = math.sqrt(qx * qx + qy * qy + qz * qz)
+    if v_norm < 1e-12:
+        return [0.0, 0.0, 0.0]
+    theta = 2.0 * math.atan2(v_norm, qw)
+    scale = theta / v_norm
+    return [qx * scale, qy * scale, qz * scale]
+
+
+def rotvec_to_quat_xyzw(r: list[float]) -> list[float]:
+    rx, ry, rz = (float(v) for v in r)
+    theta = math.sqrt(rx * rx + ry * ry + rz * rz)
+    if theta < 1e-12:
+        return [0.0, 0.0, 0.0, 1.0]
+    half = 0.5 * theta
+    s = math.sin(half) / theta
+    return [rx * s, ry * s, rz * s, math.cos(half)]
+
+
+def dist3(a: list[float], b: list[float]) -> float:
+    return math.sqrt(sum((x - y) ** 2 for x, y in zip(a, b)))
+
+
+def tcp_speed_norms(speed: list[float]) -> tuple[float, float]:
+    lin = math.sqrt(speed[0] ** 2 + speed[1] ** 2 + speed[2] ** 2)
+    ang = math.sqrt(speed[3] ** 2 + speed[4] ** 2 + speed[5] ** 2)
+    return lin, ang
+
+
+class UrRtdeDriver:
+    def __init__(
+        self,
+        host: str,
+        deadman_ms: int,
+        speed: float,
+        accel: float,
+        stop_decel: float,
+        disable_remote_check: bool,
+        state_file: str | None,
+    ) -> None:
+        self.host = host
+        self.deadman_ms = deadman_ms
+        self.speed = speed
+        self.accel = accel
+        self.stop_decel = stop_decel
+        self.state_file = state_file
+
+        self.rtde_r = rtde_receive.RTDEReceiveInterface(host)
+        flags = rtde_control.RTDEControlInterface.FLAG_UPLOAD_SCRIPT
+        if disable_remote_check:
+            flags |= rtde_control.RTDEControlInterface.FLAG_DISABLE_REMOTE_CONTROL_CHECK
+        self.rtde_c = rtde_control.RTDEControlInterface(host, -1.0, flags)
+
+        self.lock = threading.Lock()
+        self.stop_event = threading.Event()
+        self.last_rx = time.monotonic()
+        self.deadman_tripped = False
+        self.stop_reason: str | None = None
+
+        self.active: dict[str, Any] | None = None
+        self.goals: dict[str, dict[str, Any]] = {}
+        self.next_goal = 1
+
+    def _write_state_file_locked(self, reason: str | None = None) -> None:
+        if not self.state_file:
+            return
+        try:
+            pose = list(self.rtde_r.getActualTCPPose())
+            spd = list(self.rtde_r.getActualTCPSpeed())
+            lin, ang = tcp_speed_norms(spd)
+        except Exception:
+            pose, lin, ang = [0.0] * 6, -1.0, -1.0
+        payload = {
+            "moving": self.active is not None,
+            "deadman_tripped": self.deadman_tripped,
+            "stop_reason": reason or self.stop_reason,
+            "timestamp_wall": time.time(),
+            "tcp_pos": [round(v, 5) for v in pose[:3]],
+            "tcp_lin_speed_mps": round(lin, 5),
+            "tcp_ang_speed_rps": round(ang, 5),
+        }
+        tmp = f"{self.state_file}.tmp.{os.getpid()}"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(payload, f)
+        os.replace(tmp, self.state_file)
+
+    def _wait_still_locked(self, timeout_s: float) -> tuple[bool, float, float]:
+        deadline = time.monotonic() + timeout_s
+        lin, ang = float("inf"), float("inf")
+        while True:
+            spd = list(self.rtde_r.getActualTCPSpeed())
+            lin, ang = tcp_speed_norms(spd)
+            if lin <= STILL_LIN_MPS and ang <= STILL_ANG_RPS:
+                return True, lin, ang
+            if time.monotonic() >= deadline:
+                return False, lin, ang
+            time.sleep(0.01)
+
+    def _stop_and_confirm_locked(self, reason: str) -> tuple[bool, str]:
+        try:
+            ok = self.rtde_c.stopL(self.stop_decel)
+        except Exception as exc:
+            return False, f"stopL failed: {exc}"
+        if ok is False:
+            return False, "stopL returned false"
+        still, lin, ang = self._wait_still_locked(STOP_CONFIRM_TIMEOUT_S)
+        if not still:
+            return (
+                False,
+                f"TCP still moving after stopL ({lin * 1000.0:.1f} mm/s, {ang:.3f} rad/s)",
+            )
+        self.stop_reason = reason
+        return True, f"{reason}: stopL confirmed still"
+
+    def _refresh_active_locked(self) -> None:
+        if self.active is None:
+            return
+        gid = self.active["goal"]
+        target = self.active["target"]
+        g = self.goals[gid]
+        try:
+            pose = list(self.rtde_r.getActualTCPPose())
+            spd = list(self.rtde_r.getActualTCPSpeed())
+            safety = int(self.rtde_r.getSafetyMode())
+            robot_mode = int(self.rtde_r.getRobotMode())
+            prog = self.rtde_c.getAsyncOperationProgress()
+        except Exception as exc:
+            g["status"] = "aborted"
+            g["message"] = f"RTDE read error: {exc}"
+            self.active = None
+            return
+
+        err_m = dist3(pose[:3], target[:3])
+        g["pos_err_mm"] = {"left": round(err_m * 1000.0, 2)}
+
+        if safety not in SAFETY_MODES_OK or robot_mode != ROBOT_MODE_RUNNING:
+            g["status"] = "aborted"
+            g["message"] = f"controller fault (robot_mode={robot_mode}, safety_mode={safety})"
+            self.active = None
+            return
+
+        elapsed = time.monotonic() - self.active["started_at"]
+        lin, ang = tcp_speed_norms(spd)
+        if prog < 0 and elapsed >= MIN_EXEC_GRACE_S:
+            if err_m <= REACHED_TOL_M and lin <= STILL_LIN_MPS * 2.5 and ang <= STILL_ANG_RPS * 2.5:
+                g["status"] = "succeeded"
+                g["message"] = "reached: holding"
+                self.active = None
+                self._write_state_file_locked()
+            elif err_m > REACHED_TOL_M and lin <= STILL_LIN_MPS:
+                g["status"] = "aborted"
+                g["message"] = f"moveL ended {err_m * 1000.0:.1f} mm from target"
+                self.active = None
+                self._write_state_file_locked()
+
+    def _check_controller_locked(self) -> str | None:
+        if self.deadman_tripped:
+            return "deadman tripped: restart driver"
+        if not self.rtde_r.isConnected() or not self.rtde_c.isConnected():
+            return "RTDE disconnected"
+        robot_mode = int(self.rtde_r.getRobotMode())
+        safety = int(self.rtde_r.getSafetyMode())
+        if robot_mode != ROBOT_MODE_RUNNING:
+            return f"robot not running (robot_mode={robot_mode})"
+        if safety not in SAFETY_MODES_OK:
+            return f"safety stop active (safety_mode={safety})"
+        return None
+
+    def run_watchdog(self) -> None:
+        while not self.stop_event.is_set():
+            time.sleep(WATCHDOG_POLL_S)
+            now = time.monotonic()
+            with self.lock:
+                if not self.deadman_tripped and (now - self.last_rx) * 1000.0 >= self.deadman_ms:
+                    self.deadman_tripped = True
+                    ok, msg = self._stop_and_confirm_locked("deadman timeout")
+                    if self.active is not None:
+                        gid = self.active["goal"]
+                        self.goals[gid]["status"] = "aborted"
+                        self.goals[gid]["message"] = msg if ok else f"deadman timeout ({msg})"
+                        self.active = None
+                    self._write_state_file_locked("deadman timeout")
+                else:
+                    self._refresh_active_locked()
+
+    def handle(self, req: dict[str, Any]) -> dict[str, Any]:
+        req_id = req["id"]
+        op = req.get("op")
+        with self.lock:
+            self.last_rx = time.monotonic()
+
+            if op == "alive":
+                err = self._check_controller_locked()
+                if err:
+                    return {"id": req_id, "error": err}
+                return {"id": req_id, "ok": True}
+
+            if self.deadman_tripped:
+                return {"id": req_id, "error": "deadman tripped: restart driver"}
+
+            if op == "grip":
+                return {"id": req_id, "error": "unsupported: UR e-Series has no built-in gripper"}
+
+            if op == "drive":
+                return {"id": req_id, "error": "unsupported: UR e-Series has no mobile base"}
+
+            if op == "find":
+                return {
+                    "id": req_id,
+                    "error": "unsupported: UR driver has no scene object ground truth",
+                }
+
+            if op == "state":
+                err = self._check_controller_locked()
+                if err:
+                    return {"id": req_id, "error": err}
+                pose = list(self.rtde_r.getActualTCPPose())
+                spd = list(self.rtde_r.getActualTCPSpeed())
+                q = list(self.rtde_r.getActualQ())
+                quat = rotvec_to_quat_xyzw(pose[3:6])
+                arm_state = {
+                    "pos": [round(v, 5) for v in pose[:3]],
+                    "quat_xyzw": [round(v, 5) for v in quat],
+                    "rotvec": [round(v, 5) for v in pose[3:6]],
+                }
+                return {
+                    "id": req_id,
+                    "state": {
+                        "left": arm_state,
+                        "tcp": arm_state,
+                        "tcp_speed": [round(v, 5) for v in spd],
+                        "q": [round(v, 5) for v in q],
+                        "robot_mode": int(self.rtde_r.getRobotMode()),
+                        "safety_mode": int(self.rtde_r.getSafetyMode()),
+                    },
+                }
+
+            if op == "move_ee":
+                err = self._check_controller_locked()
+                if err:
+                    return {"id": req_id, "error": err}
+                arm = req.get("arm")
+                if arm != "left":
+                    return {
+                        "id": req_id,
+                        "error": f"unsupported: UR e-Series has one arm (got arm={arm!r}, use 'left')",
+                    }
+                pos = req.get("pos")
+                quat = req.get("quat_xyzw")
+                if (
+                    not isinstance(pos, list)
+                    or len(pos) != 3
+                    or not all(isinstance(v, (int, float)) and math.isfinite(v) for v in pos)
+                ):
+                    return {"id": req_id, "error": "move_ee: invalid pos"}
+                if not isinstance(quat, list) or len(quat) != 4:
+                    return {"id": req_id, "error": "move_ee: invalid quat_xyzw"}
+                try:
+                    rotvec = quat_xyzw_to_rotvec(quat)
+                except ValueError as exc:
+                    return {"id": req_id, "error": f"move_ee: {exc}"}
+                target = [float(pos[0]), float(pos[1]), float(pos[2]), *rotvec]
+                if not self.rtde_c.isPoseWithinSafetyLimits(target):
+                    return {"id": req_id, "error": "move_ee: target outside UR safety limits"}
+                if not self.rtde_c.getInverseKinematicsHasSolution(target):
+                    return {"id": req_id, "error": "move_ee: no IK solution for target pose"}
+
+                if self.active is not None:
+                    old_id = self.active["goal"]
+                    self.goals[old_id]["status"] = "preempted"
+                    self.goals[old_id]["message"] = "preempted by a newer moveL goal"
+                    self.active = None
+
+                ok = self.rtde_c.moveL(target, self.speed, self.accel, True)
+                if not ok:
+                    return {"id": req_id, "error": "move_ee: RTDE moveL rejected command"}
+
+                gid = f"ur-{self.next_goal}"
+                self.next_goal += 1
+                self.goals[gid] = {
+                    "status": "executing",
+                    "message": "",
+                    "pos_err_mm": None,
+                    "result": None,
+                }
+                self.active = {
+                    "goal": gid,
+                    "target": target,
+                    "started_at": time.monotonic(),
+                }
+                self._write_state_file_locked()
+                return {"id": req_id, "goal_id": gid}
+
+            if op == "goal":
+                gid = req.get("goal_id")
+                if not isinstance(gid, str) or gid not in self.goals:
+                    return {"id": req_id, "error": f"unknown goal {gid}"}
+                self._refresh_active_locked()
+                g = self.goals[gid]
+                return {
+                    "id": req_id,
+                    "status": g["status"],
+                    "message": g["message"],
+                    "pos_err_mm": g["pos_err_mm"],
+                    "result": g["result"],
+                }
+
+            if op == "cancel":
+                gid = req.get("goal_id")
+                if not isinstance(gid, str) or gid not in self.goals:
+                    return {"id": req_id, "error": f"unknown goal {gid}"}
+                self._refresh_active_locked()
+                g = self.goals[gid]
+                if self.active is not None and self.active["goal"] == gid:
+                    ok, msg = self._stop_and_confirm_locked("canceled")
+                    if not ok:
+                        return {"id": req_id, "error": msg}
+                    g["status"] = "canceled"
+                    g["message"] = msg
+                    self.active = None
+                    self._write_state_file_locked("canceled")
+                return {"id": req_id, "status": g["status"]}
+
+            return {"id": req_id, "error": f"unsupported op: {op}"}
+
+    def on_eof(self) -> None:
+        with self.lock:
+            self.deadman_tripped = True
+            ok, msg = self._stop_and_confirm_locked("runtime disconnected (eof)")
+            if self.active is not None:
+                gid = self.active["goal"]
+                self.goals[gid]["status"] = "aborted"
+                self.goals[gid]["message"] = msg if ok else f"eof ({msg})"
+                self.active = None
+            self._write_state_file_locked("runtime disconnected (eof)")
+        self.stop_event.set()
+        try:
+            self.rtde_c.disconnect()
+            self.rtde_r.disconnect()
+        except Exception:
+            pass
+
+
+def emit(obj: dict[str, Any]) -> None:
+    sys.stdout.write(json.dumps(obj, separators=(",", ":")) + "\n")
+    sys.stdout.flush()
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="UR e-Series / URSim stdio JSONL v1 driver")
+    parser.add_argument("--host", default="127.0.0.1", help="UR controller or URSim IP/host")
+    parser.add_argument("--deadman-ms", type=int, default=1000, help="Deadman timeout [ms]")
+    parser.add_argument("--speed", type=float, default=0.15, help="moveL linear speed [m/s]")
+    parser.add_argument("--accel", type=float, default=0.5, help="moveL linear accel [m/s^2]")
+    parser.add_argument("--stop-decel", type=float, default=2.0, help="stopL decel [m/s^2]")
+    parser.add_argument(
+        "--disable-remote-check",
+        action="store_true",
+        help="Allow Local control mode (convenient for URSim; use Remote Control on real robots)",
+    )
+    parser.add_argument("--state-file", type=str, default=None, help="Optional status JSON path")
+    args = parser.parse_args()
+
+    driver = UrRtdeDriver(
+        host=args.host,
+        deadman_ms=args.deadman_ms,
+        speed=args.speed,
+        accel=args.accel,
+        stop_decel=args.stop_decel,
+        disable_remote_check=args.disable_remote_check,
+        state_file=args.state_file,
+    )
+    watchdog = threading.Thread(target=driver.run_watchdog, daemon=True)
+    watchdog.start()
+
+    emit(
+        {
+            "op": "hello",
+            "version": PROTOCOL_VERSION,
+            "driver": "ur-rtde",
+            "robot": "ur-e-series",
+            "deadman_ms": args.deadman_ms,
+            "capabilities": {
+                "move_ee": True,
+                "grip": False,
+                "drive": False,
+                "find": False,
+                "state": True,
+            },
+        }
+    )
+
+    try:
+        for line in sys.stdin:
+            try:
+                req = json.loads(line)
+            except json.JSONDecodeError:
+                emit({"error": "invalid json"})
+                continue
+            if not isinstance(req, dict) or not isinstance(req.get("id"), int):
+                emit({"error": "invalid request: missing integer id"})
+                continue
+            emit(driver.handle(req))
+    finally:
+        driver.on_eof()
+        watchdog.join(timeout=2.0)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
