@@ -144,6 +144,32 @@ impl JsonlProcess {
         self.kill_child();
     }
 
+    /// Close stdin so the child sees EOF, and wait up to `wait` for it to exit on its own (to flush what it
+    /// writes on exit); kill it after that. Later requests fail.
+    pub async fn close(&self, wait: Duration) -> Result<(), Error> {
+        self.dead.store(true, Ordering::SeqCst);
+        *self.io.lock().await = None;
+        let child = self.child.lock().unwrap_or_else(|e| e.into_inner()).take();
+        let Some(mut child) = child else {
+            return Err(Error::new(format!(
+                "{}: the process is already gone",
+                self.label
+            )));
+        };
+        match tokio::time::timeout(wait, child.wait()).await {
+            Ok(Ok(_)) => Ok(()),
+            Ok(Err(e)) => Err(Error::new(format!("{}: {e}", self.label))),
+            Err(_) => {
+                let _ = child.start_kill();
+                Err(Error::new(format!(
+                    "{}: did not exit within {} s of EOF; killed",
+                    self.label,
+                    wait.as_secs_f64()
+                )))
+            }
+        }
+    }
+
     /// Send one request with an assigned monotonic `id` using the default request timeout.
     pub async fn ask(&self, request: Value) -> Result<Value, Error> {
         self.ask_with_timeout(request, self.timeout).await

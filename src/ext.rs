@@ -305,6 +305,13 @@ impl ExtRobot {
         }
     }
 
+    /// End the driver: stop the heartbeat, close its stdin and wait up to `wait` for it to exit on its own, so
+    /// anything it writes on EOF (such as a physics log) is complete. Killed after `wait`.
+    pub async fn close(self, wait: Duration) -> Result<(), Error> {
+        self.stop_heartbeat();
+        self.proc.close(wait).await
+    }
+
     fn stop_heartbeat(&self) {
         if let Some(h) = self.heartbeat.lock().unwrap().take() {
             h.abort();
@@ -562,6 +569,31 @@ mod tests {
         )
         .await;
         assert!(no_caps.err().unwrap().to_string().contains("capabilities"));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn close_lets_the_driver_finish_after_eof_and_kills_one_that_hangs() {
+        let hello = r#"{"op":"hello","version":1,"driver":"x","deadman_ms":500,"capabilities":{"commands":[]}}"#;
+        let flushed = temp_state_path("close");
+        let _ = std::fs::remove_file(&flushed);
+        let cmd = format!(
+            "echo '{hello}'; cat > /dev/null; sleep 0.2; echo done > '{}'",
+            flushed.display()
+        );
+        let robot = ExtRobot::start(&cmd).await.unwrap();
+        robot.close(Duration::from_secs(5)).await.unwrap();
+        assert_eq!(std::fs::read_to_string(&flushed).unwrap(), "done\n");
+        std::fs::remove_file(&flushed).unwrap();
+
+        let robot = ExtRobot::start(&format!("echo '{hello}'; exec sleep 30"))
+            .await
+            .unwrap();
+        let err = robot
+            .close(Duration::from_millis(200))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("killed"), "{err}");
     }
 
     #[tokio::test]
