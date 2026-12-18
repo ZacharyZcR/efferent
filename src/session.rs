@@ -544,12 +544,14 @@ impl<D: Driver, M: Model, P: Pack> Session<D, M, P> {
             }
         }
         if let Some(c) = control {
-            return self.shutdown(c, &mut events).await;
+            let result = self.shutdown(c, &mut events).await;
+            self.ctx.runner.shutdown().await;
+            return result;
         }
         if *quit.borrow() {
             self.ctx.log.event("interrupted", json!({"by":"ctrl-c"}));
         }
-        self.abandon();
+        let turn = self.abort_turn();
         self.steer_due = None;
         if let Some(stopped) = self.ctx.runner.stop().await {
             self.ctx
@@ -557,6 +559,10 @@ impl<D: Driver, M: Model, P: Pack> Session<D, M, P> {
                 .event("hold", json!({"by": "session end", "stopped": stopped}));
         }
         self.ctx.runner.drain().await;
+        if let Some(turn) = turn {
+            let _ = turn.await;
+        }
+        self.ctx.runner.shutdown().await;
         self.ctx.log.event("end", json!({}));
         Ok(())
     }
@@ -740,15 +746,19 @@ impl<D: Driver, M: Model, P: Pack> Session<D, M, P> {
     /// Abort the model turn in flight; nothing it asked for can start now.
     /// Returns whether a turn was still running.
     fn abandon(&mut self) -> bool {
+        self.abort_turn().is_some()
+    }
+
+    fn abort_turn(&mut self) -> Option<JoinHandle<&'static str>> {
         self.ctx.runner.next_epoch();
         if let Some(turn) = self.turn.take()
             && !turn.is_finished()
         {
             turn.abort();
             self.ctx.log.event("abandon", json!({"why": "newer event"}));
-            return true;
+            return Some(turn);
         }
-        false
+        None
     }
 
     fn wake(&mut self) {

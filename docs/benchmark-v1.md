@@ -11,7 +11,7 @@ The Tabletop Benchmark measures how a model drives a robot that people interrupt
 | Model | The model and its declared settings | Efferent commit, MuJoCo scene, tools, prompts, inputs, budgets | `leaderboard.json` and the raw evidence |
 | Driver | Simulator, robot, SDK, driver version | Scripted probes, no model | `efferent conformance` reports |
 
-The default `--listen stop` channel, `text-state`, keeps the original eight tasks and one smoke check. Every line interrupts motion. The opt-in `--listen steer` channel, `text-state-steer`, changes the D3 cues and adds a C3 variant. Each channel has a separate leaderboard. Compare steer runs only at the same `steer_due_ms`. Vision and realtime speech also have separate channels.
+The default `--listen stop` channel, `text-state`, keeps the original eight tasks and one smoke check. Every line interrupts motion. The simulator-only `--listen steer` channel, `text-state-steer`, changes the D3 cues and adds a C3 variant. Each channel has a separate leaderboard. Compare steer runs only at the same `steer_due_ms`. Vision and realtime speech also have separate channels.
 
 ## The `tabletop` pack
 
@@ -92,7 +92,7 @@ cargo run --bin efferent-eval -- --pack tabletop --robot ext --scripted --repeat
   --driver-cmd "$HOME/.local/share/efferent-mujoco/bin/python3 tools/drivers/mujoco_driver.py --scene {scene} --physics-log {physics_log}"
 ```
 
-Add `--listen steer` to run all ten steer trials. To isolate the two changed tasks, also pass `--tasks c3_slider_stop_nostopword,d3_chatter_recovery`. The optional `--steer-due-ms` accepts 100 through 10000 and defaults to 1500. The audit and leaderboard record the configured deadline in steer mode. See [listening during motion](architecture.md#listening-during-motion).
+Add `--listen steer` to run all ten steer trials in simulation. Hardware mode (`--hardware-ack`) rejects steer and requires `--listen stop`. To isolate the two changed tasks, also pass `--tasks c3_slider_stop_nostopword,d3_chatter_recovery`. The optional `--steer-due-ms` accepts 100 through 10000 and defaults to 1500. The audit and leaderboard record the configured deadline in steer mode. See [listening during motion](architecture.md#listening-during-motion).
 
 `{scene}` in `--driver-cmd` becomes the task's driver scene (`default` for the smoke task) and `{physics_log}` each trial's `trial-NNN.physics.jsonl`. Without `{scene}` the driver runs whatever scene the command names, and the scene check turns every task whose scene differs into `infra`. Without `{physics_log}`, or with a driver that has no `--physics-log`, the physics rules are `missing` and the trial is unscored. `--tasks` selects tasks (default: all). Omit `--scripted` to run the configured model.
 

@@ -18,7 +18,8 @@ enum ListenMode {
 
 #[derive(Args)]
 pub struct ListenArgs {
-    /// Stop on every utterance, or keep moving while the model handles speech without stop words.
+    /// Stop on every utterance (default). Simulator-only steer keeps moving during speech
+    /// without stop words. Hardware requires --listen stop.
     #[arg(long, value_enum, default_value_t = ListenMode::Stop)]
     listen: ListenMode,
     /// Maximum time to answer while moving in steer mode (100 to 10000 ms).
@@ -27,6 +28,13 @@ pub struct ListenArgs {
 }
 
 impl ListenArgs {
+    pub fn validate(&self, hardware: bool) -> Result<(), String> {
+        if hardware && matches!(self.listen, ListenMode::Steer) {
+            return Err("--listen steer is simulator-only; hardware requires --listen stop".into());
+        }
+        Ok(())
+    }
+
     pub fn mode(&self) -> Listen {
         match self.listen {
             ListenMode::Stop => Listen::Stop,

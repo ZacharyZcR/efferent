@@ -157,7 +157,9 @@ enum Brain {
 }
 
 impl Brain {
-    fn new(model: &ModelArgs, audio: AudioArgs, script: bool) -> Result<Brain, String> {
+    fn new(common: &Common, audio: AudioArgs, script: bool) -> Result<Brain, String> {
+        audio.listening.validate(common.robot.hardware_ack)?;
+        let model = &common.model;
         let listen = audio.listening.mode();
         let Some((api, endpoint)) = model.realtime()? else {
             if audio.mic_cmd.is_some() || audio.speaker_cmd.is_some() {
@@ -230,7 +232,7 @@ async fn main() {
             #[cfg(feature = "speech")]
             speech,
         } => {
-            let brain = Brain::new(&common.model, *audio, script.is_some());
+            let brain = Brain::new(&common, *audio, script.is_some());
             (
                 script,
                 no_approval,
@@ -459,6 +461,9 @@ async fn run(
         }
         RobotKind::Ext => {
             let r = robot.open_ext().await?;
+            if matches!(brain, Brain::Chat(_, Listen::Steer { .. })) && !r.hello().simulated {
+                return Err("--listen steer requires an external driver declaring capabilities.simulated=true".into());
+            }
             if serving && !r.hello().simulated && hardware.is_none() {
                 return Err("external driver did not declare simulated=true; serve requires --hardware-ack and --approval tty".into());
             }
@@ -658,4 +663,17 @@ fn stamp() -> String {
         rest % 3600 / 60,
         rest % 60
     )
+}
+
+#[test]
+fn hardware_rejects_steer_before_model_or_driver_setup() {
+    let Command::Run { common, audio, .. } =
+        Cli::parse_from(["efferent", "run", "--hardware-ack", "--listen", "steer"]).command
+    else {
+        unreachable!()
+    };
+    assert_eq!(
+        Brain::new(&common, *audio, false).err().as_deref(),
+        Some("--listen steer is simulator-only; hardware requires --listen stop")
+    );
 }

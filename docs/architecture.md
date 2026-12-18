@@ -57,6 +57,8 @@ These are hard runtime assertions, not guidelines. Tests and the conformance sui
 
 `efferent run --listen stop` is the default. Every utterance abandons the model turn, silences speech output and stops the current job before asking the model again. Realtime speech always uses this policy at speech onset. Offline speech with `--hold-on-onset` also holds before recognition.
 
+`--listen steer` is simulator-only. Motion can continue while the model decides how to respond. Hardware mode (`--hardware-ack`) requires `--listen stop`. External drivers must declare `capabilities.simulated=true` to use steer. The `serve` command keeps the stop policy. Its `--listen` option selects a WebSocket address.
+
 With `--listen steer`, typed lines, scripts and offline ASR use the same case-insensitive substring matcher, `session::stop_word`. An explicit interrupt or a match sets `Utterance.stop` and takes the normal stop path. A match can only stop motion. An idle utterance follows the existing pause and resume rules. The offline ear supplies complete segments, so recognition latency still applies.
 
 During a job, other utterances immediately silence the voice and invalidate the previous model turn. The runtime tells the model which job is still running. A tool-free answer lets it continue. The model can call `hold` and plan again once the stop result arrives. The runner still refuses a second motion until the first ends or stops.

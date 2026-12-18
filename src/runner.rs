@@ -258,13 +258,15 @@ pub struct Runner<D> {
     inner: Arc<Mutex<Inner>>,
     blocked: Block,
     cancel_timeout: Duration,
-    /// Waits on [`Driver::fault`] for as long as the runner exists.
-    watcher: JoinHandle<()>,
+    /// Waits on [`Driver::fault`] until shutdown or drop.
+    watcher: tokio::sync::Mutex<Option<JoinHandle<()>>>,
 }
 
 impl<D> Drop for Runner<D> {
     fn drop(&mut self) {
-        self.watcher.abort();
+        if let Some(watcher) = self.watcher.get_mut() {
+            watcher.abort();
+        }
     }
 }
 
@@ -285,7 +287,7 @@ impl<D: Driver> Runner<D> {
             inner,
             blocked,
             cancel_timeout: CANCEL_TIMEOUT,
-            watcher,
+            watcher: tokio::sync::Mutex::new(Some(watcher)),
         }
     }
 
@@ -696,6 +698,18 @@ impl<D: Driver> Runner<D> {
         let tail = self.lock().tail.take();
         if let Some(tail) = tail {
             let _ = tail.await;
+        }
+    }
+
+    /// After the final stop and drain, join the fault watcher so it releases
+    /// the driver before the caller takes ownership. Do not start new jobs.
+    pub async fn shutdown(&self) {
+        // Keep the handle until the join completes, even if this caller is cancelled.
+        let mut watcher = self.watcher.lock().await;
+        if let Some(handle) = watcher.as_mut() {
+            handle.abort();
+            let _ = handle.await;
+            *watcher = None;
         }
     }
 
@@ -2583,6 +2597,16 @@ pub(crate) mod tests {
         runner.stop().await.unwrap();
         assert_eq!(ended(&mut rx, job).await, Outcome::Cancelled);
         no_fault_event(&mut rx);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn shutdown_joins_the_watcher_before_returning() {
+        let (robot, runner, _rx) = setup(Fake::default());
+        let runner = Arc::new(runner);
+        tokio::join!(runner.shutdown(), runner.shutdown());
+        assert_eq!(Arc::strong_count(&robot), 2, "only the caller and runner");
+        drop(runner);
+        assert_eq!(Arc::strong_count(&robot), 1);
     }
 
     #[tokio::test]

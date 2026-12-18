@@ -106,6 +106,7 @@ async fn main() {
 }
 
 async fn run(cli: Cli) -> Result<(), String> {
+    cli.listening.validate(cli.robot.hardware_ack)?;
     // Trials run without motion approval, which hardware mode refuses.
     cli.robot.hardware(false)?;
     if cli.pack == PackArg::Tabletop {

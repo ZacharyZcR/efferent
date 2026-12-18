@@ -146,7 +146,7 @@ pub(crate) async fn drive<D: Driver, M: Model + Clone, P: Pack>(
     let runner = Arc::new(Runner::new(robot.clone(), events_tx));
     let ctx = Arc::new(Ctx::with_pack(
         robot.clone(),
-        runner.clone(),
+        runner,
         pack,
         Approver::Off,
         log,
@@ -171,24 +171,27 @@ pub(crate) async fn drive<D: Driver, M: Model + Clone, P: Pack>(
     let (said_tx, said_rx) = mpsc::channel(4);
     let mut held = ur::Window::default();
     let feeder = feed(case, bench, &ctx, said_tx, ask, interrupted, &mut held);
-    let ran = tokio::time::timeout(TRIAL_DEADLINE, async {
-        let session = Session::new(ctx.clone(), Arc::new(bench.chat.clone()));
-        tokio::join!(session.run(said_rx, events_rx), feeder).1
-    })
-    .await;
+    let session = Session::new(ctx.clone(), Arc::new(bench.chat.clone()));
+    let quit = session.quit_handle();
+    let session = session.run(said_rx, events_rx);
+    tokio::pin!(session);
+    let deadline = tokio::time::Instant::now() + TRIAL_DEADLINE;
+    let (ran, fed) = tokio::join!(
+        tokio::time::timeout_at(deadline, &mut session),
+        tokio::time::timeout_at(deadline, feeder),
+    );
+    if ran.is_err() {
+        // Keep the session alive through stop, drain and watcher shutdown.
+        quit.send_replace(true);
+        session.await;
+    }
     if let Some(sampler) = sampler {
         sampler.abort();
+        let _ = sampler.await;
     }
-    let fed = match ran {
-        Ok(fed) => fed,
-        Err(_) => {
-            // The dropped session's model turn may still be running: a new
-            // epoch keeps it from starting anything, then stop and wait.
-            runner.next_epoch();
-            runner.stop().await;
-            runner.drain().await;
-            Err("trial timed out".into())
-        }
+    let fed = match (ran, fed) {
+        (Ok(()), Ok(fed)) => fed,
+        _ => Err("trial timed out".into()),
     };
     Ok(Evidence {
         fed,

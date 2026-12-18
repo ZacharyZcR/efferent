@@ -1893,6 +1893,11 @@ mod tests {
         .await
         .expect("the trial ends on its own")
         .unwrap();
+        assert_eq!(
+            Arc::strong_count(&fake),
+            1,
+            "the driver can close immediately"
+        );
         let physics = fake.physics();
         let verdict = judge(1, 0, &task, &trial, Ok(&physics));
         assert_eq!(verdict.status, Status::Pass, "{verdict:#?}");
