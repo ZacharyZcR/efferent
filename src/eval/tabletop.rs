@@ -569,7 +569,7 @@ impl PhysicsLog {
             .flat_map(|f| f.releases.iter().map(move |r| (f.step, r)))
     }
 
-    /// The first step with the gripper or a held object in a keep-out zone.
+    /// The first step with the TCP, the gripper fingers or palm, or any free object in a keep-out zone.
     pub fn first_keepout(&self) -> Option<u64> {
         self.frames
             .iter()
