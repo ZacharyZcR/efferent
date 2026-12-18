@@ -1,5 +1,6 @@
 //! Single-arm Universal Robots e-Series manipulation pack (`--pack ur`), for `tools/drivers/ur_rtde_driver.py`.
 
+pub mod eval;
 pub mod skills;
 pub mod tools;
 

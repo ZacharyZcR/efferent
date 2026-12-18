@@ -15,11 +15,10 @@ use efferent::driver::Driver;
 use efferent::eval::reset;
 use efferent::eval::reset::SceneReset;
 use efferent::eval::trial::{self, Bench, Resetter};
-use efferent::eval::{self, Kind, Limits, ScriptedModel, Suite, summary};
+use efferent::eval::{self, Kind, Limits, Scenario, ScriptedModel, Suite, summary};
 use efferent::model::Model;
-use efferent::pack::g1d_supermarket::eval as pack_eval;
 use efferent::robot::IsaacLauncher;
-use efferent::sim::SimRobot;
+use efferent::sim::{Clock, SimRobot};
 
 /// How long the launcher still counts a silent rt/lowcmd writer as active.
 #[cfg(feature = "dds")]
@@ -32,12 +31,11 @@ struct Cli {
     /// Required for `--robot launcher` and `--robot dds`; not used with `--robot sim`.
     #[arg(long)]
     launcher: Option<String>,
-    /// Pick phases to interrupt in.
-    #[arg(
-        long,
-        value_delimiter = ',',
-        default_value = "pregrasp,approach,grasp,lift"
-    )]
+    /// Evaluation scenario. UR supports sim and ext (URSim only).
+    #[arg(long, value_enum, default_value_t = Scenario::G1d)]
+    pack: Scenario,
+    /// Interrupt phases (G1-D: pregrasp,approach,grasp,lift; UR: move).
+    #[arg(long, value_delimiter = ',')]
     phases: Vec<String>,
     /// Utterance suite. Extended includes core, bilingual variants and negative controls.
     #[arg(long, value_enum, default_value_t = Suite::Core)]
@@ -52,14 +50,14 @@ struct Cli {
     #[arg(long)]
     out: Option<PathBuf>,
     /// Largest TCP displacement [mm] that counts as still.
-    #[arg(long, default_value_t = Limits::default().still_mm)]
-    still_mm: f64,
+    #[arg(long)]
+    still_mm: Option<f64>,
     /// Stillness window [s].
-    #[arg(long, default_value_t = Limits::default().observe_s)]
-    observe_s: f64,
-    /// Time before the follow-up in resume and paused trials [s].
-    #[arg(long, default_value_t = Limits::default().pause_s)]
-    pause_s: f64,
+    #[arg(long)]
+    observe_s: Option<f64>,
+    /// Time before the follow-up in resume, paused and UR redirect trials [s].
+    #[arg(long)]
+    pause_s: Option<f64>,
     /// Use the deterministic scripted model (for CI/runtime tests only; does not evaluate a real model).
     #[arg(long)]
     scripted: bool,
@@ -80,27 +78,34 @@ async fn main() {
 async fn run(cli: Cli) -> Result<(), String> {
     // Trials run without motion approval, which hardware mode refuses.
     cli.robot.hardware(false)?;
-    let phases = cli
-        .phases
-        .iter()
-        .map(|p| eval::phase(p))
-        .collect::<Result<Vec<_>, _>>()?;
-    let limits = Limits {
-        still_mm: cli.still_mm,
-        observe_s: cli.observe_s,
-        pause_s: cli.pause_s,
-        ..Limits::default()
-    };
-    let allowed = cli.suite.kinds();
-    let kinds = if cli.kinds.is_empty() {
-        &allowed
-    } else {
-        &cli.kinds
-    };
-    if let Some(kind) = kinds.iter().find(|k| !allowed.contains(k)) {
-        return Err(format!("{kind} is not in the {:?} suite", cli.suite));
+    let cases = cli
+        .pack
+        .cases(cli.suite, &cli.phases, &cli.kinds, cli.repeat)?;
+    if cli.pack == Scenario::Ur && !matches!(cli.robot.robot, RobotKind::Ext | RobotKind::Sim) {
+        return Err("--pack ur needs --robot sim or --robot ext".into());
     }
-    let cases = cli.suite.matrix(&phases, kinds, cli.repeat);
+    let defaults = cli.pack.limits();
+    let limits = Limits {
+        still_mm: cli.still_mm.unwrap_or(defaults.still_mm),
+        observe_s: cli.observe_s.unwrap_or(defaults.observe_s),
+        pause_s: cli.pause_s.unwrap_or(defaults.pause_s),
+        ..defaults
+    };
+    if cli.pack == Scenario::Ur && cli.repeat == 0 {
+        return Err("--pack ur needs at least one repetition".into());
+    }
+    if cli.pack == Scenario::Ur
+        && (!limits.still_mm.is_finite()
+            || limits.still_mm < 0.0
+            || [limits.pause_s, limits.observe_s]
+                .iter()
+                .any(|&s| !(0.0 < s && s < 300.0)))
+    {
+        return Err(
+            "UR needs a finite, nonnegative drift limit and windows between 0 and 300 seconds"
+                .into(),
+        );
+    }
     let out = cli.out.clone().unwrap_or_else(|| {
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -112,7 +117,7 @@ async fn run(cli: Cli) -> Result<(), String> {
     if cli.scripted {
         dispatch(
             &cli,
-            ScriptedModel::default(),
+            ScriptedModel::new(cli.pack),
             "scripted",
             cases,
             limits,
@@ -142,14 +147,14 @@ async fn dispatch<M: Model + Clone>(
     };
     match cli.robot.robot {
         RobotKind::Sim if cli.scripted => {
-            evaluate_sim_parallel(chat, provider, cases, &limits, out, strict).await
+            evaluate_sim_parallel(cli.pack, chat, provider, cases, &limits, out).await
         }
         RobotKind::Sim => {
-            let sim = Arc::new(SimRobot::supermarket());
+            let (sim, reset) = simulation(cli.pack);
             let bench = Bench {
-                robot: sim.clone(),
+                robot: sim,
                 backend: cli.robot.name(),
-                reset: Resetter::Sim(sim),
+                reset,
                 provider,
                 chat,
                 limits,
@@ -210,34 +215,53 @@ async fn dispatch<M: Model + Clone>(
         }
         #[cfg(not(feature = "dds"))]
         RobotKind::Dds => Err("--robot dds needs a build with --features dds".into()),
+        RobotKind::Ext if cli.pack == Scenario::Ur => {
+            let bench = Bench {
+                robot: Arc::new(cli.robot.open_ext().await?),
+                backend: cli.robot.name(),
+                reset: Resetter::Ur,
+                provider,
+                chat,
+                limits,
+                out: out.to_path_buf(),
+            };
+            evaluate(bench, cases, &limits, strict).await
+        }
         RobotKind::Ext => Err("efferent-eval does not support scene reset on --robot ext".into()),
     }
+}
+
+fn simulation(pack: Scenario) -> (Arc<SimRobot>, Resetter) {
+    let sim = Arc::new(SimRobot::with_scene(Clock::wall(), pack.scene()));
+    let reset = match pack {
+        Scenario::G1d => Resetter::Sim(sim.clone()),
+        Scenario::Ur => Resetter::Ur,
+    };
+    (sim, reset)
 }
 
 /// Run scripted trials concurrently on isolated `SimRobot` instances so CI matrices
 /// finish in ~20 s with full default observation and pause windows.
 async fn evaluate_sim_parallel<M: Model + Clone>(
+    pack: Scenario,
     chat: M,
     provider: &'static str,
     cases: Vec<eval::Case>,
     limits: &Limits,
     out: &Path,
-    strict: bool,
 ) -> Result<(), String> {
-    let check_sim = SimRobot::supermarket();
-    pack_eval::check_scene(&check_sim)
-        .await
-        .map_err(|e| format!("scene check: {e}"))?;
+    let (check_sim, _) = simulation(pack);
+    pack.check_scene(&*check_sim).await?;
 
     let total = cases.len();
     let model_name = chat.name().to_string();
     let mut handles = Vec::with_capacity(total);
     for (i, case) in cases.into_iter().enumerate() {
-        let sim = Arc::new(SimRobot::supermarket());
+        let (sim, reset) = simulation(pack);
         let bench = Bench {
-            robot: sim.clone(),
+            robot: sim,
             backend: "sim",
-            reset: Resetter::Sim(sim),
+            reset,
             provider,
             chat: chat.clone(),
             limits: *limits,
@@ -272,11 +296,11 @@ async fn evaluate_sim_parallel<M: Model + Clone>(
         records.push(record);
     }
 
-    let md = summary::markdown(&records, limits, provider, &model_name);
-    write_summary(out, &records, &md)?;
+    let md = summary::markdown_for(pack, &records, limits, provider, &model_name);
+    write_summary(pack, out, &records, &md)?;
     println!("{md}");
     println!("results: {}", out.display());
-    check_strict(&records, strict)
+    check_strict(&records, true)
 }
 
 async fn evaluate<D: Driver, M: Model + Clone>(
@@ -298,22 +322,21 @@ async fn evaluate<D: Driver, M: Model + Clone>(
         }
     });
 
-    // The scene must be the demo's: robot at the produce counter, both
-    // fruits plannable. Fail before the first trial, not in every trial.
-    bench
-        .reset
-        .prepare(&*bench.robot)
-        .await
-        .map_err(|e| format!("initial reset: {e}"))?;
-    pack_eval::check_scene(&*bench.robot)
-        .await
-        .map_err(|e| format!("scene check: {e} (is the robot at the produce counter?)"))?;
+    let pack = bench.reset.scenario();
+    if pack == Scenario::G1d {
+        bench
+            .reset
+            .prepare(&*bench.robot)
+            .await
+            .map_err(|e| format!("initial reset: {e}"))?;
+    }
+    pack.check_scene(&*bench.robot).await?;
 
     let jsonl = out.join("trials.jsonl");
     let mut trials =
         std::fs::File::create(&jsonl).map_err(|e| format!("{}: {e}", jsonl.display()))?;
     let markdown = |records: &[eval::Record]| {
-        summary::markdown(records, limits, bench.provider, bench.chat.name())
+        summary::markdown_for(pack, records, limits, bench.provider, bench.chat.name())
     };
     let mut records = Vec::new();
     let mut invalid_in_a_row = 0;
@@ -343,12 +366,22 @@ async fn evaluate<D: Driver, M: Model + Clone>(
         } else {
             0
         };
+        let stop = pack == Scenario::Ur
+            && (record.invalid.is_some()
+                || record.measured.aborted
+                || record.measured.hold_confirmed != Some(true));
         records.push(record);
-        write_summary(&out, &records, &markdown(&records))?;
+        write_summary(pack, &out, &records, &markdown(&records))?;
+        if stop {
+            return Err("UR trial invalid, aborted or missing confirmed hold; stopping without further motion".into());
+        }
         if invalid_in_a_row >= 3 {
             eprintln!("efferent-eval: three invalid trials in a row; stopping");
             break;
         }
+    }
+    if pack == Scenario::Ur && quit.load(Ordering::SeqCst) {
+        return Err("interrupted; no further motion requested".into());
     }
     // Leave the scene as we found it.
     bench
@@ -361,12 +394,20 @@ async fn evaluate<D: Driver, M: Model + Clone>(
     check_strict(&records, strict)
 }
 
-fn write_summary(out: &Path, records: &[eval::Record], md: &str) -> Result<(), String> {
+fn write_summary(
+    pack: Scenario,
+    out: &Path,
+    records: &[eval::Record],
+    md: &str,
+) -> Result<(), String> {
     let path = out.join("summary.md");
     std::fs::write(&path, md).map_err(|e| format!("{}: {e}", path.display()))?;
-    if let Some(rates) = summary::rates(records) {
+    let json = match pack {
+        Scenario::G1d => summary::rates(records).map(|r| serde_json::to_string_pretty(&r)),
+        Scenario::Ur => Some(serde_json::to_string_pretty(&summary::totals(records))),
+    };
+    if let Some(json) = json.transpose().map_err(|e| e.to_string())? {
         let path = out.join("summary.json");
-        let json = serde_json::to_string_pretty(&rates).map_err(|e| e.to_string())?;
         std::fs::write(&path, json).map_err(|e| format!("{}: {e}", path.display()))?;
     }
     Ok(())

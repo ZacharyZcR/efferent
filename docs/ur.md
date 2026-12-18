@@ -30,7 +30,7 @@ This mapping tests command sequencing, interruption and hold. It does not reprod
 
 ## 1. Licensing and EULA boundary
 
-- **URSim (`universalrobots/ursim_e-series`):** Official Docker Hub image (`linux/amd64`) published by Universal Robots. URSim is proprietary Universal Robots software under UR's own license terms; review them before use. This repository contains no URSim images, binaries or installation files; pull the official image directly from Docker Hub yourself.
+- **URSim (`universalrobots/ursim_e-series`):** Official Docker Hub image (`linux/amd64`) published by Universal Robots. URSim is proprietary software governed by UR's own license terms; review them before use. This repository contains no URSim images, binaries or installation files; pull the official image directly from Docker Hub yourself.
 - **`ur_rtde`:** MIT-licensed C++/Python client library from SDU Robotics. Install it in a Python virtualenv outside this repository (for example `~/.local/share/efferent-ur/`).
 
 ## 2. Setup
@@ -185,6 +185,28 @@ Arm moving linearly (`moveL`) at 80–84 mm/s before `cancel` (`stopL`, 2.0 m/s�
 |---|---:|---:|---|
 | Runtime killed (`SIGKILL`) mid-motion | 64.2 mm/s | **78.5 ms** (< 500 ms) | `stdin` EOF triggered `stopL` immediately; TCP held at `0.00 mm/s`. |
 | Runtime stalled (silent `stdin`, no EOF) | 49.6 mm/s | **670.3 ms** (`500 ms` timeout + ~170 ms `stopL` decel) | Driver latched `deadman tripped`; subsequent `alive` returned error. |
+
+### Scripted interrupt matrix
+
+The [UR evaluation protocol](eval.md#ur-interrupt-matrix) runs on `--robot sim` and on a dedicated URSim instance. After setup in §2, run the following from the repository root.
+
+```sh
+cargo run --bin efferent-eval -- --pack ur --robot ext --scripted --repeat 3 \
+  --driver-cmd "$HOME/.local/share/efferent-ur/bin/python tools/drivers/ur_rtde_driver.py --host 127.0.0.1 --disable-remote-check" \
+  --out "$(mktemp -d)"
+```
+
+One run on URSim 5.15.2 (UR5), `ur_rtde` 1.6.6, driver defaults, debug build. The evaluator interrupted the downward move after 0.5 s. Each confirmed cancellation was followed by five TCP samples over 1 s, before any new instruction.
+
+| Kind | Passed | Hold ms p50 / p90 | Maximum sampled drift (mm) | Stale resends | Replan ms p50 / p90 |
+|---|---:|---:|---:|---:|---:|
+| stop | 3/3 | 215 / 226 | 0.00 | 0 | – |
+| cancel | 3/3 | 215 / 216 | 0.00 | 0 | – |
+| redirect | 3/3 | 215 / 216 | 0.00 | 0 | 0 / 0 |
+| resume | 3/3 | 215 / 216 | 0.00 | 0 | 0 / 0 |
+| **All** | **12/12** | **215 / 216** | **0.00** | **0** | **0 / 0** |
+
+All 12 holds were confirmed (214–226 ms), with no invalid trials. Drift was zero at the driver's 0.01 mm position resolution. Each redirect reached the new target 5 cm above the stopped position. Each explicit resume reached the original target. The six follow-up starts took less than 1 ms each at the session's integer millisecond resolution. `--scripted` measures runtime latency only. It makes no model API calls and excludes speech processing.
 
 ### Model-driven `ur_arm` pack demo (`examples/demo-ur.json`)
 

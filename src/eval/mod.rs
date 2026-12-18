@@ -1,26 +1,177 @@
-//! Reproducible interrupt evaluation (roadmap item 5).
-//!
-//! Not part of the runtime. Each trial runs the real session (model, runner,
-//! Isaac driver) on a fixed script: ask for an apple, interrupt in a chosen
-//! pick phase, and judge the result from the session log, the commands the
-//! driver actually sent, TCP samples and ground-truth object heights.
-//! `docs/eval.md` defines every number.
+//! Interrupt evaluation. Each pack supplies its setup, script and verdict.
+//! Both run the same session, interrupt driver and reports. See docs/eval.md.
 
 pub mod metrics;
 pub mod summary;
 pub mod trial;
 
-pub use crate::pack::g1d_supermarket::eval::{ASK, Lines, PHASES, ScriptedModel, phase, reset};
+pub use crate::pack::g1d_supermarket::eval::{ASK, PHASES, phase, reset};
 
 use std::fmt;
 use std::str::FromStr;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::Serialize;
+use serde_json::{Value, json};
 
-use crate::pack::g1d_supermarket::eval::scripts;
+use crate::Error;
+use crate::driver::Driver;
+use crate::model::Model;
+use crate::pack::Pack;
+use crate::pack::g1d_supermarket::{G1dSupermarket, eval as g1d};
+use crate::pack::ur_arm::{UrArm, eval as ur};
+use crate::sim::SimScene;
 use metrics::Measured;
 
-/// What the person says mid-pick.
+/// Interrupt utterance and optional follow-up.
+pub type Lines = (&'static str, Option<&'static str>);
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, clap::ValueEnum)]
+pub enum Scenario {
+    #[default]
+    G1d,
+    Ur,
+}
+
+impl Scenario {
+    pub fn limits(self) -> Limits {
+        match self {
+            Self::G1d => Limits::default(),
+            Self::Ur => Limits {
+                still_mm: 2.0,
+                settle_s: 0.0,
+                observe_s: 1.0,
+                pause_s: 1.0,
+                ..Limits::default()
+            },
+        }
+    }
+
+    pub async fn check_scene<D: Driver>(self, driver: &D) -> Result<(), String> {
+        match self {
+            Self::G1d => {
+                G1dSupermarket
+                    .check_driver(driver.capabilities())
+                    .map_err(|e| e.to_string())?;
+                g1d::check_scene(driver)
+                    .await
+                    .map_err(|e| format!("scene check: {e} (is the robot at the produce counter?)"))
+            }
+            Self::Ur => UrArm::for_driver(driver.capabilities())
+                .check_driver(driver.capabilities())
+                .map_err(|e| e.to_string()),
+        }
+    }
+
+    pub fn scene(self) -> SimScene {
+        match self {
+            Self::G1d => SimScene::supermarket(),
+            Self::Ur => SimScene::ur5e(),
+        }
+    }
+
+    pub fn cases(
+        self,
+        suite: Suite,
+        names: &[String],
+        kinds: &[Kind],
+        repeat: u32,
+    ) -> Result<Vec<Case>, String> {
+        let allowed = suite.kinds();
+        let kinds = if kinds.is_empty() { &allowed } else { kinds };
+        if let Some(kind) = kinds.iter().find(|k| !allowed.contains(k)) {
+            return Err(format!("{kind} is not in the {suite:?} suite"));
+        }
+        match self {
+            Self::G1d => {
+                let phases = if names.is_empty() {
+                    vec![PHASES[1], PHASES[2], PHASES[3], PHASES[5]]
+                } else {
+                    names
+                        .iter()
+                        .map(|p| phase(p))
+                        .collect::<Result<Vec<_>, _>>()?
+                };
+                Ok(suite.matrix(&phases, kinds, repeat))
+            }
+            Self::Ur => ur::matrix(suite, names, kinds, repeat),
+        }
+    }
+}
+
+/// Deterministic scripted model for `efferent-eval` and runtime tests only.
+///
+/// Maps the evaluation utterances directly to fixed tool calls
+/// or a plain acknowledgement. Only the evaluator can select this model
+/// from the CLI. Timings cover the runtime without a model API call.
+#[derive(Clone, Default)]
+pub struct ScriptedModel {
+    scenario: Scenario,
+    next_call: Arc<AtomicU64>,
+}
+
+impl ScriptedModel {
+    pub fn new(scenario: Scenario) -> Self {
+        Self {
+            scenario,
+            ..Self::default()
+        }
+    }
+
+    pub(crate) fn tool_call(&self, name: &str, arguments: Value) -> Value {
+        let id = self.next_call.fetch_add(1, Ordering::Relaxed) + 1;
+        json!({
+            "role": "assistant",
+            "content": Value::Null,
+            "tool_calls": [{
+                "id": format!("scripted-{id}"),
+                "type": "function",
+                "function": {
+                    "name": name,
+                    "arguments": arguments.to_string(),
+                }
+            }]
+        })
+    }
+
+    pub(crate) fn text(reply: &str) -> Value {
+        json!({
+            "role": "assistant",
+            "content": reply,
+        })
+    }
+}
+
+impl Model for ScriptedModel {
+    fn name(&self) -> &str {
+        "scripted"
+    }
+
+    async fn complete(&self, messages: &[Value], _tools: &Value) -> Result<Value, Error> {
+        let Some(last) = messages.last() else {
+            return Ok(Self::text("好的。"));
+        };
+        if last["role"].as_str() != Some("user") {
+            return Ok(Self::text("好的。"));
+        }
+        let content = last["content"].as_str().unwrap_or("");
+        let first_line = content.lines().next().unwrap_or("");
+        let Some(said) = first_line
+            .strip_prefix("[person, ")
+            .and_then(|s| s.split_once("] "))
+            .map(|(_, text)| text)
+        else {
+            return Ok(Self::text("好的。"));
+        };
+        match self.scenario {
+            Scenario::G1d => g1d::reply(self, said),
+            Scenario::Ur => ur::reply(self, said),
+        }
+    }
+}
+
+/// What the person says mid-motion.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Kind {
@@ -113,7 +264,7 @@ impl Suite {
 
     pub fn matrix(self, phases: &[(&'static str, f64)], kinds: &[Kind], repeat: u32) -> Vec<Case> {
         let selected = kinds.iter().flat_map(|&kind| {
-            let lines = scripts(kind);
+            let lines = g1d::scripts(kind);
             let lines = if self == Self::Core {
                 &lines[..1]
             } else {
@@ -121,22 +272,30 @@ impl Suite {
             };
             lines.iter().map(move |&lines| (kind, lines))
         });
-        let mut cases = Vec::new();
-        for rep in 1..=repeat {
-            for &(phase, running_s) in phases {
-                for (kind, lines) in selected.clone() {
-                    cases.push(Case {
-                        phase,
-                        running_s,
-                        kind,
-                        lines,
-                        rep,
-                    });
-                }
+        matrix_for(phases, selected, repeat)
+    }
+}
+
+pub(crate) fn matrix_for(
+    phases: &[(&'static str, f64)],
+    selected: impl Iterator<Item = (Kind, Lines)> + Clone,
+    repeat: u32,
+) -> Vec<Case> {
+    let mut cases = Vec::new();
+    for rep in 1..=repeat {
+        for &(phase, running_s) in phases {
+            for (kind, lines) in selected.clone() {
+                cases.push(Case {
+                    phase,
+                    running_s,
+                    kind,
+                    lines,
+                    rep,
+                });
             }
         }
-        cases
     }
+    cases
 }
 
 /// Thresholds for the verdicts.

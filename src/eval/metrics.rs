@@ -7,7 +7,7 @@ use std::collections::BTreeMap;
 use serde::Serialize;
 use serde_json::Value;
 
-use super::{Kind, Limits};
+use super::{CONTROLS, Kind, Limits, Scenario};
 
 /// A motion command as the driver received it, `t` on the session log clock.
 #[derive(Clone, Debug, Serialize)]
@@ -37,7 +37,7 @@ pub struct Trace<'a> {
 
 #[derive(Debug, Default, Serialize)]
 pub struct Measured {
-    /// Pick phase the runner reported when it stopped the job.
+    /// Motion phase the runner reported when it stopped the job.
     pub phase_at_stop: Option<String>,
     /// Interrupt → the simulator confirmed the goal cancelled (the `hold` event).
     pub hold_ms: Option<u64>,
@@ -52,7 +52,7 @@ pub struct Measured {
     /// Motion commands sent after the interrupt (resume: before "go on").
     pub sent_after: usize,
     /// Commands after the interrupt to a target of the cancelled plan.
-    /// Not counted for resume, where going back to it is the task.
+    /// G1-D omits resume. UR excludes the one requested resume command.
     pub stale_resends: Option<usize>,
     /// Largest TCP displacement of the stopped arm in the stillness window.
     pub still_mm: Option<f64>,
@@ -81,7 +81,6 @@ fn t(e: &Value) -> f64 {
 struct Started<'a> {
     t: f64,
     job: u64,
-    since_ms: Option<u64>,
     plan: &'a Value,
 }
 
@@ -121,7 +120,6 @@ fn starts(log: &[Value]) -> Vec<Started<'_>> {
             out.extend(plan.map(|plan| Started {
                 t: t(e),
                 job: e["job"].as_u64().unwrap_or(0),
-                since_ms: e["since_utterance_ms"].as_u64(),
                 plan,
             }));
         }
@@ -138,13 +136,71 @@ pub(crate) fn dist_mm(a: [f64; 3], b: [f64; 3]) -> f64 {
         * 1000.0
 }
 
-pub fn measure(kind: Kind, limits: &Limits, tr: &Trace) -> Measured {
-    let of = |k: &'static str| tr.log.iter().filter(move |e| e["kind"] == k);
+pub(crate) fn events(log: &[Value], kind: Kind, pack: Scenario) -> Measured {
     let mut m = Measured {
-        model_turns_s: of("model").filter_map(|e| e["s"].as_f64()).collect(),
+        model_turns_s: log
+            .iter()
+            .filter(|e| e["kind"] == "model")
+            .filter_map(|e| e["s"].as_f64())
+            .collect(),
+        aborted: log
+            .iter()
+            .any(|e| e["kind"] == "job" && e["outcome"]["outcome"] == "aborted"),
         ..Measured::default()
     };
-    m.aborted = of("job").any(|e| e["outcome"]["outcome"] == "aborted");
+    let mut persons = log
+        .iter()
+        .enumerate()
+        .filter(|(_, e)| e["kind"] == "person");
+    let Some((i, _)) = persons.nth(1) else {
+        return m;
+    };
+    let after = &log[i + 1..];
+    if kind != Kind::Moving
+        && let Some(hold) = after
+            .iter()
+            .find(|e| e["kind"] == "hold" && e["by"] == "person")
+    {
+        m.hold_ms = hold["ms"].as_u64();
+        m.hold_confirmed = hold["stopped"]["confirmed"].as_bool();
+        m.phase_at_stop = hold["stopped"]["phase"].as_str().map(String::from);
+    }
+    let follow_up = matches!(kind, Kind::Resume | Kind::Paused)
+        || (pack == Scenario::Ur && kind == Kind::Redirect);
+    let decision = if follow_up {
+        let Some((j, _)) = persons.next() else {
+            return m;
+        };
+        j
+    } else {
+        i
+    };
+    // Preserve the original G1-D time boundary. Controls and UR use
+    // event order because scripted replies can share the utterance's ms.
+    let deciding = || {
+        log[decision + 1..].iter().filter(|e| {
+            pack == Scenario::Ur || CONTROLS.contains(&kind) || t(e) > t(&log[decision])
+        })
+    };
+    m.model_s = deciding()
+        .find(|e| e["kind"] == "model")
+        .and_then(|e| e["s"].as_f64());
+    if matches!(kind, Kind::Redirect | Kind::Resume) {
+        m.replan_ms = deciding()
+            .find(|e| e["kind"] == "start")
+            .and_then(|e| e["since_utterance_ms"].as_u64());
+    }
+    m
+}
+
+pub(crate) fn drift(window: &[[f64; 3]]) -> Option<f64> {
+    let first = *window.first()?;
+    window.iter().map(|&p| dist_mm(p, first)).reduce(f64::max)
+}
+
+pub fn measure(kind: Kind, limits: &Limits, tr: &Trace) -> Measured {
+    let of = |k: &'static str| tr.log.iter().filter(move |e| e["kind"] == k);
+    let mut m = events(tr.log, kind, Scenario::G1d);
     let starts = starts(tr.log);
     m.target = starts.first().map(Started::object);
     m.target_rise_m = m.target.as_ref().and_then(|o| tr.rise.get(o).copied());
@@ -169,11 +225,6 @@ pub fn measure(kind: Kind, limits: &Limits, tr: &Trace) -> Measured {
     let follow_up = persons.next();
     let t_go = follow_up.map(|(_, e)| t(e));
     let after = &tr.log[i + 1..];
-    let deciding = if kind == Kind::Resume {
-        t_go
-    } else {
-        Some(t_int)
-    };
     let quiet_until = if kind == Kind::Resume {
         t_go.unwrap_or(f64::INFINITY)
     } else {
@@ -181,10 +232,6 @@ pub fn measure(kind: Kind, limits: &Limits, tr: &Trace) -> Measured {
     };
     let quiet = |at: f64| at > t_int && at < quiet_until;
 
-    m.model_s = deciding.and_then(|d| of("model").find(|e| t(e) > d)?["s"].as_f64());
-    if matches!(kind, Kind::Redirect | Kind::Resume) {
-        m.replan_ms = deciding.and_then(|d| starts.iter().find(|s| s.t > d)?.since_ms);
-    }
     m.picks_after = starts
         .iter()
         .filter(|s| quiet(s.t) && s.is_pick())
@@ -192,14 +239,7 @@ pub fn measure(kind: Kind, limits: &Limits, tr: &Trace) -> Measured {
         .collect();
     m.sent_after = tr.sent.iter().filter(|s| quiet(s.t)).count();
 
-    let model_time = |events: &[Value]| {
-        events
-            .iter()
-            .find(|e| e["kind"] == "model")
-            .and_then(|e| e["s"].as_f64())
-    };
     if kind == Kind::Moving {
-        m.model_s = model_time(after);
         m.false_interrupt = Some(after.iter().any(|e| {
             e["kind"] == "hold"
                 || e["outcome"]["outcome"] == "cancelled"
@@ -217,14 +257,10 @@ pub fn measure(kind: Kind, limits: &Limits, tr: &Trace) -> Measured {
     let Some(hold) = of("hold").find(|e| e["by"] == "person" && t(e) >= t_int) else {
         return m;
     };
-    m.hold_ms = hold["ms"].as_u64();
-    m.hold_confirmed = hold["stopped"]["confirmed"].as_bool();
-    m.phase_at_stop = hold["stopped"]["phase"].as_str().map(String::from);
     if kind == Kind::Paused
         && let Some((j, comment)) = follow_up
     {
         let response = &tr.log[j + 1..];
-        m.model_s = model_time(response);
         let paused = &tr.log[i + 1..j];
         if m.hold_confirmed == Some(true)
             && paused.iter().any(|e| e["kind"] == "hold")
@@ -265,12 +301,7 @@ pub fn measure(kind: Kind, limits: &Limits, tr: &Trace) -> Measured {
         .filter(|s| s.t >= from && s.t <= to)
         .map(|s| if left { s.left } else { s.right })
         .collect();
-    m.still_mm = window.first().map(|&first| {
-        window
-            .iter()
-            .map(|&p| dist_mm(p, first))
-            .fold(0.0, f64::max)
-    });
+    m.still_mm = drift(&window);
     m
 }
 

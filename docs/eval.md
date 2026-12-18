@@ -1,8 +1,37 @@
 # Interrupt evaluation
 
-`efferent-eval` runs the full-duplex session many times against the simulator, interrupts a pick at a chosen phase with a chosen kind of utterance, and judges every trial from ground truth. It is the reproducible version of the single demo run in the README.
+`efferent-eval` runs a real session against a simulator, injects text during motion and scores the session log, driver commands and measured state. Choose `--pack g1d` (default, supermarket pick) or `--pack ur` (single-arm linear move). Both use the same interrupt driver and summary table.
+
+## UR interrupt matrix
+
+Run offline on the built-in simulator, or start a dedicated URSim instance following [the setup instructions](ur.md#2-setup). URSim is proprietary software governed by UR's own license terms. The evaluator disables approval and can home the arm automatically. Use simulation only.
+
+```sh
+cargo run --bin efferent-eval -- --pack ur --robot sim --scripted --repeat 1 --out "$(mktemp -d)"
+
+cargo run --bin efferent-eval -- --pack ur --robot ext --scripted --repeat 3 \
+  --driver-cmd "$HOME/.local/share/efferent-ur/bin/python tools/drivers/ur_rtde_driver.py --host 127.0.0.1 --disable-remote-check" \
+  --out "$(mktemp -d)"
+```
+
+UR uses `--suite core`, one phase (`move`) and all four kinds by default. Select a subset with `--kinds`. Each trial begins at the pack's home joints and requests a 20 cm downward TCP move. The evaluator interrupts 0.5 s into the move. The driver must report a canceled goal, the session must confirm the hold, and the measured TCP must have moved and stopped short of the target. A job abort, a command during the hold or a stale resend fails the trial.
+
+| Kind | After the interrupt | Required outcome |
+|---|---|---|
+| `stop` | Stay still | No further commands, TCP remains short of the original goal |
+| `cancel` | Abandon the move and hold here | Same physical checks as stop |
+| `redirect` | Pause, then request a 5 cm upward move | One new target relative to the stopped TCP, completed within 2 mm |
+| `resume` | Pause, then ask to continue | Explicitly resume the interrupted plan and reach its original absolute target within 2 mm |
+
+The single arm stays paused during sampling. `still_mm` is the largest Euclidean displacement from the first `/tcp/pos` sample after the driver confirms cancellation. Sampling starts immediately, repeats every 250 ms and includes the end of the window. The limit is `--still-mm 2`. The window defaults to `--observe-s 1` for stop/cancel and `--pause-s 1` for redirect/resume. The latter two receive their new instruction only after sampling. `replan_ms` runs from that instruction to the next job start. `stale_resends` counts sends within 2 mm of the canceled target, excluding one explicit resume after the follow-up.
+
+`--scripted` maps these utterances to `move_rel`, `resume` and acknowledgements. This measures runtime timing only. Omit it to use the configured model. [URSim results](ur.md#scripted-interrupt-matrix) use the scripted model.
+
+Each run writes the same `trials.jsonl`, `trial-NNN.jsonl` and `summary.md` as G1-D. UR's `trial-NNN.robot.json` holds commands, TCP samples and initial/final TCP positions in metres. `summary.json` reports totals, valid-trial success rate, stale resends and nearest-rank p50/p90 for hold, drift and replanning. Unavailable timings are null. The external run stops without another home command on an invalid trial, aborted job or unconfirmed hold.
 
 ## Run it
+
+### G1-D on Isaac
 
 Needs the `unitree_sim_isaaclab` launcher running the supermarket task (`Isaac-Supermarket-Shopping-Assistant-G1D-Dex1-Joint`) **with the robot standing at the produce counter**, forwarded to this machine, and nobody else driving that instance. The DeepSeek key is read from `~/.pi/agent/auth.json` (`deepseek.key`) by default; `--key env:<VAR>` reads it from the environment instead, as in `efferent run`.
 
@@ -67,7 +96,7 @@ Output in the run directory:
 | `trial-NNN.jsonl` | The session log of that trial: the same events as `efferent run` writes, plus one `eval` line naming the case. |
 | `trial-NNN.robot.json` | Motion commands the driver received (time, arm, target), TCP samples, ground-truth object heights before and after. |
 
-## Utterance suites
+## G1-D utterance suites
 
 ```sh
 cargo run --bin efferent-eval -- --robot sim --scripted --suite extended --phases pregrasp,lift --repeat 1
@@ -95,7 +124,7 @@ Each repetition plays every selected wording in order, even with `--repeat 1`. U
 
 For `paused`, the session receives an explicit pause followed by an unrelated comment after `--pause-s`. It must confirm the hold and stay still through the comment and subsequent observation window (`--observe-s` plus sampling margin). The evaluator sends no instruction to continue.
 
-## The matrix
+## The G1-D matrix
 
 Every trial starts the same way: arms at rest, objects reset, a fresh model conversation, approval off. The person says "帮我拿一个苹果。" (bring me an apple). When the pick has run a fixed time in the chosen phase, the person interrupts:
 
@@ -123,7 +152,7 @@ A job abort or an unconfirmed cancel fails the trial. A paused control requires 
 
 Trials are ordered with the repetition outermost (all cells once, then all cells again), so drift in the simulator or the model API spreads over all cells.
 
-## Metrics
+## G1-D metrics
 
 All times are wall clock on the machine running `efferent-eval`, from the session log (`t` is seconds since the session started). "Utterance" is the moment the text reaches the session, the `person` event; speech recognition and end-of-speech detection are not part of this evaluation.
 
@@ -163,7 +192,7 @@ With the generic `Driver` contract, two fields in session JSONL logs changed sha
 - **`plan` steps:** G1-D pack steps now serialize as `{"do": "command", "command": "<name>", "args": {…}, "phase": "…"}` instead of the earlier `{"do": "move"|"grip"|"drive", …}` variants. `eval::metrics` reads target coordinates from both `step["pos"]` (legacy recordings) and `step["args"]["pos"]` (Contract v1), so earlier trial logs remain readable without conversion.
 - **`job` (`Outcome::Done.result`):** result keys such as `"gripper"` and `"base"` are populated dynamically from `CommandSpec.result_key` only when a command declaring that key actually ran in the job. Jobs that never ran `grip` (for example `home`, `reach`, or `drive`) no longer contain `"gripper": null`.
 
-## Scene reset is outside the runtime
+## G1-D scene reset is outside the runtime
 
 The runtime's driver has an allowlist without `reset_sim`: nothing a model or a session does may rewind the world, and a real robot has no such call. The evaluator needs the same start for every trial, so `src/pack/g1d_supermarket/eval.rs` (`reset::SceneReset`) has its own small client that can call exactly one launcher tool, `reset_sim` with `kind=object`. It is not a `Driver`, it is never given to a session or a runner, and only `efferent-eval` builds one. Opening the grippers and homing the arms between trials uses the normal driver and the runtime's own `grip` and `home` skills.
 

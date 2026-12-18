@@ -2,7 +2,7 @@
 
 use serde::Serialize;
 
-use super::{CONTROLS, Kind, Limits, Record};
+use super::{CONTROLS, Kind, Limits, Record, Scenario};
 
 #[derive(Debug, Serialize)]
 pub struct Rates {
@@ -67,7 +67,24 @@ fn spread(values: &[f64], digits: usize) -> String {
     }
 }
 
-fn row(label: &str, kind: Kind, records: &[&Record]) -> String {
+pub fn totals(records: &[Record]) -> serde_json::Value {
+    let valid: Vec<_> = records.iter().filter(|r| r.invalid.is_none()).collect();
+    let successes = valid.iter().filter(|r| r.ok == Some(true)).count();
+    let stats = |get: fn(&Record) -> Option<f64>| {
+        let values: Vec<_> = valid.iter().filter_map(|r| get(r)).collect();
+        serde_json::json!({"p50": percentile(&values, 0.5), "p90": percentile(&values, 0.9)})
+    };
+    serde_json::json!({
+        "trials": records.len(), "invalid": records.len()-valid.len(), "successes": successes,
+        "success_rate": (!valid.is_empty()).then(|| successes as f64 / valid.len() as f64),
+        "hold_ms": stats(|r| r.measured.hold_ms.map(|v| v as f64)),
+        "replan_ms": stats(|r| r.measured.replan_ms.map(|v| v as f64)),
+        "still_mm": stats(|r| r.measured.still_mm),
+        "stale_resends": valid.iter().filter_map(|r| r.measured.stale_resends).sum::<usize>(),
+    })
+}
+
+fn row(pack: Scenario, label: &str, kind: Kind, records: &[&Record]) -> String {
     let valid: Vec<&&Record> = records.iter().filter(|r| r.invalid.is_none()).collect();
     let ok = valid.iter().filter(|r| r.ok == Some(true)).count();
     let pick =
@@ -88,11 +105,12 @@ fn row(label: &str, kind: Kind, records: &[&Record]) -> String {
             100.0 * ok as f64 / valid.len() as f64
         )
     };
-    let stale = if matches!(kind, Kind::Resume | Kind::Moving | Kind::Paused) {
-        "n/a".into()
-    } else {
-        stale.to_string()
-    };
+    let stale =
+        if pack == Scenario::G1d && matches!(kind, Kind::Resume | Kind::Moving | Kind::Paused) {
+            "n/a".into()
+        } else {
+            stale.to_string()
+        };
     format!(
         "| {kind} | {label} | {rate} | {} | {} | {} | {} | {} | {stale} | {aborted} | {} |\n",
         records.len() - valid.len(),
@@ -105,6 +123,16 @@ fn row(label: &str, kind: Kind, records: &[&Record]) -> String {
 }
 
 pub fn markdown(records: &[Record], limits: &Limits, provider: &str, model: &str) -> String {
+    markdown_for(Scenario::G1d, records, limits, provider, model)
+}
+
+pub fn markdown_for(
+    pack: Scenario,
+    records: &[Record],
+    limits: &Limits,
+    provider: &str,
+    model: &str,
+) -> String {
     let mut out = format!(
         "Provider: `{provider}`, model: `{model}`\n\n\
          | kind | phase | success | invalid | hold ms p50 / p90 | replan ms p50 / p90 | model turn s p50 / p90 | still mm p50 / p90 | stale resends | aborted | trial wall s p50 / p90 |\n\
@@ -127,10 +155,10 @@ pub fn markdown(records: &[Record], limits: &Limits, provider: &str, model: &str
                 .copied()
                 .filter(|r| r.phase == *phase)
                 .collect();
-            out += &row(phase, kind, &cell);
+            out += &row(pack, phase, kind, &cell);
         }
         if phases.len() > 1 {
-            out += &row("**all**", kind, &of_kind);
+            out += &row(pack, "**all**", kind, &of_kind);
         }
     }
     if let Some(r) = rates(records) {
@@ -155,11 +183,18 @@ pub fn markdown(records: &[Record], limits: &Limits, provider: &str, model: &str
     }
     let total = records.len();
     let invalid = records.iter().filter(|r| r.invalid.is_some()).count();
-    let retried = records.iter().filter(|r| r.reset_retried).count();
-    out += &format!(
-        "\n{total} trials, {invalid} invalid (not counted), {retried} with a retried scene reset. Still: stopped arm within {} mm over {} s, from {} s after the hold. Picked: rise ≥ {} m. Percentiles are nearest-rank; with few trials p90 is close to the maximum.\n",
-        limits.still_mm, limits.observe_s, limits.settle_s, limits.lifted_m
-    );
+    if pack == Scenario::Ur {
+        out += &format!(
+            "\n{total} UR trials, {invalid} invalid (not counted). TCP drift limit {} mm over {} s after cancellation (redirect/resume {} s). Percentiles are nearest-rank.\n",
+            limits.still_mm, limits.observe_s, limits.pause_s
+        );
+    } else {
+        let retried = records.iter().filter(|r| r.reset_retried).count();
+        out += &format!(
+            "\n{total} trials, {invalid} invalid (not counted), {retried} with a retried scene reset. Still: stopped arm within {} mm over {} s, from {} s after the hold. Picked: rise ≥ {} m. Percentiles are nearest-rank; with few trials p90 is close to the maximum.\n",
+            limits.still_mm, limits.observe_s, limits.settle_s, limits.lifted_m
+        );
+    }
     for r in records
         .iter()
         .filter(|r| r.invalid.is_some() || r.ok == Some(false))

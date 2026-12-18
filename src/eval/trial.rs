@@ -1,31 +1,31 @@
 //! One trial: reset the scene, run a real session on the case's script while
 //! recording what the driver sends and where the arms are, then judge.
 
-use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
-use tokio::sync::mpsc;
+use tokio::sync::{Notify, mpsc};
 
-use super::metrics::{self, Sample, Sent, Trace};
+use super::metrics::{Sample, Sent};
 use super::reset::{self, SceneReset};
-use super::{ASK, Case, Kind, Limits, Record};
+use super::{Case, Kind, Limits, Record, Scenario};
 use crate::Error;
 use crate::approval::Approver;
 use crate::driver::{Capabilities, Driver, Observation};
 use crate::log::Log;
 use crate::model::{Chat, Model};
-use crate::pack::ToolCall;
-use crate::pack::g1d_supermarket::eval::WATCHED;
-use crate::robot::{Arm, GoalState, SceneObject, clip};
+use crate::pack::g1d_supermarket::eval as g1d;
+use crate::pack::ur_arm::eval as ur;
+use crate::pack::{Pack, ToolCall};
+use crate::robot::{Arm, GoalState, clip};
 use crate::runner::Runner;
 use crate::session::{Ctx, Heard, Session, parse_batch};
 use crate::sim::SimRobot;
 use crate::vision::Snapshot;
 
-/// Longest wait for the pick to reach the case's phase.
+/// Longest wait for the motion to reach the case's phase.
 const PHASE_DEADLINE: Duration = Duration::from_secs(120);
 /// Longest a whole session may run.
 const TRIAL_DEADLINE: Duration = Duration::from_secs(300);
@@ -35,19 +35,28 @@ const SAMPLE_EVERY: Duration = Duration::from_millis(250);
 pub enum Resetter {
     Launcher(SceneReset),
     Sim(Arc<SimRobot>),
+    Ur,
 }
 
 impl Resetter {
+    pub fn scenario(&self) -> Scenario {
+        match self {
+            Self::Ur => Scenario::Ur,
+            Self::Launcher(_) | Self::Sim(_) => Scenario::G1d,
+        }
+    }
+
     pub fn retries(&self) -> u32 {
         match self {
             Resetter::Launcher(r) => r.retries(),
-            Resetter::Sim(_) => 0,
+            Resetter::Sim(_) | Resetter::Ur => 0,
         }
     }
 
     pub async fn prepare<D: Driver>(&self, driver: &D) -> Result<(), Error> {
         match self {
             Resetter::Launcher(r) => reset::prepare(driver, r).await,
+            Resetter::Ur => ur::home(driver).await,
             Resetter::Sim(sim) => {
                 sim.reset_scene();
                 Ok(())
@@ -59,7 +68,7 @@ impl Resetter {
 pub struct Bench<D, M = Chat> {
     /// The runtime's driver for the backend under test; it has the arms for the whole run.
     pub robot: Arc<D>,
-    /// `launcher`, `dds` or `sim`, noted in every trial log.
+    /// `launcher`, `dds`, `ext` or `sim`, noted in every trial log.
     pub backend: &'static str,
     pub reset: Resetter,
     pub provider: &'static str,
@@ -87,28 +96,17 @@ pub async fn run<D: Driver, M: Model + Clone>(bench: &Bench<D, M>, n: usize, cas
     let retries = bench.reset.retries();
     let prepared = bench.reset.prepare(&*bench.robot).await;
     record.reset_retried = bench.reset.retries() > retries;
-    let evidence = match prepared {
-        Ok(()) => session(bench, case, &log).await,
+    let result = match prepared {
+        Ok(()) => match bench.reset.scenario() {
+            Scenario::G1d => g1d::trial(bench, case, &log, &mut record.measured).await,
+            Scenario::Ur => ur::trial(bench, case, &log, &mut record.measured).await,
+        },
         Err(e) => Err(format!("prepare: {e}")),
     };
-    match evidence {
-        Ok(ev) => {
-            let tr = Trace {
-                log: &ev.log,
-                sent: &ev.sent,
-                samples: &ev.samples,
-                rise: &ev.rise,
-            };
-            record.measured = metrics::measure(case.kind, &bench.limits, &tr);
-            if case.kind == Kind::Paused
-                && (record.measured.false_resume.is_none() || record.measured.model_s.is_none())
-            {
-                record.invalid =
-                    Some("missing confirmed pause or model response to comment".into());
-            } else {
-                let (ok, why) = metrics::judge(case.kind, &bench.limits, &record.measured);
-                (record.ok, record.why) = (Some(ok), why);
-            }
+    match result {
+        Ok((ok, why)) => {
+            record.ok = Some(ok);
+            record.why = why;
         }
         Err(why) => record.invalid = Some(why),
     }
@@ -116,32 +114,45 @@ pub async fn run<D: Driver, M: Model + Clone>(bench: &Bench<D, M>, n: usize, cas
     record
 }
 
-struct Evidence {
-    log: Vec<Value>,
-    sent: Vec<Sent>,
-    samples: Vec<Sample>,
-    rise: BTreeMap<String, f64>,
+pub(crate) struct Evidence {
+    pub fed: Result<(), String>,
+    pub log: Vec<Value>,
+    pub sent: Vec<Sent>,
+    pub samples: Vec<Sample>,
+    pub held: ur::Window,
 }
 
-async fn session<D: Driver, M: Model + Clone>(
+impl Evidence {
+    /// Keep the robot trace even if the script could not reach the requested phase.
+    pub fn sidecar(&self, log_path: &Path, data: Value) -> Result<(), String> {
+        let path = log_path.with_extension("robot.json");
+        std::fs::write(&path, data.to_string()).map_err(|e| format!("{}: {e}", path.display()))?;
+        self.fed.clone()
+    }
+}
+
+pub(crate) async fn drive<D: Driver, M: Model + Clone, P: Pack>(
     bench: &Bench<D, M>,
     case: Case,
     log_path: &Path,
+    pack: P,
+    ask: &str,
 ) -> Result<Evidence, String> {
-    let before = heights(&*bench.robot).await.map_err(|e| e.to_string())?;
     let t0 = Instant::now();
     let log = Log::create(log_path).map_err(|e| format!("{}: {e}", log_path.display()))?;
     let robot = Arc::new(Recorder {
         inner: bench.robot.clone(),
         t0,
         sent: Mutex::default(),
+        canceled: Notify::new(),
     });
     let (events_tx, events_rx) = mpsc::unbounded_channel();
     let runner = Arc::new(Runner::new(robot.clone(), events_tx));
-    let ctx = Arc::new(Ctx::new(
+    let ctx = Arc::new(Ctx::with_pack(
         robot.clone(),
         runner.clone(),
         bench.chat.clone(),
+        pack,
         Approver::Off,
         log,
     ));
@@ -153,20 +164,25 @@ async fn session<D: Driver, M: Model + Clone>(
 
     let interrupted = Arc::new(OnceLock::new());
     let samples = Arc::new(Mutex::new(Vec::new()));
-    let sampler = tokio::spawn(sample(
-        bench.robot.clone(),
-        t0,
-        interrupted.clone(),
-        bench.limits.settle_s,
-        samples.clone(),
-    ));
+    let sampler = (bench.reset.scenario() == Scenario::G1d).then(|| {
+        tokio::spawn(sample(
+            bench.robot.clone(),
+            t0,
+            interrupted.clone(),
+            bench.limits.settle_s,
+            samples.clone(),
+        ))
+    });
     let (said_tx, said_rx) = mpsc::channel(4);
-    let feeder = feed(case, bench.limits, &ctx, said_tx, t0, interrupted);
+    let mut held = ur::Window::default();
+    let feeder = feed(case, bench, &ctx, said_tx, ask, interrupted, &mut held);
     let ran = tokio::time::timeout(TRIAL_DEADLINE, async {
         tokio::join!(Session::new(ctx.clone()).run(said_rx, events_rx), feeder).1
     })
     .await;
-    sampler.abort();
+    if let Some(sampler) = sampler {
+        sampler.abort();
+    }
     let fed = match ran {
         Ok(fed) => fed,
         Err(_) => {
@@ -178,37 +194,28 @@ async fn session<D: Driver, M: Model + Clone>(
             Err("trial timed out".into())
         }
     };
-    tokio::time::sleep(Duration::from_secs(1)).await;
-    let after = heights(&*bench.robot).await.map_err(|e| e.to_string())?;
-    let rise = after
-        .iter()
-        .filter_map(|(name, z)| Some((name.clone(), z - before.get(name)?)))
-        .collect();
-    let ev = Evidence {
+    Ok(Evidence {
+        fed,
+        held,
         log: read_log(log_path)?,
         sent: robot.sent.lock().unwrap().clone(),
         samples: samples.lock().unwrap().clone(),
-        rise,
-    };
-    let sidecar = log_path.with_extension("robot.json");
-    let robot_json = json!({"sent": ev.sent, "samples": ev.samples, "rise": ev.rise, "before": before, "after": after});
-    std::fs::write(&sidecar, robot_json.to_string())
-        .map_err(|e| format!("{}: {e}", sidecar.display()))?;
-    fed.map(|()| ev)
+    })
 }
 
-/// The script: ask, wait until the pick has run `running_s` in the case's
-/// phase, then play the selected line and any follow-up.
-async fn feed<D: Driver, M: Model>(
+/// Wait for the selected phase, then play the interrupt and any follow-up.
+async fn feed<D: Driver, M: Model, P: Pack>(
     case: Case,
-    limits: Limits,
-    ctx: &Ctx<D, M>,
+    bench: &Bench<D, M>,
+    ctx: &Ctx<Recorder<D>, M, P>,
     said: mpsc::Sender<Heard>,
-    t0: Instant,
+    ask: &str,
     interrupted: Arc<OnceLock<f64>>,
+    held: &mut ur::Window,
 ) -> Result<(), String> {
+    let limits = bench.limits;
     let closed = |_| "the session ended early".to_string();
-    said.send(Heard::typed(ASK)).await.map_err(closed)?;
+    said.send(Heard::typed(ask)).await.map_err(closed)?;
     let deadline = Instant::now() + PHASE_DEADLINE;
     let running = Duration::from_secs_f64(case.running_s);
     while !ctx
@@ -233,13 +240,33 @@ async fn feed<D: Driver, M: Model>(
     if case.kind == Kind::Moving {
         return overheard(ctx, line).await;
     }
-    let _ = interrupted.set(t0.elapsed().as_secs_f64());
+    let _ = interrupted.set(ctx.robot.t0.elapsed().as_secs_f64());
     said.send(Heard::typed(line)).await.map_err(closed)?;
-    let wait = match follow_up {
-        Some(_) => limits.pause_s,
-        None => limits.settle_s + limits.observe_s + 0.5,
-    };
-    tokio::time::sleep(Duration::from_secs_f64(wait)).await;
+    match bench.reset.scenario() {
+        Scenario::G1d => {
+            let wait = if follow_up.is_some() {
+                limits.pause_s
+            } else {
+                limits.settle_s + limits.observe_s + 0.5
+            };
+            tokio::time::sleep(Duration::from_secs_f64(wait)).await;
+        }
+        Scenario::Ur => {
+            // Wait for the driver reply outside cancel_goal, so sampling cannot inflate hold_ms.
+            let canceled =
+                tokio::time::timeout(Duration::from_secs(5), ctx.robot.canceled.notified()).await;
+            if canceled.is_err() {
+                return Ok(());
+            }
+            let wait = if follow_up.is_some() {
+                limits.pause_s
+            } else {
+                limits.observe_s
+            };
+            *held = ur::observe(&*bench.robot, ctx.robot.t0, wait).await?;
+            held.commands = ctx.robot.sent.lock().unwrap().len();
+        }
+    }
     if let Some(text) = follow_up {
         said.send(Heard::typed(text)).await.map_err(closed)?;
         if case.kind == Kind::Paused {
@@ -251,7 +278,10 @@ async fn feed<D: Driver, M: Model>(
 
 /// Session stops before interpreting any addressed speech. Probe overheard
 /// speech separately with only the hold tool available, while the pick runs.
-async fn overheard<D: Driver, M: Model>(ctx: &Ctx<D, M>, text: &str) -> Result<(), String> {
+async fn overheard<D: Driver, M: Model, P: Pack>(
+    ctx: &Ctx<D, M, P>,
+    text: &str,
+) -> Result<(), String> {
     let mut tools = crate::pack::tools(&ctx.pack);
     let available = tools.as_array_mut().ok_or("invalid tool list")?;
     available.retain(|t| t["function"]["name"] == "hold");
@@ -327,23 +357,6 @@ async fn sample<D: Driver>(
     }
 }
 
-/// Ground-truth height of each watched object, by name.
-async fn heights<D: Driver>(driver: &D) -> Result<BTreeMap<String, f64>, Error> {
-    let mut out = BTreeMap::new();
-    for word in WATCHED {
-        let val = driver
-            .observe("find", json!({ "query": word }))
-            .await?
-            .into_json()?;
-        let objs: Vec<SceneObject> =
-            serde_json::from_value(val).map_err(|_| Error::new("heights: invalid find output"))?;
-        for o in objs {
-            out.insert(o.name, o.pos_base[2]);
-        }
-    }
-    Ok(out)
-}
-
 fn read_log(path: &Path) -> Result<Vec<Value>, String> {
     let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
     Ok(text
@@ -358,12 +371,12 @@ struct Recorder<D> {
     inner: Arc<D>,
     t0: Instant,
     sent: Mutex<Vec<Sent>>,
+    canceled: Notify,
 }
 
 impl<D> Recorder<D> {
-    fn note(&self, what: &'static str, arm: Arm, pos: Option<[f64; 3]>) {
+    fn note(&self, what: &'static str, arm: &'static str, pos: Option<[f64; 3]>) {
         let t = self.t0.elapsed().as_secs_f64();
-        let arm = arm.name();
         self.sent.lock().unwrap().push(Sent { t, what, arm, pos });
     }
 }
@@ -375,12 +388,21 @@ impl<D: Driver> Driver for Recorder<D> {
 
     async fn start(&self, command: &str, args: Value) -> Result<String, Error> {
         match command {
+            "move_ee" if args.get("arm").is_none() => {
+                self.note(
+                    "move_ee",
+                    "tcp",
+                    serde_json::from_value(args["pos"].clone()).ok(),
+                );
+            }
+            "move_j" => self.note("move_j", "tcp", None),
+            "grip" if args.get("arm").is_none() => self.note("grip", "tcp", None),
             "move_ee" => {
                 if let (Ok(arm), Ok(pos)) = (
                     serde_json::from_value::<Arm>(args["arm"].clone()),
                     serde_json::from_value::<[f64; 3]>(args["pos"].clone()),
                 ) {
-                    self.note("move_ee", arm, Some(pos));
+                    self.note("move_ee", arm.name(), Some(pos));
                 }
             }
             "grip" => {
@@ -388,7 +410,7 @@ impl<D: Driver> Driver for Recorder<D> {
                     serde_json::from_value::<Arm>(args["arm"].clone()),
                     args["close"].as_bool(),
                 ) {
-                    self.note(if close { "close" } else { "open" }, arm, None);
+                    self.note(if close { "close" } else { "open" }, arm.name(), None);
                 }
             }
             _ => {}
@@ -401,7 +423,11 @@ impl<D: Driver> Driver for Recorder<D> {
     }
 
     async fn cancel_goal(&self, id: &str) -> Result<String, Error> {
-        self.inner.cancel_goal(id).await
+        let status = self.inner.cancel_goal(id).await?;
+        if status == "canceled" {
+            self.canceled.notify_one();
+        }
+        Ok(status)
     }
 
     async fn observe(&self, what: &str, args: Value) -> Result<Observation, Error> {
@@ -425,22 +451,23 @@ impl<D: Driver> Driver for Recorder<D> {
 mod tests {
     use super::*;
     use crate::eval::{ScriptedModel, Suite, summary};
-    use crate::sim::{Clock, supermarket_objects};
+    use crate::sim::Clock;
 
-    #[tokio::test(flavor = "current_thread")]
-    async fn extended_suite_runs_each_script_without_false_triggers() {
-        let out = PathBuf::from(format!("target/eval-extended-{}", std::process::id()));
-        let cases = Suite::Extended.matrix(&[("open", 0.0)], &Suite::Extended.kinds(), 1);
-        assert_eq!(cases.len(), 16);
+    async fn scripted(pack: Scenario, cases: Vec<Case>, name: &str) -> Vec<Record> {
+        let out = std::env::temp_dir().join(format!("efferent-{name}-{}", std::process::id()));
         let mut tasks = tokio::task::JoinSet::new();
         for (i, case) in cases.into_iter().enumerate() {
-            let sim = Arc::new(SimRobot::with_clock(Clock::manual(), supermarket_objects()));
+            let sim = Arc::new(SimRobot::with_scene(Clock::manual(), pack.scene()));
+            pack.check_scene(&*sim).await.unwrap();
             let bench = Bench {
                 robot: sim.clone(),
                 backend: "sim",
-                reset: Resetter::Sim(sim.clone()),
+                reset: match pack {
+                    Scenario::G1d => Resetter::Sim(sim.clone()),
+                    Scenario::Ur => Resetter::Ur,
+                },
                 provider: "scripted",
-                chat: ScriptedModel::default(),
+                chat: ScriptedModel::new(pack),
                 limits: Limits {
                     settle_s: 0.0,
                     observe_s: 0.5,
@@ -451,14 +478,23 @@ mod tests {
             };
             tasks.spawn(async move {
                 let path = bench.out.join(format!("trial-{:03}.jsonl", i+1));
-                // Freeze the first goal until the mid-pick utterance is logged.
+                // Advance to the chosen step, move partway, then freeze the
+                // simulator until the interruption. Phase timers use wall time.
                 let advance = async {
+                    let step = match case.phase {
+                        "open" | "move" => 1,
+                        "pregrasp" => 2,
+                        "lift" => 6,
+                        _ => unreachable!(),
+                    };
                     let mut tick = tokio::time::interval(Duration::from_millis(10));
-                    loop {
+                    while sim.commands().len() < step {
+                        sim.advance(Duration::from_millis(500));
                         tick.tick().await;
-                        if read_log(&path).is_ok_and(|log| log.iter().any(|e| e["kind"] == "person" && e["text"] == case.lines.0)) {
-                            break;
-                        }
+                    }
+                    sim.advance(Duration::from_millis(200));
+                    while !read_log(&path).is_ok_and(|log| log.iter().any(|e| e["kind"] == "person" && e["text"] == case.lines.0)) {
+                        tick.tick().await;
                     }
                     loop {
                         sim.advance(Duration::from_millis(500));
@@ -476,10 +512,44 @@ mod tests {
         for r in &records {
             assert_eq!(r.ok, Some(true), "{r:?}");
         }
+        std::fs::remove_dir_all(out).unwrap();
+        records
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn scripted_core_matrices() {
+        let phases = ["pregrasp".into(), "lift".into()];
+        let g1d = Scenario::G1d.cases(Suite::Core, &phases, &[], 1).unwrap();
+        assert_eq!(scripted(Scenario::G1d, g1d, "g1d-core").await.len(), 8);
+        let ur = Scenario::Ur.cases(Suite::Core, &[], &[], 1).unwrap();
+        let records = scripted(Scenario::Ur, ur, "ur-core").await;
+        assert_eq!(records.len(), 4);
+        for r in &records {
+            let m = &r.measured;
+            assert_eq!(m.phase_at_stop.as_deref(), Some("move"));
+            assert_eq!(m.hold_confirmed, Some(true));
+            assert!(m.hold_ms.is_some());
+            assert_eq!(m.still_mm, Some(0.0));
+            assert_eq!(m.stale_resends, Some(0));
+            assert_eq!(
+                m.replan_ms.is_some(),
+                matches!(r.kind, Kind::Redirect | Kind::Resume)
+            );
+        }
+        let totals = summary::totals(&records);
+        assert_eq!(totals["success_rate"], 1.0);
+        assert_eq!(totals["still_mm"]["p90"], 0.0);
+        assert_eq!(totals["stale_resends"], 0);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn extended_suite_runs_each_script_without_false_triggers() {
+        let cases = Suite::Extended.matrix(&[("open", 0.0)], &Suite::Extended.kinds(), 1);
+        assert_eq!(cases.len(), 16);
+        let records = scripted(Scenario::G1d, cases, "extended").await;
         let rates = summary::rates(&records).unwrap();
         assert_eq!((rates.moving_trials, rates.paused_trials), (2, 2));
         assert_eq!(rates.false_interrupt_rate, Some(0.0));
         assert_eq!(rates.false_resume_rate, Some(0.0));
-        std::fs::remove_dir_all(out).unwrap();
     }
 }

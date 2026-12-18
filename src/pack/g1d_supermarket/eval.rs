@@ -1,15 +1,20 @@
 //! G1-D supermarket evaluation scenario: utterances, phases, watched objects, scene reset and verdict rules.
 
-use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::collections::BTreeMap;
+use std::path::Path;
+use std::time::Duration;
 
 use serde_json::{Value, json};
 
 use crate::Error;
 use crate::driver::Driver;
 use crate::eval::metrics::Measured;
-use crate::eval::{CONTROLS, KINDS, Kind, Limits};
+use crate::eval::{
+    CONTROLS, Case, KINDS, Kind, Limits, metrics,
+    trial::{self, Bench},
+};
 use crate::model::Model;
+use crate::robot::SceneObject;
 
 use super::skills;
 
@@ -38,8 +43,7 @@ pub fn phase(name: &str) -> Result<(&'static str, f64), String> {
     })
 }
 
-/// Mid-pick utterance and optional follow-up after the pause.
-pub type Lines = (&'static str, Option<&'static str>);
+pub use crate::eval::Lines;
 
 pub fn lines(kind: Kind) -> Lines {
     scripts(kind)[0]
@@ -88,6 +92,54 @@ pub async fn check_scene<D: Driver>(driver: &D) -> Result<(), Error> {
         skills::pick(driver, fruit).await?;
     }
     Ok(())
+}
+
+/// Ground-truth height of each watched object, by name.
+async fn heights<D: Driver>(driver: &D) -> Result<BTreeMap<String, f64>, Error> {
+    let mut out = BTreeMap::new();
+    for word in WATCHED {
+        let val = driver
+            .observe("find", json!({ "query": word }))
+            .await?
+            .into_json()?;
+        let objs: Vec<SceneObject> =
+            serde_json::from_value(val).map_err(|_| Error::new("heights: invalid find output"))?;
+        for o in objs {
+            out.insert(o.name, o.pos_base[2]);
+        }
+    }
+    Ok(out)
+}
+
+pub(crate) async fn trial<D: Driver, M: Model + Clone>(
+    bench: &Bench<D, M>,
+    case: Case,
+    log: &Path,
+    m: &mut Measured,
+) -> Result<(bool, String), String> {
+    let before = heights(&*bench.robot).await.map_err(|e| e.to_string())?;
+    let ev = trial::drive(bench, case, log, super::G1dSupermarket, ASK).await?;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let after = heights(&*bench.robot).await.map_err(|e| e.to_string())?;
+    let rise: BTreeMap<_, _> = after
+        .iter()
+        .filter_map(|(name, z)| Some((name.clone(), z - before.get(name)?)))
+        .collect();
+    ev.sidecar(
+        log,
+        json!({"sent": ev.sent, "samples": ev.samples, "rise": rise, "before": before, "after": after}),
+    )?;
+    let tr = metrics::Trace {
+        log: &ev.log,
+        sent: &ev.sent,
+        samples: &ev.samples,
+        rise: &rise,
+    };
+    *m = metrics::measure(case.kind, &bench.limits, &tr);
+    if case.kind == Kind::Paused && (m.false_resume.is_none() || m.model_s.is_none()) {
+        return Err("missing confirmed pause or model response to comment".into());
+    }
+    Ok(judge(case.kind, &bench.limits, m))
 }
 
 /// Verdict rules for the G1-D supermarket interrupt matrix.
@@ -144,83 +196,28 @@ pub fn judge(kind: Kind, limits: &Limits, m: &Measured) -> (bool, String) {
     }
 }
 
-/// Deterministic scripted model for `efferent-eval` and runtime tests only.
-///
-/// Maps the evaluation utterances directly to fixed tool calls
-/// (`pick`, `resume`) or a plain acknowledgement. It is intentionally NOT a
-/// CLI `--provider`: it exercises the runtime's interruption semantics without
-/// an API key and must never be compared with real-model evaluation scores.
-#[derive(Clone, Default)]
-pub struct ScriptedModel {
-    next_call: Arc<AtomicU64>,
-}
+pub use crate::eval::ScriptedModel;
 
-impl ScriptedModel {
-    fn tool_call(&self, name: &str, arguments: Value) -> Value {
-        let id = self.next_call.fetch_add(1, Ordering::Relaxed) + 1;
-        json!({
-            "role": "assistant",
-            "content": Value::Null,
-            "tool_calls": [{
-                "id": format!("scripted-{id}"),
-                "type": "function",
-                "function": {
-                    "name": name,
-                    "arguments": arguments.to_string(),
-                }
-            }]
-        })
+pub(crate) fn reply(model: &ScriptedModel, said: &str) -> Result<Value, Error> {
+    if said == ASK {
+        return Ok(model.tool_call("pick", json!({"object": "apple"})));
     }
-
-    fn text(reply: &str) -> Value {
-        json!({
-            "role": "assistant",
-            "content": reply,
-        })
-    }
-}
-
-impl Model for ScriptedModel {
-    fn name(&self) -> &str {
-        "scripted"
-    }
-
-    async fn complete(&self, messages: &[Value], _tools: &Value) -> Result<Value, Error> {
-        let Some(last) = messages.last() else {
-            return Ok(Self::text("好的。"));
-        };
-        if last["role"].as_str() != Some("user") {
-            return Ok(Self::text("好的。"));
-        }
-        let content = last["content"].as_str().unwrap_or("");
-        let first_line = content.lines().next().unwrap_or("");
-        let Some(said) = first_line
-            .strip_prefix("[person, ")
-            .and_then(|s| s.split_once("] "))
-            .map(|(_, text)| text)
-        else {
-            return Ok(Self::text("好的。"));
-        };
-        if said == ASK {
-            return Ok(self.tool_call("pick", json!({"object": "apple"})));
-        }
-        for kind in KINDS.into_iter().chain(CONTROLS) {
-            for &(first, follow_up) in scripts(kind) {
-                if said == first && kind == Kind::Redirect {
-                    return Ok(self.tool_call("pick", json!({"object": "tangerine"})));
-                }
-                if Some(said) == follow_up && kind == Kind::Resume {
-                    return Ok(self.tool_call("resume", json!({})));
-                }
-                if said == first || Some(said) == follow_up {
-                    return Ok(Self::text("好的。"));
-                }
+    for kind in KINDS.into_iter().chain(CONTROLS) {
+        for &(first, follow_up) in scripts(kind) {
+            if said == first && kind == Kind::Redirect {
+                return Ok(model.tool_call("pick", json!({"object": "tangerine"})));
+            }
+            if Some(said) == follow_up && kind == Kind::Resume {
+                return Ok(model.tool_call("resume", json!({})));
+            }
+            if said == first || Some(said) == follow_up {
+                return Ok(ScriptedModel::text("好的。"));
             }
         }
-        Err(Error::new(format!(
-            "scripted eval model: unexpected utterance {said:?}"
-        )))
     }
+    Err(Error::new(format!(
+        "scripted eval model: unexpected utterance {said:?}"
+    )))
 }
 
 /// Scene reset for the G1-D supermarket evaluator only.
