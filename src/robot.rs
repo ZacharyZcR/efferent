@@ -177,11 +177,13 @@ const DRIVE_STEP: Duration = Duration::from_millis(100);
 /// After a segment is sent, wait this long for the launcher's 5 Hz snapshot to show it.
 const SEGMENT_SHOWS: Duration = Duration::from_secs(1);
 /// A cancelled arm goal is held once both TCPs moved less than `STILL_MM` over `STILL_MS` of robot time, within
-/// `SETTLE_MS` of robot time (and `SETTLE_WALL` of wall time, for a stalled simulator).
+/// `SETTLE_MS` of robot time and `SETTLE_WALL` of wall time.
 const STILL_MM: f64 = 0.2;
 const STILL_MS: u64 = 50;
 const SETTLE_MS: u64 = 1000;
-const SETTLE_WALL: Duration = Duration::from_secs(5);
+/// A cancel answers within this wall time, confirmed or not: the runtime waits 3 s for a stop before it locks
+/// motions without knowing why. At the simulator's usual 0.25-0.3x real time this is 0.6-0.75 s of robot time.
+const SETTLE_WALL: Duration = Duration::from_millis(2500);
 const SETTLE_POLL: Duration = Duration::from_millis(20);
 /// A stopped base: odometry speeds below these [m/s, rad/s].
 const BASE_STILL_LIN: f64 = 0.01;
@@ -773,18 +775,13 @@ impl Transport {
 
 const SHORT: Duration = Duration::from_secs(10);
 
-fn moved_mm(a: &[[f64; 3]; 2], b: &[[f64; 3]; 2]) -> f64 {
+fn moved_mm(a: &[f64; 3], b: &[f64; 3]) -> f64 {
     a.iter()
         .zip(b)
-        .map(|(p, q)| {
-            p.iter()
-                .zip(q)
-                .map(|(x, y)| (x - y).powi(2))
-                .sum::<f64>()
-                .sqrt()
-                * 1e3
-        })
-        .fold(0.0, f64::max)
+        .map(|(x, y)| (x - y).powi(2))
+        .sum::<f64>()
+        .sqrt()
+        * 1e3
 }
 
 impl IsaacLauncher {
@@ -871,22 +868,43 @@ impl IsaacLauncher {
     /// that were moving still settle under that hold (in Isaac Sim 2.8 mm within 30 ms of robot time). Confirm the
     /// hold by watching both TCPs come to rest.
     async fn arms_still(&self) -> Result<(), Error> {
-        let wall_end = Instant::now() + SETTLE_WALL;
-        let first = self.tcps().await?;
-        let mut rest = first;
-        loop {
-            tokio::time::sleep(SETTLE_POLL).await;
-            let now = self.tcps().await?;
-            if now.0 < rest.0 || moved_mm(&rest.1, &now.1) >= STILL_MM {
-                rest = now;
-            } else if now.0 - rest.0 >= STILL_MS {
-                return Ok(());
+        // The last motion seen: arm, distance from the rest point [mm], robot time since the first read [ms].
+        let mut moved: Option<(Arm, f64, u64)> = None;
+        // Ok(true): at rest; Ok(false): still moving after SETTLE_MS of robot time.
+        let watch = async {
+            let first = self.tcps().await?;
+            let mut rest = first;
+            loop {
+                tokio::time::sleep(SETTLE_POLL).await;
+                let now = self.tcps().await?;
+                let [l, r] = [0, 1].map(|i| moved_mm(&rest.1[i], &now.1[i]));
+                let (arm, mm) = if l >= r {
+                    (Arm::Left, l)
+                } else {
+                    (Arm::Right, r)
+                };
+                if now.0 < rest.0 || mm >= STILL_MM {
+                    moved = Some((arm, mm, now.0.saturating_sub(first.0)));
+                    rest = now;
+                } else if now.0 - rest.0 >= STILL_MS {
+                    return Ok(true);
+                }
+                if now.0.saturating_sub(first.0) > SETTLE_MS {
+                    return Ok(false);
+                }
             }
-            if now.0.saturating_sub(first.0) > SETTLE_MS || Instant::now() >= wall_end {
-                return Err(Error::new(
-                    "cancel not confirmed: the arms did not come to rest after the launcher's cancel",
-                ));
-            }
+        };
+        match (tokio::time::timeout(SETTLE_WALL, watch).await, moved) {
+            (Ok(Ok(true)), _) => Ok(()),
+            (Ok(Err(e)), _) => Err(e),
+            (_, Some((arm, mm, at))) => Err(Error::new(format!(
+                "cancel not confirmed: the {} arm still moved {mm:.2} mm within {STILL_MS} ms of robot time, {at} ms after the launcher's cancel",
+                arm.name()
+            ))),
+            (_, None) => Err(Error::new(format!(
+                "cancel not confirmed: no still pose of both arms within {} s after the launcher's cancel",
+                SETTLE_WALL.as_secs_f64()
+            ))),
         }
     }
 
@@ -1826,6 +1844,42 @@ mod tests {
         }
         let e = l.cancel_goal(&id).await.unwrap_err();
         assert!(e.to_string().contains("cancel not confirmed"), "{e}");
+    }
+
+    /// The runtime gives a stop 3 s (`runner::CANCEL_TIMEOUT`); the launcher's own answer must come before that.
+    const RUNTIME_STOP_LIMIT: Duration = Duration::from_millis(2900);
+
+    #[tokio::test]
+    async fn an_arm_still_moving_on_a_slow_simulator_is_reported_before_the_runtime_gives_up() {
+        let (state, l) = base_launcher().await;
+        let id = l
+            .move_ee(Arm::Left, [0.42, 0.15, 0.87], [0.0, 0.0, 0.0, 1.0])
+            .await
+            .unwrap();
+        {
+            // 1 ms of robot time per read: SETTLE_MS of robot time is never reached in wall time
+            let mut st = state.lock().unwrap();
+            st.ee_moves = usize::MAX;
+            st.tick_step = 1;
+        }
+        let t = Instant::now();
+        let e = l.cancel_goal(&id).await.unwrap_err().to_string();
+        assert!(t.elapsed() < RUNTIME_STOP_LIMIT, "{:?}", t.elapsed());
+        assert!(
+            e.contains("cancel not confirmed") && e.contains("left arm") && e.contains("1.00 mm"),
+            "{e}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_base_still_rolling_is_reported_before_the_runtime_gives_up() {
+        let (state, l) = base_launcher().await;
+        let id = l.drive(-0.2, 0.0).await.unwrap();
+        state.lock().unwrap().odom["lin"] = json!(-0.15);
+        let t = Instant::now();
+        let e = l.cancel_goal(&id).await.unwrap_err().to_string();
+        assert!(t.elapsed() < RUNTIME_STOP_LIMIT, "{:?}", t.elapsed());
+        assert!(e.contains("the base did not come to rest"), "{e}");
     }
 
     #[tokio::test]
