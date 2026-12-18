@@ -133,36 +133,8 @@ impl Mouth {
 
     /// Speak each `Say` in turn. `Hush` cuts the current one off and drops
     /// the queue.
-    pub async fn run(self, mut voices: mpsc::UnboundedReceiver<Voice>) {
-        let mut queue = VecDeque::new();
-        let mut n = 0;
-        loop {
-            let text = match queue.pop_front() {
-                Some(text) => text,
-                None => match voices.recv().await {
-                    Some(Voice::Say(text)) => text,
-                    Some(Voice::Hush) => continue,
-                    None => return,
-                },
-            };
-            n += 1;
-            let speaking = self.speak(text, n);
-            tokio::pin!(speaking);
-            loop {
-                tokio::select! {
-                    () = &mut speaking => break,
-                    voice = voices.recv() => match voice {
-                        Some(Voice::Say(text)) => queue.push_back(text),
-                        Some(Voice::Hush) => {
-                            queue.clear();
-                            self.log.event("hushed", json!({"n": n}));
-                            break;
-                        }
-                        None => return,
-                    },
-                }
-            }
-        }
+    pub async fn run(self, voices: mpsc::UnboundedReceiver<Voice>) {
+        speak_each(voices, &self.log, |text, n| self.speak(text, n)).await;
     }
 
     /// Synthesise, save, then play (or, without a player, take as long as
@@ -224,9 +196,210 @@ impl Mouth {
     }
 }
 
+/// Run `speak(text, n)` for each `Say` in turn. `Hush` drops the one in
+/// progress (wherever it is: synthesising or playing) and the queue. A `Hush`
+/// that arrives as speech ends still wins, so nothing queued before it starts.
+async fn speak_each<F: Future<Output = ()>>(
+    mut voices: mpsc::UnboundedReceiver<Voice>,
+    log: &Log,
+    speak: impl Fn(String, usize) -> F,
+) {
+    let mut queue = VecDeque::new();
+    let mut n = 0;
+    loop {
+        let text = match queue.pop_front() {
+            Some(text) => text,
+            None => match voices.recv().await {
+                Some(Voice::Say(text)) => text,
+                Some(Voice::Hush) => continue,
+                None => return,
+            },
+        };
+        n += 1;
+        let speaking = speak(text, n);
+        tokio::pin!(speaking);
+        loop {
+            tokio::select! {
+                biased;
+                voice = voices.recv() => match voice {
+                    Some(Voice::Say(text)) => queue.push_back(text),
+                    Some(Voice::Hush) => {
+                        queue.clear();
+                        log.event("hushed", json!({"n": n}));
+                        break;
+                    }
+                    None => return,
+                },
+                () = &mut speaking => break,
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::sync::Semaphore;
+
+    /// Stands in for synthesis (a blocking thread that waits for a release)
+    /// and playback (waits on `playing`), noting each step on a timeline.
+    #[derive(Clone)]
+    struct FakeTts {
+        timeline: Arc<Mutex<Vec<String>>>,
+        release: std::sync::mpsc::SyncSender<()>,
+        released: Arc<Mutex<std::sync::mpsc::Receiver<()>>>,
+        playing: Arc<Semaphore>,
+    }
+
+    impl FakeTts {
+        fn new() -> FakeTts {
+            let (release, released) = std::sync::mpsc::sync_channel(16);
+            FakeTts {
+                timeline: Arc::default(),
+                release,
+                released: Arc::new(Mutex::new(released)),
+                playing: Arc::new(Semaphore::new(0)),
+            }
+        }
+
+        fn note(&self, line: String) {
+            self.timeline.lock().unwrap().push(line);
+        }
+
+        fn timeline(&self) -> Vec<String> {
+            self.timeline.lock().unwrap().clone()
+        }
+
+        async fn speak(self, text: String, n: usize) {
+            self.note(format!("synth {n} {text}"));
+            let tts = self.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                let _ = tts.released.lock().unwrap().recv();
+                tts.note(format!("synth {n} done"));
+            })
+            .await;
+            self.note(format!("play {n}"));
+            self.playing.acquire().await.unwrap().forget();
+            self.note(format!("done {n}"));
+        }
+
+        /// The mouth's loop over this fake, fed by the returned sender.
+        fn mouth(&self) -> (mpsc::UnboundedSender<Voice>, tokio::task::JoinHandle<()>) {
+            static N: AtomicUsize = AtomicUsize::new(0);
+            let path = std::env::temp_dir().join(format!(
+                "efferent-mouth-{}-{}.jsonl",
+                std::process::id(),
+                N.fetch_add(1, Ordering::Relaxed)
+            ));
+            let log = Log::create(&path).unwrap();
+            let _ = std::fs::remove_file(&path);
+            let (tx, rx) = mpsc::unbounded_channel();
+            let tts = self.clone();
+            let task = tokio::spawn(async move {
+                speak_each(rx, &log, |text, n| tts.clone().speak(text, n)).await;
+            });
+            (tx, task)
+        }
+
+        async fn until(&self, line: &str) {
+            while !self.timeline().iter().any(|l| l == line) {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        }
+    }
+
+    async fn settle() {
+        for _ in 0..50 {
+            tokio::task::yield_now().await;
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_hush_during_synthesis_drops_it_and_the_queue() {
+        let tts = FakeTts::new();
+        let (tx, mouth) = tts.mouth();
+        let run = async {
+            tx.send(Voice::Say("old".into())).unwrap();
+            tx.send(Voice::Say("queued".into())).unwrap();
+            tts.until("synth 1 old").await;
+            tx.send(Voice::Hush).unwrap();
+            settle().await;
+            // The old synthesis finishes only after the hush.
+            tts.release.send(()).unwrap();
+            tts.until("synth 1 done").await;
+            settle().await;
+            tx.send(Voice::Say("new".into())).unwrap();
+            tts.release.send(()).unwrap();
+            tts.playing.add_permits(1);
+            tts.until("done 2").await;
+            drop(tx);
+            mouth.await.unwrap();
+        };
+        tokio::time::timeout(Duration::from_secs(5), run)
+            .await
+            .expect("the mouth moved on");
+        assert_eq!(
+            tts.timeline(),
+            [
+                "synth 1 old",
+                "synth 1 done",
+                "synth 2 new",
+                "synth 2 done",
+                "play 2",
+                "done 2"
+            ]
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_hush_during_playback_stops_it_and_drops_the_queue() {
+        let tts = FakeTts::new();
+        let (tx, mouth) = tts.mouth();
+        let run = async {
+            tts.release.send(()).unwrap();
+            tx.send(Voice::Say("old".into())).unwrap();
+            tts.until("play 1").await;
+            tx.send(Voice::Say("queued".into())).unwrap();
+            tx.send(Voice::Hush).unwrap();
+            settle().await;
+            tts.playing.add_permits(1);
+            settle().await;
+            drop(tx);
+            mouth.await.unwrap();
+        };
+        tokio::time::timeout(Duration::from_secs(5), run)
+            .await
+            .expect("the mouth moved on");
+        assert_eq!(tts.timeline(), ["synth 1 old", "synth 1 done", "play 1"]);
+    }
+
+    /// Playback ends and a hush arrives before the mouth runs again: the hush
+    /// wins, so what was queued behind the line never starts.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_hush_as_speech_ends_still_drops_the_queue() {
+        for _ in 0..32 {
+            let tts = FakeTts::new();
+            let (tx, mouth) = tts.mouth();
+            let run = async {
+                tts.release.send(()).unwrap();
+                tts.release.send(()).unwrap();
+                tx.send(Voice::Say("old".into())).unwrap();
+                tts.until("play 1").await;
+                tx.send(Voice::Say("queued".into())).unwrap();
+                settle().await;
+                tts.playing.add_permits(1);
+                tx.send(Voice::Hush).unwrap();
+                settle().await;
+                drop(tx);
+                mouth.await.unwrap();
+            };
+            tokio::time::timeout(Duration::from_secs(5), run)
+                .await
+                .expect("the mouth moved on");
+            assert_eq!(tts.timeline(), ["synth 1 old", "synth 1 done", "play 1"]);
+        }
+    }
 
     #[test]
     fn spoken_covers_the_echo_tail() {
