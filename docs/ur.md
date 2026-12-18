@@ -65,26 +65,29 @@ cargo test --test ur_conformance -- --ignored --nocapture
 
 | Protocol op | UR `ur_rtde` mapping | Notes |
 |---|---|---|
-| `move_ee` | `RTDEControlInterface.moveL(..., asynchronous=True)` | Checks `isPoseWithinSafetyLimits` and `getInverseKinematicsHasSolution` first; converts `quat_xyzw` to UR axis-angle rotation vector `[rx, ry, rz]`. Only `arm: "left"` is accepted (single arm). |
-| `goal` | `getAsyncOperationProgress()` + `getActualTCPPose()` / `getActualTCPSpeed()` | Reports `pos_err_mm` and detects safety/controller faults (`robot_mode != 7` or `safety_mode not in {1, 2}`). Unknown IDs fail closed. |
+| `hello` | Startup capability & probe declaration | Declares `commands: [{"name": "move_ee", "resumable": true}]`, `observations: ["state"]`, and a live `probe` whose `start` target is selected relative to `getActualTCPPose()` by checking `isPoseWithinSafetyLimits` and `getInverseKinematicsHasSolution` over candidate Cartesian offsets (`±0.15 m` X/Y, `±0.12 m` Z), with `hold_pos: "/tcp/pos"`, `conflict: null`, `independent: null`, `brakes: false`. |
+| `start` (`move_ee`) | `RTDEControlInterface.moveL(..., asynchronous=True)` | Accepts `args: {"pos": [x, y, z], "quat_xyzw": [x, y, z, w]}` (no arm selector). Checks `isPoseWithinSafetyLimits` and `getInverseKinematicsHasSolution` first; converts `quat_xyzw` to UR axis-angle rotation vector `[rx, ry, rz]`. Any other command (such as `grip`, `drive`) returns `{"error": "unsupported command: ..."}`. |
+| `goal` | `getAsyncOperationProgress()` + `getActualTCPPose()` / `getActualTCPSpeed()` | Reports scalar `pos_err_mm` and detects safety/controller faults (`robot_mode != 7` or `safety_mode not in {1, 2}`). Unknown IDs fail closed. |
 | `cancel` | `RTDEControlInterface.stopL(stop_decel)` + speed verification | Waits for `stopL` **and** polls `getActualTCPSpeed()` until linear speed ≤ 2 mm/s and angular speed ≤ 0.01 rad/s before replying `{"status": "canceled"}`. Fails closed if stillness is not confirmed within 2 s. |
 | `alive` | `isConnected()` + `robot_mode == 7` + `safety_mode in {1, 2}` | Resets the driver's deadman watchdog timer. |
-| `state` | `getActualTCPPose()`, `getActualTCPSpeed()`, `getActualQ()`, modes | Exposes TCP pose (`pos`, `quat_xyzw`, `rotvec`) under both `left` and `tcp`. |
-| `grip`, `drive`, `find` | Refused | Returns `{"error": "unsupported: ..."}` — a bare UR e-Series controller has no built-in gripper, mobile base, or object ground truth. |
+| `observe` (`state`) | `getActualTCPPose()`, `getActualTCPSpeed()`, `getActualQ()`, modes | Returns `data: {"tcp": {"pos", "quat_xyzw", "rotvec"}, "tcp_speed", "q", "robot_mode", "safety_mode"}`. Any other observation (such as `find`) returns `{"error": "unsupported observation: ..."}`. |
 
 ## 4. Measured results on URSim 5.15.2 (UR5)
 
-Measured locally on a WSL2 workstation (CPU-only Docker, `universalrobots/ursim_e-series:5.15`, PolyScope `5.15.2.126676`, `ur_rtde 1.6.6`, `speed=0.15 m/s`, `accel=0.5 m/s²`, `stop_decel=2.0 m/s²`):
+Measured locally on a CPU-only Docker host (`universalrobots/ursim_e-series:5.15`, PolyScope `5.15.2.126676`, `ur_rtde 1.6.6`, `speed=0.15 m/s`, `accel=0.5 m/s²`, `stop_decel=2.0 m/s²`):
 
 ### Driver conformance (`tests/ur_conformance.rs`)
 
+`conformance::run_driver_suite` runs directly on `Arc<ExtRobot>` using the live `capabilities.probe` emitted by `ur_rtde_driver.py` at `hello` (`2.66 s` total):
+
 | Check | Result | Notes |
 |---|---|---|
-| `cancel_confirms_hold` | **PASS** | Ran via Rust `ExtRobot` → `ur_rtde_driver.py` → URSim (`2.66 s` total). |
 | `unknown_goal_fails_closed` | **PASS** | Unknown goal `goal` and `cancel` both return `Err`. |
-| Unsupported ops (`grip`, `drive`, `move_ee(right)`) | **PASS** | Explicitly refused with `"unsupported: ..."`. |
-| `busy_or_braking_refuses_conflicts` | **N/A** | UR e-Series has no mobile base. |
-| `cancel_by_id_does_not_affect_other_goals` | **N/A** | UR e-Series has a single arm (one active `moveL` at a time). |
+| `unsupported_command_fails_closed` | **PASS** | Undeclared command (plus explicit checks on `grip`, `drive`, `observe("find")`) returns `"unsupported..."`. |
+| `cancel_confirms_hold` | **PASS** | Cancels live `probe.start` `moveL` mid-flight and confirms final `"canceled"` status. |
+| `cancel_hold_drift` | **PASS** | Reads `/tcp/pos` via `probe.hold_pos` JSON Pointer and verifies < 2 mm drift over 1 s after `cancel`. |
+| `busy_or_braking_refuses_conflicts` | **SKIPPED** | Auto-skipped (`probe.conflict` is `None`: UR e-Series has no mobile base). |
+| `cancel_by_id_does_not_affect_other_goals` | **SKIPPED** | Auto-skipped (`probe.independent` is `None`: single active `moveL` at a time). |
 
 ### Mid-motion cancel latency and post-stop drift (5 trials)
 
@@ -114,15 +117,15 @@ Arm moving linearly (`moveL`) at 80–84 mm/s before `cancel` (`stopL`, 2.0 m/s�
 - **Safety confirmation on first URSim boot:** Fresh URSim containers require one manual click on **Confirm Safety Configuration** in PolyScope before `RTDEControlInterface` can sync.
 - **No built-in gripper or camera:** Tool/gripper control (e.g. Robotiq over RS-485/Modbus or Tool IO) and external vision cameras are not part of the base UR RTDE driver.
 
-## 6. Observed contract differences: Unitree G1-D vs Universal Robots (input for Step 4)
+## 6. Observed contract differences: Unitree G1-D vs Universal Robots (resolved in Contract v1)
 
-Integrating a second robot family on the existing `Robot` trait surfaced concrete mismatches that should guide Step 4's generic capability/command contract (recorded here without modifying `Robot` yet):
+Integrating URSim alongside G1-D surfaced concrete mismatches that shaped the generic `Driver` contract (`src/driver.rs`):
 
-| Dimension | Unitree G1-D (Launcher / DDS / Built-in Sim) | Universal Robots e-Series (URSim / RTDE) | Implication for generic contract |
+| Dimension | Unitree G1-D (Launcher / DDS / Built-in Sim) | Universal Robots e-Series (URSim / RTDE) | Resolution in Contract v1 |
 |---|---|---|---|
-| **Actuator topology** | Two named arms (`Arm::Left`, `Arm::Right`), two grippers, one mobile base. | One arm; no built-in gripper or mobile base (grippers are optional external tools). | Drop hardcoded `Arm::{Left, Right}` enum and mandatory `grip`/`drive` methods in favour of declared capabilities & resource IDs (`arm`, `arm.left`, `base`, etc.). |
-| **Resource mutual exclusion** | Arms/grippers vs base (plus 0.5 s base brake window); two arms can move concurrently. | Single arm resource (`arm`); only one trajectory runs at a time, no base mutex. | Conformance tests for multi-goal isolation and base braking must be gated on declared resources/capabilities rather than assumed for every robot. |
-| **Pose & workspace** | Base-frame `[x, y, z]` + `quat_xyzw`; rectangular counter box `WORKSPACE`. | Base-frame `[x, y, z]` + axis-angle `[rx, ry, rz]`; spherical reach + controller safety planes + IK check. | Workspace validation belongs in driver/pack; conformance tests should derive a small safe relative move from `state()` rather than hardcoding G1-D coordinates. |
-| **Motion primitives** | `move_ee`, `grip`, `drive` with fixed speeds. | `moveL` (Cartesian), `moveJ` (joint-space), `stopL`/`stopJ`, configurable speed/accel/blend, active TCP frame. | Generic `start(command, args) -> goal_id` with per-command JSON schemas cleanly supports `move_l`, `move_j`, `grip`, `drive` without bloating the core trait. |
-| **Perception** | Simulator ground-truth `find` and head/wrist `image` / `snap`. | Controller has no scene objects or cameras; perception is external. | Separate optional observation/perception capabilities from motion driver contract. |
-| **Safety / fault modes** | DDS writer conflict (`rt/lowcmd`), stale state, follow-error abort, stall. | PolyScope `robot_mode`, `safety_mode` (protective stop, safeguard stop, e-stop), Local vs Remote Control mode. | Driver `alive()` and `goal()` need structured fault/recovery reporting (distinguishing recoverable protective stop vs fatal disconnect). |
+| **Actuator topology** | Two named arms (`left`, `right`), two grippers, one mobile base. | One arm; no built-in gripper or mobile base (grippers are optional external tools). | **Done.** Removed `Robot` trait and core `Arm`/`Camera` references; drivers declare `CommandSpec` entries and `Pack::check_driver` rejects incompatible drivers upfront. |
+| **Resource mutual exclusion** | Arms/grippers vs base (plus 0.5 s base brake window); two arms can move concurrently. | Single arm; only one trajectory runs at a time, no base mutex. | **Done.** Mutual exclusion stays in each driver (core runs one job serially); `conformance.rs` auto-skips conflict and concurrent-goal checks when `probe.conflict` / `probe.independent` are absent. |
+| **Pose & workspace** | Base-frame `[x, y, z]` + `quat_xyzw`; rectangular counter box `WORKSPACE`. | Base-frame `[x, y, z]` + axis-angle `[rx, ry, rz]`; spherical reach + controller safety planes + IK check. | **Done.** `WORKSPACE` moved into `pack/g1d_supermarket`; each driver declares its own safe `probe.start` and `probe.hold_pos` JSON Pointer (`"/left/pos"` vs `"/tcp/pos"`). |
+| **Motion primitives** | `move_ee`, `grip`, `drive` with fixed speeds. | `moveL` (Cartesian), `stopL`, configurable speed/accel/decel (`moveJ` optional). | **Done.** Unified under `Driver::start(command, args) -> goal_id` and `Action::Command` with `CommandSpec { name, resumable, result_key }`. |
+| **Perception** | Simulator ground-truth `find` and head/wrist `image` / `snap` / `locate`. | Controller has no scene objects or cameras; perception is external. | **Done.** Separated into `Driver::observe(what, args)` plus defaulted `Driver::locate(object, &[Snapshot])`, declared in `capabilities.observations`. |
+| **Safety / fault modes** | DDS writer conflict (`rt/lowcmd`), stale state, follow-error abort, stall. | PolyScope `robot_mode`, `safety_mode` (protective stop, safeguard stop, e-stop), Local vs Remote Control mode. | **Open.** Today both `alive()` and `goal()` fail closed on error; distinguishing recoverable protective stops from fatal disconnects is left for future hardware work. |

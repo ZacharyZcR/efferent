@@ -36,10 +36,10 @@ Person (text / offline speech)
 | --- | --- | --- |
 | **Model** (`src/model.rs`) | Turns conversation + tool schema into one assistant reply; dropping the future abandons the turn. Currently one OpenAI-compatible chat driver (`Chat`). Realtime speech and VLA drivers are future additions; no placeholder shape is reserved in the trait until one is actually built. | Implemented (chat) / Planned (realtime, VLA) |
 | **Session** (`src/session.rs`, `src/approval.rs`) | Full-duplex loop over person input, model turns and runner events; parses and validates an entire tool batch before running any call; gates every motion behind `/dev/tty` approval unless `--no-approval` is set. | Implemented |
-| **Pack** (`src/pack/`) | Robot- and task-specific tool schemas, system prompt, workspace bounds, skill recipes and eval scenarios. The G1-D supermarket reference pack lives in `src/pack/g1d_supermarket`; the core reaches it only through the `Pack` trait. `src/skill.rs` keeps the generic `Action`/`Step`/`Plan`. | Implemented (one pack) |
-| **Runner** (`src/runner.rs`) | Runs at most one preemptible background job at a time. Owns epochs, cancel-by-id, tail serialisation, `blocked` lockout on unconfirmed stops or robot loss, `paused`/`resume` state, and JSONL event reporting. | Implemented |
-| **Driver contract** (`src/robot.rs`) | The goal protocol between `Runner` and any backend (`start -> id`, `goal(id, wait)`, `cancel_goal(id)`, `alive()`, plus read-only perception). Currently typed around G1-D primitives (`move_ee`, `grip`, `drive`); planned to generalise once a second distinct robot family is integrated. | Implemented (G1-D typed) / Planned (generic) |
-| **Backends & simulation layer** | Concrete implementations of the driver contract: built-in deterministic simulator (`src/sim/`, `--robot sim`), Isaac Sim launcher (`src/robot.rs`), Unitree DDS (`src/dds/`), vision wrapper (`src/seeing.rs`, `src/vision.rs`), stdio JSONL external drivers (`src/ext.rs`, `--robot ext`, Python stdlib reference driver and Universal Robots `ur_rtde` driver verified on URSim), and the driver conformance suite (`src/conformance.rs`). Planned: native FFI industrial SDKs. | Implemented (built-in sim, Isaac, DDS, vision, conformance, external stdio JSONL + URSim) / Planned (native industrial FFI) |
+| **Pack** (`src/pack/`) | Robot- and task-specific tool schemas, system prompt, workspace bounds, skill recipes and eval scenarios. The G1-D supermarket reference pack lives in `src/pack/g1d_supermarket`; the core reaches it only through the `Pack` trait (including `Pack::check_driver` before a session starts). `src/skill.rs` holds only generic `Action::{Command, Snap, Locate}`, `Step` and `Plan`. | Implemented (one pack) |
+| **Runner** (`src/runner.rs`) | Runs at most one preemptible background job at a time. Owns epochs, cancel-by-id, tail serialisation, `blocked` lockout on unconfirmed stops or robot loss, `paused`/`resume` state (driven by `CommandSpec.resumable`), result collection (`CommandSpec.result_key`), and JSONL event reporting. | Implemented |
+| **Driver contract** (`src/driver.rs`) | Generic capability-driven goal protocol between core and any backend (`capabilities`, `start(command, args) -> id`, `goal(id, wait)`, `cancel_goal(id)`, `observe(what, args)`, `alive()`, plus default `locate(object, &[Snapshot])`). Core modules contain no G1-D-specific types or command names. | Implemented |
+| **Backends & simulation layer** | Concrete implementations of `Driver`: built-in deterministic simulator (`src/sim/`, `--robot sim`), Isaac Sim launcher (`src/robot.rs`), Unitree DDS (`src/dds/`), vision wrapper (`src/seeing.rs`, `src/vision.rs`), stdio JSONL external drivers (`src/ext.rs`, `--robot ext`, Python stdlib reference driver and Universal Robots `ur_rtde` driver verified on URSim), and the driver conformance suite (`src/conformance.rs`). Planned: native FFI industrial SDKs. | Implemented (built-in sim, Isaac, DDS, vision, conformance, external stdio JSONL + URSim) / Planned (native industrial FFI) |
 
 ---
 
@@ -58,7 +58,7 @@ These are hard runtime assertions, not guidelines. Tests and the conformance sui
 - **Strict job serialisation:** A new job sends its first command only after the previous job and its stop task have fully exited (`tail`).
 - **Unconfirmed stop locks out all motion:** If `cancel_goal` fails, times out, or a driver cannot confirm the hold/brake frame reached the bus, `Runner` marks itself `blocked` with that goal ID. Neither new starts nor already-queued jobs may issue any motion until `confirm()` sees the robot alive and that goal settled or cancelled. A subsequent robot-loss error must not erase a previously recorded unconfirmed goal ID.
 - **Robot loss aborts without guessing:** If a command fails and `alive()` also fails, the job aborts, sends no further commands (not even cancel), and locks out motion until `confirm()` succeeds.
-- **Explicit resume:** `resume` is refused on the same turn that stopped the task, refused after any unrelated speech or other motion, refused for relative `drive` plans, and always goes through re-validation and approval.
+- **Explicit resume:** `resume` is refused on the same turn that stopped the task, refused after any unrelated speech or other motion, refused for plans containing any command declared `resumable: false` (such as relative `drive`), and always goes through re-validation and approval.
 
 ### Drivers and physical boundaries (Implemented, except where marked Planned)
 - **Loopback / simulator guards:** The launcher client only connects to loopback HTTP and restricts calls to an explicit allowlist (`PERCEPTION_TOOLS` for DDS cannot move anything). The DDS driver refuses anything other than domain 1 on `lo` in `v0.2`.
@@ -70,42 +70,55 @@ These are hard runtime assertions, not guidelines. Tests and the conformance sui
 
 ## 3. Driver Contract, Simulation Layer and External Protocol
 
-### Current goal contract (Implemented)
-Everything in `Runner` depends only on a small goal lifecycle:
-1. Starting a motion returns an opaque `goal_id` immediately.
-2. `goal(id, wait)` polls until a final status (`succeeded`, `canceled`, `aborted`, `preempted`).
-3. `cancel_goal(id)` freezes/brakes the motion and returns `Ok(status)` **only after hold/brake is confirmed**; failure or ambiguity returns `Err`.
-4. `alive()` checks whether the robot or simulator is still responsive.
+### Generic driver contract (`src/driver.rs`, Implemented)
+Everything in core (`Session`, `Runner`, `conformance`) talks to backends solely through the `Driver` trait — six required methods plus one defaulted vision method:
+1. `capabilities(&self) -> &Capabilities` — static declaration of supported commands, observations and optional conformance probes.
+2. `start(&self, command: &str, args: Value) -> Result<String, Error>` — starts an asynchronous command and returns an opaque `goal_id` immediately; must fail closed on undeclared commands or invalid arguments.
+3. `goal(&self, id: &str, wait: Duration) -> Result<GoalState, Error>` — polls until a final status (`succeeded`, `canceled`, `aborted`, `preempted`); unknown IDs fail closed.
+4. `cancel_goal(&self, id: &str) -> Result<String, Error>` — freezes/brakes the goal and returns `Ok(status)` **only after hold/brake is confirmed**; failure or ambiguity returns `Err`.
+5. `observe(&self, what: &str, args: Value) -> Result<Observation, Error>` — read-only observation returning `Observation::{Json(Value), Bytes(Vec<u8>), Snapshot(Snapshot)}`.
+6. `alive(&self) -> Result<(), Error>` — checks whether the robot or simulator is still responsive.
+7. `locate(&self, object: &str, snaps: &[Snapshot]) -> Result<[f64; 3], Error>` (default returns unsupported) — overridden by vision wrappers such as `Seeing<D>` (which also add `"locate"` to `capabilities().observations`), avoiding image serialisation through JSON.
 
-### Generic command & resource contract (Planned)
-Once a second distinct robot family is integrated alongside G1-D, the robot-specific methods (`move_ee`, `grip`, `drive`) will consolidate behind a capability-driven contract:
-- `capabilities()` declares supported commands, parameter schemas, and resource locks (for example, `drive` claims `{base}` and requires `{arm.*}` idle; `move_ee(arm)` claims `{arm.<side>}`).
-- `start(command, args) -> goal_id` dispatches validated commands, with resource mutual exclusion derived from the declared locks rather than hand-coded per driver.
+Capability metadata stays intentionally small:
+- `CommandSpec { name, resumable, result_key }`: core verifies that every command in a plan is declared in `capabilities.commands` (parameter validation stays in the `Pack`, and the driver must still fail closed on bad arguments). `resumable` tells `Runner::stop` whether an interrupted step may be resumed; `result_key` (e.g. `"gripper"`, `"base"`) tells `Runner` which key in `Outcome::Done.result` stores that command's completed output and carries it across `resume`.
+- `ProbeSpec { start, conflict, independent, brakes, hold_pos }`: safe workspace motions declared by the driver itself for `src/conformance.rs`. `hold_pos` is a JSON Pointer into `observe("state", {})` pointing to the `[x, y, z]` TCP position of the actuator moved by `start` (e.g. `"/left/pos"` on G1-D, `"/tcp/pos"` on UR).
+- **Why core has no resource lock table:** `Runner` runs at most one job at a time, steps within a job execute serially, and a new job waits for the previous job's `tail` before starting. Core never holds two concurrent goals, so resource conflicts only arise when callers bypass `Runner` or during a driver's post-stop braking window — both of which belong in the driver and are verified by the conformance suite.
+- **Pack compatibility check (`Pack::check_driver`):** before a session runs, the active pack checks `driver.capabilities()` for its required commands and observations (for example `G1dSupermarket` requires `move_ee`, `grip`, `drive`, `state`, `find` and rejects a bare single-arm UR driver upfront).
 
-This generalisation is intentionally deferred until the second backend exists so the contract reflects real requirements from both robots.
+### Event log format (Contract v1)
+- `plan` events now serialize command steps uniformly as `{"do": "command", "command": "<name>", "args": {…}, "phase": "…"}` (replacing the legacy G1-D-specific `{"do": "move"|"grip"|"drive", …}` variants).
+- `job` (`Outcome::Done.result`) includes `"plan"` plus only those `CommandSpec.result_key` keys whose command actually ran during the job (for example `"gripper"` after `grip`, `"base"` after `drive`); jobs with no `grip` step no longer emit `"gripper": null`.
+- `eval::metrics` reads both legacy and Contract v1 `plan` step formats so earlier recordings remain readable.
 
 ### First-class simulation layer and conformance suite
 Simulation serves two roles on the exact same driver contract:
 1. **Built-in deterministic simulator (Implemented, `--robot sim`):** Pure Rust, no GPU, modelling kinematic arm speed limits, box objects with grasp checks, and a planar base with measured delay and deceleration (`0.14 s`, `1.2 m/s²` from G1-D sysid), with a manually stepped clock for deterministic tests and fault injection. No contact physics, joints or cameras. Every CI run replays 8 interrupts on it with a scripted model; that checks runtime semantics only, not a model. The full matrix with real models still runs in Isaac Sim (about 2.5 h on a GPU host).
 2. **High-fidelity physics / vendor simulators:** Isaac Sim (Implemented), Universal Robots URSim via the external `ur_rtde` driver (Implemented, single-arm linear moves only; proprietary software governed by UR's own license terms), and MuJoCo (Planned) for vision, contact dynamics and sim-to-real verification.
 
-**Driver conformance suite (Implemented, `src/conformance.rs`):** A backend-independent test suite, generic over any driver, meant to run identically against the built-in simulator, Isaac, DDS, external drivers and real hardware. Today it runs in `cargo test` against the built-in simulator (also with injected faults), a test fake, and the Python reference external driver, and applicable checks have run against URSim (`tests/ur_conformance.rs`, ignored by default); not yet against Isaac or DDS. It verifies: cancel does not return before hold confirmation; ambiguous state fails closed; robot loss stops all outgoing commands; braking/holding blocks conflicting starts; cancel-by-id never cancels another goal. A driver must pass this suite before it is permitted to drive real hardware.
+**Driver conformance suite (Implemented, `src/conformance.rs`):** A backend-independent test suite generic over `D: Driver`, auto-trimmed from `capabilities.probe` with every passed or skipped check recorded in `ConformanceReport`:
+- `unknown_goal_fails_closed` and `unsupported_command_fails_closed` always run.
+- `cancel_confirms_hold` runs when `probe` is present. If `probe.hold_pos` is declared, `cancel_hold_drift` reads the TCP position via `Value::pointer(hold_pos)` and fails if the pointer is missing from `state` or drift exceeds 2 mm; if `hold_pos` is omitted, `cancel_hold_drift` is recorded as `Skipped`.
+- `busy_or_braking_refuses_conflicts` and `cancel_by_id_does_not_affect_other_goals` run when `probe.conflict` / `probe.independent` are declared and are recorded as `Skipped` otherwise.
+- Fault-injection checks verify unconfirmed-cancel lockout, missing goal status fail-closed, and zero outgoing commands after robot loss.
+
+Today it runs in `cargo test` against the built-in simulator (also with injected faults), a test fake, and the Python reference external driver, and runs directly against URSim (`tests/ur_conformance.rs`, ignored by default: 4 passed, 2 skipped); not yet against Isaac or DDS. A driver must pass this suite before it is permitted to drive real hardware.
 
 ### External driver protocol — stdio JSONL v1 (Implemented, `docs/driver-protocol.md`)
 Sharing the cancellation-safe child-process JSONL transport (`src/stdio.rs`) with `ProcessDetector`, non-Rust drivers run as child processes (`--robot ext --driver-cmd '<cmd>'`, `src/ext.rs`) speaking newline-delimited JSON on stdin/stdout, with no listening socket required:
 
 | Message | Direction | Purpose |
 | --- | --- | --- |
-| `hello` | driver → runtime (startup) | Declares protocol version (`1`), robot/driver identity, deadman timeout (`deadman_ms`) and advisory capabilities. |
-| `move_ee`, `grip`, `drive` | runtime → driver | Start an asynchronous motion and return `{id, goal_id}` or `{id, error}` (unsupported ops return `unsupported: ...`; planned to consolidate behind `start(command, args)` in Step 4). |
+| `hello` | driver → runtime (startup) | Declares protocol version (`1`), driver/robot identity, deadman timeout (`deadman_ms`) and structured `capabilities` (`commands`, `observations`, optional `probe` with `hold_pos`). |
+| `start` | runtime → driver | `{id, op: "start", command, args}` → `{id, goal_id}` or `{id, error}` (undeclared commands or bad args fail closed). |
 | `goal` | runtime → driver | `{id, op: "goal", goal_id, wait_ms}` → `{id, status, message, pos_err_mm, result}` (unknown ID fails closed). |
 | `cancel` | runtime → driver | `{id, op: "cancel", goal_id}` → `{id, status}` **only after the device confirms hold/brake**; otherwise `{id, error}`. |
 | `alive` / heartbeat | runtime → driver | `{id, op: "alive"}` → `{id, ok: true}`; sent every `deadman_ms / 2` by an independent heartbeat task so the driver's deadman timer resets. |
-| `find`, `state` | runtime → driver | Read-only object and pose/mode queries. |
+| `observe` | runtime → driver | `{id, op: "observe", what, args}` → `{id, data}` for read-only queries (`state`, `find`, etc.); unsupported observations return `{id, error}`. |
 
 Every request carries a monotonically increasing `id` echoed by the answer so cancelled waits never misread a late reply, and torn writes recover with a trailing newline and id-less error. Native high-rate C/C++ industrial SDKs (such as Unitree DDS, `libfranka`, or EtherCAT controllers) continue to use direct Rust FFI where bounded jitter matters.
 
-First industrial integration (Implemented on URSim, `docs/ur.md`): **Universal Robots via URSim** (`universalrobots/ursim_e-series:5.15`, CPU-only Docker, proprietary software governed by UR's own license terms, driven via `tools/drivers/ur_rtde_driver.py` using `moveL` and confirmed `stopL`; single-arm linear moves only, never run on a physical UR arm). Concrete contract mismatches observed between G1-D and UR are recorded in `docs/ur.md` §6 as input for Step 4.
+First industrial integration (Implemented on URSim, `docs/ur.md`): **Universal Robots via URSim** (`universalrobots/ursim_e-series:5.15`, CPU-only Docker, proprietary software governed by UR's own license terms, driven via `tools/drivers/ur_rtde_driver.py` using `moveL` and confirmed `stopL`; single-arm linear moves only, never run on a physical UR arm). The driver computes a live IK-feasible `probe.start` from `getActualTCPPose()` at startup with `hold_pos: "/tcp/pos"` and runs the conformance suite directly with no G1-D workarounds.
 
 ---
 
@@ -127,7 +140,7 @@ The pack is a crate-internal module, not a separate crate; its extraction change
 1. **Done: extract reference pack (`src/pack/g1d_supermarket`)** — move G1-D supermarket skills, prompt and tool definitions behind a pack boundary inside the crate; all existing tests pass unchanged.
 2. **Done: built-in deterministic simulator + driver conformance suite** — conformance tests and a scripted `efferent-eval` run on every CI push in about a minute.
 3. **Done: stdio JSONL external driver protocol + URSim driver** — `src/stdio.rs`, `src/ext.rs`, `tools/drivers/fake_arm.py`, `tools/drivers/ur_rtde_driver.py` and `docs/ur.md` prove a second robot family and industrial protocol end-to-end on URSim (including deadman timeout and confirmed `stopL`).
-4. **Planned: generalise the driver contract** — unify command dispatch and resource locks using concrete requirements from both G1-D and UR.
+4. **Done: generalise the driver contract (`src/driver.rs`)** — replaced the G1-D-typed `Robot` trait with `Driver` (`capabilities`, `start`, `goal`, `cancel_goal`, `observe`, `alive`, default `locate`), upgraded stdio JSONL v1 in-place, added `Pack::check_driver` and driver-declared conformance `ProbeSpec` with `hold_pos` JSON Pointer, and removed all G1-D identifiers from core (`runner.rs`, `skill.rs`, `conformance.rs`, `driver.rs`).
 
 ---
 

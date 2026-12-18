@@ -116,9 +116,16 @@ All times are wall clock on the machine running `efferent-eval`, from the sessio
 
 A trial is **invalid** (listed, not counted in success rates) when it could not be set up as specified: the reset failed (`reset_sim` is retried once on a network error, nothing else is retried), the pick never reached the phase within 120 s (e.g. the model did not call `pick`, or the phase ended before the interrupt time), or the session ran over 300 s. The summary gives the median and P90 (nearest rank) over valid trials.
 
+### Session log format (Contract v1)
+
+With the generic `Driver` contract, two fields in session JSONL logs changed shape:
+
+- **`plan` steps:** G1-D pack steps now serialize as `{"do": "command", "command": "<name>", "args": {…}, "phase": "…"}` instead of the earlier `{"do": "move"|"grip"|"drive", …}` variants. `eval::metrics` reads target coordinates from both `step["pos"]` (legacy recordings) and `step["args"]["pos"]` (Contract v1), so earlier trial logs remain readable without conversion.
+- **`job` (`Outcome::Done.result`):** result keys such as `"gripper"` and `"base"` are populated dynamically from `CommandSpec.result_key` only when a command declaring that key actually ran in the job. Jobs that never ran `grip` (for example `home`, `reach`, or `drive`) no longer contain `"gripper": null`.
+
 ## Scene reset is outside the runtime
 
-The runtime's driver has an allowlist without `reset_sim`: nothing a model or a session does may rewind the world, and a real robot has no such call. The evaluator needs the same start for every trial, so `src/eval/reset.rs` has its own small client that can call exactly one launcher tool, `reset_sim` with `kind=object`. It is not a `Robot`, it is never given to a session or a runner, and only `efferent-eval` builds one. Opening the grippers and homing the arms between trials uses the normal driver and the runtime's own `grip` and `home` skills.
+The runtime's driver has an allowlist without `reset_sim`: nothing a model or a session does may rewind the world, and a real robot has no such call. The evaluator needs the same start for every trial, so `src/pack/g1d_supermarket/eval.rs` (`reset::SceneReset`) has its own small client that can call exactly one launcher tool, `reset_sim` with `kind=object`. It is not a `Driver`, it is never given to a session or a runner, and only `efferent-eval` builds one. Opening the grippers and homing the arms between trials uses the normal driver and the runtime's own `grip` and `home` skills.
 
 ## Known limits
 
