@@ -16,9 +16,11 @@ Then run via Efferent:
 from __future__ import annotations
 
 import argparse
+import ipaddress
 import json
 import math
 import os
+import socket
 import sys
 import threading
 import time
@@ -656,6 +658,16 @@ def emit(obj: dict[str, Any]) -> None:
     sys.stdout.flush()
 
 
+def loopback_address(host: str) -> str | None:
+    """Pin the SDK to a checked address only when every answer is loopback."""
+    answers = socket.getaddrinfo(host, None, type=socket.SOCK_STREAM)
+    addresses = [ipaddress.ip_address(answer[4][0]) for answer in answers]
+    if not addresses or not all(addr.is_loopback if addr.version == 4 else str(addr) == "::1" for addr in addresses):
+        return None
+    # Prefer IPv4 for dual-stack localhost, matching the URSim port bindings.
+    return str(min(addresses, key=lambda addr: addr.version))
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="UR e-Series / URSim stdio JSONL v1 driver")
     parser.add_argument("--host", default="127.0.0.1", help="UR controller or URSim IP/host")
@@ -679,8 +691,9 @@ def main() -> int:
     if args.gripper == "none" and (args.gripper_pin is not None or args.gripper_invert):
         parser.error("--gripper-pin and --gripper-invert require --gripper tool-do")
 
+    loopback = loopback_address(args.host)
     driver = UrRtdeDriver(
-        host=args.host,
+        host=loopback or args.host,
         deadman_ms=args.deadman_ms,
         speed=args.speed,
         accel=args.accel,
@@ -713,6 +726,7 @@ def main() -> int:
                 "commands": commands,
                 "observations": ["state"],
                 "recover": True,
+                **({"simulated": True} if loopback else {}),
                 "probe": driver.compute_probe(),
             },
         }

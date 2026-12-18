@@ -38,6 +38,8 @@ pub struct Hello {
     pub capabilities: Capabilities,
     /// The driver declared the `recover` op (`capabilities.recover`).
     pub recover: bool,
+    /// The connected target is a simulator (`capabilities.simulated`).
+    pub simulated: bool,
 }
 
 #[derive(serde::Deserialize)]
@@ -53,6 +55,8 @@ struct HelloCaps {
     probe: Option<ProbeSpec>,
     #[serde(default)]
     recover: bool,
+    #[serde(default)]
+    simulated: bool,
 }
 
 fn parse_hello(v: &Value) -> Result<Hello, Error> {
@@ -97,13 +101,13 @@ fn parse_hello(v: &Value) -> Result<Hello, Error> {
         observations: parsed_caps.observations,
         probe: parsed_caps.probe,
     };
-    let recover = parsed_caps.recover;
     Ok(Hello {
         driver,
         robot,
         deadman_ms,
         capabilities,
-        recover,
+        recover: parsed_caps.recover,
+        simulated: parsed_caps.simulated,
     })
 }
 

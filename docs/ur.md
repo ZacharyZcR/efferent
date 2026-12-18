@@ -188,7 +188,9 @@ Arm moving linearly (`moveL`) at 80–84 mm/s before `cancel` (`stopL`, 2.0 m/s�
 
 ### Scripted interrupt matrix
 
-The [UR evaluation protocol](eval.md#ur-interrupt-matrix) runs on `--robot sim` and on a dedicated URSim instance. After setup in §2, run the following from the repository root.
+The [UR evaluation protocol](eval.md#ur-interrupt-matrix) runs on `--robot sim` and on a dedicated URSim instance. `efferent-eval --robot ext` refuses to home or run trials unless the driver declares `"simulated": true` in `hello.capabilities`. The UR driver declares it only when every address for `--host` is loopback (`127.0.0.0/8` or `::1`) and connects to a checked address. Never forward these ports to a physical controller.
+
+After setup in §2, run the following from the repository root.
 
 ```sh
 cargo run --bin efferent-eval -- --pack ur --robot ext --scripted --repeat 3 \

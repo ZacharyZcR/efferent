@@ -47,6 +47,9 @@ Immediately after startup, before reading `stdin`, the driver writes one `hello`
 | `robot` | string | no | Target robot or simulator identifier. |
 | `deadman_ms` | integer | yes | Deadman timeout in milliseconds (`100..=10000`). The runtime sends `alive` heartbeats at `deadman_ms / 2`. |
 | `capabilities` | object | yes | Driver capability declaration: `commands` (`[{name, resumable, result_key?}]`), `observations` (array of observation names), optional `probe` (`{start, conflict?, independent?, brakes?, hold_pos?}`) for conformance testing, and optional `recover` (boolean, default `false`): whether the driver serves the `recover` op. |
+| `capabilities.simulated` | boolean | no | Set to `true` only for a simulator. Defaults to `false`. |
+
+`efferent-eval --robot ext` requires an explicit `"simulated": true` in `hello.capabilities` before issuing commands, including homing. The evaluator relies on the driver's declaration. Omit the field or set it to `false` for hardware or an unknown target.
 
 If the driver exits before sending `hello`, sends invalid JSON, or fails to send `hello` within the startup timeout, the runtime refuses to start.
 

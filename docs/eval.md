@@ -4,7 +4,7 @@
 
 ## UR interrupt matrix
 
-Run offline on the built-in simulator, or start a dedicated URSim instance following [the setup instructions](ur.md#2-setup). URSim is proprietary software governed by UR's own license terms. The evaluator disables approval and can home the arm automatically. Use simulation only.
+Run offline on the built-in simulator, or start a dedicated URSim instance following [the setup instructions](ur.md#2-setup). URSim is proprietary software governed by UR's own license terms. The evaluator disables motion approval. Before homing or starting a trial, `--robot ext` requires the driver to declare [`capabilities.simulated`](driver-protocol.md#2-startup-handshake-hello) as `true` in `hello`. The UR driver declares this only for a loopback host. Never forward the loopback ports to hardware.
 
 ```sh
 cargo run --bin efferent-eval -- --pack ur --robot sim --scripted --repeat 1 --out "$(mktemp -d)"

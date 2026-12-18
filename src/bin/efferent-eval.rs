@@ -216,8 +216,12 @@ async fn dispatch<M: Model + Clone>(
         #[cfg(not(feature = "dds"))]
         RobotKind::Dds => Err("--robot dds needs a build with --features dds".into()),
         RobotKind::Ext if cli.pack == Scenario::Ur => {
+            let robot = cli.robot.open_ext().await?;
+            if !robot.hello().simulated {
+                return Err("--robot ext requires a simulator declaring capabilities.simulated=true in hello".into());
+            }
             let bench = Bench {
-                robot: Arc::new(cli.robot.open_ext().await?),
+                robot: Arc::new(robot),
                 backend: cli.robot.name(),
                 reset: Resetter::Ur,
                 provider,
@@ -428,4 +432,48 @@ fn check_strict(records: &[eval::Record], strict: bool) -> Result<(), String> {
         ));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn ext_eval_rejects_an_undeclared_simulator_before_any_request() {
+        let out = std::env::temp_dir().join(format!("efferent-eval-guard-{}", std::process::id()));
+        std::fs::create_dir(&out).unwrap();
+        let request = out.join("request");
+        let mut hello = serde_json::json!({
+            "op":"hello", "version":1, "driver":"test", "deadman_ms":1000,
+            "capabilities":{
+                "commands":[{"name":"move_ee","resumable":true},{"name":"move_j","resumable":true}],
+                "observations":["state"]
+            }
+        });
+        for simulated in [None, Some(false)] {
+            if let Some(flag) = simulated {
+                hello["capabilities"]["simulated"] = flag.into();
+            }
+            let driver = format!(
+                r#"echo '{hello}'; if read -r line; then echo "$line" > '{}'; fi"#,
+                request.display()
+            );
+            let cli = Cli::parse_from([
+                "efferent-eval",
+                "--pack",
+                "ur",
+                "--robot",
+                "ext",
+                "--driver-cmd",
+                &driver,
+                "--scripted",
+                "--out",
+                out.to_str().unwrap(),
+            ]);
+            let error = run(cli).await.unwrap_err();
+            assert!(!request.exists(), "driver received a request");
+            assert!(error.contains("capabilities.simulated"), "{error}");
+        }
+        std::fs::remove_dir(out).unwrap();
+    }
 }

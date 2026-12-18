@@ -59,6 +59,20 @@ class GripperTest(unittest.TestCase):
             ur.main()
         return json.loads(stdout.getvalue())["capabilities"]
 
+    def test_only_loopback_hosts_advertise_simulation(self):
+        for host in ("192.0.2.1", "2001:db8::1", "::ffff:127.0.0.1"):
+            self.assertNotIn("simulated", self.hello("--host", host))
+        for host in ("127.0.0.1", "127.1.2.3", "::1"):
+            self.assertIs(self.hello("--host", host)["simulated"], True)
+
+        local = (None, None, None, None, ("127.0.0.1", 0))
+        remote = (None, None, None, None, ("192.0.2.1", 0))
+        with patch.object(ur.socket, "getaddrinfo", return_value=[local, remote]):
+            self.assertNotIn("simulated", self.hello("--host", "mixed.test"))
+        with patch.object(ur.socket, "getaddrinfo", return_value=[local]):
+            self.assertIs(self.hello("--host", "sim.test")["simulated"], True)
+            receive.assert_called_with("127.0.0.1")
+
     def test_opt_in(self):
         bare = self.hello()
         self.assertEqual(bare["commands"], [
