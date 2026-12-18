@@ -177,13 +177,13 @@ The model and speech pauses dominate latency. The driver loop needs bounded jitt
 
 ## Roadmap
 
-Implementation order, and what is already done: [docs/architecture.md](docs/architecture.md#5-implementation-order).
+Completed foundation (`v0.3.0`): [docs/architecture.md](docs/architecture.md#5-implementation-order). Detailed post-`v0.3` milestones, acceptance criteria and contributor-ready tasks across five tracks: **[docs/roadmap.md](docs/roadmap.md)**.
 
-1. **Real Unitree robot.** Run the same skills on a real Unitree robot by changing configuration. The DDS backend currently works in simulation only.
-2. **Speech.** Realtime speech, acoustic echo cancellation and more languages beyond the offline Chinese pipeline.
-3. **More model drivers.** Vendor-native APIs and realtime speech models. VLA models: exploration only.
-
-OPC UA and PLCs: later; work has not started.
+1. **Full-duplex runtime.** Move `hold`/`resume`/`say` schemas into core, add a second model driver, then realtime audio models and live-microphone acoustic echo cancellation (AEC).
+2. **Simulation.** Run the conformance suite against Isaac launcher and DDS, add configurable `--robot sim` scenes, complete a URSim end-to-end workspace, and add a lightweight physics backend (MuJoCo).
+3. **Benchmark.** Pack-generic `efferent-eval` with a URSim interrupt matrix, paraphrase/negative-control utterances, and end-to-end speech and fault-injection benchmarks.
+4. **Sim2Real.** Structured protective-stop vs fatal-loss recovery, explicit hardware guardrails, and first physical bring-up (UR e-Series or Unitree G1-D).
+5. **Hardware SDKs & packs.** Second official pack (`src/pack/ur_arm` + `--pack`), optional UR gripper peripheral, `efferent conformance` CLI for third-party drivers, followed by a second industrial arm SDK, ROS 2 bridge, and later OPC UA / PLC drivers.
 
 ## Related work
 

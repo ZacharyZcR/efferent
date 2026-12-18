@@ -142,6 +142,8 @@ The pack is a crate-internal module, not a separate crate; its extraction change
 3. **Done: stdio JSONL external driver protocol + URSim driver** — `src/stdio.rs`, `src/ext.rs`, `tools/drivers/fake_arm.py`, `tools/drivers/ur_rtde_driver.py` and `docs/ur.md` prove a second robot family and industrial protocol end-to-end on URSim (including deadman timeout and confirmed `stopL`).
 4. **Done: generalise the driver contract (`src/driver.rs`)** — replaced the G1-D-typed `Robot` trait with `Driver` (`capabilities`, `start`, `goal`, `cancel_goal`, `observe`, `alive`, default `locate`), upgraded stdio JSONL v1 in-place, added `Pack::check_driver` and driver-declared conformance `ProbeSpec` with `hold_pos` JSON Pointer, and removed all G1-D identifiers from core (`runner.rs`, `skill.rs`, `conformance.rs`, `driver.rs`).
 
+For planned work after `v0.3.0` across all five tracks (Full-Duplex Runtime, Simulation, Benchmark, Sim2Real, and Hardware SDKs & Packs) and contributor-ready tasks, see [roadmap.md](roadmap.md).
+
 ---
 
 ## 6. Non-Goals

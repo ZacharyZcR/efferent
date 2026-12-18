@@ -244,11 +244,13 @@ cargo build --release
       <div>
         <h2>Roadmap</h2>
         <ol>
-          <li><strong>Real Unitree robot.</strong> Run the same skills on a real Unitree robot by changing configuration. The DDS backend currently works in simulation only.</li>
-          <li><strong>Speech.</strong> Realtime speech, acoustic echo cancellation and more languages beyond the offline Chinese pipeline.</li>
-          <li><strong>More model drivers.</strong> Vendor-native APIs and realtime speech models. VLA models: exploration only.</li>
+          <li><strong>Full-duplex runtime.</strong> Core-owned <code>hold</code>/<code>resume</code>/<code>say</code> schemas, second model driver, then realtime speech models and live-mic AEC.</li>
+          <li><strong>Simulation.</strong> Conformance on Isaac &amp; DDS, configurable <code>--robot sim</code> scenes, URSim end-to-end demo, and a MuJoCo physics backend.</li>
+          <li><strong>Benchmark.</strong> Pack-generic <code>efferent-eval</code> with a URSim interrupt matrix, paraphrase/negative controls, and speech/fault benchmarks.</li>
+          <li><strong>Sim2Real.</strong> Structured protective-stop vs fatal-loss recovery, hardware pre-flight guardrails, and first real-robot bring-up (UR or Unitree G1-D).</li>
+          <li><strong>Hardware SDKs &amp; packs.</strong> <code>src/pack/ur_arm</code> + <code>--pack</code>, optional UR gripper, <code>efferent conformance</code> CLI, then a second arm SDK, ROS 2 bridge, and later OPC UA / PLC.</li>
         </ol>
-        <p>OPC UA and PLCs: later; work has not started. <a href="https://github.com/ZacharyZcR/efferent/blob/main/docs/architecture.md#5-implementation-order">Implementation order ↗</a></p>
+        <p><a href="https://github.com/ZacharyZcR/efferent/blob/main/docs/roadmap.md">Full roadmap &amp; contributor tasks ↗</a> · <a href="https://github.com/ZacharyZcR/efferent/blob/main/docs/architecture.md#5-implementation-order">Completed steps ↗</a></p>
       </div>
       <div>
         <h2>Related work</h2>

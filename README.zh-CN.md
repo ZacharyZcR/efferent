@@ -177,13 +177,13 @@ cargo build --release --features speech
 
 ## 路线图
 
-实施顺序和已完成的部分见 [docs/architecture.md](docs/architecture.md#5-implementation-order)。
+已完成的基础阶段（`v0.3.0`）见 [docs/architecture.md](docs/architecture.md#5-implementation-order)。`v0.3` 之后五大板块的详细里程碑、验收标准与可认领协作任务见 **[docs/roadmap.md](docs/roadmap.md)**：
 
-1. **宇树真机。** 同一套技能只改配置就能跑在真的宇树机器人上。DDS 后端目前仅限仿真。
-2. **语音。** 在离线中文语音的基础上，增加实时语音、声学回声消除和更多语言。
-3. **更多模型驱动。** 厂商原生接口和实时语音模型；VLA 模型仅作探索。
-
-OPC UA 和 PLC：以后再说，还没开始。
+1. **全双工结构。** `hold`/`resume`/`say` 工具定义收回核心、接入第二个模型驱动，后续推进实时语音模型与真麦克风声学回声消除（AEC）。
+2. **仿真层。** 对 Isaac launcher 和 DDS 补跑一致性测试、内置仿真支持可配置场景、打通 URSim 对话闭环，并引入轻量物理仿真（MuJoCo）。
+3. **Benchmark。** `efferent-eval` 泛化到多场景并补齐 URSim 打断矩阵，扩展多语料/负样本、语音端到端与故障注入评测。
+4. **Sim2Real。** 结构化故障与保护性停止恢复分级、真机安全护栏与低速预检，推进首台真机（UR e-Series 或宇树 G1-D）实跑。
+5. **硬件 SDK 与场景包。** 第二个正式场景包（`src/pack/ur_arm` + `--pack`）、UR 夹爪外设、`efferent conformance` 自测子命令，后续接第二家工业臂 SDK、ROS 2 桥接以及 OPC UA / PLC。
 
 ## 相关工作
 

@@ -244,11 +244,13 @@ cargo build --release
       <div>
         <h2>路线图</h2>
         <ol>
-          <li><strong>宇树真机。</strong>同一套技能只改配置就能跑在真的宇树机器人上。DDS 后端目前仅限仿真。</li>
-          <li><strong>语音。</strong>在离线中文语音的基础上，增加实时语音、声学回声消除和更多语言。</li>
-          <li><strong>更多模型驱动。</strong>厂商原生接口和实时语音模型；VLA 模型仅作探索。</li>
+          <li><strong>全双工结构。</strong><code>hold</code>/<code>resume</code>/<code>say</code> 收回核心、接入第二个模型驱动，后续推进实时语音模型与真麦克风声学回声消除（AEC）。</li>
+          <li><strong>仿真层。</strong>补跑 Isaac 与 DDS 一致性测试、可配置 <code>--robot sim</code> 场景、打通 URSim 对话闭环，并引入 MuJoCo 轻量物理层。</li>
+          <li><strong>Benchmark。</strong><code>efferent-eval</code> 泛化到多场景与 URSim 打断矩阵，扩展多语料/负样本及语音与故障注入评测。</li>
+          <li><strong>Sim2Real。</strong>保护性停止与致命失联分级恢复、真机低速预检护栏，推进首台真机（UR 或宇树 G1-D）实跑。</li>
+          <li><strong>硬件 SDK 与场景包。</strong><code>src/pack/ur_arm</code> + <code>--pack</code>、UR 夹爪外设、<code>efferent conformance</code> 自测子命令，后续接第二家工业臂 SDK、ROS 2 桥接以及 OPC UA / PLC。</li>
         </ol>
-        <p>OPC UA 和 PLC：以后再说，还没开始。<a href="https://github.com/ZacharyZcR/efferent/blob/main/docs/architecture.md#5-implementation-order">实现顺序 ↗</a></p>
+        <p><a href="https://github.com/ZacharyZcR/efferent/blob/main/docs/roadmap.md">完整路线图与协作任务 ↗</a> · <a href="https://github.com/ZacharyZcR/efferent/blob/main/docs/architecture.md#5-implementation-order">已完成阶段 ↗</a></p>
       </div>
       <div>
         <h2>相关工作</h2>
