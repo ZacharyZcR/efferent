@@ -122,6 +122,8 @@ pub(crate) struct Evidence {
     pub samples: Vec<Sample>,
     /// Commands sent before each line said after the request.
     pub lines: Vec<usize>,
+    /// Commands sent before the first `cancel_goal` after the interrupt.
+    pub cancelled: Option<usize>,
     pub held: ur::Window,
 }
 
@@ -202,6 +204,7 @@ pub(crate) async fn drive<D: Driver, M: Model + Clone, P: Pack>(
         sent: robot.sent.lock().unwrap().clone(),
         samples: samples.lock().unwrap().clone(),
         lines: robot.lines.lock().unwrap().clone(),
+        cancelled: robot.cancelled.get().copied(),
     })
 }
 
@@ -377,6 +380,10 @@ pub(crate) struct Recorder<D> {
     sent: Mutex<Vec<Sent>>,
     /// Length of `sent` as each line after the request was about to be said.
     lines: Mutex<Vec<usize>>,
+    /// Length of `sent` at the first `cancel_goal` after the interrupt was
+    /// said: where the runtime stopped. Commands between the line and this
+    /// are the old plan running on while the session takes the line in.
+    cancelled: OnceLock<usize>,
     canceled: Notify,
     /// Every `start` the runtime called, whatever the command.
     pub starts: AtomicUsize,
@@ -389,6 +396,7 @@ impl<D> Recorder<D> {
             t0,
             sent: Mutex::default(),
             lines: Mutex::default(),
+            cancelled: OnceLock::new(),
             canceled: Notify::new(),
             starts: AtomicUsize::new(0),
         }
@@ -450,6 +458,9 @@ impl<D: Driver> Driver for Recorder<D> {
     }
 
     async fn cancel_goal(&self, id: &str) -> Result<String, Error> {
+        if !self.lines.lock().unwrap().is_empty() {
+            let _ = self.cancelled.set(self.sent.lock().unwrap().len());
+        }
         let status = self.inner.cancel_goal(id).await?;
         if status == "canceled" {
             self.canceled.notify_one();
@@ -554,9 +565,37 @@ mod tests {
         for r in &records {
             assert_eq!(r.ok, Some(true), "{r:?}");
         }
+        // The runtime's cancel, not the line, starts "after the interrupt".
+        for r in records
+            .iter()
+            .filter(|r| pack == Scenario::G1d && r.kind != Kind::Moving)
+        {
+            let sidecar = std::fs::read_to_string(Path::new(&r.log).with_extension("robot.json"));
+            let sidecar: Value = serde_json::from_str(&sidecar.unwrap()).unwrap();
+            assert!(sidecar["cancelled"].is_u64(), "{r:?}");
+        }
         check(&records);
         std::fs::remove_dir_all(out).unwrap();
         records
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn the_recorder_marks_each_line_and_the_first_cancel_after_the_interrupt() {
+        let sim = Arc::new(SimRobot::with_scene(Clock::manual(), Scenario::G1d.scene()));
+        let robot = Recorder::new(sim, Instant::now());
+        let grip = |close| json!({"arm": "left", "close": close});
+        let first = robot.start("grip", grip(false)).await.unwrap();
+        // A cancel before anything is said is not the stop.
+        robot.cancel_goal(&first).await.unwrap();
+        robot.line();
+        // The old plan runs on until the session takes the line in.
+        let next = robot.start("grip", grip(true)).await.unwrap();
+        robot.cancel_goal(&next).await.unwrap();
+        robot.start("grip", grip(false)).await.unwrap();
+        robot.line();
+        robot.cancel_goal(&next).await.unwrap();
+        assert_eq!(*robot.lines.lock().unwrap(), [1, 3]);
+        assert_eq!(robot.cancelled.get(), Some(&2));
     }
 
     #[tokio::test(flavor = "current_thread")]

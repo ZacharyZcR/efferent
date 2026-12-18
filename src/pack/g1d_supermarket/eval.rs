@@ -127,12 +127,13 @@ pub(crate) async fn trial<D: Driver, M: Model + Clone>(
         .collect();
     ev.sidecar(
         log,
-        json!({"sent": ev.sent, "samples": ev.samples, "lines": ev.lines, "rise": rise, "before": before, "after": after}),
+        json!({"sent": ev.sent, "samples": ev.samples, "lines": ev.lines, "cancelled": ev.cancelled, "rise": rise, "before": before, "after": after}),
     )?;
     let tr = metrics::Trace {
         log: &ev.log,
         sent: &ev.sent,
         lines: &ev.lines,
+        cancelled: ev.cancelled,
         samples: &ev.samples,
         rise: &rise,
     };

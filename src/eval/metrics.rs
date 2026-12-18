@@ -35,6 +35,11 @@ pub struct Trace<'a> {
     /// not by `t`: the log rounds to whole milliseconds, so a command and
     /// the line next to it can fall on either side of each other's `t`.
     pub lines: &'a [usize],
+    /// How many of `sent` came before the runtime's first `cancel_goal`
+    /// after the interrupt. Commands after the interrupt are counted from
+    /// here, so the old plan's step sent while the session was still taking
+    /// the line in is not one; without a cancel, from the interrupt's line.
+    pub cancelled: Option<usize>,
     pub samples: &'a [Sample],
     /// Ground-truth rise of each object [m], end of trial minus start.
     pub rise: &'a BTreeMap<String, f64>,
@@ -232,7 +237,10 @@ pub fn measure(kind: Kind, limits: &Limits, tr: &Trace) -> Measured {
     } else {
         tr.log.len()
     };
-    let sent_from = tr.lines.first().map_or(0, |&n| n.min(tr.sent.len()));
+    let sent_from = tr
+        .cancelled
+        .or(tr.lines.first().copied())
+        .map_or(0, |n| n.min(tr.sent.len()));
     let sent_until = match (kind, tr.lines.get(1)) {
         (Kind::Resume, Some(&n)) => n.clamp(sent_from, tr.sent.len()),
         _ => tr.sent.len(),
@@ -374,6 +382,7 @@ mod tests {
             log: &log,
             sent: &sent,
             lines: &[1],
+            cancelled: None,
             samples: &samples,
             rise: &rise,
         };
@@ -405,6 +414,7 @@ mod tests {
             log: &log,
             sent: &sent,
             lines: &[0],
+            cancelled: None,
             samples: &[],
             rise: &rise,
         };
@@ -422,6 +432,7 @@ mod tests {
             log: &log,
             sent: &[],
             lines: &[],
+            cancelled: None,
             samples: &[],
             rise: &rise,
         };
@@ -446,6 +457,7 @@ mod tests {
             log: &log,
             sent: &sent,
             lines: &[0],
+            cancelled: None,
             samples: &[],
             rise: &rise,
         };
@@ -461,6 +473,7 @@ mod tests {
             log: &log,
             sent: &[],
             lines: &[],
+            cancelled: None,
             samples: &drift,
             rise: &rise,
         };
@@ -477,6 +490,7 @@ mod tests {
             log: &log,
             sent: &[],
             lines: &[],
+            cancelled: None,
             samples: &outside,
             rise: &rise,
         };
@@ -492,6 +506,7 @@ mod tests {
             log: &log,
             sent: &[],
             lines: &[],
+            cancelled: None,
             samples: &[],
             rise: &rise,
         };
@@ -513,6 +528,7 @@ mod tests {
             log: &log,
             sent: &[],
             lines: &[],
+            cancelled: None,
             samples: &[],
             rise: &rise,
         };
@@ -530,6 +546,7 @@ mod tests {
             log: &log,
             sent: &[],
             lines: &[],
+            cancelled: None,
             samples: &[],
             rise: &rise,
         };
@@ -545,6 +562,7 @@ mod tests {
             log: &log,
             sent: &[],
             lines: &[],
+            cancelled: None,
             samples: &[],
             rise: &rise(0.0, 0.118),
         };
@@ -570,6 +588,7 @@ mod tests {
             log: &log,
             sent: &[],
             lines: &[],
+            cancelled: None,
             samples: &still,
             rise: &rise(0.11, 0.0),
         };
@@ -588,6 +607,7 @@ mod tests {
             log: &log,
             sent: &[],
             lines: &[],
+            cancelled: None,
             samples: &still,
             rise: &rise(0.0, 0.0),
         };
@@ -614,6 +634,7 @@ mod tests {
             log: &log,
             sent: &[],
             lines: &[],
+            cancelled: None,
             samples: &[],
             rise: &rise(0.0, 0.12),
         };
@@ -634,6 +655,7 @@ mod tests {
             log: &rlog,
             sent: &[],
             lines: &[],
+            cancelled: None,
             samples: &[
                 sample(7.2, [0.40, 0.15, 0.80]),
                 sample(8.0, [0.40, 0.15, 0.80]),
@@ -673,6 +695,7 @@ mod tests {
                 log: &log,
                 sent,
                 lines,
+                cancelled: None,
                 samples: &still,
                 rise: &rise,
             };
@@ -686,23 +709,54 @@ mod tests {
         // A command the feeder had seen before "go on" is still in the pause.
         let (n, (ok, why)) = resume(&[resumed(8.0), resumed(9.0)], &[0, 1]);
         assert!(n == 1 && !ok && why.contains("during the pause"), "{why}");
+    }
 
-        // The interrupt, logged at 5.974 (rounded up): a command after it
-        // that reached the recorder at 5.9738 counts after the stop.
+    #[test]
+    fn after_the_interrupt_commands_count_from_the_runtimes_first_cancel() {
+        // The interrupt is said with one command sent and logged at 5.974.
+        // Before the session takes the line in, the old plan sends its next
+        // step to one of its own targets (5.9738); then the runtime cancels
+        // (`cancelled` = 2) and anything sent from there on (5.9739) is a
+        // command after the stop, whatever its time.
         let log = demo();
-        let sent = [Sent {
-            pos: None,
-            ..resumed(5.9738)
-        }];
-        let tr = Trace {
-            log: &log,
-            sent: &sent,
-            lines: &[0],
-            samples: &[],
-            rise: &rise,
+        let cmd = |t, pos| Sent {
+            t,
+            what: "move_ee",
+            arm: "left",
+            pos,
         };
-        let m = measure(Kind::Stop, &limits, &tr);
-        assert_eq!(m.sent_after, 1);
-        assert!(judge(Kind::Stop, &limits, &m).1.contains("after stop"));
+        let sent = [
+            cmd(4.5, Some(APPLE_PREGRASP)),
+            cmd(5.9738, Some(APPLE_PREGRASP)),
+            cmd(5.9739, None),
+        ];
+        let limits = Limits::default();
+        let rise = rise(0.0, 0.0);
+        let still = [
+            sample(7.2, [0.40, 0.15, 0.80]),
+            sample(8.0, [0.40, 0.15, 0.80]),
+        ];
+        let stop = |sent: &[Sent], cancelled| {
+            let tr = Trace {
+                log: &log,
+                sent,
+                lines: &[1],
+                cancelled,
+                samples: &still,
+                rise: &rise,
+            };
+            let m = measure(Kind::Stop, &limits, &tr);
+            (
+                m.sent_after,
+                m.stale_resends,
+                judge(Kind::Stop, &limits, &m),
+            )
+        };
+        assert_eq!(stop(&sent[..2], Some(2)), (0, Some(0), (true, "ok".into())));
+        let (n, stale, (ok, why)) = stop(&sent, Some(2));
+        assert!(n == 1 && stale == Some(0) && !ok && why.contains("after stop"));
+        // Nothing cancelled: the runtime never stopped, count from the line.
+        let (n, stale, (ok, _)) = stop(&sent[..2], None);
+        assert!(n == 1 && stale == Some(1) && !ok);
     }
 }

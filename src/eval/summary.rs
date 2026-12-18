@@ -284,6 +284,7 @@ mod tests {
                 log: &log,
                 sent: &[],
                 lines: &[],
+                cancelled: None,
                 samples: &[Sample {
                     t: 5.5,
                     left: [0.0; 3],
