@@ -194,12 +194,14 @@ pub fn key(source: &str) -> Result<Option<Key>, String> {
 pub struct ModelArgs {
     /// `deepseek`, `openai` for any OpenAI-compatible chat API (needs --base-url and --model),
     /// `anthropic` for the Anthropic Messages API (default base URL https://api.anthropic.com, model
-    /// claude-opus-5-5), or `openai-realtime` for the OpenAI Realtime speech API (default URL
-    /// wss://api.openai.com/v1/realtime, model gpt-realtime; `efferent run` only, with --mic-cmd).
+    /// claude-opus-5-5), `openai-realtime` for the OpenAI Realtime speech API (default URL
+    /// wss://api.openai.com/v1/realtime, model gpt-realtime), or `gemini-live` for the Gemini Live speech API
+    /// (default URL wss://generativelanguage.googleapis.com/ws/...BidiGenerateContent, model gemini-live-1).
+    /// The realtime providers are for `efferent run` only, with --mic-cmd.
     #[arg(long, value_enum, default_value_t = Provider::Deepseek)]
     provider: Provider,
     /// Base URL of the API; `/chat/completions` (`/v1/messages` for anthropic) is appended. For
-    /// openai-realtime, the WebSocket URL (`?model=` is appended).
+    /// openai-realtime, the WebSocket URL (`?model=` is appended); for gemini-live, the WebSocket URL.
     #[arg(long)]
     base_url: Option<String>,
     /// Model name sent to the API.
@@ -207,14 +209,14 @@ pub struct ModelArgs {
     model: Option<String>,
     /// Where the key comes from: `auth:<entry>` (~/.pi/agent/auth.json), `env:<VAR>` or `none`.
     /// Default: `auth:deepseek` for deepseek, `none` for openai, `env:ANTHROPIC_API_KEY` for anthropic,
-    /// `env:OPENAI_API_KEY` for openai-realtime.
+    /// `env:OPENAI_API_KEY` for openai-realtime, `env:GEMINI_API_KEY` for gemini-live.
     #[arg(long)]
     key: Option<String>,
     /// Extra request header, `Name: value`. Repeatable.
     #[arg(long = "header")]
     headers: Vec<String>,
     /// JSON object merged into every request body, e.g. '{"reasoning_effort":"low"}' (for
-    /// openai-realtime, into the session).
+    /// openai-realtime, into the session; for gemini-live, into the setup).
     #[arg(long)]
     extra: Option<String>,
 }
@@ -225,6 +227,14 @@ enum Provider {
     Openai,
     Anthropic,
     OpenaiRealtime,
+    GeminiLive,
+}
+
+/// Which realtime speech API.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Realtime {
+    OpenAi,
+    GeminiLive,
 }
 
 impl ModelArgs {
@@ -234,15 +244,18 @@ impl ModelArgs {
             Provider::Openai => "openai",
             Provider::Anthropic => "anthropic",
             Provider::OpenaiRealtime => "openai-realtime",
+            Provider::GeminiLive => "gemini-live",
         }
     }
 
-    /// The realtime speech endpoint, if `--provider openai-realtime`.
-    pub fn realtime(&self) -> Result<Option<Endpoint>, String> {
-        match self.provider {
-            Provider::OpenaiRealtime => self.endpoint().map(Some),
-            _ => Ok(None),
-        }
+    /// The realtime speech API and its endpoint, if the provider is one.
+    pub fn realtime(&self) -> Result<Option<(Realtime, Endpoint)>, String> {
+        let api = match self.provider {
+            Provider::OpenaiRealtime => Realtime::OpenAi,
+            Provider::GeminiLive => Realtime::GeminiLive,
+            _ => return Ok(None),
+        };
+        self.endpoint().map(|e| Some((api, e)))
     }
 
     pub fn model(&self) -> Result<Api, String> {
@@ -250,11 +263,11 @@ impl ModelArgs {
         match self.provider {
             Provider::Anthropic => Messages::new(endpoint).map(Api::Messages),
             Provider::Deepseek | Provider::Openai => Chat::new(endpoint).map(Api::Chat),
-            Provider::OpenaiRealtime => {
-                return Err(
-                    "--provider openai-realtime is a realtime speech model, not a chat model"
-                        .into(),
-                );
+            Provider::OpenaiRealtime | Provider::GeminiLive => {
+                return Err(format!(
+                    "--provider {} is a realtime speech model, not a chat model",
+                    self.provider()
+                ));
             }
         }
         .map_err(|e| e.to_string())
@@ -266,6 +279,7 @@ impl ModelArgs {
             Provider::Openai => "none",
             Provider::Anthropic => "env:ANTHROPIC_API_KEY",
             Provider::OpenaiRealtime => "env:OPENAI_API_KEY",
+            Provider::GeminiLive => "env:GEMINI_API_KEY",
         };
         let key = key(self.key.as_deref().unwrap_or(default_key))?;
         let mut endpoint = match self.provider {
@@ -273,7 +287,12 @@ impl ModelArgs {
             Provider::Openai => Endpoint::openai("", "", key),
             Provider::Anthropic => Endpoint::anthropic(key),
             Provider::OpenaiRealtime => {
-                Endpoint::openai(crate::realtime::URL, crate::realtime::MODEL, key)
+                use crate::realtime::openai::{MODEL, URL};
+                Endpoint::openai(URL, MODEL, key)
+            }
+            Provider::GeminiLive => {
+                use crate::realtime::gemini::{MODEL, URL};
+                Endpoint::openai(URL, MODEL, key)
             }
         };
         if let Some(base_url) = &self.base_url {
@@ -474,12 +493,45 @@ mod tests {
     fn openai_realtime_has_defaults_and_is_not_a_chat_model() {
         let args = Cli::parse_from(["run", "--provider", "openai-realtime", "--key", "none"]).model;
         assert_eq!(args.provider(), "openai-realtime");
-        let endpoint = args.realtime().unwrap().unwrap();
+        let (api, endpoint) = args.realtime().unwrap().unwrap();
+        assert_eq!(api, Realtime::OpenAi);
         assert_eq!(endpoint.base_url, "wss://api.openai.com/v1/realtime");
         assert_eq!(endpoint.model, "gpt-realtime");
         assert!(args.model().is_err());
         let chat = Cli::parse_from(["run", "--key", "none"]).model;
         assert!(chat.realtime().unwrap().is_none());
+    }
+
+    #[test]
+    fn gemini_live_has_defaults_and_is_not_a_chat_model() {
+        let args = Cli::parse_from(["run", "--provider", "gemini-live", "--key", "none"]).model;
+        assert_eq!(args.provider(), "gemini-live");
+        let (api, endpoint) = args.realtime().unwrap().unwrap();
+        assert_eq!(api, Realtime::GeminiLive);
+        assert!(
+            endpoint
+                .base_url
+                .starts_with("wss://generativelanguage.googleapis.com/ws/")
+        );
+        assert_eq!(endpoint.model, "gemini-live-1");
+        assert!(endpoint.key.is_none());
+        let err = args.model().err().unwrap();
+        assert!(err.contains("gemini-live"), "{err}");
+        let custom = Cli::parse_from([
+            "run",
+            "--provider",
+            "gemini-live",
+            "--key",
+            "none",
+            "--base-url",
+            "ws://127.0.0.1:9/live",
+            "--model",
+            "gemini-4-live",
+        ])
+        .model;
+        let (_, endpoint) = custom.realtime().unwrap().unwrap();
+        assert_eq!(endpoint.base_url, "ws://127.0.0.1:9/live");
+        assert_eq!(endpoint.model, "gemini-4-live");
     }
 
     #[test]

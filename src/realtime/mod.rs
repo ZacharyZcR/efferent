@@ -1,17 +1,29 @@
-//! A realtime speech model: the OpenAI Realtime API over a WebSocket. The
-//! model hears the microphone, speaks, and calls the pack's tools. Its tool
-//! calls go through the same batch validation, approval and runner as a chat
-//! session ([`session::run_call`]).
+//! A realtime speech model over a WebSocket: the OpenAI Realtime API
+//! (`--provider openai-realtime`) or Gemini Live (`--provider gemini-live`).
+//! The model hears the microphone, speaks, and calls the pack's tools. Its
+//! tool calls go through the same batch validation, approval and runner as a
+//! chat session ([`session::run_call`]).
 //!
-//! Barge-in is the server's voice activity detection. The moment the person
+//! One loop ([`run`]) owns the socket, the floor and every safety rule. A
+//! [`Wire`] only translates the provider's messages to [`Down`] and [`Up`]
+//! to the provider's messages.
+//!
+//! Barge-in is the server's voice activity detection, or the loop's loudness
+//! gate for a server that has none the client can use. The moment the person
 //! speaks: everything asked for before can no longer start (a new epoch), the
 //! output audio is hushed and any audio of an older response is dropped, and
 //! the motion is stopped (the robot holds, or motions stay locked if it did
-//! not confirm). The model is asked again only once the person's audio is
-//! committed, with the stop already in its conversation.
+//! not confirm). The model is asked again only once the person finished, with
+//! the stop already in its conversation.
 //!
-//! Tested only against a loopback mock server and `--robot sim`; see
+//! Tested only against loopback mock servers and `--robot sim`; see
 //! docs/realtime.md.
+
+pub mod gemini;
+pub mod openai;
+
+pub use gemini::GeminiWire;
+pub use openai::OpenAiWire;
 
 use std::collections::{HashSet, VecDeque};
 use std::sync::{Arc, Mutex};
@@ -25,7 +37,7 @@ use tokio::process::{Child, ChildStdin, Command};
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
-use tokio_tungstenite::tungstenite::http::{HeaderName, HeaderValue, header};
+use tokio_tungstenite::tungstenite::http::{HeaderName, HeaderValue};
 use tokio_tungstenite::tungstenite::{self, Message};
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 
@@ -37,21 +49,9 @@ use crate::robot::clip;
 use crate::runner::Event;
 use crate::session::{self, Ctx};
 
-pub const URL: &str = "wss://api.openai.com/v1/realtime";
-pub const MODEL: &str = "gpt-realtime";
 /// Audio both ways is 16-bit little-endian mono PCM at this rate.
 pub const RATE: usize = 24_000;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
-/// Session fields the driver owns; `extra` may not set them.
-const RESERVED: &[&str] = &[
-    "type",
-    "model",
-    "instructions",
-    "tools",
-    "tool_choice",
-    "audio",
-    "output_modalities",
-];
 const SPOKEN: &str = "\n\nYou hear the person directly and answer with your own voice; keep it short. You do not need the `say` tool.";
 
 pub type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
@@ -64,9 +64,126 @@ pub enum Playback {
     Hush,
 }
 
+/// What the loop tells the server. The wire turns each into the provider's
+/// messages.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Up {
+    /// Microphone PCM, [`RATE`] mono s16le.
+    Audio(Vec<u8>),
+    /// Ask for one response, in this epoch. Nothing else may make the model
+    /// answer.
+    Ask { epoch: u64 },
+    /// Stop every open response (`None`), or one stale response.
+    Cancel(Option<String>),
+    /// A runtime note, added to the conversation as the person's text. Does
+    /// not ask.
+    Note(String),
+    /// The result of one tool call. Does not ask.
+    Output { call: String, said: String },
+    /// Images from `look`, as chat content parts. Does not ask.
+    Images(Vec<Value>),
+}
+
+/// What the server said, in the loop's terms.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Down {
+    /// The person started to speak (the server's voice activity detection).
+    SpeechStarted {
+        audio_start_ms: Option<u64>,
+    },
+    /// The person's audio is complete; the loop asks.
+    Committed {
+        item: Option<String>,
+    },
+    /// A response began, answering the [`Up::Ask`] of `epoch`. `None` if the
+    /// server does not say: then it is taken as the current epoch.
+    Created {
+        id: String,
+        epoch: Option<u64>,
+    },
+    /// The voice of a response.
+    Audio {
+        id: String,
+        pcm: Vec<u8>,
+    },
+    /// A response ended. `calls` are chat-format tool calls; they run, as
+    /// one batch, only if the response is current and `status` is
+    /// `completed`.
+    Done {
+        id: String,
+        status: String,
+        said: String,
+        calls: Vec<Value>,
+    },
+    Error(String),
+}
+
+/// How a provider's socket is opened, and who hears the person.
+pub struct Dialect {
+    /// The header that carries the key, and what goes before the key in it.
+    pub key_header: &'static str,
+    pub key_prefix: &'static str,
+    /// Whether `?model=` is appended to the URL; otherwise the wire puts the
+    /// model in its setup.
+    pub model_in_url: bool,
+    /// Setup fields `--extra` may not set.
+    pub reserved: &'static [&'static str],
+    /// Whether the server reports [`Down::SpeechStarted`] and
+    /// [`Down::Committed`]. If not, the loop's loudness gate finds them in
+    /// the microphone audio.
+    pub server_vad: bool,
+}
+
+/// A provider's realtime protocol, Sans-IO: messages in, messages out, no
+/// socket, no runner, no epoch check. The loop owns all of those.
+///
+/// # Safety contract
+///
+/// The server never starts a response by itself: a response begins only in
+/// answer to an [`Up::Ask`], and everything the loop sent before that ask
+/// (above all the [`Up::Note`] that tells the model its motion was stopped)
+/// is in the model's context before the model answers. `configure` must set
+/// the server up so, and `encode` must keep it:
+///
+/// - OpenAI Realtime: `server_vad` with `create_response: false`. The
+///   server's voice detection interrupts a response but never creates one;
+///   only `response.create` does, and conversation items before it are in
+///   the context.
+/// - Gemini Live: `automaticActivityDetection.disabled: true`, and the wire
+///   sends no `activityStart` / `activityEnd` (the end of an activity starts
+///   a turn). The loop's loudness gate stands in for the server's voice
+///   detection. Notes and asks are both `clientContent`, which Gemini adds to
+///   the context in order; only `turnComplete: true` starts a turn.
+///
+/// A provider that cannot be set up to honour this must not implement
+/// `Wire`.
+///
+/// The wire says which ask a response answers ([`Down::Created`]); the loop
+/// drops the audio and tool calls of any response not asked in the current
+/// epoch.
+pub trait Wire: Send + 'static {
+    const DIALECT: Dialect;
+
+    /// The first messages: the prompt, the tools (`name`, `description`,
+    /// `parameters` as JSON schema), audio formats, and the setup the safety
+    /// contract needs.
+    fn configure(&mut self, prompt: &str, tools: &[Value]) -> Vec<Message>;
+
+    /// Whether the server accepted the setup. Nothing but `configure` is
+    /// sent before.
+    fn ready(&self) -> bool {
+        true
+    }
+
+    fn encode(&mut self, up: Up) -> Vec<Message>;
+
+    fn decode(&mut self, message: &Message) -> Vec<Down>;
+}
+
 /// Keys and credential headers only go over wss, or plain ws to this machine.
 /// Returns the URL to connect to.
-fn check(endpoint: &Endpoint) -> Result<String, Error> {
+fn check<W: Wire>(endpoint: &Endpoint) -> Result<String, Error> {
+    let dialect = &W::DIALECT;
     let mut url = reqwest::Url::parse(&endpoint.base_url)
         .map_err(|_| Error::new("realtime: URL is not a URL"))?;
     let plain = match url.scheme() {
@@ -81,31 +198,40 @@ fn check(endpoint: &Endpoint) -> Result<String, Error> {
             "realtime: a key or credential header is only sent over wss, or over ws to localhost",
         ));
     }
-    if endpoint.key.is_some() && headers().any(|n| n.eq_ignore_ascii_case("authorization")) {
-        return Err(Error::new(
-            "realtime: cannot set both a key and an authorization header",
-        ));
+    if endpoint.key.is_some() && headers().any(|n| n.eq_ignore_ascii_case(dialect.key_header)) {
+        return Err(Error::new(format!(
+            "realtime: cannot set both a key and an {} header",
+            dialect.key_header
+        )));
     }
-    if let Some(field) = RESERVED.iter().find(|f| endpoint.extra.contains_key(**f)) {
+    if let Some(field) = dialect
+        .reserved
+        .iter()
+        .find(|f| endpoint.extra.contains_key(**f))
+    {
         return Err(Error::new(format!("realtime: extra cannot set `{field}`")));
     }
-    url.query_pairs_mut().append_pair("model", &endpoint.model);
+    if dialect.model_in_url {
+        url.query_pairs_mut().append_pair("model", &endpoint.model);
+    }
     Ok(url.into())
 }
 
 /// Open the socket. The handshake follows no redirects, and no environment
 /// proxy is used.
-pub async fn connect(endpoint: &Endpoint) -> Result<Socket, Error> {
-    let url = check(endpoint)?;
+pub async fn connect<W: Wire>(endpoint: &Endpoint) -> Result<Socket, Error> {
+    let url = check::<W>(endpoint)?;
     let mut request = url
         .into_client_request()
         .map_err(|_| Error::new("realtime: URL is not a WebSocket URL"))?;
     let bad = || Error::new("realtime: a header is not valid");
     let headers = request.headers_mut();
     if let Some(key) = &endpoint.key {
-        let mut value = HeaderValue::from_str(&format!("Bearer {}", key.0)).map_err(|_| bad())?;
+        let dialect = &W::DIALECT;
+        let value = format!("{}{}", dialect.key_prefix, key.0);
+        let mut value = HeaderValue::from_str(&value).map_err(|_| bad())?;
         value.set_sensitive(true);
-        headers.insert(header::AUTHORIZATION, value);
+        headers.insert(HeaderName::from_static(dialect.key_header), value);
     }
     for (name, value) in &endpoint.headers {
         let mut value = HeaderValue::from_str(value).map_err(|_| bad())?;
@@ -126,54 +252,60 @@ pub async fn connect(endpoint: &Endpoint) -> Result<Socket, Error> {
     }
 }
 
-/// The `session.update` that configures the model: the pack's prompt and
-/// tool table, PCM audio both ways, and server voice activity detection that
-/// interrupts the model but leaves asking it again to us.
-pub fn session_update<P: Pack>(pack: &P, extra: &serde_json::Map<String, Value>) -> Value {
-    let tools: Vec<Value> = crate::pack::tools(pack)
+/// Connect to `endpoint` and [`run`] a session over it.
+pub async fn start<D: Driver, P: Pack, W: Wire>(
+    ctx: Arc<Ctx<D, P>>,
+    wire: W,
+    endpoint: &Endpoint,
+    mic: mpsc::Receiver<Vec<u8>>,
+    speaker: mpsc::UnboundedSender<Playback>,
+    events: mpsc::UnboundedReceiver<Event>,
+) -> Result<(), Error> {
+    let socket = connect::<W>(endpoint).await?;
+    run(ctx, wire, socket, mic, speaker, events).await;
+    Ok(())
+}
+
+/// The pack's tool table as plain functions: `name`, `description`,
+/// `parameters`.
+fn functions<P: Pack>(pack: &P) -> Vec<Value> {
+    crate::pack::tools(pack)
         .as_array()
         .into_iter()
         .flatten()
-        .map(|t| {
-            let f = &t["function"];
-            json!({"type": "function", "name": f["name"], "description": f["description"], "parameters": f["parameters"]})
-        })
-        .collect();
-    let format = json!({"type": "audio/pcm", "rate": RATE});
-    let mut session = json!({
-        "type": "realtime",
-        "instructions": format!("{}{SPOKEN}", pack.system_prompt()),
-        "output_modalities": ["audio"],
-        "audio": {
-            "input": {
-                "format": format,
-                "turn_detection": {"type": "server_vad", "create_response": false, "interrupt_response": true},
-            },
-            "output": {"format": format},
-        },
-        "tools": tools,
-        "tool_choice": "auto",
-    });
-    session.as_object_mut().unwrap().extend(extra.clone());
-    json!({"type": "session.update", "session": session})
+        .map(|t| t["function"].clone())
+        .collect()
 }
 
-/// Run a realtime session until the socket closes or Ctrl+C. `update` is the
-/// [`session_update`], `mic` carries PCM chunks, `speaker` gets the model's
-/// voice and the hushes.
-pub async fn run<D: Driver, P: Pack>(
+/// Send every message; `false` if the connection is lost.
+async fn send_all(socket: &mut Socket, messages: Vec<Message>) -> bool {
+    for message in messages {
+        if socket.send(message).await.is_err() {
+            return false;
+        }
+    }
+    true
+}
+
+/// Run a realtime session until the socket closes or Ctrl+C. `mic` carries
+/// PCM chunks of 100 ms, `speaker` gets the model's voice and the hushes.
+pub async fn run<D: Driver, P: Pack, W: Wire>(
     ctx: Arc<Ctx<D, P>>,
-    update: Value,
+    mut wire: W,
     mut socket: Socket,
     mut mic: mpsc::Receiver<Vec<u8>>,
     speaker: mpsc::UnboundedSender<Playback>,
     mut events: mpsc::UnboundedReceiver<Event>,
 ) {
+    let prompt = format!("{}{SPOKEN}", ctx.pack.system_prompt());
+    let setup = wire.configure(&prompt, &functions(&ctx.pack));
     let (out, mut outbox) = mpsc::unbounded_channel();
     let mut rt = Realtime {
         ctx,
+        wire,
         out,
         speaker,
+        gate: (!W::DIALECT.server_vad).then(Gate::default),
         responses: HashSet::new(),
         batch: None,
         rounds: 0,
@@ -188,33 +320,27 @@ pub async fn run<D: Driver, P: Pack>(
             }
         }
     });
-    rt.send(update);
+    let mut lost = !send_all(&mut socket, setup).await;
     let mut listening = true;
-    loop {
+    while !lost {
         tokio::select! {
             message = socket.next() => match message {
-                Some(Ok(Message::Text(text))) => match serde_json::from_str(&text) {
-                    Ok(event) => rt.server(event).await,
-                    Err(_) => rt.ctx.log.event("error", json!({"error": "realtime: an event is not JSON"})),
-                },
-                Some(Ok(Message::Close(_))) | None => break,
-                Some(Err(_)) => {
-                    rt.ctx.log.event("error", json!({"error": "realtime: connection lost"}));
-                    break;
+                Some(Ok(message)) => {
+                    for down in rt.wire.decode(&message) {
+                        rt.down(down).await;
+                    }
+                    if message.is_close() {
+                        break;
+                    }
                 }
-                Some(Ok(_)) => {}
+                Some(Err(_)) => lost = true,
+                None => break,
             },
-            Some(event) = outbox.recv() => {
-                if socket.send(Message::text(event.to_string())).await.is_err() {
-                    rt.ctx.log.event("error", json!({"error": "realtime: connection lost"}));
-                    break;
-                }
+            Some(up) = outbox.recv(), if rt.wire.ready() => {
+                lost = !send_all(&mut socket, rt.wire.encode(up)).await;
             }
             pcm = mic.recv(), if listening => match pcm {
-                Some(pcm) => {
-                    let append = json!({"type": "input_audio_buffer.append", "audio": session::base64(&pcm)});
-                    rt.send(append);
-                }
+                Some(pcm) => rt.hear(pcm).await,
                 None => listening = false,
             },
             Some(event) = events.recv() => rt.job_event(event),
@@ -230,6 +356,11 @@ pub async fn run<D: Driver, P: Pack>(
             }
         }
     }
+    if lost {
+        rt.ctx
+            .log
+            .event("error", json!({"error": "realtime: connection lost"}));
+    }
     rt.abandon();
     let _ = rt.speaker.send(Playback::Hush);
     if let Some(stopped) = rt.ctx.runner.stop().await {
@@ -242,11 +373,14 @@ pub async fn run<D: Driver, P: Pack>(
     rt.ctx.log.event("end", json!({}));
 }
 
-struct Realtime<D, P> {
+struct Realtime<D, P, W> {
     ctx: Arc<Ctx<D, P>>,
-    /// Events for the server.
-    out: mpsc::UnboundedSender<Value>,
+    wire: W,
+    /// What goes to the server, in order.
+    out: mpsc::UnboundedSender<Up>,
     speaker: mpsc::UnboundedSender<Playback>,
+    /// Hears the person when the server does not.
+    gate: Option<Gate>,
     /// Responses of the current epoch that have not ended. Audio and tool
     /// calls of any other response are dropped.
     responses: HashSet<String>,
@@ -262,53 +396,61 @@ struct Batch {
     unanswered: Arc<Mutex<Vec<String>>>,
 }
 
-impl<D: Driver, P: Pack> Realtime<D, P> {
-    fn send(&self, event: Value) {
-        let _ = self.out.send(event);
+impl<D: Driver, P: Pack, W: Wire> Realtime<D, P, W> {
+    fn send(&self, up: Up) {
+        let _ = self.out.send(up);
     }
 
-    async fn server(&mut self, event: Value) {
-        match event["type"].as_str().unwrap_or("") {
-            "input_audio_buffer.speech_started" => self.barge_in(&event).await,
-            "input_audio_buffer.committed" => {
-                self.ctx
-                    .log
-                    .event("person", json!({"item": event["item_id"]}));
-                self.rounds = 0;
-                self.ask();
+    async fn down(&mut self, down: Down) {
+        match down {
+            Down::SpeechStarted { audio_start_ms } => {
+                self.barge_in("server_vad", audio_start_ms).await;
             }
-            "response.created" => self.created(&event["response"]),
-            "response.output_audio.delta" | "response.audio.delta" => {
-                let current = event["response_id"]
-                    .as_str()
-                    .is_some_and(|id| self.responses.contains(id));
-                if let Some(pcm) = event["delta"]
-                    .as_str()
-                    .filter(|_| current)
-                    .and_then(unbase64)
-                {
+            Down::Committed { item } => self.committed(item),
+            Down::Created { id, epoch } => self.created(id, epoch),
+            Down::Audio { id, pcm } => {
+                if self.responses.contains(&id) {
                     let _ = self.speaker.send(Playback::Pcm(pcm));
                 }
             }
-            "response.done" => self.done(&event["response"]),
-            "error" => {
-                let message = event["error"]["message"].as_str().unwrap_or("unknown");
-                self.ctx.log.event(
-                    "error",
-                    json!({"error": format!("realtime: {}", clip(message, 200))}),
-                );
-            }
-            _ => {}
+            Down::Done {
+                id,
+                status,
+                said,
+                calls,
+            } => self.done(&id, &status, &said, &calls),
+            Down::Error(error) => self.ctx.log.event(
+                "error",
+                json!({"error": format!("realtime: {}", clip(&error, 200))}),
+            ),
         }
     }
 
+    /// One microphone chunk: up to the server, and through the loudness
+    /// gate if the server does not hear the person.
+    async fn hear(&mut self, pcm: Vec<u8>) {
+        let flipped = self.gate.as_mut().and_then(|g| g.hear(&pcm));
+        self.send(Up::Audio(pcm));
+        match flipped {
+            Some(true) => self.barge_in("loudness", None).await,
+            Some(false) => self.committed(None),
+            None => {}
+        }
+    }
+
+    /// The person finished: ask, after any stop note.
+    fn committed(&mut self, item: Option<String>) {
+        self.ctx.log.event("person", json!({"item": item}));
+        self.rounds = 0;
+        self.ask();
+    }
+
     /// The person started to speak: drop everything asked for before, hush,
-    /// and stop the motion. The model is asked again once the audio is committed.
-    async fn barge_in(&mut self, event: &Value) {
-        self.ctx.log.event(
-            "onset",
-            json!({"by": "server_vad", "audio_start_ms": event["audio_start_ms"]}),
-        );
+    /// and stop the motion. The model is asked again once the person finished.
+    async fn barge_in(&mut self, by: &str, audio_start_ms: Option<u64>) {
+        self.ctx
+            .log
+            .event("onset", json!({"by": by, "audio_start_ms": audio_start_ms}));
         self.abandon();
         let _ = self.speaker.send(Playback::Hush);
         match self.ctx.runner.stop().await {
@@ -321,7 +463,7 @@ impl<D: Driver, P: Pack> Realtime<D, P> {
                     self.ctx.log.t(),
                     session::stopped_note(&stopped, "the moment the person spoke")
                 );
-                self.send(user(vec![text(&note)]));
+                self.send(Up::Note(note));
             }
             None => self.ctx.runner.note_speech(),
         }
@@ -335,17 +477,15 @@ impl<D: Driver, P: Pack> Realtime<D, P> {
             batch.task.abort();
             self.ctx.log.event("abandon", json!({"why": "newer event"}));
             let unanswered = std::mem::take(&mut *batch.unanswered.lock().unwrap());
-            for id in unanswered {
-                self.send(output(
-                    &id,
-                    "abandoned: a newer event arrived before this ran",
-                ));
+            for call in unanswered {
+                let said = "abandoned: a newer event arrived before this ran".into();
+                self.send(Up::Output { call, said });
             }
         }
         let open = !self.responses.is_empty();
         self.responses.clear();
         if open {
-            self.send(json!({"type": "response.cancel"}));
+            self.send(Up::Cancel(None));
         }
         open
     }
@@ -360,62 +500,42 @@ impl<D: Driver, P: Pack> Realtime<D, P> {
             return;
         }
         self.rounds += 1;
-        let epoch = self.ctx.runner.epoch().to_string();
-        self.send(json!({"type": "response.create", "response": {"metadata": {"epoch": epoch}}}));
+        let epoch = self.ctx.runner.epoch();
+        self.send(Up::Ask { epoch });
     }
 
     /// A response began. One asked for in an older epoch is cancelled at once.
-    fn created(&mut self, response: &Value) {
-        let Some(id) = response["id"].as_str() else {
-            return;
-        };
+    fn created(&mut self, id: String, asked: Option<u64>) {
         let epoch = self.ctx.runner.epoch();
-        let asked = response["metadata"]["epoch"]
-            .as_str()
-            .and_then(|e| e.parse().ok())
-            .unwrap_or(epoch);
-        if asked == epoch {
-            self.responses.insert(id.into());
+        if asked.unwrap_or(epoch) == epoch {
+            self.responses.insert(id);
         } else {
             self.ctx.log.event("stale", json!({"response": id}));
-            self.send(json!({"type": "response.cancel", "response_id": id}));
+            self.send(Up::Cancel(Some(id)));
         }
     }
 
     /// A response ended: run its tool calls as one batch, if it is current
     /// and complete.
-    fn done(&mut self, response: &Value) {
-        let id = response["id"].as_str().unwrap_or("");
-        let status = response["status"].as_str().unwrap_or("missing");
+    fn done(&mut self, id: &str, status: &str, said: &str, calls: &[Value]) {
         if !self.responses.remove(id) {
             self.ctx
                 .log
                 .event("stale", json!({"response": id, "status": status}));
             return;
         }
-        let output = response["output"].as_array().map_or(&[][..], Vec::as_slice);
-        let calls: Vec<Value> = output
-            .iter()
-            .filter(|o| o["type"] == "function_call")
-            .map(|o| json!({"id": o["call_id"], "type": "function", "function": {"name": o["name"], "arguments": o["arguments"]}}))
-            .collect();
-        let said: Vec<&str> = output
-            .iter()
-            .flat_map(|o| o["content"].as_array().into_iter().flatten())
-            .filter_map(|c| c["transcript"].as_str().or(c["text"].as_str()))
-            .collect();
         self.ctx.log.event("model", json!({
             "status": status,
-            "text": clip(&said.join(" "), 200),
+            "text": clip(said, 200),
             "calls": calls.iter().map(|c| json!([c["function"]["name"], clip(c["function"]["arguments"].as_str().unwrap_or(""), 160)])).collect::<Vec<_>>(),
         }));
         if calls.is_empty() {
             return;
         }
         if status != "completed" {
-            return self.refuse(&calls, &format!("the response ended {}", clip(status, 40)));
+            return self.refuse(calls, &format!("the response ended {}", clip(status, 40)));
         }
-        match session::parse_batch(&self.ctx.pack, &calls) {
+        match session::parse_batch(&self.ctx.pack, calls) {
             Ok(batch) => {
                 let ids = batch.iter().map(|(id, _)| id.clone()).collect();
                 let unanswered = Arc::new(Mutex::new(ids));
@@ -430,7 +550,7 @@ impl<D: Driver, P: Pack> Realtime<D, P> {
                 self.batch = Some(Batch { task, unanswered });
             }
             Err(why) => {
-                self.refuse(&calls, &why);
+                self.refuse(calls, &why);
                 self.ask();
             }
         }
@@ -440,11 +560,9 @@ impl<D: Driver, P: Pack> Realtime<D, P> {
     fn refuse(&self, calls: &[Value], why: &str) {
         self.ctx.log.event("rejected", json!({"why": why}));
         for c in calls {
-            let id = c["id"].as_str().unwrap_or("");
-            self.send(output(
-                id,
-                &format!("not run, nothing in this reply ran: {why}"),
-            ));
+            let call = c["id"].as_str().unwrap_or("").into();
+            let said = format!("not run, nothing in this reply ran: {why}");
+            self.send(Up::Output { call, said });
         }
     }
 
@@ -457,7 +575,7 @@ impl<D: Driver, P: Pack> Realtime<D, P> {
         if self.abandon() {
             let _ = self.speaker.send(Playback::Hush);
         }
-        self.send(user(vec![text(&note)]));
+        self.send(Up::Note(note));
         self.rounds = 0;
         self.ask();
     }
@@ -467,22 +585,22 @@ impl<D: Driver, P: Pack> Realtime<D, P> {
 /// whether a motion started.
 async fn run_batch<D: Driver, P: Pack>(
     ctx: Arc<Ctx<D, P>>,
-    out: mpsc::UnboundedSender<Value>,
+    out: mpsc::UnboundedSender<Up>,
     epoch: u64,
     batch: session::Batch<P::Call>,
     unanswered: Arc<Mutex<Vec<String>>>,
 ) -> bool {
     let mut images = Vec::new();
     let mut started = false;
-    for (id, call) in batch {
-        let (said, motion) = session::run_call(&ctx, epoch, call, &mut images).await;
+    for (call, tool) in batch {
+        let (said, motion) = session::run_call(&ctx, epoch, tool, &mut images).await;
         started |= motion;
         ctx.log.event("tool", json!({"out": clip(&said, 200)}));
-        unanswered.lock().unwrap().retain(|u| *u != id);
-        let _ = out.send(output(&id, &said));
+        unanswered.lock().unwrap().retain(|u| *u != call);
+        let _ = out.send(Up::Output { call, said });
     }
     if !images.is_empty() {
-        let _ = out.send(user(images.iter().map(input_part).collect()));
+        let _ = out.send(Up::Images(images));
     }
     started
 }
@@ -499,24 +617,48 @@ async fn batch_done(batch: &mut Option<Batch>) -> bool {
     }
 }
 
-fn output(call: &str, said: &str) -> Value {
-    json!({"type": "conversation.item.create", "item": {"type": "function_call_output", "call_id": call, "output": said}})
+/// RMS of a loud chunk, as a fraction of full scale (about -34 dBFS).
+const LOUD: f64 = 0.02;
+/// Loud chunks in a row before the person started (200 ms).
+const ONSET: usize = 2;
+/// Quiet chunks in a row before the person finished (600 ms).
+const OFFSET: usize = 6;
+
+/// Voice activity by loudness, for a server whose own detection cannot be
+/// used. It has no echo cancellation: the robot's voice in the microphone
+/// counts as the person.
+#[derive(Default)]
+struct Gate {
+    speaking: bool,
+    /// Chunks in a row that disagree with `speaking`.
+    run: usize,
 }
 
-fn user(content: Vec<Value>) -> Value {
-    json!({"type": "conversation.item.create", "item": {"type": "message", "role": "user", "content": content}})
-}
-
-fn text(said: &str) -> Value {
-    json!({"type": "input_text", "text": said})
-}
-
-/// A chat content part (text, or an image as a data URL) as realtime input.
-fn input_part(part: &Value) -> Value {
-    match part["type"].as_str() {
-        Some("image_url") => json!({"type": "input_image", "image_url": part["image_url"]["url"]}),
-        _ => text(part["text"].as_str().unwrap_or("")),
+impl Gate {
+    /// Hear one chunk of 100 ms; `Some(speaking)` when that flips.
+    fn hear(&mut self, pcm: &[u8]) -> Option<bool> {
+        let loud = rms(pcm) >= LOUD;
+        self.run = if loud == self.speaking {
+            0
+        } else {
+            self.run + 1
+        };
+        if self.run < if self.speaking { OFFSET } else { ONSET } {
+            return None;
+        }
+        self.run = 0;
+        self.speaking = !self.speaking;
+        Some(self.speaking)
     }
+}
+
+/// Root mean square of s16le PCM, as a fraction of full scale.
+fn rms(pcm: &[u8]) -> f64 {
+    let (sum, n) = pcm.as_chunks().0.iter().fold((0.0, 0u32), |(sum, n), &b| {
+        let x = f64::from(i16::from_le_bytes(b)) / 32768.0;
+        (sum + x * x, n + 1)
+    });
+    (sum / f64::from(n.max(1))).sqrt()
 }
 
 /// Standard base64, padded; `None` if it is not.
@@ -647,5 +789,6 @@ fn start_player(cmd: &str) -> Option<(Child, ChildStdin)> {
 }
 
 #[cfg(test)]
-#[path = "realtime_tests.rs"]
+mod gemini_tests;
+#[cfg(test)]
 mod tests;

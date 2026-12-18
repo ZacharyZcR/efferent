@@ -34,14 +34,16 @@ Transport safeguards:
 - Requests to loopback model endpoints bypass environment proxies (`no_proxy()`).
 - Model replies that are truncated (`finish_reason` other than `stop` or `tool_calls`; for Anthropic, `stop_reason` other than `end_turn`, `tool_use` or `stop_sequence`), contain an error object, or carry a malformed `tool_use` block are rejected as a whole so none of their tool calls run.
 
-### Realtime speech model (`src/realtime.rs`, `--provider openai-realtime`)
+### Realtime speech models (`src/realtime/`, `--provider openai-realtime` or `gemini-live`)
 
-With `--provider openai-realtime`, Efferent opens a WebSocket to `<base_url>?model=<model>` (default `wss://api.openai.com/v1/realtime`) with the key in `Authorization: Bearer`. Unlike offline speech, **raw microphone audio from `--mic-cmd` is streamed to the model API** for the whole session, along with the system prompt, tool definitions, tool results, runtime notes and `look` images.
+With `--provider openai-realtime`, Efferent opens a WebSocket to `<base_url>?model=<model>` (default `wss://api.openai.com/v1/realtime`) with the key in `Authorization: Bearer`. With `--provider gemini-live`, it opens a WebSocket to `<base_url>` (default Google's `BidiGenerateContent` endpoint on `generativelanguage.googleapis.com`) with the key in an `x-goog-api-key` header, never in the URL; the model goes in the first message. Unlike offline speech, **raw microphone audio from `--mic-cmd` is streamed to the model API** for the whole session, along with the system prompt, tool definitions, tool results, runtime notes and `look` images.
 
 - A key or credential header is refused over plain `ws://` unless the host is loopback (`localhost`, `127.0.0.1`, or `[::1]`).
-- The WebSocket handshake follows no redirects and uses no environment proxy.
+- The WebSocket handshake follows no redirects and uses no environment proxy. Errors and logs carry no URL, header or key.
+- Neither server may start a response by itself: OpenAI's voice detection is set to `create_response: false`, and Gemini's automatic activity detection is disabled, so a model answers only when the runtime asks, after the note that a motion was stopped.
+- With `gemini-live`, barge-in comes from a loudness gate on the client with fixed thresholds and no echo cancellation: the robot's own voice in the microphone counts as the person and stops the motion, and a person quieter than the gate is not heard at all.
 - `--mic-cmd` and `--speaker-cmd` run user-supplied shell commands via `sh -c "exec ..."`. Pass only trusted local commands.
-- Tested only against a loopback mock server ([docs/realtime.md](docs/realtime.md)).
+- Both providers are tested only against loopback mock servers and `--robot sim`; neither has been run against the real OpenAI or Gemini API or a live microphone ([docs/realtime.md](docs/realtime.md)).
 
 ### Simulator launcher (`src/robot.rs`, `src/eval/reset.rs`)
 

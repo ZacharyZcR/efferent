@@ -9,6 +9,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use tokio::net::TcpListener;
 use tokio_tungstenite::tungstenite::handshake::server::{Request, Response};
 
+use super::openai::{MODEL, URL};
 use super::*;
 use crate::approval::Approver;
 use crate::log::Log;
@@ -147,7 +148,7 @@ async fn rig() -> Rig {
             .await
             .unwrap()
     };
-    let (socket, ws) = tokio::join!(connect(&endpoint), accept);
+    let (socket, ws) = tokio::join!(connect::<OpenAiWire>(&endpoint), accept);
     let sim = Arc::new(SimRobot::with_clock(Clock::manual(), supermarket_objects()));
     let (events_tx, events) = mpsc::unbounded_channel();
     let runner = Arc::new(Runner::new(sim.clone(), events_tx));
@@ -166,10 +167,9 @@ async fn rig() -> Rig {
     );
     let (mic, mic_rx) = mpsc::channel(8);
     let (speaker_tx, speaker) = mpsc::unbounded_channel();
-    let update = session_update(&G1dSupermarket, &endpoint.extra);
     let session = tokio::spawn(run(
         Arc::new(ctx),
-        update,
+        OpenAiWire::new(&endpoint),
         socket.unwrap(),
         mic_rx,
         speaker_tx,
@@ -243,12 +243,12 @@ impl Rig {
     }
 }
 
-fn kind<'a>(log: &'a [Value], kind: &'a str) -> impl Iterator<Item = &'a Value> {
+pub(super) fn kind<'a>(log: &'a [Value], kind: &'a str) -> impl Iterator<Item = &'a Value> {
     log.iter().filter(move |e| e["kind"] == kind)
 }
 
 /// `command args` of a simulator command line, without its goal id.
-fn sent(line: &str) -> String {
+pub(super) fn sent(line: &str) -> String {
     let mut parts = line.splitn(3, ' ');
     let command = parts.next().unwrap_or("");
     let _goal = parts.next();
@@ -440,7 +440,7 @@ fn keys_go_only_over_wss_or_to_loopback() {
         endpoint
             .headers
             .extend(header.map(|h| (h.to_string(), "secret".to_string())));
-        check(&endpoint)
+        check::<OpenAiWire>(&endpoint)
     };
     let remote = "ws://192.0.2.10/v1/realtime";
     assert!(
@@ -467,7 +467,8 @@ fn keys_go_only_over_wss_or_to_loopback() {
     assert!(check_url(URL, true, Some("Authorization")).is_err());
     let mut endpoint = Endpoint::openai(URL, MODEL, None);
     endpoint.extra.insert("audio".into(), json!({}));
-    assert!(check(&endpoint).unwrap_err().to_string().contains("audio"));
+    let err = check::<OpenAiWire>(&endpoint).unwrap_err();
+    assert!(err.to_string().contains("audio"));
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -487,10 +488,11 @@ async fn a_redirect_is_not_followed() {
         let redirect = "HTTP/1.1 307 Temporary Redirect\r\nLocation: ws://192.0.2.10/v1/realtime\r\nContent-Length: 0\r\n\r\n";
         stream.write_all(redirect.as_bytes()).await.unwrap();
     };
-    let (connected, ()) =
-        tokio::time::timeout(LIMIT, async { tokio::join!(connect(&endpoint), server) })
-            .await
-            .unwrap();
+    let (connected, ()) = tokio::time::timeout(LIMIT, async {
+        tokio::join!(connect::<OpenAiWire>(&endpoint), server)
+    })
+    .await
+    .unwrap();
     assert_eq!(connected.err().unwrap().to_string(), "realtime: HTTP 307");
 }
 

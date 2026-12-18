@@ -4,7 +4,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
 
-use efferent::cli::{ModelArgs, RobotArgs, RobotKind};
+use efferent::cli::{ModelArgs, Realtime, RobotArgs, RobotKind};
 use tokio::sync::mpsc;
 
 use efferent::approval::Approver;
@@ -110,14 +110,14 @@ struct VisionArgs {
     examples: Vec<String>,
 }
 
-/// Audio of a realtime speech model (--provider openai-realtime).
+/// Audio of a realtime speech model (--provider openai-realtime or gemini-live).
 #[derive(Args)]
 struct AudioArgs {
-    /// The microphone for --provider openai-realtime: a shell command writing 24 kHz mono s16le PCM to stdout,
+    /// The microphone for a realtime provider: a shell command writing 24 kHz mono s16le PCM to stdout,
     /// e.g. "arecord -q -f S16_LE -r 24000 -c 1 -t raw".
     #[arg(long)]
     mic_cmd: Option<String>,
-    /// Play the voice of --provider openai-realtime: a shell command reading 24 kHz mono s16le PCM on stdin,
+    /// Play the voice of a realtime provider: a shell command reading 24 kHz mono s16le PCM on stdin,
     /// e.g. "aplay -q -f S16_LE -r 24000 -c 1 -t raw". Without it the voice is not played.
     #[arg(long)]
     speaker_cmd: Option<String>,
@@ -127,6 +127,7 @@ struct AudioArgs {
 enum Brain {
     Chat(Api),
     Realtime {
+        api: Realtime,
         endpoint: Endpoint,
         mic: String,
         speaker: Option<String>,
@@ -135,19 +136,26 @@ enum Brain {
 
 impl Brain {
     fn new(model: &ModelArgs, audio: AudioArgs, script: bool) -> Result<Brain, String> {
-        let Some(endpoint) = model.realtime()? else {
+        let Some((api, endpoint)) = model.realtime()? else {
             if audio.mic_cmd.is_some() || audio.speaker_cmd.is_some() {
-                return Err("--mic-cmd and --speaker-cmd need --provider openai-realtime".into());
+                return Err(
+                    "--mic-cmd and --speaker-cmd need --provider openai-realtime or gemini-live"
+                        .into(),
+                );
             }
             return model.model().map(Brain::Chat);
         };
+        let provider = model.provider();
         if script {
-            return Err("--provider openai-realtime hears --mic-cmd, not a --script".into());
+            return Err(format!(
+                "--provider {provider} hears --mic-cmd, not a --script"
+            ));
         }
         let mic = audio
             .mic_cmd
-            .ok_or("--provider openai-realtime needs --mic-cmd")?;
+            .ok_or(format!("--provider {provider} needs --mic-cmd"))?;
         Ok(Brain::Realtime {
+            api,
             endpoint,
             mic,
             speaker: audio.speaker_cmd,
@@ -473,22 +481,29 @@ async fn drive_pack<D: Driver, P: Pack>(
     let chat = match brain {
         Brain::Chat(chat) => chat,
         Brain::Realtime {
+            api,
             endpoint,
             mic,
             speaker,
         } => {
-            let update = realtime::session_update(&pack, &endpoint.extra);
             let mic = realtime::mic(&mic).map_err(|e| e.to_string())?;
             let speaker = match speaker {
                 Some(cmd) => realtime::speaker(&cmd),
                 None => mpsc::unbounded_channel().0,
             };
-            let socket = realtime::connect(&endpoint)
-                .await
-                .map_err(|e| e.to_string())?;
-            let ctx = Ctx::with_pack(robot, runner, pack, approver, log);
-            realtime::run(Arc::new(ctx), update, socket, mic, speaker, events_rx).await;
-            return Ok(());
+            let ctx = Arc::new(Ctx::with_pack(robot, runner, pack, approver, log));
+            let e = &endpoint;
+            return match api {
+                Realtime::OpenAi => {
+                    let wire = realtime::OpenAiWire::new(e);
+                    realtime::start(ctx, wire, e, mic, speaker, events_rx).await
+                }
+                Realtime::GeminiLive => {
+                    let wire = realtime::GeminiWire::new(e);
+                    realtime::start(ctx, wire, e, mic, speaker, events_rx).await
+                }
+            }
+            .map_err(|e| e.to_string());
         }
     };
     let ctx = Ctx::with_pack(robot, runner.clone(), pack, approver, log);

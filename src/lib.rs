@@ -10,9 +10,9 @@
 //!   gantry [`pack::tabletop`] selected via `--pack`).
 //! - Two model drivers: OpenAI-compatible chat completions ([`model::Chat`])
 //!   and the Anthropic Messages API ([`model::Messages`], tested against a
-//!   loopback mock), plus a realtime speech model over the OpenAI Realtime
-//!   WebSocket API ([`realtime`], with server barge-in; tested only against a
-//!   loopback mock server).
+//!   loopback mock), plus realtime speech models over the OpenAI Realtime and
+//!   Gemini Live WebSocket APIs ([`realtime`], one barge-in loop behind a
+//!   Sans-IO [`realtime::Wire`]; tested only against loopback mock servers).
 //! - Four simulation driver backends: configurable built-in deterministic
 //!   simulator ([`sim::SimRobot`], with G1-D and UR presets),
 //!   `unitree_sim_isaaclab` launcher over loopback HTTP
