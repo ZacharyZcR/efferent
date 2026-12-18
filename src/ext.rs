@@ -418,7 +418,7 @@ impl Driver for ExtRobot {
         let data = ans
             .get("data")
             .ok_or_else(|| Error::new(format!("driver: observe({what}) reply missing data")))?;
-        Ok(Observation::Json(data.clone()))
+        decode_observation(what, data)
     }
 
     async fn alive(&self) -> Result<(), Error> {
@@ -448,6 +448,22 @@ impl Driver for ExtRobot {
     }
 }
 
+fn decode_observation(what: &str, data: &Value) -> Result<Observation, Error> {
+    if what == "camera"
+        && let Some(image) = data.get("image_base64")
+    {
+        let encoded = image
+            .as_str()
+            .ok_or_else(|| Error::new("camera: expected image_base64 string"))?;
+        let bytes = crate::vision::base64_decode(encoded)?;
+        if bytes.is_empty() || crate::session::base64(&bytes) != encoded {
+            return Err(Error::new("camera: invalid image_base64"));
+        }
+        return Ok(Observation::Bytes(bytes));
+    }
+    Ok(Observation::Json(data.clone()))
+}
+
 #[cfg(test)]
 mod tests {
     use std::path::PathBuf;
@@ -460,6 +476,42 @@ mod tests {
     use crate::runner::{Event, Outcome, Runner};
     use tokio::io::AsyncBufReadExt;
     use tokio::sync::mpsc;
+
+    #[test]
+    fn camera_decodes_only_explicit_image_payloads() {
+        let frame = json!({"image_base64": "/9j/2Q=="});
+        assert_eq!(
+            decode_observation("camera", &frame)
+                .unwrap()
+                .into_bytes()
+                .unwrap(),
+            [255, 216, 255, 217]
+        );
+        assert_eq!(
+            decode_observation("state", &frame)
+                .unwrap()
+                .into_json()
+                .unwrap(),
+            frame
+        );
+        let metadata = json!({"width": 320});
+        assert_eq!(
+            decode_observation("camera", &metadata)
+                .unwrap()
+                .into_json()
+                .unwrap(),
+            metadata
+        );
+        for invalid in [
+            json!(null),
+            json!(""),
+            json!("?"),
+            json!("a"),
+            json!("a=bcd"),
+        ] {
+            assert!(decode_observation("camera", &json!({"image_base64": invalid})).is_err());
+        }
+    }
 
     fn fake_arm_cmd(extra: &str) -> String {
         let script = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
