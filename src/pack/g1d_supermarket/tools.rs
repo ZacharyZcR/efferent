@@ -5,8 +5,9 @@ use serde_json::{Value, json};
 
 use super::skills;
 use crate::Error;
+use crate::driver::{Driver, Observation};
 use crate::pack::ToolCall;
-use crate::robot::{Arm, Camera, Robot, clip};
+use crate::robot::{Arm, Camera, clip};
 use crate::session::base64;
 use crate::skill::Plan;
 
@@ -92,13 +93,17 @@ pub fn parse_batch(calls: &[Value]) -> Result<Vec<(String, Call)>, String> {
         .collect())
 }
 
-pub async fn read<R: Robot>(robot: &R, call: Call, images: &mut Vec<Value>) -> String {
+pub async fn read<D: Driver>(driver: &D, call: Call, images: &mut Vec<Value>) -> String {
     let text = |r: Result<Value, Error>| match r {
         Ok(v) => v.to_string(),
         Err(e) => format!("error: {e}"),
     };
     match call {
-        Call::Look { camera } => match robot.image(camera).await {
+        Call::Look { camera } => match driver
+            .observe("image", json!({ "camera": camera }))
+            .await
+            .and_then(Observation::into_bytes)
+        {
             Ok(jpg) => {
                 images.push(json!({"type": "text", "text": camera.name()}));
                 images.push(json!({"type": "image_url", "image_url": {"url": format!("data:image/jpeg;base64,{}", base64(&jpg))}}));
@@ -106,15 +111,25 @@ pub async fn read<R: Robot>(robot: &R, call: Call, images: &mut Vec<Value>) -> S
             }
             Err(e) => format!("error: {e}"),
         },
-        Call::Find { query } => text(robot.find(&query).await.map(|objects| json!(objects))),
-        Call::State {} => text(robot.state().await),
+        Call::Find { query } => text(
+            driver
+                .observe("find", json!({ "query": query }))
+                .await
+                .and_then(Observation::into_json),
+        ),
+        Call::State {} => text(
+            driver
+                .observe("state", json!({}))
+                .await
+                .and_then(Observation::into_json),
+        ),
         _ => unreachable!("not a read call"),
     }
 }
 
-pub async fn plan<R: Robot>(robot: &R, call: Call) -> Result<Plan, Error> {
+pub async fn plan<D: Driver>(driver: &D, call: Call) -> Result<Plan, Error> {
     match call {
-        Call::Pick { object } => skills::pick(robot, &object).await,
+        Call::Pick { object } => skills::pick(driver, &object).await,
         Call::Reach {
             arm,
             pos,

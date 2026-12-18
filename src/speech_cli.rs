@@ -7,9 +7,9 @@ use std::time::Instant;
 use serde_json::json;
 use tokio::sync::mpsc;
 
+use efferent::driver::Driver;
 use efferent::log::Log;
 use efferent::model::Model;
-use efferent::robot::Robot;
 use efferent::session::{Ctx, Heard, Play, ScriptStep};
 use efferent::speech::{self, BargeIn, Ear, EarConfig, Mouth, Spoken, audio, ear};
 
@@ -79,13 +79,13 @@ type Wired<R, M> = (Ctx<R, M>, Option<Play>, bool);
 
 /// Attach the mouth and the ear to a session. Returns the context, the player
 /// for wav script steps, and whether the ear replaces stdin.
-pub fn wire<R: Robot, M: Model>(
+pub fn wire<D: Driver, M: Model>(
     args: &Args,
-    mut ctx: Ctx<R, M>,
+    mut ctx: Ctx<D, M>,
     stamp: &str,
     steps: Option<&[ScriptStep]>,
     said: &mpsc::Sender<Heard>,
-) -> Result<Wired<R, M>, String> {
+) -> Result<Wired<D, M>, String> {
     let spoken = Spoken::default();
     let script_wavs = steps.is_some_and(|s| s.iter().any(|s| s.wav.is_some()));
     let wants_mouth = args.mouth || args.mouth_cmd.is_some();

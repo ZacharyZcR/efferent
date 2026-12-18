@@ -12,12 +12,12 @@ use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
 
 use crate::approval::Approver;
-use crate::driver::{Driver, LegacyRobotAdapter};
+use crate::driver::Driver;
 use crate::log::Log;
 use crate::model::{self, Model};
 use crate::pack::g1d_supermarket::G1dSupermarket;
 use crate::pack::{Pack, ToolCall};
-use crate::robot::{Robot, clip};
+use crate::robot::clip;
 use crate::runner::{Event, Outcome, Runner, Stopped};
 
 const ROUNDS_PER_TURN: usize = 8;
@@ -94,9 +94,9 @@ pub fn parse_batch<P: Pack>(pack: &P, calls: &[Value]) -> Result<Batch<P::Call>,
     Ok(parsed)
 }
 
-pub struct Ctx<R, M, P = G1dSupermarket> {
-    pub robot: Arc<R>,
-    pub runner: Arc<Runner<LegacyRobotAdapter<R>>>,
+pub struct Ctx<D, M, P = G1dSupermarket> {
+    pub robot: Arc<D>,
+    pub runner: Arc<Runner<D>>,
     pub model: M,
     pub pack: P,
     pub approver: Approver,
@@ -105,10 +105,10 @@ pub struct Ctx<R, M, P = G1dSupermarket> {
     mouth: Option<mpsc::UnboundedSender<Voice>>,
 }
 
-impl<R: Robot, M: Model> Ctx<R, M, G1dSupermarket> {
+impl<D: Driver, M: Model> Ctx<D, M, G1dSupermarket> {
     pub fn new(
-        robot: Arc<R>,
-        runner: Arc<Runner<LegacyRobotAdapter<R>>>,
+        robot: Arc<D>,
+        runner: Arc<Runner<D>>,
         model: M,
         approver: Approver,
         log: Log,
@@ -117,10 +117,10 @@ impl<R: Robot, M: Model> Ctx<R, M, G1dSupermarket> {
     }
 }
 
-impl<R: Robot, M: Model, P: Pack> Ctx<R, M, P> {
+impl<D: Driver, M: Model, P: Pack> Ctx<D, M, P> {
     pub fn with_pack(
-        robot: Arc<R>,
-        runner: Arc<Runner<LegacyRobotAdapter<R>>>,
+        robot: Arc<D>,
+        runner: Arc<Runner<D>>,
         model: M,
         pack: P,
         approver: Approver,
@@ -160,7 +160,7 @@ impl<R: Robot, M: Model, P: Pack> Ctx<R, M, P> {
 
 /// One model turn: ask, run the tool calls, ask again, until the model stops
 /// calling tools or a motion has started. Can be aborted at any await.
-async fn turn<R: Robot, M: Model, P: Pack>(ctx: Arc<Ctx<R, M, P>>, epoch: u64) {
+async fn turn<D: Driver, M: Model, P: Pack>(ctx: Arc<Ctx<D, M, P>>, epoch: u64) {
     let tools = ctx.pack.tools();
     for _ in 0..ROUNDS_PER_TURN {
         let messages = ctx.messages.lock().unwrap().clone();
@@ -207,8 +207,8 @@ async fn turn<R: Robot, M: Model, P: Pack>(ctx: Arc<Ctx<R, M, P>>, epoch: u64) {
 }
 
 /// Run one call. Returns the text for the model and whether a motion started.
-async fn run_call<R: Robot, M: Model, P: Pack>(
-    ctx: &Ctx<R, M, P>,
+async fn run_call<D: Driver, M: Model, P: Pack>(
+    ctx: &Ctx<D, M, P>,
     epoch: u64,
     call: ToolCall<P::Call>,
     images: &mut Vec<Value>,
@@ -234,8 +234,8 @@ async fn run_call<R: Robot, M: Model, P: Pack>(
     (out, false)
 }
 
-async fn motion_call<R: Robot, M: Model, P: Pack>(
-    ctx: &Ctx<R, M, P>,
+async fn motion_call<D: Driver, M: Model, P: Pack>(
+    ctx: &Ctx<D, M, P>,
     epoch: u64,
     call: Option<P::Call>,
 ) -> (String, bool) {
@@ -251,7 +251,7 @@ async fn motion_call<R: Robot, M: Model, P: Pack>(
     let (plan, resume_job) = match call {
         Some(call) => (ctx.pack.plan(&*ctx.robot, call).await, None),
         None => {
-            if let Err(e) = ctx.robot.state().await {
+            if let Err(e) = ctx.robot.observe("state", json!({})).await {
                 return (format!("not started, nothing moved: {e}"), false);
             }
             match ctx.runner.resume_plan() {
@@ -304,8 +304,8 @@ struct OnsetHold {
     interrupted: bool,
 }
 
-impl<R: Robot, M: Model, P: Pack> Session<R, M, P> {
-    pub fn new(ctx: Arc<Ctx<R, M, P>>) -> Self {
+impl<D: Driver, M: Model, P: Pack> Session<D, M, P> {
+    pub fn new(ctx: Arc<Ctx<D, M, P>>) -> Self {
         Session {
             ctx,
             turn: None,
@@ -741,7 +741,7 @@ mod tests {
 
     struct Rig {
         ctx: Arc<Ctx<Fake, Absent>>,
-        runner: Arc<Runner<LegacyRobotAdapter<Fake>>>,
+        runner: Arc<Runner<Fake>>,
         events: mpsc::UnboundedReceiver<Event>,
         voices: mpsc::UnboundedReceiver<Voice>,
     }
@@ -756,9 +756,8 @@ mod tests {
         ));
         std::fs::create_dir_all(&dir).unwrap();
         let robot = Arc::new(Fake::default());
-        let driver = Arc::new(LegacyRobotAdapter::g1d(robot.clone(), "fake", false));
         let (tx, events) = mpsc::unbounded_channel();
-        let runner = Arc::new(Runner::new(driver, tx));
+        let runner = Arc::new(Runner::new(robot.clone(), tx));
         let log = Log::create(&dir.join("log.jsonl")).unwrap();
         let (mouth, voices) = mpsc::unbounded_channel();
         let ctx = Ctx::new(robot, runner.clone(), Absent, Approver::Off, log).with_mouth(mouth);
@@ -770,7 +769,7 @@ mod tests {
         }
     }
 
-    async fn reaching(runner: &Runner<LegacyRobotAdapter<Fake>>) {
+    async fn reaching(runner: &Runner<Fake>) {
         let plan = skill::pick_plan("apple", "apple_b01_00", [0.4258, 0.1474, 0.6696]).unwrap();
         runner.start(0, plan).unwrap();
         for _ in 0..400 {

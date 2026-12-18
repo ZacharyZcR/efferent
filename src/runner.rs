@@ -99,8 +99,8 @@ struct Status {
     /// cancelling its goal. `stop` then waits for the job to report.
     in_flight: bool,
     progress: Value,
-    /// Last completed gripper reading in this job, carried over if resumed.
-    gripper: Value,
+    /// Last completed goal results keyed by `CommandSpec.result_key`, carried over if resumed.
+    results: serde_json::Map<String, Value>,
     /// The plan the job runs now, once a locate step has made it again (`step` counts in it).
     plan: Option<Plan>,
     /// Set by the job when it cancelled its own goal after a stop: the
@@ -126,7 +126,7 @@ struct Paused {
     job: u64,
     plan: Plan,
     step: usize,
-    gripper: Value,
+    results: serde_json::Map<String, Value>,
     /// True right after `stop()`: the person has not spoken again since the
     /// stop, so `resume` is refused until the next person utterance flips it
     /// to false; a further utterance without resuming clears `paused`.
@@ -279,7 +279,7 @@ impl<D: Driver> Runner<D> {
             )));
         }
         check_plan_commands(self.driver.capabilities(), &plan)?;
-        let initial_gripper = if let Some(expected) = expect_paused {
+        let initial_results = if let Some(expected) = expect_paused {
             let Some(paused) = inner.paused.as_ref().filter(|p| p.job == expected) else {
                 return Err(Error::new(
                     "rejected: the interrupted task is no longer resumable",
@@ -290,9 +290,9 @@ impl<D: Driver> Runner<D> {
                     "rejected: resume only after the person asks for it",
                 ));
             }
-            paused.gripper.clone()
+            paused.results.clone()
         } else {
-            Value::Null
+            serde_json::Map::new()
         };
         // Any new motion (including consuming the resume itself) invalidates the paused plan.
         inner.paused = None;
@@ -301,7 +301,7 @@ impl<D: Driver> Runner<D> {
         let cancel = Arc::new(AtomicBool::new(false));
         let cancel_notify = Arc::new(Notify::new());
         let status = Arc::new(Mutex::new(Status {
-            gripper: initial_gripper.clone(),
+            results: initial_results.clone(),
             ..Status::default()
         }));
         let tail = inner.tail.take();
@@ -315,7 +315,7 @@ impl<D: Driver> Runner<D> {
             status: status.clone(),
             blocked: self.blocked.clone(),
             cancel_timeout: self.cancel_timeout,
-            initial_gripper,
+            initial_results,
         };
         let handle = tokio::spawn(async move {
             if let Some(tail) = tail {
@@ -371,7 +371,7 @@ impl<D: Driver> Runner<D> {
     pub async fn stop(&self) -> Option<Stopped> {
         let (stopped, report) = {
             let mut inner = self.lock();
-            let (goal, in_flight, step, phase, progress, gripper, replanned) = {
+            let (goal, in_flight, step, phase, progress, results, replanned) = {
                 let job = inner.current.as_ref()?;
                 let mut s = job.status.lock().unwrap();
                 if s.ended {
@@ -385,7 +385,7 @@ impl<D: Driver> Runner<D> {
                     s.step,
                     s.phase,
                     s.progress.clone(),
-                    s.gripper.clone(),
+                    s.results.clone(),
                     s.plan.take(),
                 )
             };
@@ -409,7 +409,7 @@ impl<D: Driver> Runner<D> {
                 job: id,
                 plan,
                 step,
-                gripper,
+                results,
                 fresh: true,
             });
             let (tx, report) = oneshot::channel();
@@ -513,7 +513,7 @@ struct Work<D> {
     status: Arc<Mutex<Status>>,
     blocked: Block,
     cancel_timeout: Duration,
-    initial_gripper: Value,
+    initial_results: serde_json::Map<String, Value>,
 }
 
 impl<D: Driver> Work<D> {
@@ -522,8 +522,7 @@ impl<D: Driver> Work<D> {
     }
 
     async fn run(&self, plan: &Plan) -> Outcome {
-        let mut gripper = self.initial_gripper.clone();
-        let mut drove = None;
+        let mut results = self.initial_results.clone();
         let mut plan = plan.clone();
         let mut snaps = Vec::new();
         let mut next = 0;
@@ -589,14 +588,20 @@ impl<D: Driver> Work<D> {
                     }
                 }
                 _ => match self.run_goal(&step).await {
-                    Ok(result) => match step.result_slot() {
-                        Some("gripper") => {
-                            gripper = result.clone();
-                            self.status.lock().unwrap().gripper = result;
+                    Ok(result) => {
+                        if let Some(key) = step
+                            .command_name()
+                            .and_then(|cmd| self.driver.capabilities().command(cmd))
+                            .and_then(|spec| spec.result_key.as_deref())
+                        {
+                            results.insert(key.to_string(), result.clone());
+                            self.status
+                                .lock()
+                                .unwrap()
+                                .results
+                                .insert(key.to_string(), result);
                         }
-                        Some("base") => drove = Some(result),
-                        _ => {}
-                    },
+                    }
                     Err(_) if self.cancelled() => return Outcome::Cancelled,
                     Err(e) => return self.failed(e).await,
                 },
@@ -613,11 +618,14 @@ impl<D: Driver> Work<D> {
         if self.cancelled() {
             return Outcome::Cancelled;
         }
-        let mut result = json!({"plan": plan.info(), "gripper": gripper});
-        if let Some(drove) = drove {
-            result["base"] = drove;
+        let mut out = serde_json::Map::new();
+        out.insert("plan".into(), plan.info().clone());
+        for (k, v) in results {
+            out.insert(k, v);
         }
-        Outcome::Done { result }
+        Outcome::Done {
+            result: Value::Object(out),
+        }
     }
 
     /// `work`, unless this job is stopped first: then None at once, and `work` is dropped (a picture or a
@@ -774,8 +782,8 @@ fn stopped_on_contact(step: &Step, g: &GoalState) -> bool {
     }
     let stalled = g.message.contains("stalled") || g.message.contains("did not settle");
     let err = step
-        .arm_name()
-        .and_then(|arm| g.pos_err_mm[arm].as_f64())
+        .contact_error_key()
+        .and_then(|key| g.pos_err_mm[key].as_f64())
         .or_else(|| g.pos_err_mm.as_f64());
     g.status == "aborted" && stalled && err.is_some_and(|mm| mm <= limit)
 }
@@ -814,15 +822,24 @@ async fn within<T>(
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use crate::driver::{Capabilities, CommandSpec, LegacyRobotAdapter};
+    use crate::driver::{Capabilities, CommandSpec, Observation, parse_field};
     use crate::pack::g1d_supermarket::skills as skill;
-    use crate::robot::{Arm, Camera, GoalState, Robot, SceneObject};
+    use crate::robot::{Arm, Camera, GoalState, Robot, SceneObject, g1d_capabilities};
     use tokio::sync::Semaphore;
+
+    fn fake_default_caps() -> Capabilities {
+        let mut caps = g1d_capabilities("fake", vec!["state".into(), "find".into()], false);
+        if let Some(p) = caps.probe.as_mut() {
+            // Fake::state() returns an empty object; declare no hold_pos so conformance skips drift cleanly.
+            p.hold_pos = None;
+        }
+        caps
+    }
 
     /// A robot that records every command. Goals run until cancelled;
     /// `gate` (when closed) holds `move_ee` and `grip` in flight.
-    #[derive(Default)]
     pub struct Fake {
+        pub caps: Capabilities,
         pub log: Mutex<Vec<String>>,
         pub gate: Option<Semaphore>,
         /// When set, holds `cancel_goal` in flight.
@@ -851,6 +868,30 @@ pub(crate) mod tests {
         /// When set, holds `alive` in flight and sets `alive_called`.
         pub alive_gate: Option<Semaphore>,
         pub alive_called: AtomicBool,
+    }
+
+    impl Default for Fake {
+        fn default() -> Self {
+            Self {
+                caps: fake_default_caps(),
+                log: Default::default(),
+                gate: None,
+                cancel_gate: None,
+                goals: Default::default(),
+                objects: Vec::new(),
+                find_delay: Duration::ZERO,
+                refuse_cancel: AtomicBool::new(false),
+                lost: AtomicBool::new(false),
+                goal_errors: std::sync::atomic::AtomicUsize::new(0),
+                grip_delay: Duration::ZERO,
+                auto_succeed_moves: std::sync::atomic::AtomicUsize::new(0),
+                report: Default::default(),
+                located: Default::default(),
+                locate_delay: Duration::ZERO,
+                alive_gate: None,
+                alive_called: AtomicBool::new(false),
+            }
+        }
     }
 
     impl Fake {
@@ -1097,6 +1138,79 @@ pub(crate) mod tests {
         }
     }
 
+    impl Driver for Fake {
+        fn capabilities(&self) -> &Capabilities {
+            &self.caps
+        }
+
+        async fn start(&self, command: &str, args: Value) -> Result<String, Error> {
+            if !self.caps.supports_command(command) {
+                return Err(Error::new(format!("unsupported command: {command}")));
+            }
+            match command {
+                "move_ee" => {
+                    let arm: Arm = parse_field(&args, command, "arm")?;
+                    let pos: [f64; 3] = parse_field(&args, command, "pos")?;
+                    let quat: [f64; 4] = parse_field(&args, command, "quat_xyzw")?;
+                    Robot::move_ee(self, arm, pos, quat).await
+                }
+                "grip" => {
+                    let arm: Arm = parse_field(&args, command, "arm")?;
+                    let close: bool = parse_field(&args, command, "close")?;
+                    Robot::grip(self, arm, close).await
+                }
+                "drive" => {
+                    let forward_m: f64 = parse_field(&args, command, "forward_m")?;
+                    let turn_rad: f64 = parse_field(&args, command, "turn_rad")?;
+                    Robot::drive(self, forward_m, turn_rad).await
+                }
+                other => Err(Error::new(format!("unsupported command: {other}"))),
+            }
+        }
+
+        async fn goal(&self, id: &str, wait: Duration) -> Result<GoalState, Error> {
+            Robot::goal(self, id, wait).await
+        }
+
+        async fn cancel_goal(&self, id: &str) -> Result<String, Error> {
+            Robot::cancel_goal(self, id).await
+        }
+
+        async fn observe(&self, what: &str, args: Value) -> Result<Observation, Error> {
+            match what {
+                "state" => Ok(Observation::Json(Robot::state(self).await?)),
+                "find" => {
+                    let query: String = parse_field(&args, "find", "query")?;
+                    let objs = Robot::find(self, &query).await?;
+                    Ok(Observation::Json(serde_json::to_value(objs).map_err(
+                        |e| Error::new(format!("find: serialize objects: {e}")),
+                    )?))
+                }
+                "image" => {
+                    let camera: Camera = parse_field(&args, "image", "camera")?;
+                    Ok(Observation::Bytes(Robot::image(self, camera).await?))
+                }
+                "snap" => {
+                    let camera: Camera = parse_field(&args, "snap", "camera")?;
+                    Ok(Observation::Snapshot(Robot::snap(self, camera).await?))
+                }
+                other => Err(Error::new(format!("unsupported observation: {other}"))),
+            }
+        }
+
+        async fn alive(&self) -> Result<(), Error> {
+            Robot::alive(self).await
+        }
+
+        async fn locate(
+            &self,
+            object: &str,
+            snaps: &[crate::vision::Snapshot],
+        ) -> Result<[f64; 3], Error> {
+            Robot::locate(self, object, snaps).await
+        }
+    }
+
     fn apple() -> Plan {
         skill::pick_plan("apple", "apple_b01_00", [0.4258, 0.1474, 0.6696]).unwrap()
     }
@@ -1105,17 +1219,10 @@ pub(crate) mod tests {
         skill::pick_plan("tangerine", "tangerine_b01_00", [0.4288, -0.1316, 0.6694]).unwrap()
     }
 
-    fn setup(
-        fake: Fake,
-    ) -> (
-        Arc<Fake>,
-        Runner<LegacyRobotAdapter<Fake>>,
-        mpsc::UnboundedReceiver<Event>,
-    ) {
+    fn setup(fake: Fake) -> (Arc<Fake>, Runner<Fake>, mpsc::UnboundedReceiver<Event>) {
         let robot = Arc::new(fake);
-        let driver = Arc::new(LegacyRobotAdapter::g1d(robot.clone(), "fake", false));
         let (tx, rx) = mpsc::unbounded_channel();
-        (robot, Runner::new(driver, tx), rx)
+        (robot.clone(), Runner::new(robot, tx), rx)
     }
 
     async fn until(mut cond: impl FnMut() -> bool) {
@@ -1314,7 +1421,7 @@ pub(crate) mod tests {
         runner.stop().await;
     }
 
-    fn at_pregrasp(robot: &Fake, runner: &Runner<LegacyRobotAdapter<Fake>>) -> bool {
+    fn at_pregrasp(robot: &Fake, runner: &Runner<Fake>) -> bool {
         runner.phase().is_some_and(|p| p.0 == "pregrasp") && robot.commands().len() >= 4
     }
 
@@ -1660,6 +1767,7 @@ pub(crate) mod tests {
                 quat_xyzw: [0.0, 0.5736, 0.0, 0.8192],
             },
             contact_ok_mm,
+            contact_err_key: None,
         };
         let close = skill::Step {
             phase: "close",
@@ -1668,6 +1776,7 @@ pub(crate) mod tests {
                 close: true,
             },
             contact_ok_mm: None,
+            contact_err_key: None,
         };
         grasp.contact_ok_mm = contact_ok_mm;
         Plan::new("pick", vec![grasp, close], json!({})).unwrap()
@@ -1970,20 +2079,21 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn undeclared_command_is_rejected_before_starting() {
-        let robot = Arc::new(Fake::default());
         let single_arm = Capabilities {
             driver: "single-arm".into(),
             robot: "ur-like".into(),
             commands: vec![CommandSpec {
                 name: "move_ee".into(),
                 resumable: true,
+                result_key: None,
             }],
             observations: vec!["state".into()],
             probe: None,
         };
-        let driver = Arc::new(LegacyRobotAdapter::new(robot.clone(), single_arm));
-        let (tx, _rx) = mpsc::unbounded_channel();
-        let runner = Runner::new(driver, tx);
+        let (robot, runner, _rx) = setup(Fake {
+            caps: single_arm,
+            ..Fake::default()
+        });
 
         // Drive is not declared on this single-arm driver: must fail closed before sending anything.
         let err = runner
@@ -2003,20 +2113,21 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn resumable_follows_capabilities_command_spec() {
         // Mark `move_ee` non-resumable via Capabilities (no hardcoded Action::Drive check).
-        let robot = Arc::new(Fake::default());
         let caps = Capabilities {
             driver: "non-resumable-arm".into(),
             robot: "test".into(),
             commands: vec![CommandSpec {
                 name: "move_ee".into(),
                 resumable: false,
+                result_key: None,
             }],
             observations: vec!["state".into()],
             probe: None,
         };
-        let driver = Arc::new(LegacyRobotAdapter::new(robot.clone(), caps));
-        let (tx, mut rx) = mpsc::unbounded_channel();
-        let runner = Runner::new(driver, tx);
+        let (robot, runner, mut rx) = setup(Fake {
+            caps,
+            ..Fake::default()
+        });
 
         let plan = Plan::new(
             "custom",
@@ -2032,6 +2143,7 @@ pub(crate) mod tests {
                     description: "move left arm".into(),
                 },
                 contact_ok_mm: None,
+                contact_err_key: None,
             }],
             json!({}),
         )

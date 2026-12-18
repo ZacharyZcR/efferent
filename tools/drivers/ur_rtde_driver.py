@@ -180,7 +180,7 @@ class UrRtdeDriver:
             return
 
         err_m = dist3(pose[:3], target[:3])
-        g["pos_err_mm"] = {"left": round(err_m * 1000.0, 2)}
+        g["pos_err_mm"] = round(err_m * 1000.0, 2)
 
         if safety not in SAFETY_MODES_OK or robot_mode != ROBOT_MODE_RUNNING:
             g["status"] = "aborted"
@@ -232,6 +232,46 @@ class UrRtdeDriver:
                 else:
                     self._refresh_active_locked()
 
+    def compute_probe(self) -> dict[str, Any] | None:
+        """Compute a safe, IK-feasible conformance probe target relative to the current TCP pose."""
+        with self.lock:
+            if self._check_controller_locked() is not None:
+                return None
+            pose = list(self.rtde_r.getActualTCPPose())
+            quat = rotvec_to_quat_xyzw(pose[3:6])
+            offsets = [
+                (0.15, 0.0, 0.0),
+                (-0.15, 0.0, 0.0),
+                (0.0, 0.15, 0.0),
+                (0.0, -0.15, 0.0),
+                (0.0, 0.0, 0.12),
+                (0.0, 0.0, -0.12),
+            ]
+            for dx, dy, dz in offsets:
+                cand = [
+                    pose[0] + dx,
+                    pose[1] + dy,
+                    pose[2] + dz,
+                    pose[3],
+                    pose[4],
+                    pose[5],
+                ]
+                if self.rtde_c.isPoseWithinSafetyLimits(cand) and self.rtde_c.getInverseKinematicsHasSolution(cand):
+                    return {
+                        "start": {
+                            "command": "move_ee",
+                            "args": {
+                                "pos": [round(v, 5) for v in cand[:3]],
+                                "quat_xyzw": [round(v, 5) for v in quat],
+                            },
+                        },
+                        "conflict": None,
+                        "independent": None,
+                        "brakes": False,
+                        "hold_pos": "/tcp/pos",
+                    }
+            return None
+
     def handle(self, req: dict[str, Any]) -> dict[str, Any]:
         req_id = req["id"]
         op = req.get("op")
@@ -247,55 +287,48 @@ class UrRtdeDriver:
             if self.deadman_tripped:
                 return {"id": req_id, "error": "deadman tripped: restart driver"}
 
-            if op == "grip":
-                return {"id": req_id, "error": "unsupported: UR e-Series has no built-in gripper"}
-
-            if op == "drive":
-                return {"id": req_id, "error": "unsupported: UR e-Series has no mobile base"}
-
-            if op == "find":
-                return {
-                    "id": req_id,
-                    "error": "unsupported: UR driver has no scene object ground truth",
-                }
-
-            if op == "state":
-                err = self._check_controller_locked()
-                if err:
-                    return {"id": req_id, "error": err}
-                pose = list(self.rtde_r.getActualTCPPose())
-                spd = list(self.rtde_r.getActualTCPSpeed())
-                q = list(self.rtde_r.getActualQ())
-                quat = rotvec_to_quat_xyzw(pose[3:6])
-                arm_state = {
-                    "pos": [round(v, 5) for v in pose[:3]],
-                    "quat_xyzw": [round(v, 5) for v in quat],
-                    "rotvec": [round(v, 5) for v in pose[3:6]],
-                }
-                return {
-                    "id": req_id,
-                    "state": {
-                        "left": arm_state,
-                        "tcp": arm_state,
-                        "tcp_speed": [round(v, 5) for v in spd],
-                        "q": [round(v, 5) for v in q],
-                        "robot_mode": int(self.rtde_r.getRobotMode()),
-                        "safety_mode": int(self.rtde_r.getSafetyMode()),
-                    },
-                }
-
-            if op == "move_ee":
-                err = self._check_controller_locked()
-                if err:
-                    return {"id": req_id, "error": err}
-                arm = req.get("arm")
-                if arm != "left":
+            if op == "observe":
+                what = req.get("what")
+                if what == "state":
+                    err = self._check_controller_locked()
+                    if err:
+                        return {"id": req_id, "error": err}
+                    pose = list(self.rtde_r.getActualTCPPose())
+                    spd = list(self.rtde_r.getActualTCPSpeed())
+                    q = list(self.rtde_r.getActualQ())
+                    quat = rotvec_to_quat_xyzw(pose[3:6])
+                    tcp_state = {
+                        "pos": [round(v, 5) for v in pose[:3]],
+                        "quat_xyzw": [round(v, 5) for v in quat],
+                        "rotvec": [round(v, 5) for v in pose[3:6]],
+                    }
                     return {
                         "id": req_id,
-                        "error": f"unsupported: UR e-Series has one arm (got arm={arm!r}, use 'left')",
+                        "data": {
+                            "tcp": tcp_state,
+                            "tcp_speed": [round(v, 5) for v in spd],
+                            "q": [round(v, 5) for v in q],
+                            "robot_mode": int(self.rtde_r.getRobotMode()),
+                            "safety_mode": int(self.rtde_r.getSafetyMode()),
+                        },
                     }
-                pos = req.get("pos")
-                quat = req.get("quat_xyzw")
+                return {"id": req_id, "error": f"unsupported observation: {what}"}
+
+            if op == "start":
+                command = req.get("command")
+                cargs = req.get("args")
+                if command != "move_ee":
+                    return {
+                        "id": req_id,
+                        "error": f"unsupported command: {command} (UR e-Series supports move_ee)",
+                    }
+                if not isinstance(cargs, dict):
+                    return {"id": req_id, "error": "move_ee: args must be an object"}
+                err = self._check_controller_locked()
+                if err:
+                    return {"id": req_id, "error": err}
+                pos = cargs.get("pos")
+                quat = cargs.get("quat_xyzw")
                 if (
                     not isinstance(pos, list)
                     or len(pos) != 3
@@ -430,11 +463,11 @@ def main() -> int:
             "robot": "ur-e-series",
             "deadman_ms": args.deadman_ms,
             "capabilities": {
-                "move_ee": True,
-                "grip": False,
-                "drive": False,
-                "find": False,
-                "state": True,
+                "commands": [
+                    {"name": "move_ee", "resumable": True},
+                ],
+                "observations": ["state"],
+                "probe": driver.compute_probe(),
             },
         }
     )

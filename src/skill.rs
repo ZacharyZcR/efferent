@@ -10,7 +10,7 @@ use serde_json::{Value, json};
 
 use crate::Error;
 use crate::base;
-use crate::robot::{Arm, Camera};
+use crate::robot::Arm;
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
 #[serde(tag = "do", rename_all = "snake_case")]
@@ -26,7 +26,7 @@ pub enum Action {
     /// Turn the base in place, then drive straight (negative: backwards). The arms hold.
     Drive { forward_m: f64, turn_rad: f64 },
     /// Take a frame with its camera geometry; kept for the next `Locate`.
-    Snap { camera: Camera },
+    Snap { camera: String },
     /// Find `object` in the frames taken since the last `Locate`; the plan's remaining steps are then made
     /// again from where it is, and checked as a whole before anything moves.
     Locate { object: String },
@@ -48,6 +48,10 @@ pub struct Step {
     /// from its target counts as reached. Only the final descent of a pick has it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub contact_ok_mm: Option<f64>,
+    /// Optional sub-key inside `GoalState::pos_err_mm` for contact tolerance lookup
+    /// (for multi-actuator drivers that report an object map instead of a scalar).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub contact_err_key: Option<String>,
 }
 
 impl Step {
@@ -86,20 +90,13 @@ impl Step {
         }
     }
 
-    /// Arm name targeted by this step, if any (used for per-arm contact error lookup).
-    pub fn arm_name(&self) -> Option<&str> {
-        match &self.action {
-            Action::Move { arm, .. } | Action::Grip { arm, .. } => Some(arm.name()),
-            Action::Command { args, .. } => args.get("arm").and_then(Value::as_str),
-            Action::Drive { .. } | Action::Snap { .. } | Action::Locate { .. } => None,
+    /// Key inside `GoalState::pos_err_mm` to inspect when `contact_ok_mm` is set.
+    pub fn contact_error_key(&self) -> Option<&str> {
+        if let Some(key) = self.contact_err_key.as_deref() {
+            return Some(key);
         }
-    }
-
-    /// Named slot in the job result summary for commands that report stateful output.
-    pub fn result_slot(&self) -> Option<&'static str> {
-        match self.command_name() {
-            Some("grip") => Some("gripper"),
-            Some("drive") => Some("base"),
+        match &self.action {
+            Action::Move { arm, .. } => Some(arm.name()),
             _ => None,
         }
     }
@@ -278,7 +275,7 @@ impl Plan {
                     forward_m
                 ),
                 Action::Snap { camera } => {
-                    format!("{:<9} picture with the {} camera", s.phase, camera.name())
+                    format!("{:<9} picture with the {camera} camera", s.phase)
                 }
                 Action::Locate { object } => {
                     format!(

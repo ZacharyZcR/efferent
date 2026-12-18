@@ -9,15 +9,16 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use efferent::driver::Driver;
 use efferent::pack::g1d_supermarket::skills as skill;
-use efferent::robot::{IsaacLauncher, Robot};
+use efferent::robot::IsaacLauncher;
 use efferent::runner::{Event, Runner};
 use efferent::seeing::Seeing;
 use efferent::vision::{self, ProcessDetector};
 use serde_json::json;
 use tokio::sync::mpsc;
 
-async fn pick<R: Robot>(robot: Arc<R>, object: &str) -> serde_json::Value {
+async fn pick<D: Driver>(robot: Arc<D>, object: &str) -> serde_json::Value {
     let t0 = Instant::now();
     let plan = match skill::pick(&*robot, object).await {
         Ok(p) => p,
@@ -25,10 +26,7 @@ async fn pick<R: Robot>(robot: Arc<R>, object: &str) -> serde_json::Value {
     };
     println!("{}", plan.describe());
     let (tx, mut rx) = mpsc::unbounded_channel();
-    let driver = Arc::new(efferent::driver::LegacyRobotAdapter::g1d(
-        robot, "launcher", true,
-    ));
-    let runner = Runner::new(driver, tx);
+    let runner = Runner::new(robot, tx);
     let job = match runner.start(runner.epoch(), plan) {
         Ok(j) => j,
         Err(e) => return json!({"planned": true, "started": false, "error": e.to_string()}),

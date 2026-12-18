@@ -8,9 +8,12 @@ use efferent::cli::{ModelArgs, RobotArgs, RobotKind};
 use tokio::sync::mpsc;
 
 use efferent::approval::Approver;
+use efferent::driver::Driver;
 use efferent::log::Log;
 use efferent::model::{Chat, Model};
-use efferent::robot::{IsaacLauncher, Robot};
+use efferent::pack::Pack;
+use efferent::pack::g1d_supermarket::G1dSupermarket;
+use efferent::robot::IsaacLauncher;
 use efferent::runner::Runner;
 use efferent::seeing::Seeing;
 use efferent::session::{self, Ctx, Heard, ScriptStep, Session};
@@ -238,8 +241,8 @@ async fn run(
     done
 }
 
-async fn drive<R: Robot>(
-    robot: Arc<R>,
+async fn drive<D: Driver>(
+    robot: Arc<D>,
     chat: Chat,
     approver: Approver,
     log: Log,
@@ -247,13 +250,11 @@ async fn drive<R: Robot>(
     #[cfg_attr(not(feature = "speech"), allow(unused_variables))] speech: Speech,
     #[cfg_attr(not(feature = "speech"), allow(unused_variables))] stamp: &str,
 ) -> Result<(), String> {
+    G1dSupermarket
+        .check_driver(robot.capabilities())
+        .map_err(|e| e.to_string())?;
     let (events_tx, events_rx) = mpsc::unbounded_channel();
-    let driver = Arc::new(efferent::driver::LegacyRobotAdapter::g1d(
-        robot.clone(),
-        "robot",
-        true,
-    ));
-    let runner = Arc::new(Runner::new(driver, events_tx));
+    let runner = Arc::new(Runner::new(robot.clone(), events_tx));
     let ctx = Ctx::new(robot, runner.clone(), chat, approver, log);
     let (said_tx, said_rx) = mpsc::channel::<Heard>(16);
     #[cfg(feature = "speech")]

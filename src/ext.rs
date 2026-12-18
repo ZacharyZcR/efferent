@@ -11,7 +11,8 @@ use serde_json::{Value, json};
 use tokio::task::JoinHandle;
 
 use crate::Error;
-use crate::robot::{Arm, Camera, GoalState, Robot, SceneObject};
+use crate::driver::{Capabilities, CommandSpec, Driver, Observation, ProbeSpec};
+use crate::robot::GoalState;
 use crate::stdio::JsonlProcess;
 
 pub const PROTOCOL_VERSION: u64 = 1;
@@ -28,7 +29,20 @@ pub struct Hello {
     pub driver: String,
     pub robot: Option<String>,
     pub deadman_ms: u64,
-    pub capabilities: Value,
+    pub capabilities: Capabilities,
+}
+
+#[derive(serde::Deserialize)]
+struct HelloCaps {
+    #[serde(default)]
+    driver: Option<String>,
+    #[serde(default)]
+    robot: Option<String>,
+    commands: Vec<CommandSpec>,
+    #[serde(default)]
+    observations: Vec<String>,
+    #[serde(default)]
+    probe: Option<ProbeSpec>,
 }
 
 fn parse_hello(v: &Value) -> Result<Hello, Error> {
@@ -56,11 +70,28 @@ fn parse_hello(v: &Value) -> Result<Hello, Error> {
             "driver: deadman_ms {deadman_ms} out of range ({MIN_DEADMAN_MS}..={MAX_DEADMAN_MS})"
         )));
     }
+    let robot = v["robot"].as_str().map(String::from);
+    let raw_caps = v
+        .get("capabilities")
+        .filter(|c| c.is_object())
+        .ok_or_else(|| Error::new("driver: hello missing capabilities object"))?;
+    let parsed_caps: HelloCaps = serde_json::from_value(raw_caps.clone())
+        .map_err(|e| Error::new(format!("driver: invalid hello capabilities: {e}")))?;
+    let capabilities = Capabilities {
+        driver: parsed_caps.driver.unwrap_or_else(|| driver.clone()),
+        robot: parsed_caps
+            .robot
+            .or_else(|| robot.clone())
+            .unwrap_or_else(|| "external".into()),
+        commands: parsed_caps.commands,
+        observations: parsed_caps.observations,
+        probe: parsed_caps.probe,
+    };
     Ok(Hello {
         driver,
-        robot: v["robot"].as_str().map(String::from),
+        robot,
         deadman_ms,
-        capabilities: v["capabilities"].clone(),
+        capabilities,
     })
 }
 
@@ -75,7 +106,7 @@ fn final_status(s: &str) -> bool {
     matches!(s, "succeeded" | "canceled" | "aborted" | "preempted")
 }
 
-/// [`Robot`] backed by an external process speaking stdio JSONL v1.
+/// [`Driver`] backed by an external process speaking stdio JSONL v1.
 pub struct ExtRobot {
     proc: Arc<JsonlProcess>,
     hello: Hello,
@@ -172,23 +203,26 @@ impl Drop for ExtRobot {
     }
 }
 
-impl Robot for ExtRobot {
-    async fn move_ee(&self, arm: Arm, pos: [f64; 3], quat_xyzw: [f64; 4]) -> Result<String, Error> {
-        self.note_command("move_ee")?;
+impl Driver for ExtRobot {
+    fn capabilities(&self) -> &Capabilities {
+        &self.hello.capabilities
+    }
+
+    async fn start(&self, command: &str, args: Value) -> Result<String, Error> {
+        self.note_command(command)?;
         let ans = self
             .proc
             .ask(json!({
-                "op": "move_ee",
-                "arm": arm.name(),
-                "pos": pos,
-                "quat_xyzw": quat_xyzw,
+                "op": "start",
+                "command": command,
+                "args": args,
             }))
             .await?;
         ans["goal_id"]
             .as_str()
             .filter(|s| !s.is_empty())
             .map(String::from)
-            .ok_or_else(|| Error::new("driver: move_ee reply missing goal_id"))
+            .ok_or_else(|| Error::new(format!("driver: start({command}) reply missing goal_id")))
     }
 
     async fn goal(&self, id: &str, wait: Duration) -> Result<GoalState, Error> {
@@ -245,77 +279,19 @@ impl Robot for ExtRobot {
         Ok(status.to_string())
     }
 
-    async fn grip(&self, arm: Arm, close: bool) -> Result<String, Error> {
-        self.note_command("grip")?;
+    async fn observe(&self, what: &str, args: Value) -> Result<Observation, Error> {
         let ans = self
             .proc
             .ask(json!({
-                "op": "grip",
-                "arm": arm.name(),
-                "close": close,
+                "op": "observe",
+                "what": what,
+                "args": args,
             }))
             .await?;
-        ans["goal_id"]
-            .as_str()
-            .filter(|s| !s.is_empty())
-            .map(String::from)
-            .ok_or_else(|| Error::new("driver: grip reply missing goal_id"))
-    }
-
-    async fn drive(&self, forward_m: f64, turn_rad: f64) -> Result<String, Error> {
-        self.note_command("drive")?;
-        let ans = self
-            .proc
-            .ask(json!({
-                "op": "drive",
-                "forward_m": forward_m,
-                "turn_rad": turn_rad,
-            }))
-            .await?;
-        ans["goal_id"]
-            .as_str()
-            .filter(|s| !s.is_empty())
-            .map(String::from)
-            .ok_or_else(|| Error::new("driver: drive reply missing goal_id"))
-    }
-
-    async fn find(&self, query: &str) -> Result<Vec<SceneObject>, Error> {
-        let ans = self
-            .proc
-            .ask(json!({
-                "op": "find",
-                "query": query,
-            }))
-            .await?;
-        let objs = ans["objects"]
-            .as_array()
-            .ok_or_else(|| Error::new("driver: find reply missing objects array"))?;
-        let mut out = Vec::with_capacity(objs.len());
-        for o in objs {
-            let name = o["name"]
-                .as_str()
-                .ok_or_else(|| Error::new("driver: object missing name"))?
-                .to_string();
-            let pos_base: [f64; 3] = serde_json::from_value(o["pos_base"].clone())
-                .map_err(|_| Error::new("driver: object missing pos_base"))?;
-            out.push(SceneObject { name, pos_base });
-        }
-        Ok(out)
-    }
-
-    async fn state(&self) -> Result<Value, Error> {
-        let ans = self.proc.ask(json!({"op": "state"})).await?;
-        let state = ans
-            .get("state")
-            .filter(|v| v.is_object())
-            .ok_or_else(|| Error::new("driver: state reply missing state object"))?;
-        Ok(state.clone())
-    }
-
-    async fn image(&self, _camera: Camera) -> Result<Vec<u8>, Error> {
-        Err(Error::new(
-            "ext: the external driver protocol does not carry camera frames",
-        ))
+        let data = ans
+            .get("data")
+            .ok_or_else(|| Error::new(format!("driver: observe({what}) reply missing data")))?;
+        Ok(Observation::Json(data.clone()))
     }
 
     async fn alive(&self) -> Result<(), Error> {
@@ -336,6 +312,7 @@ mod tests {
     use super::*;
     use crate::conformance;
     use crate::pack::g1d_supermarket::skills;
+    use crate::robot::Arm;
     use crate::runner::Runner;
     use tokio::io::AsyncBufReadExt;
     use tokio::sync::mpsc;
@@ -360,7 +337,7 @@ mod tests {
     #[tokio::test]
     async fn hello_validation_rejects_bad_version_and_missing_deadman() {
         let bad_ver = ExtRobot::start_with_timeouts(
-            r#"echo '{"op":"hello","version":99,"driver":"x","deadman_ms":500}'"#,
+            r#"echo '{"op":"hello","version":99,"driver":"x","deadman_ms":500,"capabilities":{"commands":[]}}'"#,
             Duration::from_secs(2),
             Duration::from_secs(2),
         )
@@ -374,12 +351,20 @@ mod tests {
         );
 
         let no_deadman = ExtRobot::start_with_timeouts(
-            r#"echo '{"op":"hello","version":1,"driver":"x"}'"#,
+            r#"echo '{"op":"hello","version":1,"driver":"x","capabilities":{"commands":[]}}'"#,
             Duration::from_secs(2),
             Duration::from_secs(2),
         )
         .await;
         assert!(no_deadman.err().unwrap().to_string().contains("deadman_ms"));
+
+        let no_caps = ExtRobot::start_with_timeouts(
+            r#"echo '{"op":"hello","version":1,"driver":"x","deadman_ms":500}'"#,
+            Duration::from_secs(2),
+            Duration::from_secs(2),
+        )
+        .await;
+        assert!(no_caps.err().unwrap().to_string().contains("capabilities"));
     }
 
     #[tokio::test]
@@ -395,22 +380,25 @@ mod tests {
         );
         assert_eq!(ext.hello().driver, "fake-arm");
         assert_eq!(ext.hello().deadman_ms, 1000);
-        assert!(ext.find("apple").await.unwrap().len() == 1);
+        let found = ext
+            .observe("find", json!({"query": "apple"}))
+            .await
+            .unwrap()
+            .into_json()
+            .unwrap();
+        assert_eq!(found.as_array().unwrap().len(), 1);
 
-        let drv = Arc::new(crate::driver::LegacyRobotAdapter::g1d(
-            ext, "ext-fake", true,
-        ));
         let report = tokio::time::timeout(
             Duration::from_secs(10),
-            conformance::run_driver_suite(drv, |dt| {
+            conformance::run_driver_suite(ext, |dt| {
                 // Real wall-clock driver: sleep briefly so motions/brakes progress.
                 std::thread::sleep(dt.min(Duration::from_millis(320)));
             }),
         )
         .await
         .expect("conformance suite timed out");
-        assert_eq!(report.passed().len(), 5);
-        assert!(report.skipped().is_empty());
+        assert_eq!(report.passed().len(), 6);
+        assert!(report.skipped().is_empty(), "{report:?}");
     }
 
     #[tokio::test]
@@ -426,12 +414,7 @@ mod tests {
             .unwrap(),
         );
         let (tx, _rx) = mpsc::unbounded_channel();
-        let driver = Arc::new(crate::driver::LegacyRobotAdapter::g1d(
-            ext_refuse.clone(),
-            "ext",
-            false,
-        ));
-        let runner = Runner::new(driver, tx).cancel_timeout(Duration::from_secs(1));
+        let runner = Runner::new(ext_refuse, tx).cancel_timeout(Duration::from_secs(1));
         let plan =
             skills::reach(Arm::Left, [0.40, 0.15, 0.78], [0.0, 0.5736, 0.0, 0.8192]).unwrap();
         let _job = runner.start(runner.epoch(), plan.clone()).unwrap();
@@ -450,11 +433,6 @@ mod tests {
             .await
             .unwrap(),
         );
-        let ext_missing = Arc::new(crate::driver::LegacyRobotAdapter::g1d(
-            ext_missing,
-            "ext",
-            false,
-        ));
         tokio::time::timeout(
             Duration::from_secs(5),
             conformance::missing_goal_status_fails_closed(ext_missing, || {}, |_| {}),
@@ -474,9 +452,6 @@ mod tests {
         );
         let e1 = ext_lost.clone();
         let e2 = ext_lost.clone();
-        let ext_lost = Arc::new(crate::driver::LegacyRobotAdapter::g1d(
-            ext_lost, "ext", false,
-        ));
         tokio::time::timeout(
             Duration::from_secs(5),
             conformance::robot_loss_stops_outgoing_commands(
@@ -514,7 +489,14 @@ mod tests {
 
         // Start a slow arm motion, then simulate a hung runtime by stopping heartbeats.
         let _gid = ext
-            .move_ee(Arm::Left, [0.30, 0.25, 0.72], [0.0, 0.5736, 0.0, 0.8192])
+            .start(
+                "move_ee",
+                json!({
+                    "arm": "left",
+                    "pos": [0.30, 0.25, 0.72],
+                    "quat_xyzw": [0.0, 0.5736, 0.0, 0.8192],
+                }),
+            )
             .await
             .unwrap();
         let stalled_at = Instant::now();
@@ -558,7 +540,7 @@ p = subprocess.Popen(
 )
 hello = p.stdout.readline()
 assert json.loads(hello)["op"] == "hello"
-p.stdin.write(json.dumps({{"id": 1, "op": "move_ee", "arm": "left", "pos": [0.30, 0.25, 0.72], "quat_xyzw": [0.0, 0.5736, 0.0, 0.8192]}}) + "\n")
+p.stdin.write(json.dumps({{"id": 1, "op": "start", "command": "move_ee", "args": {{"arm": "left", "pos": [0.30, 0.25, 0.72], "quat_xyzw": [0.0, 0.5736, 0.0, 0.8192]}}}}) + "\n")
 p.stdin.flush()
 reply = json.loads(p.stdout.readline())
 assert "goal_id" in reply

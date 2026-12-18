@@ -17,15 +17,24 @@ Immediately after startup, before reading `stdin`, the driver writes one `hello`
 {
   "op": "hello",
   "version": 1,
-  "driver": "fake-arm",
-  "robot": "g1d-fake",
-  "deadman_ms": 500,
+  "driver": "ur-rtde",
+  "robot": "ur-e-series",
+  "deadman_ms": 1000,
   "capabilities": {
-    "move_ee": true,
-    "grip": true,
-    "drive": true,
-    "find": true,
-    "state": true
+    "commands": [
+      {"name": "move_ee", "resumable": true}
+    ],
+    "observations": ["state"],
+    "probe": {
+      "start": {
+        "command": "move_ee",
+        "args": {"pos": [-0.25, -0.43, 0.22], "quat_xyzw": [0.0, 1.0, 0.0, 0.0]}
+      },
+      "conflict": null,
+      "independent": null,
+      "brakes": false,
+      "hold_pos": "/tcp/pos"
+    }
   }
 }
 ```
@@ -37,7 +46,7 @@ Immediately after startup, before reading `stdin`, the driver writes one `hello`
 | `driver` | string | yes | Short driver name (for logs and error messages). |
 | `robot` | string | no | Target robot or simulator identifier. |
 | `deadman_ms` | integer | yes | Deadman timeout in milliseconds (`100..=10000`). The runtime sends `alive` heartbeats at `deadman_ms / 2`. |
-| `capabilities` | object | no | Advisory map of supported operations; unsupported operations must still return an error when called. |
+| `capabilities` | object | yes | Driver capability declaration: `commands` (`[{name, resumable, result_key?}]`), `observations` (array of observation names), and optional `probe` (`{start, conflict?, independent?, brakes?, hold_pos?}`) for conformance testing. |
 
 If the driver exits before sending `hello`, sends invalid JSON, or fails to send `hello` within the startup timeout, the runtime refuses to start.
 
@@ -70,7 +79,7 @@ The runtime may drop an in-flight request future (for example when a human inter
 
 ## 4. Operations (v1)
 
-Unsupported operations (for example `grip` or `drive` on a bare industrial arm) must return `{"id": <id>, "error": "unsupported: <reason>"}`.
+Unsupported commands or observations (for example `grip` or `drive` on a bare industrial arm) must return `{"id": <id>, "error": "unsupported ..."}`.
 
 ### `alive`
 
@@ -79,89 +88,60 @@ Liveness check and heartbeat. Also resets the driver's deadman timer.
 - Request: `{"id": 1, "op": "alive"}`
 - Reply: `{"id": 1, "ok": true}` or `{"id": 1, "error": "..."}`
 
-### `move_ee`
+### `start`
 
-Start an asynchronous end-effector motion. Must return a goal ID promptly without waiting for arrival.
+Start an asynchronous command declared in `capabilities.commands`. Must return an opaque goal ID promptly without waiting for arrival, and must fail closed on undeclared commands or invalid `args`.
 
-- Request: `{"id": 2, "op": "move_ee", "arm": "left"|"right", "pos": [x, y, z], "quat_xyzw": [x, y, z, w]}`
+- Request: `{"id": 2, "op": "start", "command": "move_ee", "args": {"pos": [-0.25, -0.43, 0.22], "quat_xyzw": [0.0, 1.0, 0.0, 0.0]}}`
 - Reply: `{"id": 2, "goal_id": "<opaque string>"}` or `{"id": 2, "error": "..."}`
-
-### `grip`
-
-Start an asynchronous gripper open/close motion.
-
-- Request: `{"id": 3, "op": "grip", "arm": "left"|"right", "close": true|false}`
-- Reply: `{"id": 3, "goal_id": "<opaque string>"}` or `{"id": 3, "error": "..."}`
-
-### `drive`
-
-Start an asynchronous mobile-base motion (turn in place by `turn_rad`, then translate `forward_m`).
-
-- Request: `{"id": 4, "op": "drive", "forward_m": -0.2, "turn_rad": 0.0}`
-- Reply: `{"id": 4, "goal_id": "<opaque string>"}` or `{"id": 4, "error": "..."}`
 
 ### `goal`
 
 Query the status of a goal by ID.
 
-- Request: `{"id": 5, "op": "goal", "goal_id": "<id>", "wait_ms": 0}`
+- Request: `{"id": 3, "op": "goal", "goal_id": "<id>", "wait_ms": 0}`
 - Reply:
   ```json
   {
-    "id": 5,
+    "id": 3,
     "status": "executing",
     "message": "",
-    "pos_err_mm": {"left": 42.1},
+    "pos_err_mm": 42.1,
     "result": null
   }
   ```
 - Valid `status` values:
   - Non-final: `"accepted"`, `"executing"`
   - Final: `"succeeded"`, `"canceled"`, `"aborted"`, `"preempted"`
-- `message` (optional string, default `""`), `pos_err_mm` (optional JSON value, default `null`), `result` (optional JSON value, default `null`).
-- **Fail closed:** An unknown or unreadable `goal_id` must return `{"id": 5, "error": "unknown goal ..."}`.
+- `message` (optional string, default `""`), `pos_err_mm` (optional JSON number or per-actuator map, default `null`), `result` (optional JSON value, default `null`).
+- **Fail closed:** An unknown or unreadable `goal_id` must return `{"id": 3, "error": "unknown goal ..."}`.
 - The runtime polls with `wait_ms: 0` so `cancel` and `alive` heartbeats are never blocked behind a long poll on the shared stdio pipe.
 
 ### `cancel`
 
 Stop one specific goal and hold the affected actuator where it is.
 
-- Request: `{"id": 6, "op": "cancel", "goal_id": "<id>"}`
-- Reply: `{"id": 6, "status": "canceled"}` (or the goal's already-final status) or `{"id": 6, "error": "..."}`
-- **Confirmed hold rule:** The driver **must not** return a success reply until the device has confirmed that the motion is stopped/holding (or braking to zero velocity). If confirmation fails, times out, or the state is ambiguous, the driver must return `{"id": 6, "error": "..."}` so the runtime locks out new motions until confirmed.
+- Request: `{"id": 4, "op": "cancel", "goal_id": "<id>"}`
+- Reply: `{"id": 4, "status": "canceled"}` (or the goal's already-final status) or `{"id": 4, "error": "..."}`
+- **Confirmed hold rule:** The driver **must not** return a success reply until the device has confirmed that the motion is stopped/holding (or braking to zero velocity). If confirmation fails, times out, or the state is ambiguous, the driver must return `{"id": 4, "error": "..."}` so the runtime locks out new motions until confirmed.
 - **ID isolation:** Cancelling `goal_id` must only affect that goal and must never cancel or disturb another running goal.
-- **Unknown ID:** Must return `{"id": 6, "error": "unknown goal ..."}`.
+- **Unknown ID:** Must return `{"id": 4, "error": "unknown goal ..."}`.
 
-### `find`
+### `observe`
 
-Read-only object query in the robot base frame.
+Read-only observation query (e.g. `state`, `find`).
 
-- Request: `{"id": 7, "op": "find", "query": "apple"}`
+- Request: `{"id": 5, "op": "observe", "what": "state", "args": {}}`
 - Reply:
   ```json
   {
-    "id": 7,
-    "objects": [
-      {"name": "apple_b01_00", "pos_base": [0.4258, 0.1474, 0.6696]}
-    ]
-  }
-  ```
-
-### `state`
-
-Read-only snapshot of robot pose and state.
-
-- Request: `{"id": 8, "op": "state"}`
-- Reply:
-  ```json
-  {
-    "id": 8,
-    "state": {
-      "left": {"pos": [0.42, 0.15, 0.87], "quat_xyzw": [0.0, 0.031, 0.0, 0.9995]},
-      "right": {"pos": [0.42, -0.15, 0.87], "quat_xyzw": [0.0, 0.031, 0.0, 0.9995]}
+    "id": 5,
+    "data": {
+      "tcp": {"pos": [-0.40, -0.43, 0.22], "quat_xyzw": [0.0, 1.0, 0.0, 0.0]}
     }
   }
   ```
+- For `what: "find"`, `args` is `{"query": "apple"}` and `data` is an array of `{"name": ..., "pos_base": [x, y, z]}` objects. Unsupported observations must return `{"id": 5, "error": "unsupported observation: ..."}`.
 
 ## 5. Deadman switch and process-loss rules
 

@@ -3,24 +3,33 @@
 
 use std::time::Duration;
 
-use serde_json::Value;
+use serde_json::{Value, json};
 
 use crate::Error;
+use crate::driver::{Capabilities, Driver, Observation, parse_field};
 use crate::pack::g1d_supermarket::skills::half_height;
-use crate::robot::{Arm, Camera, GoalState, Robot, SceneObject};
+use crate::robot::{GoalState, SceneObject};
 use crate::vision::{self, Detector, Query, Snapshot};
 
 pub struct Seeing<R, D> {
     robot: R,
+    caps: Capabilities,
     detector: D,
     /// Objects found by an example image instead of their name.
     examples: Vec<(String, Vec<u8>)>,
 }
 
-impl<R: Robot, D: Detector> Seeing<R, D> {
+impl<R: Driver, D: Detector> Seeing<R, D> {
     pub fn new(robot: R, detector: D, examples: Vec<(String, Vec<u8>)>) -> Self {
+        let mut caps = robot.capabilities().clone();
+        for obs in ["find", "locate"] {
+            if !caps.supports_observation(obs) {
+                caps.observations.push(obs.into());
+            }
+        }
         Self {
             robot,
+            caps,
             detector,
             examples,
         }
@@ -46,9 +55,13 @@ impl<R: Robot, D: Detector> Seeing<R, D> {
     }
 }
 
-impl<R: Robot, D: Detector> Robot for Seeing<R, D> {
-    async fn move_ee(&self, arm: Arm, pos: [f64; 3], quat_xyzw: [f64; 4]) -> Result<String, Error> {
-        self.robot.move_ee(arm, pos, quat_xyzw).await
+impl<R: Driver, D: Detector> Driver for Seeing<R, D> {
+    fn capabilities(&self) -> &Capabilities {
+        &self.caps
+    }
+
+    async fn start(&self, command: &str, args: Value) -> Result<String, Error> {
+        self.robot.start(command, args).await
     }
 
     async fn goal(&self, id: &str, wait: Duration) -> Result<GoalState, Error> {
@@ -59,48 +72,34 @@ impl<R: Robot, D: Detector> Robot for Seeing<R, D> {
         self.robot.cancel_goal(id).await
     }
 
-    async fn grip(&self, arm: Arm, close: bool) -> Result<String, Error> {
-        self.robot.grip(arm, close).await
-    }
-
-    async fn drive(&self, forward_m: f64, turn_rad: f64) -> Result<String, Error> {
-        self.robot.drive(forward_m, turn_rad).await
-    }
-
-    /// What the head camera sees now; nothing moves. Positions are bottom origins, as the simulator's.
-    async fn find(&self, query: &str) -> Result<Vec<SceneObject>, Error> {
-        let snap = self.robot.snap(Camera::Head).await?;
-        let half = half_height(query);
-        Ok(self
-            .seen_by_head(query, &snap)
-            .await?
-            .into_iter()
-            .enumerate()
-            .map(|(i, c)| SceneObject {
-                name: format!("{query}_seen_{i}"),
-                pos_base: [c[0], c[1], c[2] - half].map(|v| (v * 1e4).round() / 1e4),
-            })
-            .collect())
-    }
-
-    async fn state(&self) -> Result<Value, Error> {
-        self.robot.state().await
-    }
-
-    async fn image(&self, camera: Camera) -> Result<Vec<u8>, Error> {
-        self.robot.image(camera).await
+    async fn observe(&self, what: &str, args: Value) -> Result<Observation, Error> {
+        if what == "find" {
+            let query: String = parse_field(&args, "find", "query")?;
+            let snap = self
+                .robot
+                .observe("snap", json!({ "camera": "head" }))
+                .await?
+                .into_snapshot()?;
+            let half = half_height(&query);
+            let objs: Vec<SceneObject> = self
+                .seen_by_head(&query, &snap)
+                .await?
+                .into_iter()
+                .enumerate()
+                .map(|(i, c)| SceneObject {
+                    name: format!("{query}_seen_{i}"),
+                    pos_base: [c[0], c[1], c[2] - half].map(|v| (v * 1e4).round() / 1e4),
+                })
+                .collect();
+            return Ok(Observation::Json(serde_json::to_value(objs).map_err(
+                |e| Error::new(format!("find: serialize objects: {e}")),
+            )?));
+        }
+        self.robot.observe(what, args).await
     }
 
     async fn alive(&self) -> Result<(), Error> {
         self.robot.alive().await
-    }
-
-    async fn snap(&self, camera: Camera) -> Result<Snapshot, Error> {
-        self.robot.snap(camera).await
-    }
-
-    fn sees(&self) -> bool {
-        true
     }
 
     /// One head picture: the nearest object the stereo pair sees. Several wrist pictures: their views intersected.

@@ -69,15 +69,18 @@ fn probe_plan<D: Driver>(driver: &D) -> Plan {
             description: format!("probe {}", probe.start.command),
         },
         contact_ok_mm: None,
+        contact_err_key: None,
     };
     Plan::new("conformance", vec![step("step1"), step("step2")], json!({}))
         .expect("conformance probe plan is valid")
 }
 
-fn tcp_pos(state: &Value) -> Option<[f64; 3]> {
-    serde_json::from_value(state["tcp"]["pos"].clone())
-        .ok()
-        .or_else(|| serde_json::from_value(state["left"]["pos"].clone()).ok())
+fn read_hold_pos(state: &Value, pointer: &str) -> Result<[f64; 3], String> {
+    let val = state
+        .pointer(pointer)
+        .ok_or_else(|| format!("state missing probe.hold_pos pointer `{pointer}`"))?;
+    serde_json::from_value(val.clone())
+        .map_err(|e| format!("state at probe.hold_pos `{pointer}` is not [f64; 3]: {e}"))
 }
 
 fn dist_mm(a: [f64; 3], b: [f64; 3]) -> f64 {
@@ -90,13 +93,15 @@ fn dist_mm(a: [f64; 3], b: [f64; 3]) -> f64 {
 }
 
 /// `cancel_goal` must not return `Ok` before the goal is confirmed final and
-/// holding. If `observe("state")` exposes TCP coordinates, the cancelled arm
-/// must stay still (< 2 mm drift) afterwards.
+/// holding. When `hold_pos` is declared (a JSON Pointer into `observe("state")`),
+/// the cancelled actuator must stay still (< 2 mm drift) afterwards; a missing
+/// pointer fails the check, while `None` records `Skipped("cancel_hold_drift")`.
 pub async fn cancel_confirms_hold<D: Driver>(
     driver: Arc<D>,
     probe: &ProbeCall,
+    hold_pos: Option<&str>,
     advance: impl Fn(Duration),
-) {
+) -> CheckOutcome {
     let id = driver
         .start(&probe.command, probe.args.clone())
         .await
@@ -115,25 +120,34 @@ pub async fn cancel_confirms_hold<D: Driver>(
         "cancel_goal returned before goal became final: {after:?}"
     );
 
-    if driver.capabilities().supports_observation("state")
-        && let Ok(obs0) = driver.observe("state", json!({})).await
-        && let Ok(st0) = obs0.into_json()
-        && let Some(p0) = tcp_pos(&st0)
-    {
-        advance(Duration::from_secs(1));
-        let st1 = driver
-            .observe("state", json!({}))
-            .await
-            .expect("state after hold")
-            .into_json()
-            .expect("state must be JSON");
-        let p1 = tcp_pos(&st1).expect("TCP pos after hold");
-        let drift = dist_mm(p0, p1);
-        assert!(
-            drift < 2.0,
-            "cancelled motion moved {drift:.2} mm after cancel_goal returned"
-        );
-    }
+    let Some(ptr) = hold_pos else {
+        return CheckOutcome::Skipped {
+            check: "cancel_hold_drift",
+            reason: "driver declared no probe.hold_pos JSON pointer",
+        };
+    };
+
+    let st0 = driver
+        .observe("state", json!({}))
+        .await
+        .expect("observe state after cancel (probe.hold_pos declared)")
+        .into_json()
+        .expect("state observation must be JSON");
+    let p0 = read_hold_pos(&st0, ptr).expect("read TCP pos at probe.hold_pos after cancel");
+    advance(Duration::from_secs(1));
+    let st1 = driver
+        .observe("state", json!({}))
+        .await
+        .expect("observe state after hold window")
+        .into_json()
+        .expect("state observation must be JSON");
+    let p1 = read_hold_pos(&st1, ptr).expect("read TCP pos at probe.hold_pos after hold window");
+    let drift = dist_mm(p0, p1);
+    assert!(
+        drift < 2.0,
+        "cancelled motion moved {drift:.2} mm after cancel_goal returned"
+    );
+    CheckOutcome::Passed("cancel_hold_drift")
 }
 
 /// Unknown or unreadable goal IDs must fail closed (`Err`), never report a
@@ -290,6 +304,7 @@ pub async fn run_driver_suite<D: Driver>(
     let Some(probe) = driver.capabilities().probe.clone() else {
         for check in [
             "cancel_confirms_hold",
+            "cancel_hold_drift",
             "busy_or_braking_refuses_conflicts",
             "cancel_by_id_does_not_affect_other_goals",
         ] {
@@ -301,10 +316,17 @@ pub async fn run_driver_suite<D: Driver>(
         return report;
     };
 
-    cancel_confirms_hold(driver.clone(), &probe.start, &advance).await;
+    let drift_outcome = cancel_confirms_hold(
+        driver.clone(),
+        &probe.start,
+        probe.hold_pos.as_deref(),
+        &advance,
+    )
+    .await;
     report
         .outcomes
         .push(CheckOutcome::Passed("cancel_confirms_hold"));
+    report.outcomes.push(drift_outcome);
 
     if let Some(conflict) = &probe.conflict {
         busy_or_braking_refuses_conflicts(
@@ -493,14 +515,14 @@ mod tests {
     async fn sim_passes_driver_conformance_suite() {
         let sim = manual_sim();
         let s = sim.clone();
-        let drv = Arc::new(LegacyRobotAdapter::g1d(sim, "sim", true));
-        let report = run_driver_suite(drv, move |dt| s.advance(dt)).await;
+        let report = run_driver_suite(sim, move |dt| s.advance(dt)).await;
         assert_eq!(
             report.passed(),
             [
                 "unknown_goal_fails_closed",
                 "unsupported_command_fails_closed",
                 "cancel_confirms_hold",
+                "cancel_hold_drift",
                 "busy_or_braking_refuses_conflicts",
                 "cancel_by_id_does_not_affect_other_goals",
             ]
@@ -518,6 +540,7 @@ mod tests {
             commands: vec![CommandSpec {
                 name: "move_ee".into(),
                 resumable: true,
+                result_key: None,
             }],
             observations: vec!["state".into()],
             probe: Some(ProbeSpec {
@@ -532,6 +555,7 @@ mod tests {
                 conflict: None,
                 independent: None,
                 brakes: false,
+                hold_pos: Some("/left/pos".into()),
             }),
         };
         let drv = Arc::new(LegacyRobotAdapter::new(sim, single_arm_caps));
@@ -542,6 +566,7 @@ mod tests {
                 "unknown_goal_fails_closed",
                 "unsupported_command_fails_closed",
                 "cancel_confirms_hold",
+                "cancel_hold_drift",
             ]
         );
         let skipped: Vec<&str> = report.skipped().into_iter().map(|(c, _)| c).collect();
@@ -555,14 +580,42 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn missing_hold_pos_records_skipped_drift_check() {
+        let sim = manual_sim();
+        let s = sim.clone();
+        let mut caps = sim.capabilities().clone();
+        caps.probe.as_mut().unwrap().hold_pos = None;
+        let drv = Arc::new(LegacyRobotAdapter::new(sim, caps));
+        let report = run_driver_suite(drv, move |dt| s.advance(dt)).await;
+        assert!(
+            report
+                .skipped()
+                .iter()
+                .any(|(check, _)| *check == "cancel_hold_drift"),
+            "missing hold_pos must record Skipped(cancel_hold_drift): {report:?}"
+        );
+        assert!(!report.passed().contains(&"cancel_hold_drift"));
+    }
+
+    #[tokio::test]
+    #[should_panic(expected = "probe.hold_pos")]
+    async fn declared_hold_pos_missing_from_state_fails_drift_check() {
+        let sim = manual_sim();
+        let s = sim.clone();
+        let mut caps = sim.capabilities().clone();
+        caps.probe.as_mut().unwrap().hold_pos = Some("/nonexistent/pos".into());
+        let drv = Arc::new(LegacyRobotAdapter::new(sim, caps));
+        let _ = run_driver_suite(drv, move |dt| s.advance(dt)).await;
+    }
+
+    #[tokio::test]
     async fn sim_fault_unconfirmed_cancel_locks_out_runner() {
         let sim = manual_sim();
         let s1 = sim.clone();
         let s2 = sim.clone();
         let s3 = sim.clone();
-        let drv = Arc::new(LegacyRobotAdapter::g1d(sim, "sim", true));
         unconfirmed_cancel_locks_out_runner(
-            drv,
+            sim,
             move || {
                 s1.set_faults(Faults {
                     refuse_cancel: true,
@@ -580,9 +633,8 @@ mod tests {
         let sim = manual_sim();
         let s1 = sim.clone();
         let s2 = sim.clone();
-        let drv = Arc::new(LegacyRobotAdapter::g1d(sim, "sim", true));
         missing_goal_status_fails_closed(
-            drv,
+            sim,
             move || {
                 s1.set_faults(Faults {
                     missing_goal: true,
@@ -600,9 +652,8 @@ mod tests {
         let s1 = sim.clone();
         let s2 = sim.clone();
         let s3 = sim.clone();
-        let drv = Arc::new(LegacyRobotAdapter::g1d(sim, "sim", true));
         robot_loss_stops_outgoing_commands(
-            drv,
+            sim,
             move || {
                 s1.set_faults(Faults {
                     lost: true,
@@ -618,10 +669,11 @@ mod tests {
     #[tokio::test]
     async fn fake_passes_driver_conformance_suite() {
         let fake = Arc::new(Fake::default());
-        let drv = Arc::new(LegacyRobotAdapter::g1d(fake, "fake", false));
-        let report = run_driver_suite(drv, |_| {}).await;
+        let report = run_driver_suite(fake, |_| {}).await;
+        // Fake::state() returns an empty object and Fake::capabilities() has hold_pos=None.
         assert_eq!(report.passed().len(), 5);
-        assert!(report.skipped().is_empty());
+        assert_eq!(report.skipped().len(), 1);
+        assert_eq!(report.skipped()[0].0, "cancel_hold_drift");
     }
 
     #[tokio::test]
@@ -629,9 +681,8 @@ mod tests {
         let fake = Arc::new(Fake::default());
         let f1 = fake.clone();
         let f2 = fake.clone();
-        let drv = Arc::new(LegacyRobotAdapter::g1d(fake, "fake", false));
         unconfirmed_cancel_locks_out_runner(
-            drv,
+            fake,
             move || f1.refuse_cancel.store(true, Ordering::SeqCst),
             move || f2.refuse_cancel.store(false, Ordering::SeqCst),
             |_| {},
@@ -643,9 +694,8 @@ mod tests {
     async fn fake_fault_missing_goal_status_fails_closed() {
         let fake = Arc::new(Fake::default());
         let f1 = fake.clone();
-        let drv = Arc::new(LegacyRobotAdapter::g1d(fake, "fake", false));
         missing_goal_status_fails_closed(
-            drv,
+            fake,
             move || f1.goal_errors.store(10, Ordering::SeqCst),
             |_| {},
         )
@@ -657,9 +707,8 @@ mod tests {
         let fake = Arc::new(Fake::default());
         let f1 = fake.clone();
         let f2 = fake.clone();
-        let drv = Arc::new(LegacyRobotAdapter::g1d(fake, "fake", false));
         robot_loss_stops_outgoing_commands(
-            drv,
+            fake,
             move || f1.lost.store(true, Ordering::SeqCst),
             move || f2.commands(),
             |_| {},

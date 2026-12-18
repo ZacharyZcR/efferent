@@ -14,13 +14,14 @@ use super::reset::{self, SceneReset};
 use super::{ASK, Case, Limits, Record};
 use crate::Error;
 use crate::approval::Approver;
-use crate::driver::{Driver, LegacyRobotAdapter};
+use crate::driver::{Capabilities, Driver, Observation};
 use crate::log::Log;
 use crate::model::{Chat, Model};
-use crate::robot::{Arm, Camera, GoalState, Robot, SceneObject};
+use crate::robot::{Arm, GoalState, SceneObject};
 use crate::runner::Runner;
 use crate::session::{Ctx, Heard, Session};
 use crate::sim::SimRobot;
+use crate::vision::Snapshot;
 
 /// Longest wait for the pick to reach the case's phase.
 const PHASE_DEADLINE: Duration = Duration::from_secs(120);
@@ -43,9 +44,9 @@ impl Resetter {
         }
     }
 
-    pub async fn prepare<R: Robot>(&self, robot: &R) -> Result<(), Error> {
+    pub async fn prepare<D: Driver>(&self, driver: &D) -> Result<(), Error> {
         match self {
-            Resetter::Launcher(r) => reset::prepare(robot, r).await,
+            Resetter::Launcher(r) => reset::prepare(driver, r).await,
             Resetter::Sim(sim) => {
                 sim.reset_scene();
                 Ok(())
@@ -54,9 +55,9 @@ impl Resetter {
     }
 }
 
-pub struct Bench<R, M = Chat> {
+pub struct Bench<D, M = Chat> {
     /// The runtime's driver for the backend under test; it has the arms for the whole run.
-    pub robot: Arc<R>,
+    pub robot: Arc<D>,
     /// `launcher`, `dds` or `sim`, noted in every trial log.
     pub backend: &'static str,
     pub reset: Resetter,
@@ -66,7 +67,7 @@ pub struct Bench<R, M = Chat> {
     pub out: PathBuf,
 }
 
-pub async fn run<R: Robot, M: Model + Clone>(bench: &Bench<R, M>, n: usize, case: Case) -> Record {
+pub async fn run<D: Driver, M: Model + Clone>(bench: &Bench<D, M>, n: usize, case: Case) -> Record {
     let began = Instant::now();
     let log = bench.out.join(format!("trial-{n:03}.jsonl"));
     let mut record = Record {
@@ -114,8 +115,8 @@ struct Evidence {
     rise: BTreeMap<String, f64>,
 }
 
-async fn session<R: Robot, M: Model + Clone>(
-    bench: &Bench<R, M>,
+async fn session<D: Driver, M: Model + Clone>(
+    bench: &Bench<D, M>,
     case: Case,
     log_path: &Path,
 ) -> Result<Evidence, String> {
@@ -128,8 +129,7 @@ async fn session<R: Robot, M: Model + Clone>(
         sent: Mutex::default(),
     });
     let (events_tx, events_rx) = mpsc::unbounded_channel();
-    let driver = Arc::new(LegacyRobotAdapter::g1d(robot.clone(), bench.backend, true));
-    let runner = Arc::new(Runner::new(driver, events_tx));
+    let runner = Arc::new(Runner::new(robot.clone(), events_tx));
     let ctx = Arc::new(Ctx::new(
         robot.clone(),
         runner.clone(),
@@ -238,8 +238,8 @@ async fn feed<D: Driver>(
 /// TCP samples from `settle_s` after the interrupt on, read past the
 /// recorder so they are not counted as commands. Not started before the
 /// interrupt, so the hold measurement has the driver to itself.
-async fn sample<R: Robot>(
-    robot: Arc<R>,
+async fn sample<D: Driver>(
+    robot: Arc<D>,
     t0: Instant,
     interrupted: Arc<OnceLock<f64>>,
     settle_s: f64,
@@ -251,7 +251,10 @@ async fn sample<R: Robot>(
         if interrupted.get().is_none_or(|&t| now < t + settle_s) {
             continue;
         }
-        let Ok(state) = robot.state().await else {
+        let Ok(obs) = robot.observe("state", json!({})).await else {
+            continue;
+        };
+        let Ok(state) = obs.into_json() else {
             continue;
         };
         if let (Ok(left), Ok(right)) = (
@@ -265,10 +268,16 @@ async fn sample<R: Robot>(
 }
 
 /// Ground-truth height of each watched object, by name.
-async fn heights<R: Robot>(robot: &R) -> Result<BTreeMap<String, f64>, Error> {
+async fn heights<D: Driver>(driver: &D) -> Result<BTreeMap<String, f64>, Error> {
     let mut out = BTreeMap::new();
     for word in WATCHED {
-        for o in robot.find(word).await? {
+        let val = driver
+            .observe("find", json!({ "query": word }))
+            .await?
+            .into_json()?;
+        let objs: Vec<SceneObject> =
+            serde_json::from_value(val).map_err(|_| Error::new("heights: invalid find output"))?;
+        for o in objs {
             out.insert(o.name, o.pos_base[2]);
         }
     }
@@ -283,15 +292,15 @@ fn read_log(path: &Path) -> Result<Vec<Value>, String> {
         .collect())
 }
 
-/// The runtime's robot, with every motion command noted on the session log
+/// The runtime's driver, with every motion command noted on the session log
 /// clock. Reads pass straight through.
-struct Recorder<R> {
-    inner: Arc<R>,
+struct Recorder<D> {
+    inner: Arc<D>,
     t0: Instant,
     sent: Mutex<Vec<Sent>>,
 }
 
-impl<R> Recorder<R> {
+impl<D> Recorder<D> {
     fn note(&self, what: &'static str, arm: Arm, pos: Option<[f64; 3]>) {
         let t = self.t0.elapsed().as_secs_f64();
         let arm = arm.name();
@@ -299,10 +308,32 @@ impl<R> Recorder<R> {
     }
 }
 
-impl<R: Robot> Robot for Recorder<R> {
-    async fn move_ee(&self, arm: Arm, pos: [f64; 3], quat_xyzw: [f64; 4]) -> Result<String, Error> {
-        self.note("move_ee", arm, Some(pos));
-        self.inner.move_ee(arm, pos, quat_xyzw).await
+impl<D: Driver> Driver for Recorder<D> {
+    fn capabilities(&self) -> &Capabilities {
+        self.inner.capabilities()
+    }
+
+    async fn start(&self, command: &str, args: Value) -> Result<String, Error> {
+        match command {
+            "move_ee" => {
+                if let (Ok(arm), Ok(pos)) = (
+                    serde_json::from_value::<Arm>(args["arm"].clone()),
+                    serde_json::from_value::<[f64; 3]>(args["pos"].clone()),
+                ) {
+                    self.note("move_ee", arm, Some(pos));
+                }
+            }
+            "grip" => {
+                if let (Ok(arm), Some(close)) = (
+                    serde_json::from_value::<Arm>(args["arm"].clone()),
+                    args["close"].as_bool(),
+                ) {
+                    self.note(if close { "close" } else { "open" }, arm, None);
+                }
+            }
+            _ => {}
+        }
+        self.inner.start(command, args).await
     }
 
     async fn goal(&self, id: &str, wait: Duration) -> Result<GoalState, Error> {
@@ -313,28 +344,15 @@ impl<R: Robot> Robot for Recorder<R> {
         self.inner.cancel_goal(id).await
     }
 
-    async fn grip(&self, arm: Arm, close: bool) -> Result<String, Error> {
-        self.note(if close { "close" } else { "open" }, arm, None);
-        self.inner.grip(arm, close).await
-    }
-
-    async fn drive(&self, forward_m: f64, turn_rad: f64) -> Result<String, Error> {
-        self.inner.drive(forward_m, turn_rad).await
-    }
-
-    async fn find(&self, query: &str) -> Result<Vec<SceneObject>, Error> {
-        self.inner.find(query).await
-    }
-
-    async fn state(&self) -> Result<Value, Error> {
-        self.inner.state().await
-    }
-
-    async fn image(&self, camera: Camera) -> Result<Vec<u8>, Error> {
-        self.inner.image(camera).await
+    async fn observe(&self, what: &str, args: Value) -> Result<Observation, Error> {
+        self.inner.observe(what, args).await
     }
 
     async fn alive(&self) -> Result<(), Error> {
         self.inner.alive().await
+    }
+
+    async fn locate(&self, object: &str, snaps: &[Snapshot]) -> Result<[f64; 3], Error> {
+        self.inner.locate(object, snaps).await
     }
 }

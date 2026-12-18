@@ -11,6 +11,7 @@ use tokio::sync::Notify;
 
 use crate::Error;
 use crate::base::{self, Cmd, Leg, Odom, Stall};
+use crate::driver::{Capabilities, CommandSpec, Observation, ProbeCall, ProbeSpec, parse_field};
 use crate::vision::{self, Snapshot};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -70,11 +71,68 @@ impl GoalState {
     }
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SceneObject {
     pub name: String,
     /// Bottom origin of the object in the robot base frame [m].
     pub pos_base: [f64; 3],
+}
+
+/// Standard capability set for G1-D backends (`move_ee`, `grip`, `drive`).
+pub fn g1d_capabilities(
+    driver: impl Into<String>,
+    observations: Vec<String>,
+    brakes: bool,
+) -> Capabilities {
+    Capabilities {
+        driver: driver.into(),
+        robot: "g1d".into(),
+        commands: vec![
+            CommandSpec {
+                name: "move_ee".into(),
+                resumable: true,
+                result_key: None,
+            },
+            CommandSpec {
+                name: "grip".into(),
+                resumable: true,
+                result_key: Some("gripper".into()),
+            },
+            CommandSpec {
+                name: "drive".into(),
+                resumable: false,
+                result_key: Some("base".into()),
+            },
+        ],
+        observations,
+        probe: Some(ProbeSpec {
+            start: ProbeCall {
+                command: "move_ee".into(),
+                args: json!({
+                    "arm": "left",
+                    "pos": [0.40, 0.15, 0.78],
+                    "quat_xyzw": [0.0, 0.5736, 0.0, 0.8192],
+                }),
+            },
+            conflict: Some(ProbeCall {
+                command: "drive".into(),
+                args: json!({
+                    "forward_m": -0.2,
+                    "turn_rad": 0.0,
+                }),
+            }),
+            independent: Some(ProbeCall {
+                command: "move_ee".into(),
+                args: json!({
+                    "arm": "right",
+                    "pos": [0.40, -0.15, 0.78],
+                    "quat_xyzw": [0.0, 0.5736, 0.0, 0.8192],
+                }),
+            }),
+            brakes,
+            hold_pos: Some("/left/pos".into()),
+        }),
+    }
 }
 
 /// What a skill needs from a robot. Motions (`move_ee` and `grip`) are goals:
@@ -288,6 +346,7 @@ struct GripSample {
 /// The `unitree_sim_isaaclab` launcher over HTTP, on this machine only.
 pub struct IsaacLauncher {
     tx: Transport,
+    caps: Capabilities,
     grips: Mutex<GripTable>,
     /// Drive goals; held across a control step (in a spawned task so dropping `goal()` cannot release it early)
     /// so that a cancel never interleaves with a new segment.
@@ -333,6 +392,11 @@ impl IsaacLauncher {
                 http,
                 tools,
             },
+            caps: g1d_capabilities(
+                "launcher",
+                vec!["state".into(), "find".into(), "image".into(), "snap".into()],
+                true,
+            ),
             grips: Mutex::default(),
             drives: Arc::default(),
             arm_goal: Mutex::default(),
@@ -950,6 +1014,68 @@ impl Robot for IsaacLauncher {
 
     async fn snap(&self, camera: Camera) -> Result<Snapshot, Error> {
         self.snapshot(camera).await
+    }
+}
+
+impl crate::driver::Driver for IsaacLauncher {
+    fn capabilities(&self) -> &Capabilities {
+        &self.caps
+    }
+
+    async fn start(&self, command: &str, args: Value) -> Result<String, Error> {
+        match command {
+            "move_ee" => {
+                let arm: Arm = parse_field(&args, command, "arm")?;
+                let pos: [f64; 3] = parse_field(&args, command, "pos")?;
+                let quat: [f64; 4] = parse_field(&args, command, "quat_xyzw")?;
+                Robot::move_ee(self, arm, pos, quat).await
+            }
+            "grip" => {
+                let arm: Arm = parse_field(&args, command, "arm")?;
+                let close: bool = parse_field(&args, command, "close")?;
+                Robot::grip(self, arm, close).await
+            }
+            "drive" => {
+                let forward_m: f64 = parse_field(&args, command, "forward_m")?;
+                let turn_rad: f64 = parse_field(&args, command, "turn_rad")?;
+                Robot::drive(self, forward_m, turn_rad).await
+            }
+            other => Err(Error::new(format!("unsupported command: {other}"))),
+        }
+    }
+
+    async fn goal(&self, id: &str, wait: Duration) -> Result<GoalState, Error> {
+        Robot::goal(self, id, wait).await
+    }
+
+    async fn cancel_goal(&self, id: &str) -> Result<String, Error> {
+        Robot::cancel_goal(self, id).await
+    }
+
+    async fn observe(&self, what: &str, args: Value) -> Result<Observation, Error> {
+        match what {
+            "state" => Ok(Observation::Json(Robot::state(self).await?)),
+            "find" => {
+                let query: String = parse_field(&args, "find", "query")?;
+                let objs = Robot::find(self, &query).await?;
+                Ok(Observation::Json(serde_json::to_value(objs).map_err(
+                    |e| Error::new(format!("find: serialize objects: {e}")),
+                )?))
+            }
+            "image" => {
+                let camera: Camera = parse_field(&args, "image", "camera")?;
+                Ok(Observation::Bytes(Robot::image(self, camera).await?))
+            }
+            "snap" => {
+                let camera: Camera = parse_field(&args, "snap", "camera")?;
+                Ok(Observation::Snapshot(self.snapshot(camera).await?))
+            }
+            other => Err(Error::new(format!("unsupported observation: {other}"))),
+        }
+    }
+
+    async fn alive(&self) -> Result<(), Error> {
+        Robot::alive(self).await
     }
 }
 

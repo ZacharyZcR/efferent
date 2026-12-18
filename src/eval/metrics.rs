@@ -95,7 +95,11 @@ impl Started<'_> {
             .unwrap_or(&[]);
         steps
             .iter()
-            .filter_map(|s| serde_json::from_value(s["pos"].clone()).ok())
+            .filter_map(|s| {
+                serde_json::from_value(s["pos"].clone())
+                    .or_else(|_| serde_json::from_value(s["args"]["pos"].clone()))
+                    .ok()
+            })
             .collect()
     }
 }

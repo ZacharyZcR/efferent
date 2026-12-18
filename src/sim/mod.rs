@@ -15,9 +15,10 @@ use tokio::sync::Notify;
 
 use crate::Error;
 use crate::base::{self, Cmd, Leg, Odom, Stall};
+use crate::driver::{Capabilities, Observation, parse_field};
 use crate::kin::Pose;
 use crate::pack::g1d_supermarket::skills;
-use crate::robot::{Arm, Camera, GoalState, Robot, SceneObject};
+use crate::robot::{Arm, Camera, GoalState, Robot, SceneObject, g1d_capabilities};
 
 /// Fixed integration step [s] so stepping 1.0 s once or 100 × 10 ms yields the same trajectory.
 const DT: f64 = 0.01;
@@ -580,9 +581,10 @@ impl World {
     }
 }
 
-/// Deterministic in-process simulator implementing [`Robot`].
+/// Deterministic in-process simulator implementing [`Driver`].
 pub struct SimRobot {
     clock: Clock,
+    caps: Capabilities,
     world: Mutex<World>,
 }
 
@@ -596,6 +598,7 @@ impl SimRobot {
     pub fn with_clock(clock: Clock, objects: Vec<SimObject>) -> Self {
         Self {
             clock,
+            caps: g1d_capabilities("sim", vec!["state".into(), "find".into()], true),
             world: Mutex::new(World::new(objects)),
         }
     }
@@ -872,6 +875,60 @@ impl Robot for SimRobot {
     }
 }
 
+impl crate::driver::Driver for SimRobot {
+    fn capabilities(&self) -> &Capabilities {
+        &self.caps
+    }
+
+    async fn start(&self, command: &str, args: Value) -> Result<String, Error> {
+        match command {
+            "move_ee" => {
+                let arm: Arm = parse_field(&args, command, "arm")?;
+                let pos: [f64; 3] = parse_field(&args, command, "pos")?;
+                let quat: [f64; 4] = parse_field(&args, command, "quat_xyzw")?;
+                Robot::move_ee(self, arm, pos, quat).await
+            }
+            "grip" => {
+                let arm: Arm = parse_field(&args, command, "arm")?;
+                let close: bool = parse_field(&args, command, "close")?;
+                Robot::grip(self, arm, close).await
+            }
+            "drive" => {
+                let forward_m: f64 = parse_field(&args, command, "forward_m")?;
+                let turn_rad: f64 = parse_field(&args, command, "turn_rad")?;
+                Robot::drive(self, forward_m, turn_rad).await
+            }
+            other => Err(Error::new(format!("unsupported command: {other}"))),
+        }
+    }
+
+    async fn goal(&self, id: &str, wait: Duration) -> Result<GoalState, Error> {
+        Robot::goal(self, id, wait).await
+    }
+
+    async fn cancel_goal(&self, id: &str) -> Result<String, Error> {
+        Robot::cancel_goal(self, id).await
+    }
+
+    async fn observe(&self, what: &str, args: Value) -> Result<Observation, Error> {
+        match what {
+            "state" => Ok(Observation::Json(Robot::state(self).await?)),
+            "find" => {
+                let query: String = parse_field(&args, "find", "query")?;
+                let objs = Robot::find(self, &query).await?;
+                Ok(Observation::Json(serde_json::to_value(objs).map_err(
+                    |e| Error::new(format!("find: serialize objects: {e}")),
+                )?))
+            }
+            other => Err(Error::new(format!("sim: unsupported observation: {other}"))),
+        }
+    }
+
+    async fn alive(&self) -> Result<(), Error> {
+        Robot::alive(self).await
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -889,12 +946,7 @@ mod tests {
             let before = sim.find("tangerine").await.unwrap()[0].pos_base[2];
             let plan = skills::pick(&*sim, "tangerine").await.unwrap();
             let (tx, mut rx) = mpsc::unbounded_channel();
-            let driver = Arc::new(crate::driver::LegacyRobotAdapter::g1d(
-                sim.clone(),
-                "sim",
-                true,
-            ));
-            let runner = Runner::new(driver, tx);
+            let runner = Runner::new(sim.clone(), tx);
             let job = runner.start(runner.epoch(), plan).unwrap();
             // Step deterministically until the pick finishes.
             let outcome = loop {
@@ -1049,12 +1101,7 @@ mod tests {
         let apple_z0 = sim.find("apple").await.unwrap()[0].pos_base[2];
         let plan = skills::pick(&*sim, "apple").await.unwrap();
         let (tx, mut rx) = mpsc::unbounded_channel();
-        let driver = Arc::new(crate::driver::LegacyRobotAdapter::g1d(
-            sim.clone(),
-            "sim",
-            true,
-        ));
-        let runner = Runner::new(driver, tx);
+        let runner = Runner::new(sim.clone(), tx);
         let job = runner.start(runner.epoch(), plan).unwrap();
         loop {
             if let Ok(Event::Ended { job: j, outcome }) = rx.try_recv()

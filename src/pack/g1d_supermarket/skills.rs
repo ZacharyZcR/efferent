@@ -3,42 +3,119 @@
 use serde_json::{Value, json};
 
 use crate::Error;
-use crate::robot::{Arm, Camera, Robot};
+use crate::base;
+use crate::driver::Driver;
+use crate::robot::{Arm, Camera, SceneObject};
 pub use crate::skill::{Action, Plan, Step};
 
 /// Where a TCP may be sent, in the base frame [m]: in front of the robot,
 /// between the counter top and head height.
 pub const WORKSPACE: [(f64, f64); 3] = [(0.20, 0.70), (-0.45, 0.45), (0.62, 1.10)];
 
+fn check_g1d_step(step: &Step) -> Result<(), String> {
+    let Action::Command { command, args, .. } = &step.action else {
+        return Ok(());
+    };
+    match command.as_str() {
+        "move_ee" => {
+            let pos: [f64; 3] = serde_json::from_value(args["pos"].clone())
+                .map_err(|_| "move_ee: invalid position".to_string())?;
+            for (axis, (v, (lo, hi))) in pos.iter().zip(WORKSPACE).enumerate() {
+                if !(lo..=hi).contains(v) {
+                    return Err(format!(
+                        "{}={v} is outside [{lo}, {hi}]",
+                        ["x", "y", "z"][axis]
+                    ));
+                }
+            }
+            let quat: [f64; 4] = serde_json::from_value(args["quat_xyzw"].clone())
+                .map_err(|_| "move_ee: invalid quaternion".to_string())?;
+            let norm = quat.iter().map(|q| q * q).sum::<f64>().sqrt();
+            if (norm - 1.0).abs() >= 0.02 || norm.is_nan() {
+                return Err(format!("quaternion norm {norm} is not 1"));
+            }
+            Ok(())
+        }
+        "drive" => {
+            if step.contact_ok_mm.is_some() {
+                return Err("only a motion can stop short on contact".into());
+            }
+            let forward_m = args["forward_m"]
+                .as_f64()
+                .ok_or_else(|| "drive: invalid forward_m".to_string())?;
+            let turn_rad = args["turn_rad"]
+                .as_f64()
+                .ok_or_else(|| "drive: invalid turn_rad".to_string())?;
+            base::check(forward_m, turn_rad)
+        }
+        _ => {
+            if step.contact_ok_mm.is_some() {
+                return Err("only a motion can stop short on contact".into());
+            }
+            Ok(())
+        }
+    }
+}
+
 fn plan(kind: &'static str, steps: Vec<Step>, info: Value) -> Result<Plan, Error> {
-    Plan::in_workspace(kind, steps, info, WORKSPACE)
+    for step in &steps {
+        check_g1d_step(step)
+            .map_err(|why| Error::new(format!("{kind}, step {}: {why}", step.phase)))?;
+    }
+    Plan::new(kind, steps, info)
 }
 
 fn mv(phase: &'static str, arm: Arm, pos: [f64; 3], quat_xyzw: [f64; 4]) -> Step {
     Step {
         phase,
-        action: Action::Move {
-            arm,
-            pos,
-            quat_xyzw,
+        action: Action::Command {
+            command: "move_ee".into(),
+            args: json!({
+                "arm": arm,
+                "pos": pos,
+                "quat_xyzw": quat_xyzw,
+            }),
+            description: format!(
+                "move {} arm to [{:.3}, {:.3}, {:.3}]",
+                arm.name(),
+                pos[0],
+                pos[1],
+                pos[2]
+            ),
         },
         contact_ok_mm: None,
+        contact_err_key: None,
     }
 }
 
 fn grip(phase: &'static str, arm: Arm, close: bool) -> Step {
     Step {
         phase,
-        action: Action::Grip { arm, close },
+        action: Action::Command {
+            command: "grip".into(),
+            args: json!({
+                "arm": arm,
+                "close": close,
+            }),
+            description: format!(
+                "{} {} gripper",
+                if close { "close" } else { "open" },
+                arm.name()
+            ),
+        },
         contact_ok_mm: None,
+        contact_err_key: None,
     }
 }
 
 fn snap(phase: &'static str, camera: Camera) -> Step {
     Step {
         phase,
-        action: Action::Snap { camera },
+        action: Action::Snap {
+            camera: camera.name().to_string(),
+        },
         contact_ok_mm: None,
+        contact_err_key: None,
     }
 }
 
@@ -49,6 +126,7 @@ fn locate(object: &str) -> Step {
             object: object.to_string(),
         },
         contact_ok_mm: None,
+        contact_err_key: None,
     }
 }
 
@@ -177,6 +255,7 @@ fn grasp(object: &str, arm: Arm, centre: [f64; 3]) -> Result<Plan, Error> {
     let back = |k: f64| [0, 1, 2].map(|i| g[i] - k * APPROACH[i]);
     let mut descent = mv("grasp", arm, g, Q70);
     descent.contact_ok_mm = Some(GRASP_CONTACT_OK_MM);
+    descent.contact_err_key = Some(arm.name().to_string());
     let steps = vec![
         mv("approach", arm, back(0.04), Q70),
         descent,
@@ -193,7 +272,7 @@ fn grasp(object: &str, arm: Arm, centre: [f64; 3]) -> Result<Plan, Error> {
 }
 
 /// Find the object (read only), then plan. Nothing moves here.
-pub async fn pick<R: Robot>(robot: &R, object: &str) -> Result<Plan, Error> {
+pub async fn pick<D: Driver>(driver: &D, object: &str) -> Result<Plan, Error> {
     if object.is_empty()
         || object.len() > 32
         || !object.bytes().all(|b| b.is_ascii_lowercase() || b == b'_')
@@ -202,8 +281,9 @@ pub async fn pick<R: Robot>(robot: &R, object: &str) -> Result<Plan, Error> {
             "pick: object must be a lowercase name such as apple or tangerine",
         ));
     }
-    if robot.sees() {
-        let state = robot.state().await?;
+    let sees = driver.capabilities().supports_observation("locate");
+    if sees {
+        let state = driver.observe("state", json!({})).await?.into_json()?;
         let hiding: Vec<Arm> = [Arm::Left, Arm::Right]
             .into_iter()
             .filter(|a| !out_of_view(&state[a.name()]))
@@ -212,14 +292,19 @@ pub async fn pick<R: Robot>(robot: &R, object: &str) -> Result<Plan, Error> {
             return head_view(object, &hiding);
         }
     }
-    let found = robot.find(object).await?;
+    let found_val = driver
+        .observe("find", json!({ "query": object }))
+        .await?
+        .into_json()?;
+    let found: Vec<SceneObject> =
+        serde_json::from_value(found_val).map_err(|_| Error::new("pick: invalid find response"))?;
     // The near one; the far row is out of reach.
     let target = found
         .iter()
         .filter(|o| !o.name.contains("basket"))
         .min_by(|a, b| a.pos_base[0].total_cmp(&b.pos_base[0]))
         .ok_or_else(|| Error::new(format!("pick: no {object} found")))?;
-    if robot.sees() {
+    if sees {
         let b = target.pos_base;
         return wrist_views(object, [b[0], b[1], b[2] + half_height(object)]);
     }
@@ -259,11 +344,20 @@ pub fn drive(forward_m: f64, turn_rad: f64) -> Result<Plan, Error> {
         "drive",
         vec![Step {
             phase: "drive",
-            action: Action::Drive {
-                forward_m,
-                turn_rad,
+            action: Action::Command {
+                command: "drive".into(),
+                args: json!({
+                    "forward_m": forward_m,
+                    "turn_rad": turn_rad,
+                }),
+                description: format!(
+                    "turn the base {:.1} deg, then drive {:.3} m",
+                    turn_rad.to_degrees(),
+                    forward_m
+                ),
             },
             contact_ok_mm: None,
+            contact_err_key: None,
         }],
         json!({"forward_m": forward_m, "turn_rad": turn_rad}),
     )
@@ -291,8 +385,10 @@ mod tests {
         let moves: Vec<[f64; 3]> = plan
             .steps()
             .iter()
-            .filter_map(|s| match s.action {
-                Action::Move { pos, .. } => Some(pos),
+            .filter_map(|s| match &s.action {
+                Action::Command { command, args, .. } if command == "move_ee" => {
+                    serde_json::from_value(args["pos"].clone()).ok()
+                }
                 _ => None,
             })
             .collect();
@@ -343,7 +439,7 @@ mod tests {
             assert!(
                 plan.steps()
                     .iter()
-                    .all(|s| !matches!(s.action, Action::Grip { .. })),
+                    .all(|s| s.command_name() != Some("grip")),
                 "home must not open or close the gripper: {:?}",
                 plan.steps()
             );

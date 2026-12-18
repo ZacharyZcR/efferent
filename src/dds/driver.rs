@@ -30,9 +30,10 @@ use super::msg::{
 use super::rig::{Rig, moved};
 use crate::Error;
 use crate::base::{self, Cmd, Leg, Odom, Stall};
+use crate::driver::{Capabilities, Observation, parse_field};
 use crate::kin::Pose;
 use crate::log::Log;
-use crate::robot::{Arm, Camera, GoalState, IsaacLauncher, Robot, SceneObject};
+use crate::robot::{Arm, Camera, GoalState, IsaacLauncher, Robot, SceneObject, g1d_capabilities};
 use crate::teleimager::Teleimager;
 use crate::vision::Snapshot;
 
@@ -970,6 +971,7 @@ impl Core {
 
 pub struct DdsRobot {
     core: Arc<Mutex<Core>>,
+    caps: Capabilities,
     stop: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
     perception: Option<IsaacLauncher>,
@@ -1028,19 +1030,39 @@ impl DdsRobot {
                 .spawn(move || fast_loop(bus, core, stop, trace))
                 .map_err(|e| Error::new(format!("cannot start the fast loop: {e}")))?
         };
-        Ok(Self {
+        let mut robot = Self {
             core,
+            caps: g1d_capabilities("dds", vec!["state".into()], true),
             stop,
             thread: Some(thread),
             perception,
             camera: None,
             rig: None,
-        })
+        };
+        robot.refresh_caps();
+        Ok(robot)
+    }
+
+    fn refresh_caps(&mut self) {
+        let mut obs = vec!["state".to_string()];
+        if self.perception.is_some() {
+            obs.push("find".into());
+            obs.push("image".into());
+            obs.push("snap".into());
+        }
+        if self.camera.is_some() && !obs.iter().any(|o| o == "image") {
+            obs.push("image".into());
+        }
+        if self.camera.is_some() && self.rig.is_some() && !obs.iter().any(|o| o == "snap") {
+            obs.push("snap".into());
+        }
+        self.caps = g1d_capabilities("dds", obs, true);
     }
 
     /// Read camera frames from teleimager instead of the launcher (`None`: from the launcher).
     pub fn with_camera(mut self, camera: Option<Teleimager>) -> Self {
         self.camera = camera;
+        self.refresh_caps();
         self
     }
 
@@ -1048,6 +1070,7 @@ impl DdsRobot {
     /// instead of asking the launcher.
     pub fn with_rig(mut self, rig: Option<Rig>) -> Self {
         self.rig = rig;
+        self.refresh_caps();
         self
     }
 
@@ -1261,6 +1284,68 @@ impl Robot for DdsRobot {
     /// Fresh robot state and no fault: the same check the driver makes before it commands anything.
     async fn alive(&self) -> Result<(), Error> {
         self.core().ready()
+    }
+}
+
+impl crate::driver::Driver for DdsRobot {
+    fn capabilities(&self) -> &Capabilities {
+        &self.caps
+    }
+
+    async fn start(&self, command: &str, args: Value) -> Result<String, Error> {
+        match command {
+            "move_ee" => {
+                let arm: Arm = parse_field(&args, command, "arm")?;
+                let pos: [f64; 3] = parse_field(&args, command, "pos")?;
+                let quat: [f64; 4] = parse_field(&args, command, "quat_xyzw")?;
+                Robot::move_ee(self, arm, pos, quat).await
+            }
+            "grip" => {
+                let arm: Arm = parse_field(&args, command, "arm")?;
+                let close: bool = parse_field(&args, command, "close")?;
+                Robot::grip(self, arm, close).await
+            }
+            "drive" => {
+                let forward_m: f64 = parse_field(&args, command, "forward_m")?;
+                let turn_rad: f64 = parse_field(&args, command, "turn_rad")?;
+                Robot::drive(self, forward_m, turn_rad).await
+            }
+            other => Err(Error::new(format!("unsupported command: {other}"))),
+        }
+    }
+
+    async fn goal(&self, id: &str, wait: Duration) -> Result<GoalState, Error> {
+        Robot::goal(self, id, wait).await
+    }
+
+    async fn cancel_goal(&self, id: &str) -> Result<String, Error> {
+        Robot::cancel_goal(self, id).await
+    }
+
+    async fn observe(&self, what: &str, args: Value) -> Result<Observation, Error> {
+        match what {
+            "state" => Ok(Observation::Json(Robot::state(self).await?)),
+            "find" => {
+                let query: String = parse_field(&args, "find", "query")?;
+                let objs = Robot::find(self, &query).await?;
+                Ok(Observation::Json(serde_json::to_value(objs).map_err(
+                    |e| Error::new(format!("find: serialize objects: {e}")),
+                )?))
+            }
+            "image" => {
+                let camera: Camera = parse_field(&args, "image", "camera")?;
+                Ok(Observation::Bytes(Robot::image(self, camera).await?))
+            }
+            "snap" => {
+                let camera: Camera = parse_field(&args, "snap", "camera")?;
+                Ok(Observation::Snapshot(Robot::snap(self, camera).await?))
+            }
+            other => Err(Error::new(format!("dds: unsupported observation: {other}"))),
+        }
+    }
+
+    async fn alive(&self) -> Result<(), Error> {
+        Robot::alive(self).await
     }
 }
 

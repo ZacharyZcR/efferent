@@ -6,10 +6,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use serde_json::{Value, json};
 
 use crate::Error;
+use crate::driver::Driver;
 use crate::eval::metrics::Measured;
 use crate::eval::{Kind, Limits};
 use crate::model::Model;
-use crate::robot::Robot;
 
 use super::skills;
 
@@ -49,9 +49,9 @@ pub fn lines(kind: Kind) -> (&'static str, Option<&'static str>) {
 }
 
 /// Verify the produce counter scene has both fruits plannable before running trials.
-pub async fn check_scene<R: Robot>(robot: &R) -> Result<(), Error> {
+pub async fn check_scene<D: Driver>(driver: &D) -> Result<(), Error> {
     for fruit in WATCHED {
-        skills::pick(robot, fruit).await?;
+        skills::pick(driver, fruit).await?;
     }
     Ok(())
 }
@@ -193,9 +193,10 @@ pub mod reset {
     use serde_json::{Value, json};
 
     use crate::Error;
+    use crate::driver::Driver;
     use crate::eval::metrics::dist_mm;
     use crate::pack::g1d_supermarket::skills;
-    use crate::robot::{Arm, Robot};
+    use crate::robot::Arm;
     use crate::skill::{Action, Plan};
 
     pub struct SceneReset {
@@ -269,8 +270,11 @@ pub mod reset {
         let plan = skills::home(arm)?;
         plan.steps()
             .iter()
-            .find_map(|s| match s.action {
-                Action::Move { pos, .. } => Some(pos),
+            .find_map(|s| match &s.action {
+                Action::Move { pos, .. } => Some(*pos),
+                Action::Command { command, args, .. } if command == "move_ee" => {
+                    serde_json::from_value(args["pos"].clone()).ok()
+                }
                 _ => None,
             })
             .ok_or_else(|| Error::new("home has no move"))
@@ -278,12 +282,13 @@ pub mod reset {
 
     /// Open both grippers (dropping anything carried) and bring both arms to rest,
     /// then reset the objects. An arm already within 1 cm of rest is not moved.
-    pub async fn prepare<R: Robot>(robot: &R, reset: &SceneReset) -> Result<(), Error> {
+    pub async fn prepare<D: Driver>(driver: &D, reset: &SceneReset) -> Result<(), Error> {
         for arm in [Arm::Left, Arm::Right] {
-            run_plan(robot, &skills::gripper(arm, false)?, arm).await?;
-            let now = tcp(&robot.state().await?, arm)?;
+            run_plan(driver, &skills::gripper(arm, false)?, arm).await?;
+            let state = driver.observe("state", json!({})).await?.into_json()?;
+            let now = tcp(&state, arm)?;
             if dist_mm(now, rest(arm)?) > 10.0 {
-                run_plan(robot, &skills::home(arm)?, arm).await?;
+                run_plan(driver, &skills::home(arm)?, arm).await?;
             }
         }
         reset.objects().await?;
@@ -293,35 +298,26 @@ pub mod reset {
     }
 
     /// Give the arms back to the launcher after a run on another driver (DDS), which must have stopped
-    /// commanding: grippers open and both arms home through `robot` (the launcher's own driver, whose move_ee
+    /// commanding: grippers open and both arms home through `driver` (the launcher's own driver, whose move_ee
     /// then keeps holding them), objects reset. Unlike [`prepare`], an arm already at rest is moved too: the
     /// launcher only holds an arm it has moved itself.
-    pub async fn hand_back<R: Robot>(robot: &R, reset: &SceneReset) -> Result<(), Error> {
+    pub async fn hand_back<D: Driver>(driver: &D, reset: &SceneReset) -> Result<(), Error> {
         for arm in [Arm::Left, Arm::Right] {
-            run_plan(robot, &skills::gripper(arm, false)?, arm).await?;
-            run_plan(robot, &skills::home(arm)?, arm).await?;
+            run_plan(driver, &skills::gripper(arm, false)?, arm).await?;
+            run_plan(driver, &skills::home(arm)?, arm).await?;
         }
         reset.objects().await
     }
 
-    async fn run_plan<R: Robot>(robot: &R, plan: &Plan, arm: Arm) -> Result<(), Error> {
+    async fn run_plan<D: Driver>(driver: &D, plan: &Plan, arm: Arm) -> Result<(), Error> {
         for step in plan.steps() {
-            let id = match step.action {
-                Action::Grip { arm, close } => robot.grip(arm, close).await?,
-                Action::Move {
-                    arm,
-                    pos,
-                    quat_xyzw,
-                } => robot.move_ee(arm, pos, quat_xyzw).await?,
-                Action::Drive {
-                    forward_m,
-                    turn_rad,
-                } => robot.drive(forward_m, turn_rad).await?,
-                _ => return Err(Error::new("home has only motions, grips and drives")),
+            let Some((cmd, args)) = step.command_call() else {
+                return Err(Error::new("home has only motions, grips and drives"));
             };
-            let mut g = robot.goal(&id, Duration::from_secs(30)).await?;
+            let id = driver.start(cmd, args).await?;
+            let mut g = driver.goal(&id, Duration::from_secs(30)).await?;
             while !g.is_final() {
-                g = robot.goal(&id, Duration::from_secs(30)).await?;
+                g = driver.goal(&id, Duration::from_secs(30)).await?;
             }
             if g.status != "succeeded" {
                 return Err(Error::new(format!(

@@ -16,7 +16,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::Value;
 
 use crate::Error;
 use crate::robot::{Arm, Camera, GoalState, Robot};
@@ -60,6 +60,10 @@ pub struct CommandSpec {
     /// Whether an interrupted goal of this command may be resumed from the
     /// interrupted step (false for relative motions such as `drive`).
     pub resumable: bool,
+    /// Optional key under which `Runner` records this command's last completed
+    /// goal result in `Outcome::Done { result }` (and preserves it across resume).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub result_key: Option<String>,
 }
 
 /// One `(command, args)` call declared by a driver for conformance probing.
@@ -85,6 +89,13 @@ pub struct ProbeSpec {
     /// refuse conflicting starts until braking finishes.
     #[serde(default)]
     pub brakes: bool,
+    /// JSON Pointer into the JSON returned by `observe("state", {})` pointing
+    /// to the `[x, y, z]` TCP position [m] of the actuator moved by `start`
+    /// (for example `"/left/pos"` or `"/tcp/pos"`). When present, conformance
+    /// verifies post-cancel hold drift and fails if the pointer is missing;
+    /// when absent, the drift check is recorded as `Skipped`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hold_pos: Option<String>,
 }
 
 /// Static description of what a [`Driver`] supports.
@@ -109,55 +120,6 @@ impl Capabilities {
 
     pub fn supports_observation(&self, what: &str) -> bool {
         self.observations.iter().any(|o| o == what)
-    }
-
-    /// Standard capability set for G1-D backends (`move_ee`, `grip`, `drive`).
-    pub fn g1d(driver: impl Into<String>, observations: Vec<String>, brakes: bool) -> Self {
-        Self {
-            driver: driver.into(),
-            robot: "g1d".into(),
-            commands: vec![
-                CommandSpec {
-                    name: "move_ee".into(),
-                    resumable: true,
-                },
-                CommandSpec {
-                    name: "grip".into(),
-                    resumable: true,
-                },
-                CommandSpec {
-                    name: "drive".into(),
-                    resumable: false,
-                },
-            ],
-            observations,
-            probe: Some(ProbeSpec {
-                start: ProbeCall {
-                    command: "move_ee".into(),
-                    args: json!({
-                        "arm": "left",
-                        "pos": [0.40, 0.15, 0.78],
-                        "quat_xyzw": [0.0, 0.5736, 0.0, 0.8192],
-                    }),
-                },
-                conflict: Some(ProbeCall {
-                    command: "drive".into(),
-                    args: json!({
-                        "forward_m": -0.2,
-                        "turn_rad": 0.0,
-                    }),
-                }),
-                independent: Some(ProbeCall {
-                    command: "move_ee".into(),
-                    args: json!({
-                        "arm": "right",
-                        "pos": [0.40, -0.15, 0.78],
-                        "quat_xyzw": [0.0, 0.5736, 0.0, 0.8192],
-                    }),
-                }),
-                brakes,
-            }),
-        }
     }
 }
 
@@ -231,7 +193,7 @@ impl<R: Robot> LegacyRobotAdapter<R> {
         }
         Self {
             robot,
-            caps: Capabilities::g1d(driver, observations, brakes),
+            caps: crate::robot::g1d_capabilities(driver, observations, brakes),
         }
     }
 
@@ -240,7 +202,7 @@ impl<R: Robot> LegacyRobotAdapter<R> {
     }
 }
 
-fn parse_field<T: serde::de::DeserializeOwned>(
+pub(crate) fn parse_field<T: serde::de::DeserializeOwned>(
     args: &Value,
     cmd: &str,
     field: &str,
@@ -325,14 +287,27 @@ impl<R: Robot> Driver for LegacyRobotAdapter<R> {
 mod tests {
     use super::*;
     use crate::sim::{Clock, Faults, SimRobot, supermarket_objects};
+    use serde_json::json;
 
     #[test]
     fn capabilities_lookup_and_json_round_trip() {
-        let caps = Capabilities::g1d("sim", vec!["state".into(), "find".into()], true);
+        let caps = crate::robot::g1d_capabilities("sim", vec!["state".into(), "find".into()], true);
         assert!(caps.supports_command("move_ee"));
         assert!(caps.command("move_ee").unwrap().resumable);
         assert!(caps.command("grip").unwrap().resumable);
+        assert_eq!(
+            caps.command("grip").unwrap().result_key.as_deref(),
+            Some("gripper")
+        );
         assert!(!caps.command("drive").unwrap().resumable);
+        assert_eq!(
+            caps.command("drive").unwrap().result_key.as_deref(),
+            Some("base")
+        );
+        assert_eq!(
+            caps.probe.as_ref().unwrap().hold_pos.as_deref(),
+            Some("/left/pos")
+        );
         assert!(!caps.supports_command("move_j"));
         assert!(caps.supports_observation("state"));
         assert!(!caps.supports_observation("locate"));
@@ -348,6 +323,7 @@ mod tests {
             commands: vec![CommandSpec {
                 name: "move_ee".into(),
                 resumable: true,
+                result_key: None,
             }],
             observations: vec!["state".into()],
             probe: Some(ProbeSpec {
@@ -358,6 +334,7 @@ mod tests {
                 conflict: None,
                 independent: None,
                 brakes: false,
+                hold_pos: Some("/tcp/pos".into()),
             }),
         };
         let ur_back: Capabilities =

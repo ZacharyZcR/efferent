@@ -6,7 +6,7 @@ use std::future::Future;
 use serde_json::Value;
 
 use crate::Error;
-use crate::robot::Robot;
+use crate::driver::{Capabilities, Driver};
 use crate::skill::Plan;
 
 pub mod g1d_supermarket;
@@ -29,18 +29,20 @@ pub enum ToolCall<C> {
 pub trait Pack: Send + Sync + 'static {
     type Call: Send + 'static;
 
+    /// Verify that a driver declares every command and observation this pack requires.
+    fn check_driver(&self, caps: &Capabilities) -> Result<(), Error>;
     fn system_prompt(&self) -> &'static str;
     fn tools(&self) -> Value;
     fn parse_call(&self, name: &str, args: Value) -> Result<ToolCall<Self::Call>, String>;
-    fn read<R: Robot>(
+    fn read<D: Driver>(
         &self,
-        robot: &R,
+        driver: &D,
         call: Self::Call,
         images: &mut Vec<Value>,
     ) -> impl Future<Output = String> + Send;
-    fn plan<R: Robot>(
+    fn plan<D: Driver>(
         &self,
-        robot: &R,
+        driver: &D,
         call: Self::Call,
     ) -> impl Future<Output = Result<Plan, Error>> + Send;
 }

@@ -10,6 +10,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use clap::Parser;
 
 use efferent::cli::{ModelArgs, RobotArgs, RobotKind};
+use efferent::driver::Driver;
 #[cfg(feature = "dds")]
 use efferent::eval::reset;
 use efferent::eval::reset::SceneReset;
@@ -17,7 +18,7 @@ use efferent::eval::trial::{self, Bench, Resetter};
 use efferent::eval::{self, Kind, Limits, ScriptedModel, summary};
 use efferent::model::Model;
 use efferent::pack::g1d_supermarket::eval as pack_eval;
-use efferent::robot::{IsaacLauncher, Robot};
+use efferent::robot::IsaacLauncher;
 use efferent::sim::SimRobot;
 
 /// How long the launcher still counts a silent rt/lowcmd writer as active.
@@ -265,8 +266,8 @@ async fn evaluate_sim_parallel<M: Model + Clone>(
     check_strict(&records, strict)
 }
 
-async fn evaluate<R: Robot, M: Model + Clone>(
-    bench: Bench<R, M>,
+async fn evaluate<D: Driver, M: Model + Clone>(
+    bench: Bench<D, M>,
     cases: Vec<eval::Case>,
     limits: &Limits,
     strict: bool,

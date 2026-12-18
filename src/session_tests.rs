@@ -121,12 +121,7 @@ impl<M: Model> Harness<M> {
     fn with_model(robot: Arc<Fake>, model: M) -> Harness<M> {
         static RUN: AtomicUsize = AtomicUsize::new(0);
         let (events_tx, events_rx) = mpsc::unbounded_channel();
-        let driver = Arc::new(crate::driver::LegacyRobotAdapter::g1d(
-            robot.clone(),
-            "fake",
-            false,
-        ));
-        let runner = Arc::new(Runner::new(driver, events_tx));
+        let runner = Arc::new(Runner::new(robot.clone(), events_tx));
         let log = std::env::temp_dir().join(format!(
             "efferent-session-{}-{}.jsonl",
             std::process::id(),
@@ -513,12 +508,7 @@ async fn quit_while_stopping(interrupt: Heard) {
         asked: Mutex::default(),
     };
     let (events_tx, events_rx) = mpsc::unbounded_channel();
-    let driver = Arc::new(crate::driver::LegacyRobotAdapter::g1d(
-        robot.clone(),
-        "fake",
-        false,
-    ));
-    let runner = Arc::new(Runner::new(driver, events_tx));
+    let runner = Arc::new(Runner::new(robot.clone(), events_tx));
     static RUN: AtomicUsize = AtomicUsize::new(0);
     let log = std::env::temp_dir().join(format!(
         "efferent-quit-{}-{}.jsonl",
@@ -851,12 +841,7 @@ async fn resume_requires_approval() {
         asked: Mutex::default(),
     };
     let (events_tx, events_rx) = mpsc::unbounded_channel();
-    let driver = Arc::new(crate::driver::LegacyRobotAdapter::g1d(
-        robot.clone(),
-        "fake",
-        false,
-    ));
-    let runner = Arc::new(Runner::new(driver, events_tx));
+    let runner = Arc::new(Runner::new(robot.clone(), events_tx));
     // Start and stop a pick at `lift` so `runner` has a resumable paused job.
     let job = runner
         .start(

@@ -225,94 +225,104 @@ class FakeArmDriver:
             if op == "alive":
                 return {"id": req_id, "ok": True}
 
-            if op == "move_ee":
-                arm = req.get("arm")
-                pos = req.get("pos")
-                quat = req.get("quat_xyzw")
-                if arm not in ("left", "right") or not isinstance(pos, list) or len(pos) != 3:
-                    return {"id": req_id, "error": "move_ee: invalid arm or pos"}
-                if not isinstance(quat, list) or len(quat) != 4:
-                    return {"id": req_id, "error": "move_ee: invalid quat_xyzw"}
-                if self.base_motion is not None or self.brake_left_s > 0.0:
-                    return {
-                        "id": req_id,
-                        "error": "move_ee: the base is driving or braking; wait or stop it first",
-                    }
-                if self.arm_motion[arm] is not None:
-                    old = self.arm_motion[arm]["goal"]
-                    self.goals[old]["status"] = "preempted"
-                    self.goals[old]["message"] = "preempted by a newer arm goal"
-                start = list(self.arms[arm])
-                target = [float(v) for v in pos]
-                dist = dist3(start, target)
-                duration = max(0.2, dist / ARM_LIN_SPEED)
-                gid = self._new_goal_locked("arm", arm)
-                self.arm_motion[arm] = {
-                    "goal": gid,
-                    "start": start,
-                    "target": target,
-                    "quat": [float(v) for v in quat],
-                    "duration": duration,
-                    "elapsed": 0.0,
-                }
-                self._write_state_file_locked()
-                return {"id": req_id, "goal_id": gid}
+            if op == "start":
+                command = req.get("command")
+                cargs = req.get("args")
+                if not isinstance(cargs, dict):
+                    return {"id": req_id, "error": f"start({command}): args must be an object"}
 
-            if op == "grip":
-                arm = req.get("arm")
-                close = req.get("close")
-                if arm not in ("left", "right") or not isinstance(close, bool):
-                    return {"id": req_id, "error": "grip: invalid arm or close"}
-                if self.base_motion is not None or self.brake_left_s > 0.0:
-                    return {
-                        "id": req_id,
-                        "error": "grip: the base is driving or braking; wait or stop it first",
+                if command == "move_ee":
+                    arm = cargs.get("arm")
+                    pos = cargs.get("pos")
+                    quat = cargs.get("quat_xyzw")
+                    if arm not in ("left", "right") or not isinstance(pos, list) or len(pos) != 3:
+                        return {"id": req_id, "error": "move_ee: invalid arm or pos"}
+                    if not isinstance(quat, list) or len(quat) != 4:
+                        return {"id": req_id, "error": "move_ee: invalid quat_xyzw"}
+                    if self.base_motion is not None or self.brake_left_s > 0.0:
+                        return {
+                            "id": req_id,
+                            "error": "move_ee: the base is driving or braking; wait or stop it first",
+                        }
+                    if self.arm_motion[arm] is not None:
+                        old = self.arm_motion[arm]["goal"]
+                        self.goals[old]["status"] = "preempted"
+                        self.goals[old]["message"] = "preempted by a newer arm goal"
+                    start = list(self.arms[arm])
+                    target = [float(v) for v in pos]
+                    dist = dist3(start, target)
+                    duration = max(0.2, dist / ARM_LIN_SPEED)
+                    gid = self._new_goal_locked("arm", arm)
+                    self.arm_motion[arm] = {
+                        "goal": gid,
+                        "start": start,
+                        "target": target,
+                        "quat": [float(v) for v in quat],
+                        "duration": duration,
+                        "elapsed": 0.0,
                     }
-                if self.grip_motion[arm] is not None:
-                    old = self.grip_motion[arm]["goal"]
-                    self.goals[old]["status"] = "preempted"
-                gid = self._new_goal_locked("grip", arm)
-                self.grip_motion[arm] = {
-                    "goal": gid,
-                    "from": self.grip_width[arm],
-                    "to": 0.0 if close else 0.082,
-                    "duration": GRIP_DURATION_S,
-                    "elapsed": 0.0,
-                }
-                self._write_state_file_locked()
-                return {"id": req_id, "goal_id": gid}
+                    self._write_state_file_locked()
+                    return {"id": req_id, "goal_id": gid}
 
-            if op == "drive":
-                forward_m = float(req.get("forward_m", 0.0))
-                turn_rad = float(req.get("turn_rad", 0.0))
-                if not (math.isfinite(forward_m) and math.isfinite(turn_rad)):
-                    return {"id": req_id, "error": "drive: non-finite argument"}
-                if any(m is not None for m in self.arm_motion.values()) or any(
-                    m is not None for m in self.grip_motion.values()
-                ):
-                    return {
-                        "id": req_id,
-                        "error": "drive: an arm or gripper is moving; wait or stop it first",
+                if command == "grip":
+                    arm = cargs.get("arm")
+                    close = cargs.get("close")
+                    if arm not in ("left", "right") or not isinstance(close, bool):
+                        return {"id": req_id, "error": "grip: invalid arm or close"}
+                    if self.base_motion is not None or self.brake_left_s > 0.0:
+                        return {
+                            "id": req_id,
+                            "error": "grip: the base is driving or braking; wait or stop it first",
+                        }
+                    if self.grip_motion[arm] is not None:
+                        old = self.grip_motion[arm]["goal"]
+                        self.goals[old]["status"] = "preempted"
+                    gid = self._new_goal_locked("grip", arm)
+                    self.grip_motion[arm] = {
+                        "goal": gid,
+                        "from": self.grip_width[arm],
+                        "to": 0.0 if close else 0.082,
+                        "duration": GRIP_DURATION_S,
+                        "elapsed": 0.0,
                     }
-                if self.brake_left_s > 0.0:
-                    return {
-                        "id": req_id,
-                        "error": "drive: the base is braking; wait for it to stop first",
+                    self._write_state_file_locked()
+                    return {"id": req_id, "goal_id": gid}
+
+                if command == "drive":
+                    if "forward_m" not in cargs or "turn_rad" not in cargs:
+                        return {"id": req_id, "error": "drive: missing forward_m or turn_rad"}
+                    forward_m = float(cargs["forward_m"])
+                    turn_rad = float(cargs["turn_rad"])
+                    if not (math.isfinite(forward_m) and math.isfinite(turn_rad)):
+                        return {"id": req_id, "error": "drive: non-finite argument"}
+                    if any(m is not None for m in self.arm_motion.values()) or any(
+                        m is not None for m in self.grip_motion.values()
+                    ):
+                        return {
+                            "id": req_id,
+                            "error": "drive: an arm or gripper is moving; wait or stop it first",
+                        }
+                    if self.brake_left_s > 0.0:
+                        return {
+                            "id": req_id,
+                            "error": "drive: the base is braking; wait for it to stop first",
+                        }
+                    if self.base_motion is not None:
+                        old = self.base_motion["goal"]
+                        self.goals[old]["status"] = "preempted"
+                    duration = max(0.5, (abs(forward_m) + abs(turn_rad)) / BASE_SPEED)
+                    gid = self._new_goal_locked("base")
+                    self.base_motion = {
+                        "goal": gid,
+                        "forward_m": forward_m,
+                        "turn_rad": turn_rad,
+                        "duration": duration,
+                        "elapsed": 0.0,
                     }
-                if self.base_motion is not None:
-                    old = self.base_motion["goal"]
-                    self.goals[old]["status"] = "preempted"
-                duration = max(0.5, (abs(forward_m) + abs(turn_rad)) / BASE_SPEED)
-                gid = self._new_goal_locked("base")
-                self.base_motion = {
-                    "goal": gid,
-                    "forward_m": forward_m,
-                    "turn_rad": turn_rad,
-                    "duration": duration,
-                    "elapsed": 0.0,
-                }
-                self._write_state_file_locked()
-                return {"id": req_id, "goal_id": gid}
+                    self._write_state_file_locked()
+                    return {"id": req_id, "goal_id": gid}
+
+                return {"id": req_id, "error": f"unsupported command: {command}"}
 
             if op == "goal":
                 gid = req.get("goal_id")
@@ -363,31 +373,36 @@ class FakeArmDriver:
                 self._write_state_file_locked()
                 return {"id": req_id, "status": g["status"]}
 
-            if op == "find":
-                query = str(req.get("query", ""))
-                found = [o for o in self.objects if query in o["name"]]
-                found.sort(key=lambda o: o["pos_base"][0])
-                return {"id": req_id, "objects": found}
-
-            if op == "state":
-                return {
-                    "id": req_id,
-                    "state": {
-                        "left": {
-                            "pos": [round(v, 5) for v in self.arms["left"]],
-                            "quat_xyzw": self.arm_quats["left"],
+            if op == "observe":
+                what = req.get("what")
+                oargs = req.get("args") or {}
+                if not isinstance(oargs, dict):
+                    return {"id": req_id, "error": f"observe({what}): args must be an object"}
+                if what == "find":
+                    query = str(oargs.get("query", ""))
+                    found = [o for o in self.objects if query in o["name"]]
+                    found.sort(key=lambda o: o["pos_base"][0])
+                    return {"id": req_id, "data": found}
+                if what == "state":
+                    return {
+                        "id": req_id,
+                        "data": {
+                            "left": {
+                                "pos": [round(v, 5) for v in self.arms["left"]],
+                                "quat_xyzw": self.arm_quats["left"],
+                            },
+                            "right": {
+                                "pos": [round(v, 5) for v in self.arms["right"]],
+                                "quat_xyzw": self.arm_quats["right"],
+                            },
+                            "base": {
+                                "x": round(self.odom[0], 4),
+                                "y": round(self.odom[1], 4),
+                                "yaw": round(self.odom[2], 4),
+                            },
                         },
-                        "right": {
-                            "pos": [round(v, 5) for v in self.arms["right"]],
-                            "quat_xyzw": self.arm_quats["right"],
-                        },
-                        "base": {
-                            "x": round(self.odom[0], 4),
-                            "y": round(self.odom[1], 4),
-                            "yaw": round(self.odom[2], 4),
-                        },
-                    },
-                }
+                    }
+                return {"id": req_id, "error": f"unsupported observation: {what}"}
 
             return {"id": req_id, "error": f"unsupported op: {op}"}
 
@@ -429,11 +444,36 @@ def main() -> int:
             "robot": "g1d-fake",
             "deadman_ms": args.deadman_ms,
             "capabilities": {
-                "move_ee": True,
-                "grip": True,
-                "drive": True,
-                "find": True,
-                "state": True,
+                "commands": [
+                    {"name": "move_ee", "resumable": True},
+                    {"name": "grip", "resumable": True, "result_key": "gripper"},
+                    {"name": "drive", "resumable": False, "result_key": "base"},
+                ],
+                "observations": ["state", "find"],
+                "probe": {
+                    "start": {
+                        "command": "move_ee",
+                        "args": {
+                            "arm": "left",
+                            "pos": [0.40, 0.15, 0.78],
+                            "quat_xyzw": [0.0, 0.5736, 0.0, 0.8192],
+                        },
+                    },
+                    "conflict": {
+                        "command": "drive",
+                        "args": {"forward_m": -0.2, "turn_rad": 0.0},
+                    },
+                    "independent": {
+                        "command": "move_ee",
+                        "args": {
+                            "arm": "right",
+                            "pos": [0.40, -0.15, 0.78],
+                            "quat_xyzw": [0.0, 0.5736, 0.0, 0.8192],
+                        },
+                    },
+                    "brakes": args.brake_ms > 0,
+                    "hold_pos": "/left/pos",
+                },
             },
         }
     )
