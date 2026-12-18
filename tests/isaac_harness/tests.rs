@@ -285,7 +285,9 @@ async fn writer_drops_and_window_expires_before_live_lock_is_released() {
         let started = Instant::now();
         let outcome = tokio::spawn(finish_live(task, window)).await;
         assert!(started.elapsed() >= window);
-        if let Err(error) = outcome { std::panic::resume_unwind(error.into_panic()); }
+        if let Err(error) = outcome {
+            std::panic::resume_unwind(error.into_panic());
+        }
     });
     ready.await.unwrap();
     assert!(ISAAC.try_lock().is_err());
@@ -312,10 +314,17 @@ async fn cleanup_can_reconfirm_an_already_canceled_goal() {
 fn both_live_entrypoints_hold_the_same_lock() {
     let source = include_str!("../isaac_conformance.rs");
     for name in ["isaac_launcher_conformance", "dds_robot_conformance"] {
-        let body = source.split(&format!("async fn {name}() {{")).nth(1).unwrap();
+        let body = source
+            .split(&format!("async fn {name}() {{"))
+            .nth(1)
+            .unwrap();
         let lock = body.find("let _exclusive = ISAAC.lock().await;").unwrap();
         let task = body.find("let task = tokio::spawn").unwrap();
         assert!(lock < task, "{name} must lock before opening its driver");
-        assert!(body[..lock].lines().all(|line| line.trim().is_empty() || line.trim().starts_with("use ")));
+        assert!(
+            body[..lock]
+                .lines()
+                .all(|line| line.trim().is_empty() || line.trim().starts_with("use "))
+        );
     }
 }
