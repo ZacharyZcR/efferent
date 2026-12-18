@@ -12,7 +12,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use efferent::dds::{CameraCalib, open_simulator};
-use efferent::driver::Driver;
+use efferent::driver::{Driver, Observation};
 use efferent::log::Log;
 use efferent::pack::g1d_supermarket::skills::{self as skill, Plan};
 use efferent::robot::{Arm, SceneObject};
@@ -94,7 +94,7 @@ async fn run<D: Driver + 'static>(
     let state = robot
         .observe("state", json!({}))
         .await
-        .and_then(|o| o.into_json())
+        .and_then(Observation::into_json)
         .map_err(|e| e.to_string())?;
     println!("state: {state}");
     let (tx, mut rx) = mpsc::unbounded_channel();
@@ -167,7 +167,7 @@ async fn run<D: Driver + 'static>(
     let state = robot
         .observe("state", json!({}))
         .await
-        .and_then(|o| o.into_json())
+        .and_then(Observation::into_json)
         .map_err(|e| e.to_string())?;
     println!("state: {state}");
     Ok(())
