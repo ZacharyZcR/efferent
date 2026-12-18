@@ -174,7 +174,7 @@ Clear a recoverable fault. Optional: the runtime sends it only to drivers whose 
 The runtime cannot be trusted to stop the robot if the runtime itself hangs or crashes (`SIGKILL`). Safety therefore relies on a driver-side deadman timer:
 
 1. In `hello`, the driver declares `deadman_ms` (e.g. `500` ms).
-2. The runtime runs an independent heartbeat task on its own async runtime that sends `{"op": "alive"}` every `deadman_ms / 2`. If the runtime stalls, deadlocks, panics or is killed, heartbeats stop.
+2. The runtime runs an independent heartbeat task on its own async runtime that sends `{"op": "alive"}` every `deadman_ms / 2`. If the runtime stalls, deadlocks, panics or is killed, heartbeats stop. An error reply (for example a recoverable fault while a person decides on `recover`) does not stop them; only a lost driver (rule 5) does.
 3. The driver tracks the time since the last valid message received on `stdin`. If `deadman_ms` elapses with no incoming message:
    - The driver **must** immediately stop and hold all active motions on the device (the same physical stop/brake path used by `cancel`),
    - Mark any active goals `"aborted"` with reason `"deadman timeout"`, and

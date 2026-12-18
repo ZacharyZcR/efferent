@@ -163,7 +163,10 @@ impl ExtRobot {
                 let Some(proc) = weak.upgrade() else {
                     break;
                 };
-                if proc.ask(json!({"op": "alive"})).await.is_err() {
+                // An error reply (a protective stop, say) still proves the
+                // runtime is alive: keep beating so the driver's deadman does
+                // not turn a fault a person may still clear into a fatal one.
+                if proc.ask_reply(json!({"op": "alive"})).await.is_err() {
                     break;
                 }
                 answered.fetch_add(1, Ordering::SeqCst);
@@ -903,6 +906,83 @@ time.sleep(30)
             skills::reach(Arm::Left, [0.40, 0.15, 0.78], [0.0, 0.5736, 0.0, 0.8192]).unwrap();
         runner.start(runner.epoch(), plan).unwrap();
         assert!(runner.stop().await.unwrap().confirmed);
+    }
+
+    #[tokio::test]
+    async fn a_protective_stop_keeps_the_heartbeat_going_while_a_person_approves() {
+        let robot = ext("--deadman-ms 250 --protective-stop-after 3 --recover").await;
+        let (runner, outcome) = reach_until_end(robot.clone()).await;
+        assert!(
+            matches!(
+                outcome,
+                Outcome::Aborted {
+                    fault: Some(FaultKind::Recoverable),
+                    ..
+                }
+            ),
+            "{outcome:?}"
+        );
+        let beats = robot.beats.load(Ordering::SeqCst);
+        // The person takes more than two deadman periods to type the approval code.
+        tokio::time::sleep(Duration::from_millis(2 * 250 + 150)).await;
+        let answered = robot.beats.load(Ordering::SeqCst) - beats;
+        assert!(
+            answered >= 3,
+            "the heartbeat stopped on the fault ({answered} beats)"
+        );
+        // A tripped deadman would have latched a fatal fault by now.
+        runner.recover().await.unwrap();
+        assert!(runner.blocked().is_none());
+        robot.alive().await.unwrap();
+    }
+
+    /// A driver that answers its first `healthy` heartbeats, then either exits
+    /// (`then` is `exit`) or answers everything with the error reply `then`
+    /// until a `recover` clears a recoverable one.
+    const FLAKY: &str = r#"
+import json, sys
+healthy, then = int(sys.argv[1]), sys.argv[2]
+print(json.dumps({"op": "hello", "version": 1, "driver": "flaky", "deadman_ms": 200,
+                  "capabilities": {"commands": [], "recover": True}}), flush=True)
+fault, beats = None, 0
+for line in sys.stdin:
+    req = json.loads(line)
+    if req["op"] == "alive" and fault is None:
+        beats += 1
+        if beats == healthy + 1:
+            if then == "exit":
+                sys.exit(1)
+            fault = json.loads(then)
+    if req["op"] == "recover" and fault is not None and fault.get("fault") == "recoverable":
+        fault = None
+    print(json.dumps({**(fault or {"ok": True}), "id": req["id"]}), flush=True)
+"#;
+
+    async fn flaky(healthy: u32, then: &str) -> Arc<ExtRobot> {
+        let cmd = format!("python3 -c '{FLAKY}' {healthy} '{then}'");
+        Arc::new(ExtRobot::start(&cmd).await.unwrap())
+    }
+
+    async fn until(what: &str, mut cond: impl FnMut() -> bool) {
+        let end = Instant::now() + Duration::from_secs(3);
+        while !cond() {
+            assert!(Instant::now() < end, "timed out waiting until {what}");
+            tokio::time::sleep(POLL_STEP).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn the_heartbeat_stops_only_when_the_driver_process_is_gone() {
+        let robot = flaky(2, "exit").await;
+        let stopped = || {
+            let h = robot.heartbeat.lock().unwrap();
+            h.as_ref().is_some_and(|h| h.is_finished())
+        };
+        until("the heartbeat stops", stopped).await;
+        assert_eq!(robot.beats.load(Ordering::SeqCst), 2);
+        assert!(robot.proc.is_dead());
+        let e = robot.alive().await.unwrap_err();
+        assert_eq!(e.fault(), Some(FaultKind::Fatal), "{e}");
     }
 
     #[tokio::test]
