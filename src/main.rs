@@ -14,6 +14,7 @@ use efferent::log::Log;
 use efferent::model::{Api, Endpoint, Model};
 use efferent::pack::Pack;
 use efferent::pack::g1d_supermarket::G1dSupermarket;
+use efferent::pack::tabletop::Tabletop;
 use efferent::pack::ur_arm::UrArm;
 use efferent::realtime;
 use efferent::robot::IsaacLauncher;
@@ -50,8 +51,9 @@ enum Command {
         /// The simulator launcher, on this machine (forward a remote one with ssh -L).
         #[arg(long, default_value = "http://127.0.0.1:8090")]
         launcher: String,
-        /// Robot and task pack: `g1d` (Unitree G1-D supermarket) or `ur` (single UR e-Series arm, with
-        /// --robot sim or --robot ext and tools/drivers/ur_rtde_driver.py).
+        /// Robot and task pack: `g1d` (Unitree G1-D supermarket), `ur` (single UR e-Series arm, with
+        /// --robot sim or --robot ext and tools/drivers/ur_rtde_driver.py) or `tabletop` (a tabletop gantry with
+        /// one gripper, with --robot ext and tools/drivers/mujoco_driver.py; see docs/benchmark-v1.md).
         #[arg(long, value_enum, default_value_t = PackKind::G1d)]
         pack: PackKind,
         /// JSON scene for --robot sim. Defaults to the selected pack's built-in scene.
@@ -164,6 +166,7 @@ impl Brain {
 enum PackKind {
     G1d,
     Ur,
+    Tabletop,
 }
 
 #[derive(Clone, Copy, PartialEq, ValueEnum)]
@@ -266,6 +269,9 @@ async fn run(
     if sim_scene.is_some() && robot.robot != RobotKind::Sim {
         return Err("--sim-scene needs --robot sim".into());
     }
+    if pack == PackKind::Tabletop && robot.robot != RobotKind::Ext {
+        return Err("--pack tabletop needs --robot ext and a tabletop driver".into());
+    }
     let teleimager = robot.teleimager()?;
     if matches!(robot.robot, RobotKind::Sim | RobotKind::Ext) && see.objects == Objects::Vision {
         return Err(format!(
@@ -304,7 +310,7 @@ async fn run(
             "hardware": hardware.is_some(),
             "script": script.as_ref().map(|p| p.display().to_string()),
             "robot": robot.name(),
-            "pack": match pack { PackKind::G1d => "g1d", PackKind::Ur => "ur" },
+            "pack": match pack { PackKind::G1d => "g1d", PackKind::Ur => "ur", PackKind::Tabletop => "tabletop" },
             "camera": teleimager.as_ref().map_or("launcher".into(), |h| format!("teleimager:{h}")),
             "objects": if see.objects == Objects::Vision { "vision" } else { "truth" },
             "unix_ms": SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis()),
@@ -430,6 +436,13 @@ async fn drive<D: Driver>(
         }
         PackKind::Ur => {
             let pack = UrArm::for_driver(robot.capabilities());
+            drive_pack(
+                robot, preflight, pack, brain, approver, log, steps, speech, stamp,
+            )
+            .await
+        }
+        PackKind::Tabletop => {
+            let pack = Tabletop::for_driver(robot.capabilities());
             drive_pack(
                 robot, preflight, pack, brain, approver, log, steps, speech, stamp,
             )
