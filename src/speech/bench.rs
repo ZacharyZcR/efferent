@@ -50,6 +50,8 @@ pub struct RobotLine {
     pub text: String,
     pub from_s: f64,
     pub to_s: f64,
+    /// Dry speaker signal, starting at from_s.
+    pub wav: Option<PathBuf>,
 }
 
 impl Track {
@@ -74,10 +76,13 @@ pub fn load_manifest(path: &Path) -> Result<Vec<Track>, String> {
         if track.onset_s.is_some_and(|s| s < 0.0) {
             return Err(format!("track {i}: onset_s is negative"));
         }
-        if let Some(r) = &track.robot
-            && !(0.0 <= r.from_s && r.from_s <= r.to_s)
-        {
-            return Err(format!("track {i}: robot needs 0 <= from_s <= to_s"));
+        if let Some(r) = &mut track.robot {
+            if !(0.0 <= r.from_s && r.from_s <= r.to_s) {
+                return Err(format!("track {i}: robot needs 0 <= from_s <= to_s"));
+            }
+            if let Some(wav) = &mut r.wav {
+                *wav = dir.join(&*wav);
+            }
         }
     }
     Ok(tracks)
@@ -126,6 +131,9 @@ fn check_format(fmt: &[u8]) -> Result<(), String> {
 pub struct Outcome {
     pub wav: String,
     pub group: &'static str,
+    /// Full-track echo return loss enhancement, only for echo-only pairs.
+    pub erle_db: Option<f64>,
+    pub robot_wav: Option<PathBuf>,
     pub onset_s: Option<f64>,
     /// Speech onset (`onset_s`) → hold confirmed by the robot.
     pub hold_ms: Option<i64>,
@@ -142,6 +150,27 @@ pub struct Outcome {
 pub async fn run_track(
     track: &Track,
     samples: Vec<f32>,
+    ear: impl FnOnce(Spoken, Arc<Log>) -> Result<Ear, String>,
+    log_path: &Path,
+) -> Result<Outcome, String> {
+    let reference = track
+        .robot
+        .as_ref()
+        .and_then(|r| r.wav.as_deref())
+        .map(read_wav)
+        .transpose()?;
+    replay(track, samples, reference, ear, log_path).await
+}
+
+fn read_wav(path: &Path) -> Result<Vec<f32>, String> {
+    let bytes = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    parse_wav(&bytes).map_err(|e| format!("{}: {e}", path.display()))
+}
+
+async fn replay(
+    track: &Track,
+    samples: Vec<f32>,
+    reference: Option<Vec<f32>>,
     ear: impl FnOnce(Spoken, Arc<Log>) -> Result<Ear, String>,
     log_path: &Path,
 ) -> Result<Outcome, String> {
@@ -175,17 +204,19 @@ pub async fn run_track(
         );
         let (tx, rx) = std::sync::mpsc::channel();
         let hearing = ear::spawn(ear, rx, said_tx.clone());
-        audio::play(samples, tx);
+        let measure_echo = reference.is_some() && onset.is_none();
         if let Some(line) = &track.robot {
-            let at = |s: f64| (start + Duration::from_secs_f64(s)).into();
-            tokio::time::sleep_until(at(line.from_s)).await;
-            let speaking = spoken.begin(&line.text, Instant::now());
-            tokio::time::sleep_until(at(line.to_s)).await;
-            drop(speaking);
+            let at = |s: f64| start + Duration::from_secs_f64(s);
+            spoken
+                .playback(&line.text, at(line.from_s), reference.unwrap_or_default())
+                .until(at(line.to_s));
         }
+        audio::play_at(samples, tx, start);
         while !hearing.is_finished() {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
+        let ratio = hearing.join().map_err(|_| "ear thread failed")?;
+        let erle_db = if measure_echo { ratio } else { None };
         // The session handles one utterance at a time: once it has taken this
         // empty one (which does nothing), everything the ear heard is handled.
         said_tx
@@ -198,13 +229,13 @@ pub async fn run_track(
         drop(said_tx);
         log.event("track_end", json!({}));
         runner.stop().await; // the pick a false barge-in did not stop
-        Ok::<_, String>(onset)
+        Ok::<_, String>((onset, erle_db))
     };
     let ran = tokio::time::timeout(length + TRACK_SLACK, async {
         tokio::join!(Session::new(ctx.clone()).run(said_rx, events_rx), feed).1
     })
     .await;
-    let onset = match ran {
+    let (onset, erle_db) = match ran {
         Ok(onset) => onset?,
         Err(_) => {
             runner.next_epoch();
@@ -218,6 +249,8 @@ pub async fn run_track(
     Ok(Outcome {
         wav: track.wav.display().to_string(),
         group: track.group(),
+        robot_wav: track.robot.as_ref().and_then(|line| line.wav.clone()),
+        erle_db,
         onset_s: track.onset_s,
         hold_ms,
         false_barge_in,
@@ -238,9 +271,7 @@ pub async fn run(
 ) -> Result<Summary, String> {
     let mut outcomes = Vec::new();
     for (i, track) in tracks.iter().enumerate() {
-        let bytes =
-            std::fs::read(&track.wav).map_err(|e| format!("{}: {e}", track.wav.display()))?;
-        let samples = parse_wav(&bytes).map_err(|e| format!("{}: {e}", track.wav.display()))?;
+        let samples = read_wav(&track.wav)?;
         let stem = track.wav.file_stem().unwrap_or_default().to_string_lossy();
         let log = out.join(format!("{i:02}-{stem}.jsonl"));
         outcomes.push(run_track(track, samples, &ear, &log).await?);
@@ -393,6 +424,9 @@ impl fmt::Display for Summary {
         }
         writeln!(f)?;
         for t in &self.tracks {
+            let erle = t
+                .erle_db
+                .map_or(String::new(), |db| format!(" ERLE={db:.1}dB"));
             let heard: Vec<String> = t
                 .heard
                 .iter()
@@ -403,7 +437,7 @@ impl fmt::Display for Summary {
                 .collect();
             writeln!(
                 f,
-                "{:<6} hold_ms={:<6} false={} heard=[{}] {}",
+                "{:<6} hold_ms={:<6} false={}{erle} heard=[{}] {}",
                 t.group,
                 opt(t.hold_ms),
                 t.false_barge_in,
@@ -473,10 +507,14 @@ mod tests {
         }
     }
 
-    fn ear(words: &'static str) -> impl FnOnce(Spoken, Arc<Log>) -> Result<Ear, String> {
+    fn ear(
+        words: &'static str,
+        aec_delay: Duration,
+    ) -> impl FnOnce(Spoken, Arc<Log>) -> Result<Ear, String> {
         let config = EarConfig {
             hold_on_onset: true,
             barge_in: BargeIn::Filter,
+            aec_delay,
             ..EarConfig::default()
         };
         move |spoken, log| {
@@ -541,7 +579,7 @@ mod tests {
         let samples = parse_wav(&wav(samples)).unwrap();
         let outcome = tokio::time::timeout(
             Duration::from_secs(30),
-            run_track(&track, samples, ear(words), &log),
+            run_track(&track, samples, ear(words, Duration::ZERO), &log),
         )
         .await
         .expect("the track ended")
@@ -599,6 +637,8 @@ mod tests {
         let outcome = |group, onset_s, hold_ms, false_barge_in| Outcome {
             wav: String::new(),
             group,
+            erle_db: None,
+            robot_wav: None,
             onset_s,
             hold_ms,
             false_barge_in,
@@ -644,11 +684,74 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
+    async fn acoustic_loopback_only_a_person_holds_the_moving_pick() {
+        use crate::speech::aec::tests::room;
+        for person in [false, true] {
+            let (far, mic) = room(48);
+            // A fixed 160 ms of device latency plus the unknown room delays.
+            let delay = Duration::from_millis(160);
+            let mut mic = [vec![0.0; 5 * audio::CHUNK], mic].concat();
+            let start = 20 * audio::CHUNK;
+            let onset = person.then_some(start as f64 / f64::from(RATE));
+            if person {
+                for (y, v) in mic[start..].iter_mut().zip(tone(0.5, 0.18)) {
+                    *y += v;
+                }
+            }
+            let track = track(
+                onset,
+                Some(RobotLine {
+                    text: "正在拿苹果".into(),
+                    from_s: 0.0,
+                    to_s: far.len() as f64 / f64::from(RATE),
+                    wav: Some("speaker.wav".into()),
+                }),
+            );
+            let log = std::env::temp_dir().join(format!(
+                "efferent-loopback-{}-{person}.jsonl",
+                std::process::id()
+            ));
+            let pcm = |s: &[f32]| parse_wav(&wav(s)).unwrap();
+            let result = tokio::time::timeout(
+                Duration::from_secs(15),
+                replay(&track, pcm(&mic), Some(pcm(&far)), ear("停下", delay), &log),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            let events = read_log(&log).unwrap();
+            let _ = std::fs::remove_file(log);
+            assert_eq!(result.false_barge_in, 0);
+            assert_eq!(
+                events.iter().filter(|e| e["kind"] == "onset").count(),
+                usize::from(person)
+            );
+            if person {
+                assert!(result.hold_ms.is_some());
+                assert!(events.iter().any(|e| e["kind"] == "hold"
+                    && e["by"] == "onset"
+                    && e["stopped"]["kind"] == "pick"
+                    && e["stopped"]["confirmed"] == true));
+                assert_eq!(result.heard, [json!({"text":"停下","dropped":null})]);
+            } else {
+                assert!(result.erle_db.unwrap() >= 15.0);
+                assert!(result.heard.is_empty());
+                assert!(
+                    !events
+                        .iter()
+                        .any(|e| e["kind"] == "hold" && e["by"] == "onset")
+                );
+            }
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
     async fn the_robots_own_voice_does_not_barge_in() {
         let line = || RobotLine {
             text: "好的，我去拿苹果。".into(),
             from_s: 0.2,
             to_s: 1.0,
+            wav: None,
         };
         let samples = [tone(0.3, 0.0), tone(0.6, 0.3), tone(0.3, 0.0)].concat();
         let o = bench(track(None, Some(line())), &samples, "好的我去拿苹果").await;

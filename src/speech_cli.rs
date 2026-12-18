@@ -44,6 +44,9 @@ pub struct EarArgs {
     /// Hold the robot as soon as a voice starts, before the words are recognised.
     #[arg(long)]
     pub hold_on_onset: bool,
+    /// Shift the 128 ms echo search window by this known playback/capture delay.
+    #[arg(long, default_value_t = 0, value_parser = clap::value_parser!(u64).range(0..=500))]
+    pub aec_delay_ms: u64,
     /// Model directory [default: $EFFERENT_MODELS or ~/.cache/efferent/models].
     #[arg(long)]
     pub models: Option<PathBuf>,
@@ -75,6 +78,7 @@ impl EarArgs {
             silence: self.vad_silence as f32,
             hold_on_onset: self.hold_on_onset,
             barge_in: self.barge_in,
+            aec_delay: std::time::Duration::from_millis(self.aec_delay_ms),
         }
     }
 }
@@ -205,6 +209,7 @@ pub async fn bench(args: BenchArgs, stamp: &str) -> Result<(), String> {
         "vad_silence": args.ear.vad_silence,
         "barge_in": format!("{:?}", args.ear.barge_in).to_lowercase(),
         "hold_on_onset": args.ear.hold_on_onset,
+        "aec_delay_ms": args.ear.aec_delay_ms,
         "groups": summary.groups,
         "tracks": summary.tracks,
     });

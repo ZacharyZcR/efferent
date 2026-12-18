@@ -15,6 +15,7 @@ use sherpa_onnx::{
 };
 use tokio::sync::mpsc;
 
+use super::aec::Aec;
 use super::audio::{CHUNK, RATE};
 use super::{Spoken, model};
 use crate::log::Log;
@@ -53,6 +54,8 @@ pub struct EarConfig {
     /// Send `Heard::Onset` as soon as voice starts.
     pub hold_on_onset: bool,
     pub barge_in: BargeIn,
+    /// Known device delay before the adaptive filter's search window.
+    pub aec_delay: Duration,
 }
 
 impl Default for EarConfig {
@@ -61,6 +64,7 @@ impl Default for EarConfig {
             silence: 0.4,
             hold_on_onset: false,
             barge_in: BargeIn::Filter,
+            aec_delay: Duration::ZERO,
         }
     }
 }
@@ -124,6 +128,7 @@ pub struct Ear {
     last: Instant,
     in_voice: bool,
     onset_sent: bool,
+    aec: Aec,
 }
 
 impl Ear {
@@ -182,6 +187,7 @@ impl Ear {
             last: Instant::now(),
             in_voice: false,
             onset_sent: false,
+            aec: Aec::default(),
         }
     }
 
@@ -189,12 +195,20 @@ impl Ear {
     pub fn hear(&mut self, samples: &[f32], at: Instant) -> Vec<Heard> {
         self.total += samples.len() as i64;
         self.last = at;
-        self.vad.accept(samples);
+        let mut reference = vec![0.0; samples.len()];
+        if let Some(playback) = at.checked_sub(self.config.aec_delay) {
+            self.spoken.reference(playback, &mut reference);
+        }
+        let mut clean = samples.to_vec();
+        let near = self.aec.process(&mut clean, &reference);
+        self.vad.accept(&clean);
         let mut heard = Vec::new();
-        if self.vad.detected() && !self.in_voice {
+        if self.vad.detected() && !self.onset_sent {
+            let allow = self.config.barge_in == BargeIn::On
+                || (!self.in_voice && !self.spoken.busy(at))
+                || (self.config.barge_in == BargeIn::Filter && near);
             self.in_voice = true;
-            let robot_quiet = self.config.barge_in == BargeIn::On || !self.spoken.busy(at);
-            if self.config.hold_on_onset && robot_quiet {
+            if self.config.hold_on_onset && allow {
                 self.onset_sent = true;
                 heard.push(Heard::Onset { detected: at });
             }
@@ -300,19 +314,24 @@ pub fn echo_like(heard: &str, said: &str) -> bool {
 }
 
 /// Run the ear on its own thread until the audio ends or the session stops
-/// listening.
-pub fn spawn(mut ear: Ear, audio: Receiver<Vec<f32>>, said: mpsc::Sender<Heard>) -> JoinHandle<()> {
+/// listening. Returns the input/output energy ratio in dB for echo benchmarks.
+pub fn spawn(
+    mut ear: Ear,
+    audio: Receiver<(Vec<f32>, Instant)>,
+    said: mpsc::Sender<Heard>,
+) -> JoinHandle<Option<f64>> {
     thread::spawn(move || {
-        while let Ok(chunk) = audio.recv() {
-            for heard in ear.hear(&chunk, Instant::now()) {
+        while let Ok((chunk, at)) = audio.recv() {
+            for heard in ear.hear(&chunk, at) {
                 if said.blocking_send(heard).is_err() {
-                    return;
+                    return None;
                 }
             }
         }
-        for heard in ear.finish(Instant::now()) {
+        for heard in ear.finish(ear.last) {
             let _ = said.blocking_send(heard);
         }
+        ear.aec.erle_db()
     })
 }
 

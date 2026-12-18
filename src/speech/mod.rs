@@ -5,6 +5,7 @@
 //! The mouth speaks what the model says with MeloTTS. Audio comes from a wav
 //! file, from a command that writes PCM to stdout, or from a script.
 
+mod aec;
 pub mod audio;
 pub mod bench;
 pub mod ear;

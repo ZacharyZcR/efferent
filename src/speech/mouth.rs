@@ -14,6 +14,7 @@ use sherpa_onnx::{
 use tokio::process::Command;
 use tokio::sync::mpsc;
 
+use super::audio::{self, RATE};
 use super::model;
 use crate::log::Log;
 use crate::session::Voice;
@@ -32,21 +33,35 @@ struct Speech {
     text: String,
     start: Instant,
     end: Option<Instant>,
+    pcm: Vec<f32>,
 }
 
 /// Marks the speech as ended when dropped (finished or hushed).
 pub struct Speaking(Spoken);
 
+impl Speaking {
+    /// A prerecorded speaker has a known end on the recording clock.
+    pub(super) fn until(self, end: Instant) {
+        self.0.0.lock().unwrap().back_mut().unwrap().end = Some(end);
+    }
+}
+
 impl Drop for Speaking {
     fn drop(&mut self) {
         if let Some(last) = self.0.0.lock().unwrap().back_mut() {
-            last.end.get_or_insert_with(Instant::now);
+            let end = *last.end.get_or_insert_with(Instant::now);
+            let played = end.duration_since(last.start).as_secs_f64() * f64::from(RATE);
+            last.pcm.truncate(played.round() as usize);
         }
     }
 }
 
 impl Spoken {
     pub fn begin(&self, text: &str, at: Instant) -> Speaking {
+        self.playback(text, at, Vec::new())
+    }
+
+    pub(super) fn playback(&self, text: &str, at: Instant, pcm: Vec<f32>) -> Speaking {
         let mut all = self.0.lock().unwrap();
         if all.len() == REMEMBERED {
             all.pop_front();
@@ -55,8 +70,26 @@ impl Spoken {
             text: text.to_string(),
             start: at,
             end: None,
+            pcm,
         });
         Speaking(self.clone())
+    }
+
+    /// Read only the samples due by this capture timestamp. A hush drops
+    /// the playback guard and truncates the future part of the reference.
+    pub(super) fn reference(&self, at: Instant, frame: &mut [f32]) {
+        for line in self.0.lock().unwrap().iter() {
+            let Some(elapsed) = at.checked_duration_since(line.start) else {
+                continue;
+            };
+            let end = (elapsed.as_secs_f64() * f64::from(RATE)).round() as usize;
+            let start = end.saturating_sub(frame.len());
+            if start < line.pcm.len() {
+                let src = &line.pcm[start..end.min(line.pcm.len())];
+                let offset = frame.len().saturating_sub(end);
+                frame[offset..offset + src.len()].copy_from_slice(src);
+            }
+        }
     }
 
     /// Whether the robot's voice may be reaching the microphone at `at`.
@@ -170,9 +203,10 @@ impl Mouth {
                 "wav": saved.then(|| wav.display().to_string()),
             }),
         );
-        let _speaking = self.spoken.begin(&text, Instant::now());
+
         match (&self.player, saved) {
             (Some(player), true) => {
+                let pcm = audio::resample(&samples, rate).unwrap_or_default();
                 let child = Command::new("sh")
                     .arg("-c")
                     .arg(format!("exec {player} \"$1\""))
@@ -184,6 +218,7 @@ impl Mouth {
                     .spawn();
                 match child {
                     Ok(mut child) => {
+                        let _speaking = self.spoken.playback(&text, Instant::now(), pcm);
                         let _ = child.wait().await;
                     }
                     Err(e) => self
@@ -191,7 +226,10 @@ impl Mouth {
                         .event("error", json!({"error": format!("player: {e}")})),
                 }
             }
-            _ => tokio::time::sleep(Duration::from_secs_f64(seconds)).await,
+            _ => {
+                let _speaking = self.spoken.begin(&text, Instant::now());
+                tokio::time::sleep(Duration::from_secs_f64(seconds)).await;
+            }
         }
     }
 }
@@ -250,6 +288,7 @@ mod tests {
         release: std::sync::mpsc::SyncSender<()>,
         released: Arc<Mutex<std::sync::mpsc::Receiver<()>>>,
         playing: Arc<Semaphore>,
+        spoken: Spoken,
     }
 
     impl FakeTts {
@@ -260,6 +299,7 @@ mod tests {
                 release,
                 released: Arc::new(Mutex::new(released)),
                 playing: Arc::new(Semaphore::new(0)),
+                spoken: Spoken::default(),
             }
         }
 
@@ -279,6 +319,9 @@ mod tests {
                 tts.note(format!("synth {n} done"));
             })
             .await;
+            let _speaking = self
+                .spoken
+                .playback(&text, Instant::now(), vec![0.5; RATE as usize]);
             self.note(format!("play {n}"));
             self.playing.acquire().await.unwrap().forget();
             self.note(format!("done {n}"));
@@ -360,9 +403,16 @@ mod tests {
             tts.release.send(()).unwrap();
             tx.send(Voice::Say("old".into())).unwrap();
             tts.until("play 1").await;
+            let at = tts.spoken.0.lock().unwrap()[0].start + Duration::from_millis(900);
+            let mut before = [0.0; 16];
+            tts.spoken.reference(at, &mut before);
+            assert_eq!(before, [0.5; 16]);
             tx.send(Voice::Say("queued".into())).unwrap();
             tx.send(Voice::Hush).unwrap();
             settle().await;
+            let mut after = [0.0; 16];
+            tts.spoken.reference(at, &mut after);
+            assert_eq!(after, [0.0; 16]);
             tts.playing.add_permits(1);
             settle().await;
             drop(tx);

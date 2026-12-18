@@ -3,10 +3,10 @@
 Optional, offline, CPU only. Built with `cargo build --release --features speech`; the default build does not include it.
 
 ```
- microphone / wav ──▶ ear: Silero VAD ──▶ Paraformer-zh ──▶ session (said)
-                              │ voice onset (--hold-on-onset)
-                              ▼
- speaker ◀── mouth: MeloTTS ◀── model's say            hushed when the person speaks
+ microphone / wav ──▶ AEC ──▶ Silero VAD ──▶ Paraformer-zh ──▶ session (said)
+                       ▲           └──── voice onset (--hold-on-onset) ──▶ hold
+                       │ playback reference
+ speaker ◀── mouth: MeloTTS ◀── model's say
 ```
 
 ## Interrupt means hold, whatever was said
@@ -35,11 +35,11 @@ So that a false trigger never leaves the robot frozen:
 - If nothing closes the onset within 15 s (the ear died), the session tells the model the same thing, marked `(timeout)`.
 - If the onset interrupted nothing (no motion, no model turn), the model is not woken.
 
-While the robot itself is speaking, onsets are not reported in `--barge-in filter` or `off` mode, because the robot's own voice would trigger them; the utterance is still judged when its words are known.
+During playback, `filter` allows an onset when the VAD detects speech and the echo canceller detects independent sound over a learned echo path. Without this evidence it waits for the words. Mode `off` suppresses overlapping onsets and `on` trusts the VAD alone.
 
 ## The robot talking while the person talks
 
-The mouth records what it says and when. The ear compares each utterance that overlaps the robot's voice (plus 0.5 s of echo tail) with what the robot was saying:
+The mouth records its words and playback times. For utterances without an onset hold, the ear checks the words against speech overlapping the utterance, including a 0.5 s echo tail.
 
 | `--barge-in` | Speech that overlaps the robot's voice |
 |---|---|
@@ -49,7 +49,13 @@ The mouth records what it says and when. The ear compares each utterance that ov
 
 When the person speaks, the mouth stops at once and drops what it had queued.
 
-This is text matching, not acoustic echo cancellation. It fails when the person says the same words the robot is saying, and loud playback can still trigger the VAD. Acoustic echo cancellation (for example WebRTC AEC3) is not implemented. For a demo, use a headset or a directional microphone with the speaker turned down.
+## Acoustic echo cancellation
+
+When a player starts, the mouth shares a 16 kHz mono copy of the synthesized line. The ear reads the reference at the capture timestamp, before recognition delays can affect alignment. A hush truncates the reference at the estimated playback position. Already played samples can still produce delayed echoes. With no reference or remaining tail the samples pass through unchanged. File-only synthesis supplies no acoustic reference.
+
+A pure Rust sparse block NLMS filter estimates up to 16 paths in a 128 ms reference ring. Each 512-sample block uses pre-emphasized correlation to select delays, then subtracts the predicted echo from the original audio before VAD and ASR. If the strongest path explains too little of the remaining signal, double-talk detection freezes adaptation. Text matching remains a fallback and can still discard similar words.
+
+Playback timing is estimated from the player launch time. For a known 180 ms round trip, try `--aec-delay-ms 150` to search 150–278 ms (default 0–128 ms). Large latency changes, clock drift, clipping, long reverberation and simultaneous speech before convergence can defeat this linear filter. Try the room with `--robot sim` first.
 
 ## Audio sources
 
@@ -57,11 +63,25 @@ Every source delivers 16 kHz mono audio to the ear, chunk by chunk, when a micro
 
 - `--ear-wav FILE`: a recording, played into the ear in real time (any sample rate; resampled).
 - `--ear-cmd CMD`: a shell command that writes 16 kHz mono signed 16-bit little-endian PCM to stdout.
-  - Linux (PulseAudio or PipeWire): `parecord --raw --format=s16le --rate=16000 --channels=1`
-  - macOS (untested): `ffmpeg -loglevel quiet -f avfoundation -i ":0" -ac 1 -ar 16000 -f s16le -` (`:0` is the first audio input; list devices with `ffmpeg -f avfoundation -list_devices true -i ""`)
+  - Linux ALSA with `arecord -q -t raw -f S16_LE -r 16000 -c 1`
+  - Linux PulseAudio or PipeWire's Pulse server with `parecord --raw --format=s16le --rate=16000 --channels=1 --latency-msec=32`
+  - Native PipeWire with `pw-record --rate 16000 --channels 1 --format s16 -`
+  - macOS (untested) with `ffmpeg -nostdin -loglevel error -f avfoundation -i ":0" -ac 1 -ar 16000 -f s16le -` (`:0` is the first audio input; list devices with `ffmpeg -f avfoundation -list_devices true -i ""`)
 - `"wav"` steps in a `--script`: a recording played into the ear at a scripted moment, for replaying a demo.
 
 The mouth writes each line to `runs/<time>-say/say-N.wav`. With `--mouth-cmd` it also plays it: `paplay` on Linux, `afplay` on macOS. Without a player it only writes the file and stays "speaking" for the length of the audio.
+
+### Checking loopback
+
+To check the command pipe without audio hardware, run the following from the repository root with the speech models installed.
+
+```sh
+efferent listen --hold-on-onset --ear-cmd 'ffmpeg -nostdin -loglevel error -re -i tests/data/stop.wav -ac 1 -ar 16000 -f s16le -'
+```
+
+For a live check, add `--ear-cmd '<capture command>' --mouth-cmd paplay --hold-on-onset --barge-in filter` to a configured `efferent run --robot sim` session. Use `aplay -q` for ALSA or `afplay` on macOS. Choose the microphone input and a foreground player that exits when playback ends. Ask for a long spoken update during a pick. Check for zero `onset` events while listening silently, then repeat and speak over the update. Look for a `hold` with `by=onset` and `stopped.confirmed=true`.
+
+The model-free four-path test measured **53.3 dB ERLE** after eight frames. In a [separate paired replay](speech-bench.md#paired-acoustic-replay) with MeloTTS, Silero v5 and Paraformer, the echo-only recording measured **34.1 dB ERLE** with zero false barge-ins. With `--hold-on-onset`, double-talk holds went from **0/1** with text filtering alone to **1/1** with AEC (244 ms). Both runs had zero false barge-ins. The recognizer still misheard the requested object. These are synthetic room simulations. Physical speaker/microphone pairs and macOS hardware remain untested.
 
 ## Timestamps in the log
 
