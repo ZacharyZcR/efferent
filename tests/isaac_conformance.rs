@@ -16,9 +16,16 @@
 //! the launcher's robot clock showed just before the suite. Every driver call
 //! is printed with its wall-clock time and duration. The DDS
 //! test drops the driver and waits out the launcher's 2 s writer window at the
-//! end, so the arms can be handed back to the launcher afterwards.
+//! end (also after a failed check), before releasing the in-process live-test
+//! lock. Outstanding goals are canceled by ID with a 10 s limit per goal; all
+//! failures are reported, and the original suite panic is preserved. This is
+//! best-effort cleanup, not homing or proof of physical standstill. Stop other
+//! writers and run only one test process against a simulator. Offline regression
+//! tests exercise cleanup and runtime scheduling without Isaac.
 
-use std::sync::Arc;
+use std::collections::BTreeSet;
+use std::sync::{Arc, Mutex};
+
 use std::time::{Duration, Instant};
 
 use efferent::Error;
@@ -26,6 +33,12 @@ use efferent::conformance::{self, CheckOutcome, ConformanceReport};
 use efferent::driver::{Capabilities, Driver, Observation};
 use efferent::robot::{GoalState, IsaacLauncher};
 use serde_json::Value;
+
+static ISAAC: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+const CLEANUP_TIMEOUT: Duration = Duration::from_secs(10);
+
+#[path = "isaac_harness/tests.rs"]
+mod tests;
 
 const ALL_CHECKS: [&str; 6] = [
     "unknown_goal_fails_closed",
@@ -46,6 +59,7 @@ fn launcher_url() -> String {
 struct Timed<D> {
     inner: D,
     t0: Instant,
+    active: Mutex<BTreeSet<String>>,
 }
 
 impl<D> Timed<D> {
@@ -77,6 +91,9 @@ impl<D: Driver> Driver for Timed<D> {
         let at = Instant::now();
         let call = format!("start {command} {args}");
         let r = self.inner.start(command, args).await;
+        if let Ok(id) = &r {
+            self.active.lock().unwrap().insert(id.clone());
+        }
         self.log(at, call, &r);
         r
     }
@@ -84,6 +101,9 @@ impl<D: Driver> Driver for Timed<D> {
     async fn goal(&self, id: &str, wait: Duration) -> Result<GoalState, Error> {
         let at = Instant::now();
         let r = self.inner.goal(id, wait).await;
+        if r.as_ref().is_ok_and(GoalState::is_final) {
+            self.active.lock().unwrap().remove(id);
+        }
         let shown = r.as_ref().map(|g| (&g.status, &g.message));
         self.log(at, format!("goal {id}"), &shown);
         r
@@ -119,7 +139,89 @@ fn timed<D>(inner: D) -> Arc<Timed<D>> {
     Arc::new(Timed {
         inner,
         t0: Instant::now(),
+        active: Mutex::default(),
     })
+}
+
+impl<D: Driver> Timed<D> {
+    async fn cleanup(&self, limit: Duration) -> Result<(), Error> {
+        let goals = self.active.lock().unwrap().clone();
+        let mut failures = Vec::new();
+        for id in goals {
+            let stop = async {
+                let status = self.cancel_goal(&id).await?;
+                if matches!(status.as_str(), "accepted" | "executing") {
+                    return Err(Error::new(format!(
+                        "cancel acknowledgement is not final: {status}"
+                    )));
+                }
+                let state = self.goal(&id, Duration::ZERO).await?;
+                if !state.is_final() {
+                    return Err(Error::new("goal is not final after cancellation"));
+                }
+                Ok(())
+            };
+            let result = tokio::time::timeout(limit, stop).await;
+            let failure = match result {
+                Ok(Ok(())) => {
+                    println!("cleanup {id}: confirmed final");
+                    continue;
+                }
+                Ok(Err(error)) => error.to_string(),
+                Err(_) => format!("timed out after {limit:?}"),
+            };
+            eprintln!("cleanup {id}: {failure}");
+            failures.push(format!("{id}: {failure}"));
+        }
+        if failures.is_empty() {
+            Ok(())
+        } else {
+            Err(Error::new(format!(
+                "unconfirmed cleanup: {}",
+                failures.join("; ")
+            )))
+        }
+    }
+}
+
+async fn checked_suite<D: Driver>(
+    driver: Arc<Timed<D>>,
+    advance: impl Fn(Duration) + Send + 'static,
+    passed: &'static [&'static str],
+) -> std::thread::Result<ConformanceReport> {
+    let probe = driver.clone();
+    // advance is synchronous; I/O and heartbeats must stay on the async runtime.
+    let result = tokio::task::spawn_blocking(move || {
+        tokio::runtime::Handle::current().block_on(async move {
+            probe.alive().await.expect("the simulator should be alive");
+            let report = conformance::run_driver_suite(probe, advance).await;
+            assert_eq!(report.passed(), passed);
+            report
+        })
+    })
+    .await;
+    let cleanup = driver.cleanup(CLEANUP_TIMEOUT).await;
+    match result {
+        Err(error) => {
+            if let Err(cleanup) = cleanup {
+                eprintln!("{cleanup}");
+            }
+            Err(error.into_panic())
+        }
+        Ok(report) => cleanup
+            .map(|()| report)
+            .map_err(|e| Box::new(e.to_string()) as _),
+    }
+}
+
+// The task owns the last writer reference. Wait for its lease even after panic,
+// before the caller unwinds and releases the shared live-test lock.
+async fn finish_live(task: tokio::task::JoinHandle<()>, writer_window: Duration) {
+    let result = task.await;
+    tokio::time::sleep(writer_window).await;
+    if let Err(error) = result {
+        std::panic::resume_unwind(error.into_panic());
+    }
 }
 
 /// The launcher's robot clock [ms] (`get_ee_pose`, read from rt/lowstate).
@@ -154,13 +256,15 @@ async fn real_time_factor() -> f64 {
 }
 
 /// Run the whole suite in robot time and require exactly the `passed` checks to pass (the rest are skipped).
-async fn run_suite<D: Driver>(name: &str, driver: Arc<Timed<D>>, passed: &[&str]) {
+async fn run_suite<D: Driver>(name: &str, driver: Arc<Timed<D>>, passed: &'static [&'static str]) {
     driver.alive().await.expect("the simulator should be alive");
     let rtf = real_time_factor().await;
     println!("{name}: real-time factor {rtf:.3}");
     let t0 = Instant::now();
     let advance = move |dt: Duration| std::thread::sleep(dt.div_f64(rtf));
-    let report: ConformanceReport = conformance::run_driver_suite(driver, advance).await;
+    let report = checked_suite(driver, advance, passed)
+        .await
+        .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
     println!("{name}: suite took {:.2} s", t0.elapsed().as_secs_f64());
     for outcome in &report.outcomes {
         match outcome {
@@ -168,15 +272,18 @@ async fn run_suite<D: Driver>(name: &str, driver: Arc<Timed<D>>, passed: &[&str]
             CheckOutcome::Skipped { check, reason } => println!("SKIP {check}: {reason}"),
         }
     }
-    assert_eq!(report.passed(), passed);
 }
 
 #[tokio::test]
 #[ignore = "requires a running unitree_sim_isaaclab launcher (EFFERENT_ISAAC_URL, see docs/dds.md)"]
 async fn isaac_launcher_conformance() {
+    let _exclusive = ISAAC.lock().await;
     let launcher = IsaacLauncher::new(&launcher_url()).expect("launcher URL");
     // The launcher runs one move_ee goal for both arms, so it declares no independent probe.
-    run_suite("launcher", timed(launcher), &ALL_CHECKS[..5]).await;
+    let task = tokio::spawn(async move {
+        run_suite("launcher", timed(launcher), &ALL_CHECKS[..5]).await;
+    });
+    finish_live(task, Duration::ZERO).await;
 }
 
 #[cfg(feature = "dds")]
@@ -186,6 +293,7 @@ async fn dds_robot_conformance() {
     use efferent::dds::{self, CameraCalib};
     use efferent::log::Log;
 
+    let _exclusive = ISAAC.lock().await;
     let urdf = std::env::var("EFFERENT_G1D_URDF")
         .expect("set EFFERENT_G1D_URDF to the simulator's g1_d_with_dex1_1.urdf");
     let domain: u32 = std::env::var("EFFERENT_DDS_DOMAIN")
@@ -199,22 +307,20 @@ async fn dds_robot_conformance() {
         file: None,
         wrist: None,
     };
-    let robot = dds::open(
-        &launcher_url(),
-        None,
-        calib,
-        domain,
-        &iface,
-        None,
-        std::path::Path::new(&urdf),
-        trace,
-    )
-    .await
-    .expect("open the DDS driver");
-    let robot = timed(robot);
-    run_suite("dds", robot.clone(), &ALL_CHECKS).await;
-    // The last reference: stop the fast loop. The launcher takes the arms back only after 2 s without our
-    // rt/lowcmd.
-    drop(robot);
-    std::thread::sleep(Duration::from_millis(2500));
+    let task = tokio::spawn(async move {
+        let robot = dds::open(
+            &launcher_url(),
+            None,
+            calib,
+            domain,
+            &iface,
+            None,
+            std::path::Path::new(&urdf),
+            trace,
+        )
+        .await
+        .expect("open the DDS driver");
+        run_suite("dds", timed(robot), &ALL_CHECKS).await;
+    });
+    finish_live(task, Duration::from_millis(2500)).await;
 }
