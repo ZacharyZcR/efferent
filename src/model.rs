@@ -1,7 +1,9 @@
 //! Model side. A model driver takes the conversation and the tool list and
 //! returns one assistant message; the session drops the future to abandon a
 //! turn. `Chat` is the driver for any OpenAI-compatible chat completions API;
-//! DeepSeek is one configuration of it.
+//! DeepSeek is one configuration of it. `Messages` is the driver for the
+//! Anthropic Messages API; it converts to and from the OpenAI format at the
+//! wire, so the session sees one conversation format.
 
 use std::fmt;
 use std::future::Future;
@@ -60,10 +62,10 @@ impl Key {
     }
 }
 
-/// Where and how to reach an OpenAI-compatible chat completions API.
+/// Where and how to reach a model API.
 #[derive(Debug)]
 pub struct Endpoint {
-    /// Base URL; `/chat/completions` is appended.
+    /// Base URL; the driver's path (`/chat/completions`, `/v1/messages`) is appended.
     pub base_url: String,
     pub model: String,
     /// `None` for servers without auth (a local vLLM).
@@ -100,6 +102,67 @@ impl Endpoint {
         endpoint.keep.push("reasoning_content".into());
         endpoint
     }
+
+    /// The Anthropic Messages API.
+    pub fn anthropic(key: Option<Key>) -> Endpoint {
+        Endpoint::openai("https://api.anthropic.com", "claude-opus-5-5", key)
+    }
+}
+
+/// What an API fixes: where requests go, which header carries the key, and
+/// the body fields the driver owns (`extra` may not set them).
+struct Wire {
+    path: &'static str,
+    key_header: &'static str,
+    reserved: &'static [&'static str],
+}
+
+const CHAT: Wire = Wire {
+    path: "/chat/completions",
+    key_header: "authorization",
+    reserved: &["model", "messages", "tools", "stream"],
+};
+
+const MESSAGES: Wire = Wire {
+    path: "/v1/messages",
+    key_header: "x-api-key",
+    reserved: &["model", "messages", "tools", "stream", "system"],
+};
+
+/// Check the endpoint and build its HTTP client and request URL.
+fn connect(endpoint: &Endpoint, wire: &Wire) -> Result<(reqwest::Client, String), Error> {
+    let loopback = check(endpoint, wire)?;
+    let mut builder = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(Duration::from_secs(10))
+        .timeout(Duration::from_secs(90));
+    if loopback {
+        builder = builder.no_proxy();
+    }
+    let http = builder
+        .build()
+        .map_err(|_| Error::new("cannot build the HTTP client"))?;
+    let url = format!("{}{}", endpoint.base_url.trim_end_matches('/'), wire.path);
+    Ok((http, url))
+}
+
+/// Send one request with the endpoint's extra headers; the reply body as JSON.
+async fn send(mut request: reqwest::RequestBuilder, endpoint: &Endpoint) -> Result<Value, Error> {
+    for (name, value) in &endpoint.headers {
+        request = request.header(name, value);
+    }
+    let response = request
+        .send()
+        .await
+        .map_err(|e| Error::network("model", &e))?;
+    let status = response.status();
+    if !status.is_success() {
+        return Err(Error::new(format!("model: HTTP {}", status.as_u16())));
+    }
+    response
+        .json()
+        .await
+        .map_err(|_| Error::new("model: reply is not JSON"))
 }
 
 #[derive(Clone)]
@@ -109,28 +172,12 @@ pub struct Chat {
     endpoint: Arc<Endpoint>,
 }
 
-/// Request body fields the driver owns; `extra` may not set them.
-const RESERVED: &[&str] = &["model", "messages", "tools", "stream"];
-
 impl Chat {
     pub fn new(endpoint: Endpoint) -> Result<Chat, Error> {
-        let loopback = check(&endpoint)?;
-        let mut builder = reqwest::Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .connect_timeout(Duration::from_secs(10))
-            .timeout(Duration::from_secs(90));
-        if loopback {
-            builder = builder.no_proxy();
-        }
-        let http = builder
-            .build()
-            .map_err(|_| Error::new("cannot build the HTTP client"))?;
+        let (http, url) = connect(&endpoint, &CHAT)?;
         Ok(Chat {
             http,
-            url: format!(
-                "{}/chat/completions",
-                endpoint.base_url.trim_end_matches('/')
-            ),
+            url,
             endpoint: Arc::new(endpoint),
         })
     }
@@ -155,22 +202,226 @@ impl Model for Chat {
         if let Some(key) = &self.endpoint.key {
             request = request.bearer_auth(&key.0);
         }
-        for (name, value) in &self.endpoint.headers {
-            request = request.header(name, value);
-        }
-        let response = request
-            .send()
-            .await
-            .map_err(|e| Error::network("model", &e))?;
-        let status = response.status();
-        if !status.is_success() {
-            return Err(Error::new(format!("model: HTTP {}", status.as_u16())));
-        }
-        let reply: Value = response
-            .json()
-            .await
-            .map_err(|_| Error::new("model: reply is not JSON"))?;
+        let reply = send(request, &self.endpoint).await?;
         message(&reply, &self.endpoint.keep)
+    }
+}
+
+/// The Messages API version this driver speaks.
+const ANTHROPIC_VERSION: &str = "2026-10-21";
+
+/// The field of an assistant message that keeps its Anthropic content blocks
+/// as they came, so thinking blocks and tool inputs go back unchanged.
+const BLOCKS: &str = "anthropic_content";
+
+#[derive(Clone)]
+pub struct Messages {
+    http: reqwest::Client,
+    url: String,
+    endpoint: Arc<Endpoint>,
+}
+
+impl Messages {
+    pub fn new(endpoint: Endpoint) -> Result<Messages, Error> {
+        let (http, url) = connect(&endpoint, &MESSAGES)?;
+        Ok(Messages {
+            http,
+            url,
+            endpoint: Arc::new(endpoint),
+        })
+    }
+}
+
+impl Model for Messages {
+    fn name(&self) -> &str {
+        &self.endpoint.model
+    }
+
+    async fn complete(&self, messages: &[Value], tools: &Value) -> Result<Value, Error> {
+        let (system, turns) = anthropic_turns(messages);
+        let mut body = json!({
+            "model": self.endpoint.model,
+            "messages": turns,
+            "tools": anthropic_tools(tools),
+            "max_tokens": 16000,
+        });
+        if !system.is_empty() {
+            body["system"] = system.into();
+        }
+        body.as_object_mut()
+            .unwrap()
+            .extend(self.endpoint.extra.clone());
+        let mut request = self
+            .http
+            .post(&self.url)
+            .header("anthropic-version", ANTHROPIC_VERSION)
+            .json(&body);
+        if let Some(key) = &self.endpoint.key {
+            let mut value = reqwest::header::HeaderValue::from_str(&key.0)
+                .map_err(|_| Error::new("model: the key is not a valid header value"))?;
+            value.set_sensitive(true);
+            request = request.header("x-api-key", value);
+        }
+        let reply = send(request, &self.endpoint).await?;
+        from_anthropic(&reply)
+    }
+}
+
+/// The driver picked on the command line.
+#[derive(Clone)]
+pub enum Api {
+    Chat(Chat),
+    Messages(Messages),
+}
+
+impl Model for Api {
+    fn name(&self) -> &str {
+        match self {
+            Api::Chat(m) => m.name(),
+            Api::Messages(m) => m.name(),
+        }
+    }
+
+    async fn complete(&self, messages: &[Value], tools: &Value) -> Result<Value, Error> {
+        match self {
+            Api::Chat(m) => m.complete(messages, tools).await,
+            Api::Messages(m) => m.complete(messages, tools).await,
+        }
+    }
+}
+
+/// The conversation as Anthropic `system` text and turns. Tool results become
+/// `tool_result` blocks, and consecutive messages of one role merge into one
+/// turn, so the results lead the user turn after the calls.
+fn anthropic_turns(messages: &[Value]) -> (String, Vec<Value>) {
+    let mut system = Vec::new();
+    let mut turns: Vec<Value> = Vec::new();
+    for m in messages {
+        let (role, blocks) = match m["role"].as_str() {
+            Some("system") => {
+                system.push(m["content"].as_str().unwrap_or(""));
+                continue;
+            }
+            Some("assistant") => ("assistant", assistant_blocks(m)),
+            Some("tool") => (
+                "user",
+                vec![
+                    json!({"type": "tool_result", "tool_use_id": m["tool_call_id"], "content": m["content"]}),
+                ],
+            ),
+            _ => ("user", user_blocks(&m["content"])),
+        };
+        match turns.last_mut() {
+            Some(last) if last["role"] == role => {
+                last["content"].as_array_mut().unwrap().extend(blocks);
+            }
+            _ if blocks.is_empty() => {}
+            _ => turns.push(json!({"role": role, "content": blocks})),
+        }
+    }
+    (system.join("\n\n"), turns)
+}
+
+/// An assistant message as content blocks: the kept blocks of a Messages
+/// reply, or else its text and tool calls.
+fn assistant_blocks(message: &Value) -> Vec<Value> {
+    if let Some(blocks) = message[BLOCKS].as_array() {
+        return blocks.clone();
+    }
+    let text = message["content"]
+        .as_str()
+        .filter(|t| !t.is_empty())
+        .map(|t| json!({"type": "text", "text": t}));
+    let calls = message["tool_calls"].as_array().into_iter().flatten().map(|c| {
+        let input = serde_json::from_str::<Value>(c["function"]["arguments"].as_str().unwrap_or(""))
+            .unwrap_or_else(|_| json!({}));
+        json!({"type": "tool_use", "id": c["id"], "name": c["function"]["name"], "input": input})
+    });
+    text.into_iter().chain(calls).collect()
+}
+
+fn user_blocks(content: &Value) -> Vec<Value> {
+    match content {
+        Value::String(text) => vec![json!({"type": "text", "text": text})],
+        Value::Array(parts) => parts.iter().map(user_part).collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// A content part as a block; an `image_url` data URL becomes a base64 image.
+/// Text parts have the same shape in both formats.
+fn user_part(part: &Value) -> Value {
+    if part["type"] != "image_url" {
+        return part.clone();
+    }
+    let url = part["image_url"]["url"].as_str().unwrap_or("");
+    match url
+        .strip_prefix("data:")
+        .and_then(|u| u.split_once(";base64,"))
+    {
+        Some((media_type, data)) => json!({"type": "image",
+            "source": {"type": "base64", "media_type": media_type, "data": data}}),
+        None => json!({"type": "image", "source": {"type": "url", "url": url}}),
+    }
+}
+
+fn anthropic_tools(tools: &Value) -> Vec<Value> {
+    tools
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|t| {
+            let f = &t["function"];
+            json!({"name": f["name"], "description": f["description"], "input_schema": f["parameters"]})
+        })
+        .collect()
+}
+
+/// A Messages reply that finished normally, as an assistant message in the
+/// OpenAI format with its blocks kept. A truncated, refused or malformed reply
+/// is refused as a whole, so none of its tool calls can run.
+fn from_anthropic(reply: &Value) -> Result<Value, Error> {
+    if reply["type"] != "message" {
+        return Err(Error::new("model: the provider reported an error"));
+    }
+    match reply["stop_reason"].as_str() {
+        Some("end_turn" | "tool_use" | "stop_sequence") => {}
+        other => {
+            return Err(Error::new(format!(
+                "model: reply incomplete (stop_reason {}); nothing in it ran",
+                clip(other.unwrap_or("missing"), 40)
+            )));
+        }
+    }
+    let blocks = reply["content"]
+        .as_array()
+        .ok_or_else(|| Error::new("model: reply has no content"))?;
+    let mut text = String::new();
+    let mut calls = Vec::new();
+    for block in blocks {
+        match block["type"].as_str() {
+            Some("text") => text.push_str(block["text"].as_str().unwrap_or("")),
+            Some("tool_use") => calls.push(tool_call(block)?),
+            _ => {}
+        }
+    }
+    let mut message = json!({"role": "assistant", "content": Some(text).filter(|t| !t.is_empty())});
+    message[BLOCKS] = blocks.clone().into();
+    if !calls.is_empty() {
+        message["tool_calls"] = calls.into();
+    }
+    Ok(message)
+}
+
+fn tool_call(block: &Value) -> Result<Value, Error> {
+    match (block["id"].as_str(), block["name"].as_str()) {
+        (Some(id), Some(name)) if block["input"].is_object() => {
+            Ok(json!({"id": id, "type": "function",
+            "function": {"name": name, "arguments": block["input"].to_string()}}))
+        }
+        _ => Err(Error::new(
+            "model: malformed tool_use; nothing in the reply ran",
+        )),
     }
 }
 
@@ -185,7 +436,7 @@ fn is_auth_header(name: &str) -> bool {
 
 /// Keys and credential headers only go over https, or plain http to this machine.
 /// `extra` cannot replace what the driver sends. Returns whether the endpoint is loopback.
-fn check(endpoint: &Endpoint) -> Result<bool, Error> {
+fn check(endpoint: &Endpoint, wire: &Wire) -> Result<bool, Error> {
     let url = reqwest::Url::parse(&endpoint.base_url)
         .map_err(|_| Error::new("model: base URL is not a URL"))?;
     let host = url.host_str().unwrap_or("");
@@ -210,13 +461,18 @@ fn check(endpoint: &Endpoint) -> Result<bool, Error> {
         && endpoint
             .headers
             .iter()
-            .any(|(n, _)| n.eq_ignore_ascii_case("authorization"))
+            .any(|(n, _)| n.eq_ignore_ascii_case(wire.key_header))
     {
-        return Err(Error::new(
-            "model: cannot set both a key and an Authorization header",
-        ));
+        return Err(Error::new(format!(
+            "model: cannot set both a key and a {} header",
+            wire.key_header
+        )));
     }
-    if let Some(field) = RESERVED.iter().find(|f| endpoint.extra.contains_key(**f)) {
+    if let Some(field) = wire
+        .reserved
+        .iter()
+        .find(|f| endpoint.extra.contains_key(**f))
+    {
         return Err(Error::new(format!("model: extra cannot set `{field}`")));
     }
     Ok(loopback)
@@ -285,44 +541,53 @@ pub fn repair(messages: &mut Vec<Value>) {
     }
 }
 
-/// A chat completions server on loopback for tests: each request gets the
-/// next reply.
+/// A model API server on loopback for tests: each request gets the next
+/// reply.
 #[cfg(test)]
 pub(crate) mod fake_api {
+    use std::sync::{Arc, Mutex};
+
     use serde_json::Value;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::{TcpListener, TcpStream};
 
     pub async fn serve(replies: Vec<Value>) -> String {
+        record(replies.into_iter().map(|r| (200, r.to_string())).collect())
+            .await
+            .0
+    }
+
+    /// Like `serve`, each reply with its status and raw body; also returns
+    /// the requests as they arrive (head and body as text).
+    pub async fn record(replies: Vec<(u16, String)>) -> (String, Arc<Mutex<Vec<String>>>) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let seen = requests.clone();
         tokio::spawn(async move {
-            for reply in replies {
+            for (status, body) in replies {
                 let Ok((mut socket, _)) = listener.accept().await else {
                     return;
                 };
-                read_request(&mut socket).await;
-                let body = reply.to_string();
+                let request = read_request(&mut socket).await;
+                seen.lock().unwrap().push(request);
                 let head = format!(
-                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                    "HTTP/1.1 {status} X\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
                     body.len()
                 );
                 let _ = socket.write_all(head.as_bytes()).await;
                 let _ = socket.write_all(body.as_bytes()).await;
             }
         });
-        base
+        (base, requests)
     }
 
-    async fn read_request(socket: &mut TcpStream) {
+    pub async fn read_request(socket: &mut TcpStream) -> String {
         let mut buf = Vec::new();
         let mut chunk = [0u8; 4096];
-        loop {
-            let Ok(n) = socket.read(&mut chunk).await else {
-                return;
-            };
+        while let Ok(n) = socket.read(&mut chunk).await {
             if n == 0 {
-                return;
+                break;
             }
             buf.extend_from_slice(&chunk[..n]);
             let text = String::from_utf8_lossy(&buf);
@@ -336,10 +601,11 @@ pub(crate) mod fake_api {
                     })
                     .unwrap_or(0);
                 if buf.len() >= end + 4 + length {
-                    return;
+                    break;
                 }
             }
         }
+        String::from_utf8_lossy(&buf).into_owned()
     }
 }
 
@@ -380,7 +646,7 @@ mod tests {
     #[test]
     fn a_key_is_only_sent_over_https_or_to_this_machine() {
         let key = || Some(Key("k".into()));
-        let ok = |url: &str, key| check(&Endpoint::openai(url, "m", key)).is_ok();
+        let ok = |url: &str, key| check(&Endpoint::openai(url, "m", key), &CHAT).is_ok();
         assert!(ok("https://api.deepseek.com", key()));
         for local in [
             "http://127.0.0.1:8000/v1",
@@ -399,7 +665,7 @@ mod tests {
         );
         let mut deepseek = Endpoint::deepseek(Key("k".into()));
         deepseek.base_url = "http://example.com".into();
-        assert!(check(&deepseek).is_err());
+        assert!(check(&deepseek, &CHAT).is_err());
     }
 
     #[test]
@@ -408,28 +674,28 @@ mod tests {
             let mut plain_remote = Endpoint::openai("http://10.1.1.5:8000/v1", "m", None);
             plain_remote.headers.push((name.into(), "secret".into()));
             assert!(
-                check(&plain_remote).is_err(),
+                check(&plain_remote, &CHAT).is_err(),
                 "{name} must be refused over plain non-loopback HTTP"
             );
 
             let mut https = Endpoint::openai("https://api.example.com/v1", "m", None);
             https.headers.push((name.into(), "secret".into()));
-            assert!(check(&https).is_ok(), "{name} over https");
+            assert!(check(&https, &CHAT).is_ok(), "{name} over https");
 
             let mut local = Endpoint::openai("http://127.0.0.1:8000/v1", "m", None);
             local.headers.push((name.into(), "secret".into()));
-            assert!(check(&local).is_ok(), "{name} over loopback");
+            assert!(check(&local, &CHAT).is_ok(), "{name} over loopback");
         }
         // Non-credential headers remain allowed over plain HTTP.
         let mut benign = Endpoint::openai("http://10.1.1.5:8000/v1", "m", None);
         benign.headers.push(("X-Request-Id".into(), "123".into()));
-        assert!(check(&benign).is_ok());
+        assert!(check(&benign, &CHAT).is_ok());
 
         // Cannot send both a bearer key and an Authorization header.
         let mut dup = Endpoint::openai("https://api.example.com/v1", "m", Some(Key("k".into())));
         dup.headers
             .push(("Authorization".into(), "Bearer other".into()));
-        assert!(check(&dup).is_err());
+        assert!(check(&dup, &CHAT).is_err());
     }
 
     #[test]
@@ -437,11 +703,16 @@ mod tests {
         for field in ["model", "messages", "tools", "stream"] {
             let mut endpoint = Endpoint::openai("https://example.com", "m", None);
             endpoint.extra.insert(field.into(), json!(true));
-            assert!(check(&endpoint).unwrap_err().to_string().contains(field));
+            assert!(
+                check(&endpoint, &CHAT)
+                    .unwrap_err()
+                    .to_string()
+                    .contains(field)
+            );
         }
         let mut endpoint = Endpoint::openai("https://example.com", "m", None);
         endpoint.extra.insert("temperature".into(), json!(0.2));
-        assert!(check(&endpoint).is_ok());
+        assert!(check(&endpoint, &CHAT).is_ok());
     }
 
     fn pick_reply(finish: Value) -> Value {
@@ -507,5 +778,382 @@ mod tests {
         let before = messages.clone();
         repair(&mut messages);
         assert_eq!(messages, before, "repair is idempotent");
+    }
+
+    // --- Messages (Anthropic) ---
+
+    /// Split a recorded request into its lower-cased head and JSON body.
+    fn parts(request: &str) -> (String, Value) {
+        let (head, body) = request.split_once("\r\n\r\n").unwrap();
+        (
+            head.to_ascii_lowercase(),
+            serde_json::from_str(body).unwrap(),
+        )
+    }
+
+    fn anthropic_at(base_url: &str, key: Option<Key>) -> Endpoint {
+        let mut endpoint = Endpoint::anthropic(key);
+        endpoint.base_url = base_url.into();
+        endpoint
+    }
+
+    fn anthropic_reply(stop: Value, content: Value) -> Value {
+        json!({"id": "msg_1", "type": "message", "role": "assistant", "stop_reason": stop, "content": content})
+    }
+
+    #[test]
+    fn the_conversation_converts_to_anthropic_turns() {
+        let kept = json!([
+            {"type": "thinking", "thinking": "", "signature": "sig"},
+            {"type": "text", "text": "Looking."},
+            {"type": "tool_use", "id": "t1", "name": "look", "input": {"camera": "head"}},
+            {"type": "tool_use", "id": "t2", "name": "state", "input": {}},
+        ]);
+        let messages = vec![
+            json!({"role": "system", "content": "be careful"}),
+            json!({"role": "user", "content": "what do you see"}),
+            json!({"role": "assistant", "content": "Looking.", "tool_calls": [], "anthropic_content": kept}),
+            json!({"role": "tool", "tool_call_id": "t1", "content": "image attached below"}),
+            json!({"role": "tool", "tool_call_id": "t2", "content": "{}"}),
+            json!({"role": "user", "content": [
+                {"type": "text", "text": "head"},
+                {"type": "image_url", "image_url": {"url": "data:image/jpeg;base64,AAAA"}},
+            ]}),
+            json!({"role": "user", "content": "[person] stop"}),
+            json!({"role": "assistant", "content": "ok", "tool_calls": [
+                {"id": "c3", "type": "function", "function": {"name": "hold", "arguments": ""}}]}),
+            json!({"role": "tool", "tool_call_id": "c3", "content": "held"}),
+        ];
+        let (system, turns) = anthropic_turns(&messages);
+        assert_eq!(system, "be careful");
+        assert_eq!(
+            turns,
+            vec![
+                json!({"role": "user", "content": [{"type": "text", "text": "what do you see"}]}),
+                json!({"role": "assistant", "content": kept}),
+                json!({"role": "user", "content": [
+                    {"type": "tool_result", "tool_use_id": "t1", "content": "image attached below"},
+                    {"type": "tool_result", "tool_use_id": "t2", "content": "{}"},
+                    {"type": "text", "text": "head"},
+                    {"type": "image", "source": {"type": "base64", "media_type": "image/jpeg", "data": "AAAA"}},
+                    {"type": "text", "text": "[person] stop"},
+                ]}),
+                json!({"role": "assistant", "content": [
+                    {"type": "text", "text": "ok"},
+                    {"type": "tool_use", "id": "c3", "name": "hold", "input": {}},
+                ]}),
+                json!({"role": "user", "content": [
+                    {"type": "tool_result", "tool_use_id": "c3", "content": "held"}]}),
+            ]
+        );
+        let tools = anthropic_tools(&crate::pack::g1d_supermarket::tools::tools());
+        let look = tools.iter().find(|t| t["name"] == "look").unwrap();
+        assert_eq!(look["input_schema"]["required"], json!(["camera"]));
+        assert!(look["description"].as_str().unwrap().contains("picture"));
+    }
+
+    #[test]
+    fn a_messages_reply_keeps_its_batch_in_order_or_is_refused_whole() {
+        let content = json!([
+            {"type": "thinking", "thinking": "", "signature": "sig"},
+            {"type": "text", "text": "On it. "},
+            {"type": "tool_use", "id": "t1", "name": "say", "input": {"text": "ok"}},
+            {"type": "text", "text": "Going."},
+            {"type": "tool_use", "id": "t2", "name": "pick", "input": {"object": "apple"}},
+        ]);
+        let message = from_anthropic(&anthropic_reply(json!("tool_use"), content.clone())).unwrap();
+        assert_eq!(message["role"], "assistant");
+        assert_eq!(message["content"], "On it. Going.");
+        assert_eq!(message["anthropic_content"], content);
+        let calls = message["tool_calls"].as_array().unwrap();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0]["id"], "t1");
+        assert_eq!(calls[1]["function"]["name"], "pick");
+        let args: Value =
+            serde_json::from_str(calls[1]["function"]["arguments"].as_str().unwrap()).unwrap();
+        assert_eq!(args, json!({"object": "apple"}));
+
+        let text = from_anthropic(&anthropic_reply(
+            json!("end_turn"),
+            json!([{"type": "text", "text": "done"}]),
+        ))
+        .unwrap();
+        assert_eq!(text["content"], "done");
+        assert!(text["tool_calls"].is_null());
+
+        for stop in [
+            json!("max_tokens"),
+            json!("refusal"),
+            json!("pause_turn"),
+            json!("model_context_window_exceeded"),
+            Value::Null,
+        ] {
+            let err = from_anthropic(&anthropic_reply(stop.clone(), content.clone())).unwrap_err();
+            assert!(err.to_string().contains("incomplete"), "{stop}: {err}");
+        }
+        let error = json!({"type": "error", "error": {"type": "overloaded_error", "message": "x"}});
+        assert!(from_anthropic(&error).is_err());
+        for bad in [
+            json!({"type": "tool_use", "name": "pick", "input": {}}),
+            json!({"type": "tool_use", "id": "t", "input": {}}),
+            json!({"type": "tool_use", "id": "t", "name": "pick", "input": "{}"}),
+        ] {
+            let content =
+                json!([{"type": "tool_use", "id": "ok", "name": "say", "input": {}}, bad]);
+            let err = from_anthropic(&anthropic_reply(json!("tool_use"), content)).unwrap_err();
+            assert!(err.to_string().contains("malformed"), "{err}");
+        }
+        assert!(
+            from_anthropic(&json!({"type": "message", "stop_reason": "end_turn"})).is_err(),
+            "no content"
+        );
+    }
+
+    #[tokio::test]
+    async fn messages_speaks_the_wire_format_and_refuses_failed_replies() {
+        let ok = anthropic_reply(
+            json!("tool_use"),
+            json!([{"type": "tool_use", "id": "t1", "name": "hold", "input": {}}]),
+        );
+        let (base, requests) = fake_api::record(vec![
+            (200, ok.to_string()),
+            (
+                529,
+                r#"{"type":"error","error":{"type":"overloaded_error","message":"busy"}}"#.into(),
+            ),
+            (200, r#"{"type":"message","content":[{"type":"te"#.into()),
+            (
+                200,
+                anthropic_reply(json!("max_tokens"), ok["content"].clone()).to_string(),
+            ),
+        ])
+        .await;
+        let mut endpoint = Endpoint::anthropic(Some(Key("sk-ant-test".into())));
+        endpoint.base_url = format!("{base}/");
+        endpoint.model = "claude-test".into();
+        endpoint
+            .headers
+            .push(("anthropic-beta".into(), "some-beta".into()));
+        endpoint.extra.insert("max_tokens".into(), json!(512));
+        let model = Messages::new(endpoint).unwrap();
+        let tools = crate::pack::g1d_supermarket::tools::tools();
+        let conversation = [
+            json!({"role": "system", "content": "sys"}),
+            json!({"role": "user", "content": "hi"}),
+        ];
+        let reply = model.complete(&conversation, &tools).await.unwrap();
+        assert_eq!(reply["tool_calls"][0]["id"], "t1");
+
+        let (head, body) = parts(&requests.lock().unwrap()[0]);
+        assert!(head.starts_with("post /v1/messages http/1.1"), "{head}");
+        assert!(head.contains("\r\nx-api-key: sk-ant-test"), "{head}");
+        assert!(head.contains(&format!("\r\nanthropic-version: {ANTHROPIC_VERSION}")));
+        assert!(head.contains("\r\nanthropic-beta: some-beta"));
+        assert!(!head.contains("authorization"), "no bearer header");
+        assert_eq!(body["model"], "claude-test");
+        assert_eq!(body["system"], "sys");
+        assert_eq!(body["max_tokens"], 512, "extra may set max_tokens");
+        assert_eq!(
+            body["messages"],
+            json!([{"role": "user", "content": [{"type": "text", "text": "hi"}]}])
+        );
+        assert_eq!(
+            body["tools"].as_array().unwrap().len(),
+            tools.as_array().unwrap().len()
+        );
+        assert!(body["tools"][0]["input_schema"]["type"] == "object");
+
+        for expected in ["HTTP 529", "not JSON", "incomplete"] {
+            let err = model.complete(&conversation, &tools).await.unwrap_err();
+            assert!(err.to_string().contains(expected), "{expected}: {err}");
+            assert!(!err.to_string().contains("sk-ant-test"));
+        }
+    }
+
+    #[tokio::test]
+    async fn dropping_a_messages_request_closes_the_connection() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let (got, request_in) = tokio::sync::oneshot::channel();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            fake_api::read_request(&mut socket).await;
+            got.send(()).unwrap();
+            // never answer; wait for the client to hang up
+            let mut byte = [0u8; 1];
+            let closed = tokio::time::timeout(
+                Duration::from_secs(2),
+                tokio::io::AsyncReadExt::read(&mut socket, &mut byte),
+            )
+            .await;
+            let again = tokio::time::timeout(Duration::from_millis(300), listener.accept()).await;
+            (closed.is_ok(), again.is_err())
+        });
+        let model = Messages::new(anthropic_at(&base, None)).unwrap();
+        let conversation = [json!({"role": "user", "content": "hi"})];
+        let tools = json!([]);
+        let turn = model.complete(&conversation, &tools);
+        tokio::select! {
+            _ = turn => panic!("the server never answers"),
+            _ = request_in => {}
+        }
+        // `turn` is dropped here, as the session drops an abandoned turn.
+        let (closed, no_retry) = tokio::time::timeout(Duration::from_secs(5), server)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(closed, "the connection closes when the turn is dropped");
+        assert!(no_retry, "nothing retries after the drop");
+    }
+
+    #[test]
+    fn messages_keys_only_go_over_https_or_to_this_machine() {
+        let key = || Some(Key("k".into()));
+        let ok = |url: &str, key| check(&anthropic_at(url, key), &MESSAGES).is_ok();
+        assert!(ok("https://api.anthropic.com", key()));
+        for local in [
+            "http://127.0.0.1:8080",
+            "http://localhost:8080",
+            "http://[::1]:8080",
+        ] {
+            assert!(ok(local, key()), "{local}");
+        }
+        assert!(!ok("http://api.anthropic.com", key()));
+        assert!(!ok("http://10.1.1.5:8080", key()));
+        assert!(ok("http://10.1.1.5:8080", None), "no key, nothing to leak");
+        for name in ["x-api-key", "Authorization", "X-Auth-Token"] {
+            let mut remote = anthropic_at("http://10.1.1.5:8080", None);
+            remote.headers.push((name.into(), "secret".into()));
+            assert!(check(&remote, &MESSAGES).is_err(), "{name} over plain http");
+        }
+        let mut dup = Endpoint::anthropic(key());
+        dup.headers.push(("X-Api-Key".into(), "other".into()));
+        assert!(
+            check(&dup, &MESSAGES)
+                .unwrap_err()
+                .to_string()
+                .contains("x-api-key")
+        );
+        for field in ["model", "messages", "tools", "stream", "system"] {
+            let mut endpoint = Endpoint::anthropic(None);
+            endpoint.extra.insert(field.into(), json!(true));
+            assert!(
+                check(&endpoint, &MESSAGES)
+                    .unwrap_err()
+                    .to_string()
+                    .contains(field)
+            );
+        }
+        let mut endpoint = Endpoint::anthropic(None);
+        endpoint.extra.insert("max_tokens".into(), json!(1024));
+        assert!(check(&endpoint, &MESSAGES).is_ok());
+    }
+
+    /// The whole loop on the built-in simulator: the model drives the base,
+    /// the person says stop, the base brakes and the model hears about it.
+    #[tokio::test]
+    async fn a_messages_model_drives_the_sim_and_is_interrupted() {
+        use crate::approval::Approver;
+        use crate::runner::Runner;
+        use crate::session::{Ctx, Heard, Session};
+        use crate::sim::SimRobot;
+
+        let first = json!([
+            {"type": "thinking", "thinking": "", "signature": "sig-1"},
+            {"type": "text", "text": "Driving."},
+            {"type": "tool_use", "id": "toolu_say", "name": "say", "input": {"text": "on my way"}},
+            {"type": "tool_use", "id": "toolu_drive", "name": "drive", "input": {"forward_m": 0.5, "turn_deg": 0}},
+        ]);
+        let (base, requests) = fake_api::record(vec![
+            (
+                200,
+                anthropic_reply(json!("tool_use"), first.clone()).to_string(),
+            ),
+            (
+                200,
+                anthropic_reply(
+                    json!("end_turn"),
+                    json!([{"type": "text", "text": "Stopped."}]),
+                )
+                .to_string(),
+            ),
+        ])
+        .await;
+        let model = Messages::new(anthropic_at(&base, Some(Key("k".into())))).unwrap();
+
+        let sim = Arc::new(SimRobot::supermarket());
+        let (events_tx, events_rx) = tokio::sync::mpsc::unbounded_channel();
+        let runner = Arc::new(Runner::new(sim.clone(), events_tx));
+        let log =
+            std::env::temp_dir().join(format!("efferent-messages-{}.jsonl", std::process::id()));
+        let ctx = Arc::new(Ctx::new(
+            sim.clone(),
+            runner,
+            model,
+            Approver::Off,
+            crate::log::Log::create(&log).unwrap(),
+        ));
+        let (said, said_rx) = tokio::sync::mpsc::channel(4);
+        let session = tokio::spawn(Session::new(ctx.clone()).run(said_rx, events_rx));
+
+        let until = async |what: &str| {
+            for _ in 0..400 {
+                if sim.commands().iter().any(|c| c.starts_with(what)) {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            panic!("never saw {what:?} in {:?}", sim.commands());
+        };
+        said.send(Heard::typed("drive forward half a metre"))
+            .await
+            .unwrap();
+        until("drive").await;
+        said.send(Heard::typed("stop")).await.unwrap();
+        until("cancel_goal").await;
+        for _ in 0..400 {
+            let last = ctx.messages.lock().unwrap().last().cloned().unwrap();
+            if last["content"] == "Stopped." {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        drop(said);
+        tokio::time::timeout(Duration::from_secs(5), session)
+            .await
+            .unwrap()
+            .unwrap();
+        std::fs::remove_file(&log).unwrap();
+
+        let commands = sim.commands();
+        assert_eq!(commands.len(), 2, "{commands:?}");
+        assert!(commands[0].starts_with("drive") && commands[1].starts_with("cancel_goal"));
+
+        let requests = requests.lock().unwrap();
+        assert_eq!(requests.len(), 2);
+        let (_, replan) = parts(&requests[1]);
+        assert!(
+            replan["system"].as_str().unwrap().len() > 100,
+            "the pack's prompt"
+        );
+        let turns = replan["messages"].as_array().unwrap();
+        assert_eq!(turns.len(), 3, "{turns:?}");
+        assert_eq!(
+            turns[1],
+            json!({"role": "assistant", "content": first}),
+            "blocks go back unchanged"
+        );
+        let results = turns[2]["content"].as_array().unwrap();
+        assert_eq!(results[0]["type"], "tool_result");
+        assert_eq!(results[0]["tool_use_id"], "toolu_say");
+        assert_eq!(results[1]["tool_use_id"], "toolu_drive");
+        assert_eq!(results[2]["type"], "text");
+        let note = results[2]["text"].as_str().unwrap();
+        assert!(
+            note.contains("stop") && note.contains("[runtime]"),
+            "{note}"
+        );
+        let last = ctx.messages.lock().unwrap().last().cloned().unwrap();
+        assert_eq!(last["content"], "Stopped.");
     }
 }

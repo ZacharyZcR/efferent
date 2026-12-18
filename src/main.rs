@@ -10,7 +10,7 @@ use tokio::sync::mpsc;
 use efferent::approval::Approver;
 use efferent::driver::Driver;
 use efferent::log::Log;
-use efferent::model::{Chat, Model};
+use efferent::model::{Api, Model};
 use efferent::pack::Pack;
 use efferent::pack::g1d_supermarket::G1dSupermarket;
 use efferent::pack::ur_arm::UrArm;
@@ -148,7 +148,7 @@ async fn main() {
                 return;
             }
         };
-    let chat = match model.chat() {
+    let chat = match model.model() {
         Ok(chat) => chat,
         Err(e) => {
             eprintln!("efferent: {e}");
@@ -180,7 +180,7 @@ async fn run(
     pack: PackKind,
     robot: RobotArgs,
     see: VisionArgs,
-    chat: Chat,
+    chat: Api,
     speech: Speech,
 ) -> Result<(), String> {
     let teleimager = robot.teleimager()?;
@@ -302,7 +302,7 @@ async fn run(
 async fn drive<D: Driver>(
     robot: Arc<D>,
     pack: PackKind,
-    chat: Chat,
+    chat: Api,
     approver: Approver,
     log: Log,
     steps: Option<Vec<ScriptStep>>,
@@ -331,7 +331,7 @@ async fn drive<D: Driver>(
 async fn drive_pack<D: Driver, P: Pack>(
     robot: Arc<D>,
     pack: P,
-    chat: Chat,
+    chat: Api,
     approver: Approver,
     log: Log,
     steps: Option<Vec<ScriptStep>>,

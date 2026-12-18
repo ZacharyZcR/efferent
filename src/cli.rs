@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use clap::{Args, ValueEnum};
 
-use crate::model::{Chat, Endpoint, Key};
+use crate::model::{Api, Chat, Endpoint, Key, Messages};
 
 #[derive(Args)]
 pub struct RobotArgs {
@@ -150,17 +150,19 @@ pub fn key(source: &str) -> Result<Option<Key>, String> {
 
 #[derive(Args)]
 pub struct ModelArgs {
-    /// `deepseek`, or `openai` for any OpenAI-compatible chat API (needs --base-url and --model).
+    /// `deepseek`, `openai` for any OpenAI-compatible chat API (needs --base-url and --model), or
+    /// `anthropic` for the Anthropic Messages API (default base URL https://api.anthropic.com, model
+    /// claude-opus-5-5).
     #[arg(long, value_enum, default_value_t = Provider::Deepseek)]
     provider: Provider,
-    /// Base URL of the API; `/chat/completions` is appended.
+    /// Base URL of the API; `/chat/completions` (`/v1/messages` for anthropic) is appended.
     #[arg(long)]
     base_url: Option<String>,
     /// Model name sent to the API.
     #[arg(long)]
     model: Option<String>,
     /// Where the key comes from: `auth:<entry>` (~/.pi/agent/auth.json), `env:<VAR>` or `none`.
-    /// Default: `auth:deepseek` for deepseek, `none` for openai.
+    /// Default: `auth:deepseek` for deepseek, `none` for openai, `env:ANTHROPIC_API_KEY` for anthropic.
     #[arg(long)]
     key: Option<String>,
     /// Extra request header, `Name: value`. Repeatable.
@@ -175,6 +177,7 @@ pub struct ModelArgs {
 enum Provider {
     Deepseek,
     Openai,
+    Anthropic,
 }
 
 impl ModelArgs {
@@ -182,22 +185,30 @@ impl ModelArgs {
         match self.provider {
             Provider::Deepseek => "deepseek",
             Provider::Openai => "openai",
+            Provider::Anthropic => "anthropic",
         }
     }
 
-    pub fn chat(&self) -> Result<Chat, String> {
-        Chat::new(self.endpoint()?).map_err(|e| e.to_string())
+    pub fn model(&self) -> Result<Api, String> {
+        let endpoint = self.endpoint()?;
+        match self.provider {
+            Provider::Anthropic => Messages::new(endpoint).map(Api::Messages),
+            Provider::Deepseek | Provider::Openai => Chat::new(endpoint).map(Api::Chat),
+        }
+        .map_err(|e| e.to_string())
     }
 
     fn endpoint(&self) -> Result<Endpoint, String> {
         let default_key = match self.provider {
             Provider::Deepseek => "auth:deepseek",
             Provider::Openai => "none",
+            Provider::Anthropic => "env:ANTHROPIC_API_KEY",
         };
         let key = key(self.key.as_deref().unwrap_or(default_key))?;
         let mut endpoint = match self.provider {
             Provider::Deepseek => Endpoint::deepseek(key.ok_or("deepseek needs a key")?),
             Provider::Openai => Endpoint::openai("", "", key),
+            Provider::Anthropic => Endpoint::anthropic(key),
         };
         if let Some(base_url) = &self.base_url {
             endpoint.base_url.clone_from(base_url);
@@ -267,6 +278,47 @@ mod tests {
             [("X-One".into(), "a".into()), ("X-Two".into(), "b:c".into())]
         );
         assert_eq!(endpoint.extra["temperature"], 0.3);
+    }
+
+    #[test]
+    fn anthropic_has_defaults_and_rejects_reserved_extra() {
+        let args = Cli::parse_from(["eval", "--provider", "anthropic", "--key", "none"]).model;
+        assert_eq!(args.provider(), "anthropic");
+        let endpoint = args.endpoint().unwrap();
+        assert_eq!(endpoint.base_url, "https://api.anthropic.com");
+        assert_eq!(endpoint.model, "claude-opus-5-5");
+        assert!(matches!(args.model(), Ok(Api::Messages(_))));
+        for field in ["model", "messages", "tools", "stream", "system"] {
+            let extra = format!(r#"{{"{field}":1}}"#);
+            let args = Cli::parse_from([
+                "eval",
+                "--provider",
+                "anthropic",
+                "--key",
+                "none",
+                "--extra",
+                &extra,
+            ])
+            .model;
+            let err = args.model().err().unwrap();
+            assert!(err.contains(field), "{err}");
+        }
+        let plain = Cli::parse_from([
+            "eval",
+            "--provider",
+            "anthropic",
+            "--key",
+            "none",
+            "--header",
+            "X-Api-Key: secret",
+            "--base-url",
+            "http://10.1.1.5:8080",
+        ])
+        .model;
+        assert!(
+            plain.model().is_err(),
+            "a key header over plain remote http"
+        );
     }
 
     #[test]

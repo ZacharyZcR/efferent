@@ -111,7 +111,7 @@ async fn run(cli: Cli) -> Result<(), String> {
         )
         .await
     } else {
-        let chat = cli.model.chat()?;
+        let chat = cli.model.model()?;
         dispatch(&cli, chat, cli.model.provider(), cases, limits, &out, false).await
     }
 }
