@@ -154,10 +154,11 @@ Read-only observation query (e.g. `state`, `find`).
   ```
 - For `what: "find"`, `args` is `{"query": "apple"}` and `data` is an array of `{"name": ..., "pos_base": [x, y, z]}` objects. Unsupported observations must return `{"id": 5, "error": "unsupported observation: ..."}`.
 
-For `what: "camera"`, a driver can return encoded image bytes as a nonempty,
-standard padded Base64 string in `data.image_base64` (see [MuJoCo](mujoco.md)).
-`ExtRobot` decodes this payload into `Observation::Bytes`. Camera replies without
-that key and all other observations remain JSON.
+For `what: "image"`, pass `args: {"camera": "<name>"}` as with the built-in
+backends. For example, [MuJoCo](mujoco.md) accepts `{"camera": "desk"}`.
+A driver can return image bytes as a nonempty, standard padded Base64 string
+in `data.image_base64`. `ExtRobot` decodes this payload into `Observation::Bytes`.
+Image replies without that key and all other observations remain JSON.
 
 ### `recover`
 

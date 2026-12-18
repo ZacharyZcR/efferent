@@ -25,6 +25,16 @@ class ProtocolTest(unittest.TestCase):
             self.assertEqual(mj.reply(self.driver, line).keys(), {"error"})
         self.assertEqual(mj.reply(self.driver, b'{"id":7,"op":"alive"}'), {"id": 7, "ok": True})
 
+    def test_image_requires_the_desk_camera(self):
+        self.assertEqual(mj.HELLO["capabilities"]["observations"], ["state", "image"])
+        for args in ({}, {"camera": "unknown"}, {"camera": "desk", "extra": 0}):
+            self.assertIn("error", self.request("observe", what="image", args=args))
+        self.assertIn("error", self.request("observe", what="camera", args={}))
+        self.arm.renderer.update_scene.assert_not_called()
+        frame = self.request("observe", what="image", args={"camera": "desk"})
+        self.arm.renderer.update_scene.assert_called_once_with(self.arm.data, camera="desk")
+        self.assertEqual(frame, {"data": self.arm.camera.return_value})
+
     def test_invalid_starts_never_move(self):
         for args in (
             None,

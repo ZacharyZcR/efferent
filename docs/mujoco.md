@@ -56,8 +56,9 @@ at `[0.36, 0, 0.03]`. Only one goal may run at a time.
   (`pos`, `quat_xyzw`), `gripper`, joint coordinates `q` and velocities `qd`.
   Joint order is X, Y, Z, yaw, left opening, right opening (metres except
   yaw in radians).
-- `observe("camera", {})` renders the fixed desk camera. The reply carries
-  a 640 × 480 JPEG in `data.image_base64`. Use `Observation::into_bytes()`
+- `observe("image", {"camera":"desk"})` renders the fixed `desk` camera.
+  Missing or unknown camera names return an error. The reply carries a
+  640 × 480 JPEG in `data.image_base64`. Use `Observation::into_bytes()`
   on the Rust side.
 
 Cancel locks the active joints at measured positions and keeps the closing

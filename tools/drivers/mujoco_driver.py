@@ -24,7 +24,7 @@ HELLO = {
             {"name": "move_ee", "resumable": True},
             {"name": "grip", "resumable": False, "result_key": "gripper"},
         ],
-        "observations": ["state", "camera"],
+        "observations": ["state", "image"],
         "probe": {
             "start": {"command": "move_ee", "args": {"pos": [0.12, 0.20, 0.2]}},
             "conflict": {"command": "grip", "args": {"action": "close"}},
@@ -306,11 +306,13 @@ class Driver:
             op = req.get("op")
             if self.fault and op != "goal":
                 return {"error": self.fault, "fault": "fatal"}
-            if op != "observe" or req.get("what") != "camera" or req.get("args") != {}:
+            if op != "observe" or req.get("what") != "image":
                 response = self.dispatch(op, req)
                 if "error" not in response:
                     self.last_rx = now
                 return response
+            if req.get("args") != {"camera": "desk"}:
+                return {"error": "image requires camera desk"}
             self.last_rx = now
             self.arm.renderer.update_scene(self.arm.data, camera="desk")
         # Only the scene snapshot needs the lock. GL and JPEG can block.

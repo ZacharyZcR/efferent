@@ -449,15 +449,15 @@ impl Driver for ExtRobot {
 }
 
 fn decode_observation(what: &str, data: &Value) -> Result<Observation, Error> {
-    if what == "camera"
+    if what == "image"
         && let Some(image) = data.get("image_base64")
     {
         let encoded = image
             .as_str()
-            .ok_or_else(|| Error::new("camera: expected image_base64 string"))?;
+            .ok_or_else(|| Error::new("image: expected image_base64 string"))?;
         let bytes = crate::vision::base64_decode(encoded)?;
         if bytes.is_empty() || crate::session::base64(&bytes) != encoded {
-            return Err(Error::new("camera: invalid image_base64"));
+            return Err(Error::new("image: invalid image_base64"));
         }
         return Ok(Observation::Bytes(bytes));
     }
@@ -478,10 +478,10 @@ mod tests {
     use tokio::sync::mpsc;
 
     #[test]
-    fn camera_decodes_only_explicit_image_payloads() {
+    fn image_decodes_only_explicit_image_payloads() {
         let frame = json!({"image_base64": "/9j/2Q=="});
         assert_eq!(
-            decode_observation("camera", &frame)
+            decode_observation("image", &frame)
                 .unwrap()
                 .into_bytes()
                 .unwrap(),
@@ -496,7 +496,7 @@ mod tests {
         );
         let metadata = json!({"width": 320});
         assert_eq!(
-            decode_observation("camera", &metadata)
+            decode_observation("image", &metadata)
                 .unwrap()
                 .into_json()
                 .unwrap(),
@@ -509,7 +509,7 @@ mod tests {
             json!("a"),
             json!("a=bcd"),
         ] {
-            assert!(decode_observation("camera", &json!({"image_base64": invalid})).is_err());
+            assert!(decode_observation("image", &json!({"image_base64": invalid})).is_err());
         }
     }
 

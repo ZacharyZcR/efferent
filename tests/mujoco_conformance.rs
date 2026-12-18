@@ -63,7 +63,7 @@ async fn state(robot: &ExtRobot) -> Value {
 
 async fn frame(robot: &ExtRobot) -> Vec<u8> {
     let jpeg = robot
-        .observe("camera", json!({}))
+        .observe("image", json!({"camera": "desk"}))
         .await
         .unwrap()
         .into_bytes()
