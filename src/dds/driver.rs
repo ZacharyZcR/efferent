@@ -606,6 +606,12 @@ impl Core {
                 "drive: no base odometry (rt/slamware_ros_sdk_server_node/odom)",
             ));
         }
+        // A running drive is preempted (it brakes, then the new one starts); a braking base refuses a new one.
+        if self.drive.is_none() && self.brake.is_some() {
+            return Err(Error::new(
+                "drive: the base is braking; wait for it to stop first",
+            ));
+        }
         if self
             .foreign_base
             .is_some_and(|t| now.duration_since(t) < BASE_QUIET)
@@ -645,13 +651,19 @@ impl Core {
     }
 
     /// Arm and gripper goals wait for the base.
+    /// Arm and gripper goals are refused while the base drives or brakes.
     fn base_idle(&self, what: &str) -> Result<(), Error> {
-        match self.drive {
-            Some(_) => Err(Error::new(format!(
+        if self.drive.is_some() {
+            return Err(Error::new(format!(
                 "{what}: the base is driving; wait for it or stop it first"
-            ))),
-            None => Ok(()),
+            )));
         }
+        if self.brake.is_some() {
+            return Err(Error::new(format!(
+                "{what}: the base is braking; wait for it to stop first"
+            )));
+        }
+        Ok(())
     }
 
     /// One fast-loop cycle: take the new state (if any), advance goals and grippers, build the command.
@@ -1212,21 +1224,6 @@ impl DdsRobot {
             .as_ref()
             .ok_or_else(|| Error::new("no perception source for the DDS driver"))
     }
-
-    /// Wait for a post-drive brake window to finish before starting an arm or gripper goal.
-    async fn wait_for_brake(&self, what: &str) -> Result<(), Error> {
-        loop {
-            {
-                let c = self.core();
-                c.ready()?;
-                c.base_idle(what)?;
-                if c.brake.is_none() {
-                    return Ok(());
-                }
-            }
-            tokio::time::sleep(POLL).await;
-        }
-    }
 }
 
 impl Drop for DdsRobot {
@@ -1306,7 +1303,6 @@ const POLL: Duration = Duration::from_millis(5);
 
 impl DdsRobot {
     async fn move_ee(&self, arm: Arm, pos: [f64; 3], quat_xyzw: [f64; 4]) -> Result<String, Error> {
-        self.wait_for_brake("move_ee").await?;
         // IK takes well under a millisecond for a reachable pose (G1-D URDF), so it runs under the lock.
         self.core().move_to(arm, Pose::from_xyzw(pos, quat_xyzw))
     }
@@ -1353,7 +1349,6 @@ impl DdsRobot {
     }
 
     async fn grip(&self, arm: Arm, close: bool) -> Result<String, Error> {
-        self.wait_for_brake("grip").await?;
         self.core().start_grip(arm, close)
     }
 
@@ -2241,6 +2236,7 @@ mod tests {
         let e = robot.grip(Arm::Left, true).await.unwrap_err();
         assert!(e.to_string().contains("base is driving"), "{e}");
         robot.cancel_goal(&id).await.unwrap();
+        brake_ends(&robot).await;
         let grip = robot.grip(Arm::Left, true).await.unwrap();
         let e = robot.drive(-0.1, 0.0).await.unwrap_err();
         assert!(e.to_string().contains("arm or gripper is moving"), "{e}");
@@ -2340,18 +2336,33 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn arm_move_waits_for_base_brake_to_finish() {
+    async fn starts_are_refused_while_the_base_brakes() {
         let bus = FakeBus::new();
         let robot = start(&bus);
         let drive_id = robot.drive(-0.4, 0.0).await.unwrap();
         tokio::time::sleep(Duration::from_millis(20)).await;
         assert_eq!(robot.cancel_goal(&drive_id).await.unwrap(), "canceled");
         let (p, q) = left_pose(REACH);
-        let _arm_id = robot.move_ee(Arm::Left, p, q).await.unwrap();
-        assert!(
-            robot.core().brake.is_none(),
-            "arm motion started while the base was still braking"
-        );
+        for e in [
+            robot.move_ee(Arm::Left, p, q).await.unwrap_err(),
+            robot.grip(Arm::Left, true).await.unwrap_err(),
+            robot.drive(-0.1, 0.0).await.unwrap_err(),
+        ] {
+            assert!(e.to_string().contains("braking"), "{e}");
+        }
+        brake_ends(&robot).await;
+        robot.move_ee(Arm::Left, p, q).await.unwrap();
+    }
+
+    async fn brake_ends(robot: &DdsRobot) {
+        let t = Instant::now();
+        while robot.core().brake.is_some() {
+            assert!(
+                t.elapsed() < Duration::from_secs(3),
+                "the brake never ended"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
     }
 
     #[tokio::test]
