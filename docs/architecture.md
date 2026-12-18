@@ -50,7 +50,7 @@ These are hard runtime assertions, not guidelines. Tests and the conformance sui
 ### Session, model and credentials (Implemented)
 - **Whole-batch validation:** If any tool call in a model reply is malformed, unknown, has unknown fields, includes more than one motion, or combines `hold` with a motion, **nothing in that reply runs**. Truncated (`finish_reason` other than `stop` / `tool_calls`; Anthropic `stop_reason` other than `end_turn` / `tool_use` / `stop_sequence`) or errored replies are rejected as a whole.
 - **Epoch isolation:** Any new person utterance or voice onset increments the epoch and aborts the in-flight model turn. Nothing requested in an older epoch can start.
-- **Human-only approval:** Every motion requires a fresh 4-digit code typed on the controlling terminal (`/dev/tty`), after draining pre-typed input. Pipes, stdin, scripts and the model cannot approve. Without a TTY every motion is refused unless `--no-approval` is explicitly passed.
+- **Human-only approval:** Every motion requires a fresh 4-digit code typed on the controlling terminal (`/dev/tty`), after draining pre-typed input. Pipes, stdin, scripts and the model cannot approve. Without a TTY every motion is refused unless `--no-approval` is explicitly passed. Hardware mode (`--hardware-ack`) refuses `--no-approval`.
 - **Credential boundaries:** API keys and credential headers (`Authorization`, `X-Api-Key`, `*-token`, etc.) are sent only over HTTPS or loopback HTTP, never logged, and loopback model endpoints bypass environment proxies.
 
 ### Preemption, hold and failure lockout (Implemented)
@@ -62,7 +62,8 @@ These are hard runtime assertions, not guidelines. Tests and the conformance sui
 - **Explicit resume:** `resume` is refused on the same turn that stopped the task, refused after any unrelated speech or other motion, refused for plans containing any command declared `resumable: false` (such as relative `drive`), and always goes through re-validation and approval.
 
 ### Drivers and physical boundaries (Implemented, except where marked Planned)
-- **Loopback / simulator guards:** The launcher client only connects to loopback HTTP and restricts calls to an explicit allowlist (`PERCEPTION_TOOLS` for DDS cannot move anything). The DDS driver refuses anything other than domain 1 on `lo` in `v0.3`.
+- **Loopback / simulator guards:** The launcher client only connects to loopback HTTP and restricts calls to an explicit allowlist (`PERCEPTION_TOOLS` for DDS cannot move anything). The DDS driver refuses anything other than domain 1 on `lo` unless hardware mode (`--hardware-ack`) is on; hardware mode caps joint and TCP speed and acceleration and restricts `move_ee` targets to a workspace box, all within a fixed ceiling that a limits file cannot exceed ([docs/dds.md](dds.md#hardware-mode)).
+- **Pre-flight gate (hardware mode):** No model turn happens before every [pre-flight check](#pre-flight-gate) passed; its probe motion needs terminal approval first. Hardware mode has never run on a real robot.
 - **Mutual exclusion and braking:** Arms/grippers and mobile base never run simultaneously; every end of a base drive brakes to zero velocity, and arm/gripper starts wait for the DDS brake window to finish.
 - **Conflict yield (DDS):** Another writer on `rt/lowcmd` stops commanding immediately; another writer on `rt/cmd_vel_no_limit` stops driving and clears any active brake so the driver never fights another sender.
 - **Deadman switch (Implemented, external drivers):** An external driver must stop and hold the device on its own if no heartbeat arrives from the runtime within `deadman_ms` or if `stdin` hits `EOF`, mirroring the `0.5 s` robot-time cap on launcher base segments.
@@ -131,6 +132,23 @@ Disabling `grippers` or `base` removes `grip` or `drive` respectively. The super
 - Fault-injection checks verify unconfirmed-cancel lockout, missing goal status fail-closed, and zero outgoing commands after robot loss.
 
 Today it runs in `cargo test` against both built-in presets (also with injected faults on G1-D), a test fake, and the Python reference external driver, and runs directly against URSim (`tests/ur_conformance.rs`, ignored by default: 4 passed, 2 skipped); not yet against Isaac or DDS. A driver must pass this suite before it is permitted to drive real hardware.
+
+#### Pre-flight gate
+
+**Pre-flight gate (Implemented, `run_preflight` in `src/conformance.rs`; never run on real hardware):** With `--hardware-ack`, `efferent run` asks on the terminal to run the driver's probe, then runs these checks against the opened driver, after the pack's capability check and before the first model turn. Unlike the conformance suite nothing is skipped: any failure, or a refused prompt, ends the run with no model turn.
+
+| Check | What it does | Fails when |
+|---|---|---|
+| `deadman_heartbeat` (`--robot ext` only, first) | Reads the driver's `deadman_ms`, waits for a heartbeat answer | `deadman_ms` is above 1000, or no heartbeat is answered within one `deadman_ms` |
+| `alive` | `alive()` | Any error: stale state, a fault, a lost robot |
+| `probe_declared` | Reads `capabilities.probe` | No probe, or no `probe.hold_pos`: no hardware session without one |
+| `unknown_goal_fails_closed` | `goal` and `cancel_goal` on an unknown ID | Either returns `Ok` |
+| `unsupported_command_fails_closed` | `start` of an undeclared command | It returns `Ok` |
+| `cancel_confirms_hold` | Starts `probe.start`, cancels it after 0.4 s | The start or cancel fails, the status is not `canceled`, or the goal is not final when `cancel_goal` returns |
+| `cancel_hold_drift` | Reads `hold_pos` right after the cancel and 1 s later | It moved 2 mm or more |
+| `alive_after_probe` | `alive()` again | The probe left a fault or lost the robot |
+
+The probe runs at the driver's own speed: on DDS in hardware mode, under the hardware limits; an external driver sets its own (the UR driver takes `--speed`, default 0.15 m/s; the runtime does not cap it). The gate never trips an external driver's deadman, because a tripped driver latches and must be restarted, so the session could not run. The full deadman trip (`deadman_latch`, `deadman_stop`) and the conflict and independent-goal checks stay in `efferent conformance`, which a driver should pass separately before a hardware session. The heartbeat check waits for the runtime's own heartbeat, and the probe waits run on a blocking thread, so the heartbeat keeps running during the gate.
 
 ### External driver protocol — stdio JSONL v1 (Implemented, `docs/driver-protocol.md`)
 Sharing the cancellation-safe child-process JSONL transport (`src/stdio.rs`) with `ProcessDetector`, non-Rust drivers run as child processes (`--robot ext --driver-cmd '<cmd>'`, `src/ext.rs`) speaking newline-delimited JSON on stdin/stdout, with no listening socket required:

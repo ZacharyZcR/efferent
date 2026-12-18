@@ -46,7 +46,14 @@ Tool allowlists are checked before any request leaves the process:
 
 ### Unitree DDS (`src/dds/`, feature `dds`)
 
-`check_simulator` restricts `--robot dds` to DDS domain `1` on interface `lo` (loopback). Any other domain or network interface is refused. Before taking over, the driver listens on `rt/lowcmd` for another writer and refuses to start (or stops commanding) if one is present.
+`check_simulator` restricts `--robot dds` to DDS domain `1` on interface `lo` (loopback). Any other domain or network interface is refused unless hardware mode is on. Before taking over, the driver listens on `rt/lowcmd` for another writer and refuses to start (or stops commanding) if one is present.
+
+### Hardware mode (`--hardware-ack`; never run on a real robot)
+
+- It is off by default; without it the DDS lock above applies. With it, `--no-approval` is refused, and `efferent-eval` (which runs without approval) refuses it.
+- On `--robot dds` it lifts the domain and interface lock and runs the driver under limits on joint speed and acceleration, TCP speed, acceleration and rotation rate, and a workspace box for `move_ee` targets (`HardwareGuardrails` in `src/dds/driver.rs`). A `--hardware-limits` file can only lower them: any value above the built-in ceiling, or invalid, refuses the start.
+- On every backend it runs the pre-flight gate (`run_preflight` in `src/conformance.rs`, list in [docs/architecture.md](docs/architecture.md#pre-flight-gate)) before the first model turn, after the probe motion is approved on the terminal. Any failed check ends the run. On `--robot ext` the gate also requires `deadman_ms` of at most 1000 and an answered heartbeat; it does not trip the deadman (`efferent conformance` does).
+- These checks are tested in simulation only. They do not replace a hardware e-stop or a certified safety controller.
 
 ### Offline speech (`src/speech/`, feature `speech`)
 
@@ -63,4 +70,4 @@ Voice activity detection (Silero VAD), speech recognition (Paraformer), and spee
 
 ### Motion approval (`src/approval.rs`)
 
-By default, every motion plan requires entering a fresh four-digit code on the controlling terminal (`/dev/tty`). Stdin, pipes, files, scripts, and model output cannot approve a motion, and without a terminal every motion is refused. Approval is disabled only when `--no-approval` is explicitly passed (or in `efferent-eval` in simulation).
+By default, every motion plan requires entering a fresh four-digit code on the controlling terminal (`/dev/tty`). Stdin, pipes, files, scripts, and model output cannot approve a motion, and without a terminal every motion is refused. Approval is disabled only when `--no-approval` is explicitly passed (or in `efferent-eval` in simulation), and never in hardware mode.

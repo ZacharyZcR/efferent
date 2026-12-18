@@ -211,6 +211,13 @@ then checks two things.
   (as `fake_arm.py` does). A skip leaves the stop unverified. Protocol replies
   alone cannot establish physical stopping time or drift after a deadman trip.
 
+`efferent run --robot ext --hardware-ack` runs a shorter pre-flight gate before
+the first model turn ([architecture](architecture.md#pre-flight-gate)). It
+requires `deadman_ms` of at most 1000 and an answered heartbeat, a probe with
+`hold_pos`, and a confirmed cancel with no drift, but it never trips the
+deadman: a tripped driver must be restarted. Run `efferent conformance` for the
+deadman trip.
+
 ## 8. Start a driver
 
 [Python](../tools/drivers/starter_python.py) uses only the standard library.

@@ -2,7 +2,7 @@
 
 `--robot dds` moves the arms over Unitree's low-level DDS interface (`rt/lowcmd`, `rt/lowstate`), the messages the real robot takes, instead of the launcher's `move_ee`. Camera images can come from Unitree's image server, teleimager, over ZMQ as on the real robot (`--camera teleimager:<host>`, [below](#camera)); otherwise they come from the launcher. Object positions come from the launcher (the simulator's ground truth) by default, or from the cameras with `--objects vision` ([docs/vision.md](vision.md)). With teleimager frames and `--camera-calib`, the camera geometry is computed from the calibration file and this driver's own joint state, and nothing about the cameras comes from the launcher ([below](#vision)). The skills (pick, reach, home, grip) are the same code for both backends.
 
-This version only drives the simulator (`unitree_sim_isaaclab`, G1-D with Dex1 grippers). It refuses any DDS domain other than 1 and any interface other than `lo`; there is no switch to drive a real robot.
+By default it only drives the simulator (`unitree_sim_isaaclab`, G1-D with Dex1 grippers): it refuses any DDS domain other than 1 and any interface other than `lo`. Only hardware mode (`--hardware-ack`, [below](#hardware-mode)) lifts that lock, under conservative limits and a pre-flight gate. Hardware mode has never run on a real robot.
 
 ## Build and run
 
@@ -23,11 +23,12 @@ The feature `dds` is off by default. It is built and tested weekly and on demand
 
 ## What happens at start
 
-1. Domain and interface are checked (simulator only). With `--camera teleimager:<host>`, the camera configuration is read from `<host>:60000`; no answer within 2 s and the runtime does not start.
+1. Domain and interface are checked: domain 1 on `lo` only, unless hardware mode is on; then its limits are checked instead and refuse the start if they exceed the ceiling. With `--camera teleimager:<host>`, the camera configuration is read from `<host>:60000`; no answer within 2 s and the runtime does not start.
 2. The URDF is read; joints, limits, masses and the TCP (Dex1 base + 0.113 m along x) come from it.
 3. The launcher is asked to `release_arms`: it stops publishing its own hold. The DDS backend's launcher client may only call `scene_get_objects`, the camera, `release_arms` and `sim_status`; it can never call `move_ee` or `set_gripper`. The launcher backend's own list does not include `release_arms`.
 4. The driver listens on `rt/lowcmd` for one second. If any other program is publishing there, it refuses to start ("not taking over").
 5. The fast loop starts: one command per robot state (about 88 states/s in the simulator), holding the measured pose.
+6. In hardware mode, the pre-flight gate runs before the first model turn ([below](#hardware-mode)).
 
 If another `rt/lowcmd` writer appears while running, the driver stops commanding and every goal reports the conflict, as the launcher does with `CONTROL_CONFLICT`.
 
@@ -66,6 +67,30 @@ Hold means the fast loop keeps sending the current setpoint; it never means it s
 | Process ends | Commands stop; the simulator keeps applying the last one. |
 
 **There is no collision avoidance.** The TCP moves on a straight line, but nothing checks what the arm or the gripper sweeps through. The skills' workspace box still applies to every target.
+
+## Hardware mode
+
+`--hardware-ack` is the only switch that lifts the simulator lock. Nothing here has run on a real robot: it is what the code enforces, tested in `cargo test` against the simulated bus and the built-in simulator.
+
+- **Approval stays on.** `--hardware-ack` with `--no-approval` is refused before anything starts. `efferent-eval` runs without approval, so it refuses `--hardware-ack`; `examples/dds_pick.rs` has no approval and stays on the simulator.
+- **Limits.** Without `--hardware-limits <file>` the conservative limits apply. A file may lower them, never raise them: a value above the ceiling or not positive, a workspace range that is empty or outside the ceiling's, an unknown or missing field, and the runtime does not start (nothing is clamped). `--hardware-limits` is refused with any backend other than `--robot dds`.
+
+| Limit (file field) | Default in hardware mode | Ceiling | Simulator |
+|---|---|---|---|
+| Joint speed (`max_speed`) | 0.3 rad/s | 0.5 rad/s | 0.6 rad/s |
+| Joint acceleration (`max_accel`) | 0.5 rad/s² | 1.0 rad/s² | unbounded |
+| TCP speed along a line (`lin_speed`) | 0.05 m/s | 0.1 m/s | 0.1 m/s |
+| TCP acceleration along a line (`lin_accel`) | 0.1 m/s² | 0.25 m/s² | unbounded |
+| TCP rotation rate (`ang_speed`) | 0.3 rad/s | 0.5 rad/s | 0.6 rad/s |
+| Workspace, base frame (`workspace`) | x 0.20–0.70, y −0.45–0.45, z 0.62–1.10 m | the same box | none |
+
+```json
+{"max_speed": 0.3, "max_accel": 0.5, "lin_speed": 0.05, "lin_accel": 0.1, "ang_speed": 0.3,
+ "workspace": [[0.20, 0.70], [-0.45, 0.45], [0.62, 1.10]]}
+```
+
+- **How they act.** The speeds work as in [How it moves](#how-it-moves). The accelerations lengthen a motion until the minimum-jerk profile's peak acceleration (10/√3 × the stretch covered at a speed limit / T²) stays within them on every path stretch; at the 5 mm path points the rate can still change in steps, as without hardware mode. The workspace box is the G1-D skills' box; every `move_ee` target is checked against it before IK, and a target outside is refused with nothing moved. Only the target is checked: not the line from a start outside the box, not what the elbow sweeps. The base (`drive`) keeps its limits from `src/base.rs`, the gripper its 1 s ramp. All of this lives in `src/dds/driver.rs` (`HardwareGuardrails`, `configure`), outside the `dds` feature.
+- **Pre-flight gate.** Before the first model turn the runtime asks on the terminal to run the driver's probe, then runs the pre-flight checks ([docs/architecture.md](architecture.md#pre-flight-gate)): `alive`, a declared probe with `hold_pos`, unknown goals and undeclared commands refused, the probe cancelled after 0.4 s with the cancel confirmed and the TCP within 2 mm over the next second, `alive` again. On this backend the probe (`move_ee` of the left arm to [0.40, 0.15, 0.78]) runs under the hardware limits above. Any failure, or a refused prompt, and no model turn happens.
 
 ## Base
 
@@ -110,7 +135,7 @@ On 2026-12-17: apple 3/3 and tangerine 3/3 vision picks, the wrist estimate with
 
 ## What it does not do
 
-- No real robot. A real G1 needs at least gain ramps at takeover, an operator confirmation and the real network interface; none of that is here.
+- No real robot yet. Hardware mode has never run on one. A real G1 still needs at least gain ramps at takeover (the first command holds the measured pose at full gains) and a test on its real network interface, and the backend still asks the loopback launcher to release the arms and for objects at start, so it does not start without one.
 - No collision avoidance (above).
 - Only straight lines: a goal that is reachable, but not along a straight line from where the arm is, is refused.
 - The lift is not driven; the waist is held where it is.
