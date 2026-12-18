@@ -6,6 +6,7 @@
 //! file, from a command that writes PCM to stdout, or from a script.
 
 pub mod audio;
+pub mod bench;
 pub mod ear;
 pub mod mouth;
 

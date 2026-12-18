@@ -76,6 +76,8 @@ The mouth writes each line to `runs/<time>-say/say-N.wav`. With `--mouth-cmd` it
 
 `speech_end` is the VAD's estimate, not a measurement of the sound.
 
+`efferent speech-bench` replays recordings with known speech onsets and measures onset → hold and false barge-ins from these events; see [speech-bench.md](speech-bench.md).
+
 ## Models
 
 Fetched by `scripts/fetch-speech-models.sh` from the [sherpa-onnx releases](https://github.com/k2-fsa/sherpa-onnx/releases) and checked against pinned sha256 sums (about 420 MB on disk). Not in this repository.

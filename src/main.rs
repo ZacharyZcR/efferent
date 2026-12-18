@@ -81,6 +81,13 @@ enum Command {
         #[command(flatten)]
         speech: speech_cli::Args,
     },
+    /// Replay recordings into the ear while the simulated robot picks: speech onset to hold latency, false
+    /// barge-ins from noise and from the robot's own voice. See docs/speech-bench.md.
+    #[cfg(feature = "speech")]
+    SpeechBench {
+        #[command(flatten)]
+        bench: speech_cli::BenchArgs,
+    },
 }
 
 #[derive(Args)]
@@ -148,6 +155,14 @@ async fn main() {
             #[cfg(feature = "speech")]
             Command::Listen { speech } => {
                 if let Err(e) = speech_cli::listen(speech, &stamp()).await {
+                    eprintln!("efferent: {e}");
+                    std::process::exit(1);
+                }
+                return;
+            }
+            #[cfg(feature = "speech")]
+            Command::SpeechBench { bench } => {
+                if let Err(e) = speech_cli::bench(bench, &stamp()).await {
                     eprintln!("efferent: {e}");
                     std::process::exit(1);
                 }

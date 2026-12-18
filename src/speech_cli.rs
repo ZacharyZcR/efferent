@@ -12,7 +12,7 @@ use efferent::log::Log;
 use efferent::model::Model;
 use efferent::pack::Pack;
 use efferent::session::{Ctx, Heard, Play, ScriptStep};
-use efferent::speech::{self, BargeIn, Ear, EarConfig, Mouth, Spoken, audio, ear};
+use efferent::speech::{self, BargeIn, Ear, EarConfig, Mouth, Spoken, audio, bench, ear};
 
 #[derive(clap::Args)]
 pub struct Args {
@@ -28,6 +28,13 @@ pub struct Args {
     /// Play each spoken line with this shell command (the wav path is appended). Implies --mouth.
     #[arg(long)]
     pub mouth_cmd: Option<String>,
+    #[command(flatten)]
+    pub ear: EarArgs,
+}
+
+/// How the ear listens, and where its models are.
+#[derive(clap::Args)]
+pub struct EarArgs {
     /// Seconds of silence that end an utterance.
     #[arg(long, default_value_t = 0.4)]
     pub vad_silence: f64,
@@ -42,7 +49,20 @@ pub struct Args {
     pub models: Option<PathBuf>,
 }
 
-impl Args {
+/// Replay recordings into the ear while the simulated robot picks.
+#[derive(clap::Args)]
+pub struct BenchArgs {
+    /// JSON list of tracks; see docs/speech-bench.md.
+    #[arg(long)]
+    pub manifest: PathBuf,
+    /// Where the session logs and summary.json go [default: runs/speech-bench-<time>].
+    #[arg(long)]
+    pub out: Option<PathBuf>,
+    #[command(flatten)]
+    pub ear: EarArgs,
+}
+
+impl EarArgs {
     fn models(&self) -> Result<PathBuf, String> {
         self.models
             .clone()
@@ -57,7 +77,9 @@ impl Args {
             barge_in: self.barge_in,
         }
     }
+}
 
+impl Args {
     fn has_source(&self) -> bool {
         self.ear_wav.is_some() || self.ear_cmd.is_some()
     }
@@ -93,7 +115,7 @@ pub fn wire<D: Driver, M: Model, P: Pack>(
     if !wants_mouth && !args.has_source() && !script_wavs {
         return Ok((ctx, None, false));
     }
-    let models = args.models()?;
+    let models = args.ear.models()?;
     if wants_mouth {
         let dir = PathBuf::from("runs").join(format!("{stamp}-say"));
         let mouth = Mouth::new(
@@ -110,7 +132,7 @@ pub fn wire<D: Driver, M: Model, P: Pack>(
     if !args.has_source() && !script_wavs {
         return Ok((ctx, None, false));
     }
-    let ear = Ear::new(&models, args.ear(), spoken, ctx.log.clone())?;
+    let ear = Ear::new(&models, args.ear.ear(), spoken, ctx.log.clone())?;
     let (tx, rx) = std::sync::mpsc::channel();
     ear::spawn(ear, rx, said.clone());
     args.start_source(&tx)?;
@@ -137,9 +159,14 @@ pub async fn listen(args: Args, stamp: &str) -> Result<(), String> {
     let log = Arc::new(Log::create(&path).map_err(|e| format!("{}: {e}", path.display()))?);
     log.event(
         "listen",
-        json!({"vad_silence": args.vad_silence, "hold_on_onset": args.hold_on_onset}),
+        json!({"vad_silence": args.ear.vad_silence, "hold_on_onset": args.ear.hold_on_onset}),
     );
-    let ear = Ear::new(&args.models()?, args.ear(), Spoken::default(), log.clone())?;
+    let ear = Ear::new(
+        &args.ear.models()?,
+        args.ear.ear(),
+        Spoken::default(),
+        log.clone(),
+    )?;
     let (tx, rx) = std::sync::mpsc::channel();
     let (said_tx, mut said) = mpsc::channel(16);
     ear::spawn(ear, rx, said_tx);
@@ -158,5 +185,32 @@ pub async fn listen(args: Args, stamp: &str) -> Result<(), String> {
         }
     }
     println!("log: {}", path.display());
+    Ok(())
+}
+
+/// Replay the manifest's recordings through Silero VAD and Paraformer into a
+/// session driving the simulator; write summary.json and print a table.
+pub async fn bench(args: BenchArgs, stamp: &str) -> Result<(), String> {
+    let tracks = bench::load_manifest(&args.manifest)?;
+    let out = args
+        .out
+        .unwrap_or_else(|| PathBuf::from("runs").join(format!("speech-bench-{stamp}")));
+    let models = args.ear.models()?;
+    let config = args.ear.ear();
+    let summary = bench::run(&tracks, &out, |spoken, log| {
+        Ear::new(&models, config.clone(), spoken, log)
+    })
+    .await?;
+    let report = json!({
+        "vad_silence": args.ear.vad_silence,
+        "barge_in": format!("{:?}", args.ear.barge_in).to_lowercase(),
+        "hold_on_onset": args.ear.hold_on_onset,
+        "groups": summary.groups,
+        "tracks": summary.tracks,
+    });
+    let path = out.join("summary.json");
+    std::fs::write(&path, format!("{report:#}\n"))
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    println!("\n{summary}\nsummary: {}", path.display());
     Ok(())
 }
