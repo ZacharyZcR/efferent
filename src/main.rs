@@ -248,7 +248,12 @@ async fn drive<R: Robot>(
     #[cfg_attr(not(feature = "speech"), allow(unused_variables))] stamp: &str,
 ) -> Result<(), String> {
     let (events_tx, events_rx) = mpsc::unbounded_channel();
-    let runner = Arc::new(Runner::new(robot.clone(), events_tx));
+    let driver = Arc::new(efferent::driver::LegacyRobotAdapter::g1d(
+        robot.clone(),
+        "robot",
+        true,
+    ));
+    let runner = Arc::new(Runner::new(driver, events_tx));
     let ctx = Ctx::new(robot, runner.clone(), chat, approver, log);
     let (said_tx, said_rx) = mpsc::channel::<Heard>(16);
     #[cfg(feature = "speech")]

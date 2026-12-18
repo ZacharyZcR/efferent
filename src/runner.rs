@@ -26,8 +26,8 @@ use tokio::sync::{Notify, mpsc, oneshot};
 use tokio::task::JoinHandle;
 
 use crate::Error;
+use crate::driver::Driver;
 use crate::robot::GoalState;
-use crate::robot::Robot;
 use crate::skill::{Action, Plan, Step};
 
 const POLL: Duration = Duration::from_millis(300);
@@ -159,18 +159,18 @@ fn block(blocked: &Block, goal: Option<String>, why: String) {
     *slot = Some(Blocked { goal, why });
 }
 
-pub struct Runner<R> {
-    robot: Arc<R>,
+pub struct Runner<D> {
+    driver: Arc<D>,
     events: mpsc::UnboundedSender<Event>,
     inner: Mutex<Inner>,
     blocked: Block,
     cancel_timeout: Duration,
 }
 
-impl<R: Robot> Runner<R> {
-    pub fn new(robot: Arc<R>, events: mpsc::UnboundedSender<Event>) -> Self {
+impl<D: Driver> Runner<D> {
+    pub fn new(driver: Arc<D>, events: mpsc::UnboundedSender<Event>) -> Self {
         Self {
-            robot,
+            driver,
             events,
             inner: Mutex::default(),
             blocked: Block::default(),
@@ -278,6 +278,7 @@ impl<R: Robot> Runner<R> {
                 job.plan.kind()
             )));
         }
+        check_plan_commands(self.driver.capabilities(), &plan)?;
         let initial_gripper = if let Some(expected) = expect_paused {
             let Some(paused) = inner.paused.as_ref().filter(|p| p.job == expected) else {
                 return Err(Error::new(
@@ -307,7 +308,7 @@ impl<R: Robot> Runner<R> {
         let saved_plan = plan.clone();
         let work = Work {
             id,
-            robot: self.robot.clone(),
+            driver: self.driver.clone(),
             events: self.events.clone(),
             cancel: cancel.clone(),
             cancel_notify: cancel_notify.clone(),
@@ -398,11 +399,12 @@ impl<R: Robot> Runner<R> {
             let plan = replanned.unwrap_or(plan);
             let kind = plan.kind();
             let info = plan.info().clone();
-            // A drive is relative to where the base was when it started: resending it would go the whole way again.
+            let caps = self.driver.capabilities();
             let resumable = step < plan.steps().len()
-                && !plan.steps()[step..]
-                    .iter()
-                    .any(|s| matches!(s.action, Action::Drive { .. }));
+                && plan.steps()[step..].iter().all(|s| {
+                    s.command_name()
+                        .is_none_or(|cmd| caps.command(cmd).is_some_and(|c| c.resumable))
+                });
             inner.paused = resumable.then_some(Paused {
                 job: id,
                 plan,
@@ -411,12 +413,12 @@ impl<R: Robot> Runner<R> {
                 fresh: true,
             });
             let (tx, report) = oneshot::channel();
-            let robot = self.robot.clone();
+            let driver = self.driver.clone();
             let (blocked, limit) = (self.blocked.clone(), self.cancel_timeout);
             inner.tail = Some(tokio::spawn(async move {
                 match goal {
                     Some(goal) => {
-                        let _ = tx.send(cancel_confirmed(&*robot, &goal, limit, &blocked).await);
+                        let _ = tx.send(cancel_confirmed(&*driver, &goal, limit, &blocked).await);
                         let _ = handle.await;
                     }
                     None if !in_flight => {
@@ -470,13 +472,13 @@ impl<R: Robot> Runner<R> {
         };
         let limit = self.cancel_timeout;
         let refuse = |e: Error| Error::new(format!("{}; still not confirmed: {e}", blocked.why));
-        within(limit, self.robot.alive()).await.map_err(refuse)?;
+        within(limit, self.driver.alive()).await.map_err(refuse)?;
         if let Some(goal) = &blocked.goal {
-            let ended = within(limit, self.robot.goal(goal, Duration::ZERO))
+            let ended = within(limit, self.driver.goal(goal, Duration::ZERO))
                 .await
                 .is_ok_and(|g| g.is_final());
             if !ended {
-                within(limit, self.robot.cancel_goal(goal))
+                within(limit, self.driver.cancel_goal(goal))
                     .await
                     .map_err(refuse)?;
             }
@@ -502,9 +504,9 @@ impl<R: Robot> Runner<R> {
 }
 
 /// The job side.
-struct Work<R> {
+struct Work<D> {
     id: u64,
-    robot: Arc<R>,
+    driver: Arc<D>,
     events: mpsc::UnboundedSender<Event>,
     cancel: Arc<AtomicBool>,
     cancel_notify: Arc<Notify>,
@@ -514,7 +516,7 @@ struct Work<R> {
     initial_gripper: Value,
 }
 
-impl<R: Robot> Work<R> {
+impl<D: Driver> Work<D> {
     fn cancelled(&self) -> bool {
         self.cancel.load(Ordering::SeqCst)
     }
@@ -545,20 +547,33 @@ impl<R: Robot> Work<R> {
             });
             match &step.action {
                 Action::Snap { camera } => {
-                    match self.unless_stopped(self.robot.snap(*camera)).await {
+                    let fut = async {
+                        self.driver
+                            .observe("snap", json!({ "camera": camera }))
+                            .await?
+                            .into_snapshot()
+                    };
+                    match self.unless_stopped(fut).await {
                         None => return Outcome::Cancelled,
                         Some(Ok(s)) => snaps.push(s),
                         Some(Err(e)) => return self.failed(e).await,
                     }
                 }
                 Action::Locate { object } => {
-                    let Some(found) = self.unless_stopped(self.robot.locate(object, &snaps)).await
+                    let Some(found) = self
+                        .unless_stopped(self.driver.locate(object, &snaps))
+                        .await
                     else {
                         return Outcome::Cancelled;
                     };
                     snaps.clear();
                     // the rest of the plan is made from what was seen, then checked as a whole
-                    match found.and_then(|centre| plan.resume(centre)) {
+                    match found
+                        .and_then(|centre| plan.resume(centre))
+                        .and_then(|rest| {
+                            check_plan_commands(self.driver.capabilities(), &rest)?;
+                            Ok(rest)
+                        }) {
                         Ok(rest) => {
                             plan = rest;
                             next = 0;
@@ -574,12 +589,12 @@ impl<R: Robot> Work<R> {
                     }
                 }
                 _ => match self.run_goal(&step).await {
-                    Ok(result) => match step.action {
-                        Action::Grip { .. } => {
+                    Ok(result) => match step.result_slot() {
+                        Some("gripper") => {
                             gripper = result.clone();
                             self.status.lock().unwrap().gripper = result;
                         }
-                        Action::Drive { .. } => drove = Some(result),
+                        Some("base") => drove = Some(result),
                         _ => {}
                     },
                     Err(_) if self.cancelled() => return Outcome::Cancelled,
@@ -619,18 +634,9 @@ impl<R: Robot> Work<R> {
     async fn run_goal(&self, step: &Step) -> Result<Value, Error> {
         let phase = step.phase;
         self.status.lock().unwrap().in_flight = true;
-        let sent = match step.action {
-            Action::Move {
-                arm,
-                pos,
-                quat_xyzw,
-            } => self.robot.move_ee(arm, pos, quat_xyzw).await,
-            Action::Grip { arm, close } => self.robot.grip(arm, close).await,
-            Action::Drive {
-                forward_m,
-                turn_rad,
-            } => self.robot.drive(forward_m, turn_rad).await,
-            _ => Err(Error::new(format!("{phase}: not a goal"))),
+        let sent = match step.command_call() {
+            Some((cmd, args)) => self.driver.start(cmd, args).await,
+            None => Err(Error::new(format!("{phase}: not a goal"))),
         };
         let goal = {
             let mut s = self.status.lock().unwrap();
@@ -662,7 +668,7 @@ impl<R: Robot> Work<R> {
             let g = tokio::select! {
                 biased;
                 () = self.cancel_notify.notified() => Err(Error::new("cancelled")),
-                g = self.robot.goal(&id, POLL) => g,
+                g = self.driver.goal(&id, POLL) => g,
             };
             if self.cancelled() {
                 let mine = {
@@ -702,7 +708,7 @@ impl<R: Robot> Work<R> {
     /// abort: send nothing more (not even a cancel) and block motions,
     /// keeping the goal so that `confirm` can settle it later.
     async fn failed(&self, e: Error) -> Outcome {
-        let Err(lost) = within(self.cancel_timeout, self.robot.alive()).await else {
+        let Err(lost) = within(self.cancel_timeout, self.driver.alive()).await else {
             return Outcome::Failed {
                 error: self.settle(e).await,
             };
@@ -738,33 +744,51 @@ impl<R: Robot> Work<R> {
     }
 
     async fn cancel_own(&self, goal: &str) {
-        let hold = cancel_confirmed(&*self.robot, goal, self.cancel_timeout, &self.blocked).await;
+        let hold = cancel_confirmed(&*self.driver, goal, self.cancel_timeout, &self.blocked).await;
         self.status.lock().unwrap().hold = Some(hold);
     }
+}
+
+fn check_plan_commands(caps: &crate::driver::Capabilities, plan: &Plan) -> Result<(), Error> {
+    for step in plan.steps() {
+        if let Some(cmd) = step.command_name()
+            && !caps.supports_command(cmd)
+        {
+            return Err(Error::new(format!(
+                "rejected: driver `{}` does not support command `{cmd}`",
+                caps.driver
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// A motion marked `contact_ok_mm` that the backend aborted because it stopped moving (the launcher: "stalled";
 /// the DDS driver: "did not settle") no farther from its target than that.
 fn stopped_on_contact(step: &Step, g: &GoalState) -> bool {
-    let (Some(limit), Action::Move { arm, .. }) = (step.contact_ok_mm, &step.action) else {
+    let Some(limit) = step.contact_ok_mm else {
         return false;
     };
+    if step.command_name().is_none() {
+        return false;
+    }
     let stalled = g.message.contains("stalled") || g.message.contains("did not settle");
-    let err = g.pos_err_mm[arm.name()]
-        .as_f64()
+    let err = step
+        .arm_name()
+        .and_then(|arm| g.pos_err_mm[arm].as_f64())
         .or_else(|| g.pos_err_mm.as_f64());
     g.status == "aborted" && stalled && err.is_some_and(|mm| mm <= limit)
 }
 
 /// Cancel `goal`. Returns the report and whether the robot confirmed it; an
 /// unconfirmed cancel blocks new motions.
-async fn cancel_confirmed<R: Robot>(
-    robot: &R,
+async fn cancel_confirmed<D: Driver>(
+    driver: &D,
     goal: &str,
     limit: Duration,
     blocked: &Block,
 ) -> (String, bool) {
-    match within(limit, robot.cancel_goal(goal)).await {
+    match within(limit, driver.cancel_goal(goal)).await {
         Ok(status) => (format!("goal {goal} {status}; the arms hold"), true),
         Err(e) => {
             let why = format!("the stop of goal {goal} was not confirmed ({e})");
@@ -790,8 +814,9 @@ async fn within<T>(
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use crate::driver::{Capabilities, CommandSpec, LegacyRobotAdapter};
     use crate::pack::g1d_supermarket::skills as skill;
-    use crate::robot::{Arm, Camera, GoalState, SceneObject};
+    use crate::robot::{Arm, Camera, GoalState, Robot, SceneObject};
     use tokio::sync::Semaphore;
 
     /// A robot that records every command. Goals run until cancelled;
@@ -1080,10 +1105,17 @@ pub(crate) mod tests {
         skill::pick_plan("tangerine", "tangerine_b01_00", [0.4288, -0.1316, 0.6694]).unwrap()
     }
 
-    fn setup(fake: Fake) -> (Arc<Fake>, Runner<Fake>, mpsc::UnboundedReceiver<Event>) {
+    fn setup(
+        fake: Fake,
+    ) -> (
+        Arc<Fake>,
+        Runner<LegacyRobotAdapter<Fake>>,
+        mpsc::UnboundedReceiver<Event>,
+    ) {
         let robot = Arc::new(fake);
+        let driver = Arc::new(LegacyRobotAdapter::g1d(robot.clone(), "fake", false));
         let (tx, rx) = mpsc::unbounded_channel();
-        (robot.clone(), Runner::new(robot, tx), rx)
+        (robot, Runner::new(driver, tx), rx)
     }
 
     async fn until(mut cond: impl FnMut() -> bool) {
@@ -1282,7 +1314,7 @@ pub(crate) mod tests {
         runner.stop().await;
     }
 
-    fn at_pregrasp(robot: &Fake, runner: &Runner<Fake>) -> bool {
+    fn at_pregrasp(robot: &Fake, runner: &Runner<LegacyRobotAdapter<Fake>>) -> bool {
         runner.phase().is_some_and(|p| p.0 == "pregrasp") && robot.commands().len() >= 4
     }
 
@@ -1934,5 +1966,84 @@ pub(crate) mod tests {
             runner.resume_plan().is_err(),
             "a completed job must not be saved as resumable"
         );
+    }
+
+    #[tokio::test]
+    async fn undeclared_command_is_rejected_before_starting() {
+        let robot = Arc::new(Fake::default());
+        let single_arm = Capabilities {
+            driver: "single-arm".into(),
+            robot: "ur-like".into(),
+            commands: vec![CommandSpec {
+                name: "move_ee".into(),
+                resumable: true,
+            }],
+            observations: vec!["state".into()],
+            probe: None,
+        };
+        let driver = Arc::new(LegacyRobotAdapter::new(robot.clone(), single_arm));
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let runner = Runner::new(driver, tx);
+
+        // Drive is not declared on this single-arm driver: must fail closed before sending anything.
+        let err = runner
+            .start(runner.epoch(), skill::drive(-0.2, 0.0).unwrap())
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("does not support command `drive`"),
+            "{err}"
+        );
+        assert!(
+            robot.commands().is_empty(),
+            "no command may be sent for an unsupported plan: {:?}",
+            robot.commands()
+        );
+    }
+
+    #[tokio::test]
+    async fn resumable_follows_capabilities_command_spec() {
+        // Mark `move_ee` non-resumable via Capabilities (no hardcoded Action::Drive check).
+        let robot = Arc::new(Fake::default());
+        let caps = Capabilities {
+            driver: "non-resumable-arm".into(),
+            robot: "test".into(),
+            commands: vec![CommandSpec {
+                name: "move_ee".into(),
+                resumable: false,
+            }],
+            observations: vec!["state".into()],
+            probe: None,
+        };
+        let driver = Arc::new(LegacyRobotAdapter::new(robot.clone(), caps));
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let runner = Runner::new(driver, tx);
+
+        let plan = Plan::new(
+            "custom",
+            vec![Step {
+                phase: "move1",
+                action: Action::Command {
+                    command: "move_ee".into(),
+                    args: json!({
+                        "arm": "left",
+                        "pos": [0.40, 0.15, 0.78],
+                        "quat_xyzw": [0.0, 0.5736, 0.0, 0.8192],
+                    }),
+                    description: "move left arm".into(),
+                },
+                contact_ok_mm: None,
+            }],
+            json!({}),
+        )
+        .unwrap();
+        let job = runner.start(runner.epoch(), plan).unwrap();
+        until(|| robot.commands().iter().any(|l| l.starts_with("move_ee g1"))).await;
+        let stopped = runner.stop().await.unwrap();
+        assert!(
+            !stopped.resumable,
+            "a command declared resumable=false must not be marked resumable"
+        );
+        assert_eq!(ended(&mut rx, job).await, Outcome::Cancelled);
+        assert!(runner.resume_plan().is_err());
     }
 }

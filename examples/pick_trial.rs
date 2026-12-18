@@ -25,7 +25,10 @@ async fn pick<R: Robot>(robot: Arc<R>, object: &str) -> serde_json::Value {
     };
     println!("{}", plan.describe());
     let (tx, mut rx) = mpsc::unbounded_channel();
-    let runner = Runner::new(robot, tx);
+    let driver = Arc::new(efferent::driver::LegacyRobotAdapter::g1d(
+        robot, "launcher", true,
+    ));
+    let runner = Runner::new(driver, tx);
     let job = match runner.start(runner.epoch(), plan) {
         Ok(j) => j,
         Err(e) => return json!({"planned": true, "started": false, "error": e.to_string()}),

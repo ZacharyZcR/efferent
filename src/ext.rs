@@ -426,7 +426,12 @@ mod tests {
             .unwrap(),
         );
         let (tx, _rx) = mpsc::unbounded_channel();
-        let runner = Runner::new(ext_refuse.clone(), tx).cancel_timeout(Duration::from_secs(1));
+        let driver = Arc::new(crate::driver::LegacyRobotAdapter::g1d(
+            ext_refuse.clone(),
+            "ext",
+            false,
+        ));
+        let runner = Runner::new(driver, tx).cancel_timeout(Duration::from_secs(1));
         let plan =
             skills::reach(Arm::Left, [0.40, 0.15, 0.78], [0.0, 0.5736, 0.0, 0.8192]).unwrap();
         let _job = runner.start(runner.epoch(), plan.clone()).unwrap();
@@ -445,6 +450,11 @@ mod tests {
             .await
             .unwrap(),
         );
+        let ext_missing = Arc::new(crate::driver::LegacyRobotAdapter::g1d(
+            ext_missing,
+            "ext",
+            false,
+        ));
         tokio::time::timeout(
             Duration::from_secs(5),
             conformance::missing_goal_status_fails_closed(ext_missing, || {}, |_| {}),
@@ -464,6 +474,9 @@ mod tests {
         );
         let e1 = ext_lost.clone();
         let e2 = ext_lost.clone();
+        let ext_lost = Arc::new(crate::driver::LegacyRobotAdapter::g1d(
+            ext_lost, "ext", false,
+        ));
         tokio::time::timeout(
             Duration::from_secs(5),
             conformance::robot_loss_stops_outgoing_commands(

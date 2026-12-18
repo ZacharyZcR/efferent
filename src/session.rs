@@ -12,6 +12,7 @@ use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
 
 use crate::approval::Approver;
+use crate::driver::{Driver, LegacyRobotAdapter};
 use crate::log::Log;
 use crate::model::{self, Model};
 use crate::pack::g1d_supermarket::G1dSupermarket;
@@ -95,7 +96,7 @@ pub fn parse_batch<P: Pack>(pack: &P, calls: &[Value]) -> Result<Batch<P::Call>,
 
 pub struct Ctx<R, M, P = G1dSupermarket> {
     pub robot: Arc<R>,
-    pub runner: Arc<Runner<R>>,
+    pub runner: Arc<Runner<LegacyRobotAdapter<R>>>,
     pub model: M,
     pub pack: P,
     pub approver: Approver,
@@ -107,7 +108,7 @@ pub struct Ctx<R, M, P = G1dSupermarket> {
 impl<R: Robot, M: Model> Ctx<R, M, G1dSupermarket> {
     pub fn new(
         robot: Arc<R>,
-        runner: Arc<Runner<R>>,
+        runner: Arc<Runner<LegacyRobotAdapter<R>>>,
         model: M,
         approver: Approver,
         log: Log,
@@ -119,7 +120,7 @@ impl<R: Robot, M: Model> Ctx<R, M, G1dSupermarket> {
 impl<R: Robot, M: Model, P: Pack> Ctx<R, M, P> {
     pub fn with_pack(
         robot: Arc<R>,
-        runner: Arc<Runner<R>>,
+        runner: Arc<Runner<LegacyRobotAdapter<R>>>,
         model: M,
         pack: P,
         approver: Approver,
@@ -599,9 +600,9 @@ pub type Play = Box<dyn Fn(&std::path::Path) + Send + Sync>;
 /// Feed a script: `[{"say": …}, {"after": s, "say": …}, {"when_phase": p, "running": s, "say": …}]`.
 /// A step may give `"wav": path` instead of `"say"`; `play` then sends that
 /// recording to the ear, which hears it like a microphone.
-pub async fn script<R: Robot>(
+pub async fn script<D: Driver>(
     steps: Vec<ScriptStep>,
-    runner: Arc<Runner<R>>,
+    runner: Arc<Runner<D>>,
     said: mpsc::Sender<Heard>,
     play: Option<Play>,
 ) {
@@ -740,7 +741,7 @@ mod tests {
 
     struct Rig {
         ctx: Arc<Ctx<Fake, Absent>>,
-        runner: Arc<Runner<Fake>>,
+        runner: Arc<Runner<LegacyRobotAdapter<Fake>>>,
         events: mpsc::UnboundedReceiver<Event>,
         voices: mpsc::UnboundedReceiver<Voice>,
     }
@@ -755,8 +756,9 @@ mod tests {
         ));
         std::fs::create_dir_all(&dir).unwrap();
         let robot = Arc::new(Fake::default());
+        let driver = Arc::new(LegacyRobotAdapter::g1d(robot.clone(), "fake", false));
         let (tx, events) = mpsc::unbounded_channel();
-        let runner = Arc::new(Runner::new(robot.clone(), tx));
+        let runner = Arc::new(Runner::new(driver, tx));
         let log = Log::create(&dir.join("log.jsonl")).unwrap();
         let (mouth, voices) = mpsc::unbounded_channel();
         let ctx = Ctx::new(robot, runner.clone(), Absent, Approver::Off, log).with_mouth(mouth);
@@ -768,7 +770,7 @@ mod tests {
         }
     }
 
-    async fn reaching(runner: &Runner<Fake>) {
+    async fn reaching(runner: &Runner<LegacyRobotAdapter<Fake>>) {
         let plan = skill::pick_plan("apple", "apple_b01_00", [0.4258, 0.1474, 0.6696]).unwrap();
         runner.start(0, plan).unwrap();
         for _ in 0..400 {

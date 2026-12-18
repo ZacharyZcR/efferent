@@ -889,7 +889,12 @@ mod tests {
             let before = sim.find("tangerine").await.unwrap()[0].pos_base[2];
             let plan = skills::pick(&*sim, "tangerine").await.unwrap();
             let (tx, mut rx) = mpsc::unbounded_channel();
-            let runner = Runner::new(sim.clone(), tx);
+            let driver = Arc::new(crate::driver::LegacyRobotAdapter::g1d(
+                sim.clone(),
+                "sim",
+                true,
+            ));
+            let runner = Runner::new(driver, tx);
             let job = runner.start(runner.epoch(), plan).unwrap();
             // Step deterministically until the pick finishes.
             let outcome = loop {
@@ -1044,7 +1049,12 @@ mod tests {
         let apple_z0 = sim.find("apple").await.unwrap()[0].pos_base[2];
         let plan = skills::pick(&*sim, "apple").await.unwrap();
         let (tx, mut rx) = mpsc::unbounded_channel();
-        let runner = Runner::new(sim.clone(), tx);
+        let driver = Arc::new(crate::driver::LegacyRobotAdapter::g1d(
+            sim.clone(),
+            "sim",
+            true,
+        ));
+        let runner = Runner::new(driver, tx);
         let job = runner.start(runner.epoch(), plan).unwrap();
         loop {
             if let Ok(Event::Ended { job: j, outcome }) = rx.try_recv()

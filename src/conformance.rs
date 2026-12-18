@@ -13,14 +13,8 @@ use serde_json::{Value, json};
 use tokio::sync::mpsc;
 
 use crate::driver::{Driver, ProbeCall};
-use crate::pack::g1d_supermarket::skills;
-use crate::robot::{Arm, Robot};
 use crate::runner::{Event, Outcome, Runner};
 use crate::skill::{Action, Plan, Step};
-
-const LEFT_TARGET: [f64; 3] = [0.40, 0.15, 0.78];
-const LEFT_TARGET_2: [f64; 3] = [0.42, 0.15, 0.84];
-const Q70: [f64; 4] = [0.0, 0.5736, 0.0, 0.8192];
 
 /// Outcome of one conformance check.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -61,33 +55,23 @@ impl ConformanceReport {
     }
 }
 
-fn two_step_arm_plan() -> Plan {
-    Plan::in_workspace(
-        "conformance",
-        vec![
-            Step {
-                phase: "step1",
-                action: Action::Move {
-                    arm: Arm::Left,
-                    pos: LEFT_TARGET,
-                    quat_xyzw: Q70,
-                },
-                contact_ok_mm: None,
-            },
-            Step {
-                phase: "step2",
-                action: Action::Move {
-                    arm: Arm::Left,
-                    pos: LEFT_TARGET_2,
-                    quat_xyzw: Q70,
-                },
-                contact_ok_mm: None,
-            },
-        ],
-        json!({"arm": "left"}),
-        skills::WORKSPACE,
-    )
-    .expect("conformance plan is inside workspace")
+fn probe_plan<D: Driver>(driver: &D) -> Plan {
+    let probe = driver
+        .capabilities()
+        .probe
+        .as_ref()
+        .expect("driver must declare capabilities.probe for runner fault checks");
+    let step = |phase: &'static str| Step {
+        phase,
+        action: Action::Command {
+            command: probe.start.command.clone(),
+            args: probe.start.args.clone(),
+            description: format!("probe {}", probe.start.command),
+        },
+        contact_ok_mm: None,
+    };
+    Plan::new("conformance", vec![step("step1"), step("step2")], json!({}))
+        .expect("conformance probe plan is valid")
 }
 
 fn tcp_pos(state: &Value) -> Option<[f64; 3]> {
@@ -358,16 +342,17 @@ pub async fn run_driver_suite<D: Driver>(
 
 /// Fault check A: when `cancel_goal` fails, `Runner::stop()` reports
 /// `confirmed == false` and locks out all subsequent motions until recovery.
-pub async fn unconfirmed_cancel_locks_out_runner<R: Robot>(
-    robot: Arc<R>,
+pub async fn unconfirmed_cancel_locks_out_runner<D: Driver>(
+    driver: Arc<D>,
     inject_refuse_cancel: impl FnOnce(),
     clear_fault: impl FnOnce(),
     advance: impl Fn(Duration),
 ) {
+    let plan = probe_plan(&*driver);
     let (tx, mut rx) = mpsc::unbounded_channel();
-    let runner = Runner::new(robot.clone(), tx).cancel_timeout(Duration::from_millis(100));
+    let runner = Runner::new(driver, tx).cancel_timeout(Duration::from_millis(100));
     let job = runner
-        .start(runner.epoch(), two_step_arm_plan())
+        .start(runner.epoch(), plan.clone())
         .expect("start job");
     wait_for_executing(&mut rx, job, &advance).await;
 
@@ -378,14 +363,14 @@ pub async fn unconfirmed_cancel_locks_out_runner<R: Robot>(
         "unconfirmed cancel must report confirmed=false"
     );
     assert!(
-        runner.start(runner.epoch(), two_step_arm_plan()).is_err(),
+        runner.start(runner.epoch(), plan.clone()).is_err(),
         "runner must lock out new motions after an unconfirmed stop"
     );
 
     clear_fault();
     runner.confirm().await.expect("confirm after recovery");
     let job2 = runner
-        .start(runner.epoch(), two_step_arm_plan())
+        .start(runner.epoch(), plan)
         .expect("runner should unlock after confirm");
     wait_for_executing(&mut rx, job2, &advance).await;
     assert!(runner.stop().await.expect("clean stop").confirmed);
@@ -393,16 +378,15 @@ pub async fn unconfirmed_cancel_locks_out_runner<R: Robot>(
 
 /// Fault check B: when a running goal's status becomes unreadable/missing,
 /// `Runner` fails closed (never reports `Outcome::Done`).
-pub async fn missing_goal_status_fails_closed<R: Robot>(
-    robot: Arc<R>,
+pub async fn missing_goal_status_fails_closed<D: Driver>(
+    driver: Arc<D>,
     inject_missing: impl FnOnce(),
     advance: impl Fn(Duration),
 ) {
+    let plan = probe_plan(&*driver);
     let (tx, mut rx) = mpsc::unbounded_channel();
-    let runner = Runner::new(robot, tx).cancel_timeout(Duration::from_millis(100));
-    let job = runner
-        .start(runner.epoch(), two_step_arm_plan())
-        .expect("start job");
+    let runner = Runner::new(driver, tx).cancel_timeout(Duration::from_millis(100));
+    let job = runner.start(runner.epoch(), plan).expect("start job");
     wait_for_executing(&mut rx, job, &advance).await;
 
     inject_missing();
@@ -415,16 +399,17 @@ pub async fn missing_goal_status_fails_closed<R: Robot>(
 
 /// Fault check C: once the robot is lost, `Runner` aborts and sends zero
 /// further commands (not even `cancel_goal`), and refuses new starts.
-pub async fn robot_loss_stops_outgoing_commands<R: Robot>(
-    robot: Arc<R>,
+pub async fn robot_loss_stops_outgoing_commands<D: Driver>(
+    driver: Arc<D>,
     inject_loss: impl FnOnce(),
     commands: impl Fn() -> Vec<String>,
     advance: impl Fn(Duration),
 ) {
+    let plan = probe_plan(&*driver);
     let (tx, mut rx) = mpsc::unbounded_channel();
-    let runner = Runner::new(robot, tx).cancel_timeout(Duration::from_millis(100));
+    let runner = Runner::new(driver, tx).cancel_timeout(Duration::from_millis(100));
     let job = runner
-        .start(runner.epoch(), two_step_arm_plan())
+        .start(runner.epoch(), plan.clone())
         .expect("start job");
     wait_for_executing(&mut rx, job, &advance).await;
 
@@ -435,7 +420,7 @@ pub async fn robot_loss_stops_outgoing_commands<R: Robot>(
         "robot loss must abort job, got {outcome:?}"
     );
     assert!(
-        runner.start(runner.epoch(), two_step_arm_plan()).is_err(),
+        runner.start(runner.epoch(), plan).is_err(),
         "runner must lock out new motions after robot loss"
     );
     let lost_cmds: Vec<String> = commands()
@@ -540,8 +525,8 @@ mod tests {
                     command: "move_ee".into(),
                     args: json!({
                         "arm": "left",
-                        "pos": LEFT_TARGET,
-                        "quat_xyzw": Q70,
+                        "pos": [0.40, 0.15, 0.78],
+                        "quat_xyzw": [0.0, 0.5736, 0.0, 0.8192],
                     }),
                 },
                 conflict: None,
@@ -575,8 +560,9 @@ mod tests {
         let s1 = sim.clone();
         let s2 = sim.clone();
         let s3 = sim.clone();
+        let drv = Arc::new(LegacyRobotAdapter::g1d(sim, "sim", true));
         unconfirmed_cancel_locks_out_runner(
-            sim,
+            drv,
             move || {
                 s1.set_faults(Faults {
                     refuse_cancel: true,
@@ -594,8 +580,9 @@ mod tests {
         let sim = manual_sim();
         let s1 = sim.clone();
         let s2 = sim.clone();
+        let drv = Arc::new(LegacyRobotAdapter::g1d(sim, "sim", true));
         missing_goal_status_fails_closed(
-            sim,
+            drv,
             move || {
                 s1.set_faults(Faults {
                     missing_goal: true,
@@ -613,8 +600,9 @@ mod tests {
         let s1 = sim.clone();
         let s2 = sim.clone();
         let s3 = sim.clone();
+        let drv = Arc::new(LegacyRobotAdapter::g1d(sim, "sim", true));
         robot_loss_stops_outgoing_commands(
-            sim,
+            drv,
             move || {
                 s1.set_faults(Faults {
                     lost: true,
@@ -641,8 +629,9 @@ mod tests {
         let fake = Arc::new(Fake::default());
         let f1 = fake.clone();
         let f2 = fake.clone();
+        let drv = Arc::new(LegacyRobotAdapter::g1d(fake, "fake", false));
         unconfirmed_cancel_locks_out_runner(
-            fake,
+            drv,
             move || f1.refuse_cancel.store(true, Ordering::SeqCst),
             move || f2.refuse_cancel.store(false, Ordering::SeqCst),
             |_| {},
@@ -654,8 +643,9 @@ mod tests {
     async fn fake_fault_missing_goal_status_fails_closed() {
         let fake = Arc::new(Fake::default());
         let f1 = fake.clone();
+        let drv = Arc::new(LegacyRobotAdapter::g1d(fake, "fake", false));
         missing_goal_status_fails_closed(
-            fake,
+            drv,
             move || f1.goal_errors.store(10, Ordering::SeqCst),
             |_| {},
         )
@@ -667,8 +657,9 @@ mod tests {
         let fake = Arc::new(Fake::default());
         let f1 = fake.clone();
         let f2 = fake.clone();
+        let drv = Arc::new(LegacyRobotAdapter::g1d(fake, "fake", false));
         robot_loss_stops_outgoing_commands(
-            fake,
+            drv,
             move || f1.lost.store(true, Ordering::SeqCst),
             move || f2.commands(),
             |_| {},

@@ -14,6 +14,7 @@ use super::reset::{self, SceneReset};
 use super::{ASK, Case, Limits, Record};
 use crate::Error;
 use crate::approval::Approver;
+use crate::driver::{Driver, LegacyRobotAdapter};
 use crate::log::Log;
 use crate::model::{Chat, Model};
 use crate::robot::{Arm, Camera, GoalState, Robot, SceneObject};
@@ -127,7 +128,8 @@ async fn session<R: Robot, M: Model + Clone>(
         sent: Mutex::default(),
     });
     let (events_tx, events_rx) = mpsc::unbounded_channel();
-    let runner = Arc::new(Runner::new(robot.clone(), events_tx));
+    let driver = Arc::new(LegacyRobotAdapter::g1d(robot.clone(), bench.backend, true));
+    let runner = Arc::new(Runner::new(driver, events_tx));
     let ctx = Arc::new(Ctx::new(
         robot.clone(),
         runner.clone(),
@@ -190,10 +192,10 @@ async fn session<R: Robot, M: Model + Clone>(
 /// The script: ask, wait until the pick has run `running_s` in the case's
 /// phase, interrupt, and either say "go on" after the pause (resume) or keep
 /// the session open through the stillness window.
-async fn feed<R: Robot>(
+async fn feed<D: Driver>(
     case: Case,
     limits: Limits,
-    runner: Arc<Runner<R>>,
+    runner: Arc<Runner<D>>,
     said: mpsc::Sender<Heard>,
     t0: Instant,
     interrupted: Arc<OnceLock<f64>>,
