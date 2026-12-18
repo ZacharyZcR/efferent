@@ -21,6 +21,7 @@ pub mod base;
 pub mod cli;
 pub mod conformance;
 pub mod dds;
+pub mod driver;
 pub mod eval;
 pub mod ext;
 pub mod kin;
