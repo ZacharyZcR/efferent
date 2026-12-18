@@ -4,7 +4,7 @@ Efferent aims to be a minimal agent runner for physical systems that is not tied
 
 Simulation is meant to be a **first-class backend** on the same contract as real hardware and industrial SDKs: the same session, runner, skills, approval checks and interruption evaluation (`efferent-eval`) should run against a simulator or a real backend by changing configuration. Today only simulators have run—Unitree G1-D (Isaac Sim, Unitree DDS, built-in simulator) and Universal Robots e-Series (URSim, single-arm linear moves only)—and Efferent has not run on real hardware.
 
-> **Design rule:** Abstractions follow the second real user, never imagined hardware. Every section below marks what is **Implemented** today (`v0.2`) versus **Planned**.
+> **Design rule:** Abstractions follow the second real user, never imagined hardware. Every section below marks what is **Implemented** today (`v0.3`) versus **Planned**.
 
 ---
 
@@ -61,7 +61,7 @@ These are hard runtime assertions, not guidelines. Tests and the conformance sui
 - **Explicit resume:** `resume` is refused on the same turn that stopped the task, refused after any unrelated speech or other motion, refused for plans containing any command declared `resumable: false` (such as relative `drive`), and always goes through re-validation and approval.
 
 ### Drivers and physical boundaries (Implemented, except where marked Planned)
-- **Loopback / simulator guards:** The launcher client only connects to loopback HTTP and restricts calls to an explicit allowlist (`PERCEPTION_TOOLS` for DDS cannot move anything). The DDS driver refuses anything other than domain 1 on `lo` in `v0.2`.
+- **Loopback / simulator guards:** The launcher client only connects to loopback HTTP and restricts calls to an explicit allowlist (`PERCEPTION_TOOLS` for DDS cannot move anything). The DDS driver refuses anything other than domain 1 on `lo` in `v0.3`.
 - **Mutual exclusion and braking:** Arms/grippers and mobile base never run simultaneously; every end of a base drive brakes to zero velocity, and arm/gripper starts wait for the DDS brake window to finish.
 - **Conflict yield (DDS):** Another writer on `rt/lowcmd` stops commanding immediately; another writer on `rt/cmd_vel_no_limit` stops driving and clears any active brake so the driver never fights another sender.
 - **Deadman switch (Implemented, external drivers):** An external driver must stop and hold the device on its own if no heartbeat arrives from the runtime within `deadman_ms` or if `stdin` hits `EOF`, mirroring the `0.5 s` robot-time cap on launcher base segments.

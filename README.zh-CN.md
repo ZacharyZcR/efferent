@@ -154,7 +154,7 @@ cargo build --release --features speech
 
 | 部分 | 状态 |
 | --- | --- |
-| 核心与会话 | Rust v0.2，单个 crate，含任务、取消、保持和进度回报，基于通用 `Driver` 契约（`src/driver.rs`，按能力声明命令与观测，核心不含 G1-D 类型）。G1-D 超市场景的工具、提示词、技能和评测场景放在场景包边界之后（`src/pack/g1d_supermarket`），会话启动前由 `Pack::check_driver` 校验驱动能力。 |
+| 核心与会话 | Rust v0.3，单个 crate，含任务、取消、保持和进度回报，基于通用 `Driver` 契约（`src/driver.rs`，按能力声明命令与观测，核心不含 G1-D 类型）。G1-D 超市场景的工具、提示词、技能和评测场景放在场景包边界之后（`src/pack/g1d_supermarket`），会话启动前由 `Pack::check_driver` 校验驱动能力。 |
 | 技能 | pick、reach、home（保持夹爪现状）、grip 与 drive（底盘，仅限仿真）均可抢占；剩余步骤对应命令声明了 `resumable: true` 时支持 `resume` 从断点继续。 |
 | AI 驱动 | Model trait 有一个兼容 OpenAI 的 chat 驱动，已在仿真剧本和打断评测中测过 DeepSeek V4.1 Flash 与自部署的 Qwen4-35B-A3B（vLLM）。会话测试用脚本化模型。尚无实时语音模型驱动。 |
 | Isaac launcher | v0.1 起的默认 `Driver` 后端。HTTP 只连本机，工具使用白名单。 |

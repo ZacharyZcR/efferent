@@ -154,7 +154,7 @@ The download is about 420 MB and SHA-256 checked. This replay also disables appr
 
 | Part | State |
 | --- | --- |
-| Core & session | Rust v0.2, one crate. Jobs, cancellation, hold and progress over a generic `Driver` contract (`src/driver.rs`, capability-driven commands/observations, no G1-D types in core). G1-D supermarket tools, prompt, skills and eval scenarios sit behind a pack boundary (`src/pack/g1d_supermarket`); `Pack::check_driver` verifies driver capabilities before a session starts. |
+| Core & session | Rust v0.3, one crate. Jobs, cancellation, hold and progress over a generic `Driver` contract (`src/driver.rs`, capability-driven commands/observations, no G1-D types in core). G1-D supermarket tools, prompt, skills and eval scenarios sit behind a pack boundary (`src/pack/g1d_supermarket`); `Pack::check_driver` verifies driver capabilities before a session starts. |
 | Skills | Preemptible pick, reach, home (keeps gripper state), grip, and drive (base, simulation only); `resume` continues interrupted tasks whose remaining commands declare `resumable: true`. |
 | AI driver | One OpenAI-compatible chat driver implements the Model trait. Tested in simulation with DeepSeek V4.1 Flash and self-hosted Qwen4-35B-A3B (vLLM) in scripted demos and the interrupt evaluation. Session tests use a scripted model. No realtime speech model driver yet. |
 | Isaac launcher | Default `Driver` backend since v0.1. HTTP over loopback with an allowlist of tools. |
