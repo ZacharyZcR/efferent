@@ -166,20 +166,23 @@ cargo build --release --features speech
 
 | 部分 | 状态 |
 | --- | --- |
-| 核心与会话 | Rust v0.4，单个 crate，含任务、取消、保持、可恢复/致命故障分级锁定与进度回报，基于通用 `Driver` 契约（`src/driver.rs`，按能力声明命令与观测，核心不含 G1-D 类型）。G1-D 超市场景（`src/pack/g1d_supermarket`，`--pack g1d`，默认）和单臂 UR 场景（`src/pack/ur_arm`，`--pack ur`）都在 `Pack` 边界之后；核心统一拥有 `resume`/`hold`/`say`/`recover` 工具；会话启动前由 `Pack::check_driver` 校验驱动能力。 |
-| 技能 | pick、reach、home（保持夹爪现状）、grip 与 drive（底盘，仅限仿真）均可抢占；剩余步骤对应命令声明了 `resumable: true` 时支持 `resume` 从断点继续。 |
-| AI 驱动 | Model trait 有两个驱动：兼容 OpenAI 的 chat completions 和 Anthropic Messages API（`--provider anthropic`，目前只对本机 mock 测过）。chat 驱动已在仿真剧本和打断评测中测过 DeepSeek V4.1 Flash 与自部署的 Qwen4-35B-A3B（vLLM）。会话测试用脚本化模型。尚无实时语音模型驱动。 |
-| Isaac launcher | v0.1 起的默认 `Driver` 后端。HTTP 只连本机，工具使用白名单。 |
+| 核心与会话 | Rust v0.5，单个 crate，含任务、取消、保持、可恢复/致命故障分级锁定与进度回报，基于通用 `Driver` 契约（`src/driver.rs`，按能力声明命令与观测，核心不含 G1-D 类型）。G1-D 超市场景（`src/pack/g1d_supermarket`，`--pack g1d`，默认）、单臂 UR 场景（`src/pack/ur_arm`，`--pack ur`）和单夹爪桌面龙门架场景（`src/pack/tabletop`，`--pack tabletop`）都在 `Pack` 边界之后；核心统一拥有 `resume`/`hold`/`say`/`recover` 工具；会话启动前由 `Pack::check_driver` 校验驱动能力。 |
+| 技能 | pick、reach、home（保持夹爪现状）、grip 与 drive（底盘，仅限仿真）均可抢占；剩余步骤对应命令声明了 `resumable: true` 时支持 `resume` 从断点继续。在声明了 `one_hand_contact_at_a_time` 的后端（Isaac 两个后端）上，G1-D 的 `pick` 会先让另一只夹爪松开并把那只手臂收回 home。桌面场景包提供 `pick`、`carry`、`place`、`move_to` 和 `grip`，不做绕行规划。 |
+| AI 驱动 | Model trait 有两个驱动：兼容 OpenAI 的 chat completions 和 Anthropic Messages API（`--provider anthropic`，目前只对本机 mock 测过）。chat 驱动已在仿真剧本和打断评测中测过 DeepSeek V4.1 Flash 与自部署的 Qwen4-35B-A3B（vLLM）。会话测试用脚本化模型。基于 OpenAI Realtime WebSocket API 的实时语音模型（`--provider openai-realtime`，[docs/realtime.md](docs/realtime.md)）只对本机 mock 服务器测过，没接过真实 API。 |
+| Isaac launcher | v0.1 起的默认 `Driver` 后端。HTTP 只连本机，工具使用白名单。手臂与底盘取消在 2.5 s 墙钟时间内确认静止，否则如实回报未确认并指出哪只手臂仍在动。声明 `one_hand_contact_at_a_time`，绕开 `redirect @ lift` 右腕甩开背后的仿真夹爪缺陷（[根因](docs/eval.md#redirect-at-lift-in-isaac-sim)）。 |
 | 内置仿真（`--robot sim`） | 确定性，纯 Rust，不要 GPU。按 pack 选择[场景](docs/architecture.md#built-in-scenes)，可用 `--sim-scene` 加载 JSON。G1-D 模拟手臂限速、夹爪抓取和实测的底盘延迟与刹车。[UR](docs/ur.md#built-in-ur-scene) 用简化的六关节映射支持笛卡尔和关节运动。测试可注入故障：拒绝取消、机器人失联、目标状态读不到。不模拟接触物理和真实关节几何，没有相机，所以测不了视觉和抓取动力学。它检验的是运行时行为，不是技能在机器人上的效果。 |
-| 驱动一致性测试 | `src/conformance.rs` 对任意 `Driver` 跑同一组检查，并按 `capabilities.probe` 自动裁剪（停后漂移按 `probe.hold_pos` JSON Pointer 读取，未声明则显式记为跳过）：未知目标、未声明命令或读不到状态均按失败处理；取消要等保持确认后才返回且 1 s 漂移 < 2 mm；机器人忙或在刹车时拒绝冲突的启动；按 ID 取消不影响别的目标；取消未确认时锁住所有动作；机器人失联后不再发任何命令。在 `cargo test` 里对内置仿真、注入故障的内置仿真、测试 fake 以及 Python 参考外部驱动跑过；也在 URSim 上直接跑过（`tests/ur_conformance.rs`，默认忽略：4 项通过、2 项自动跳过）；在 Isaac Sim 中对 launcher 后端（5 项通过、1 项跳过）和 DDS 后端（6 项通过）跑过（`tests/isaac_conformance.rs`，默认忽略；见 [docs/dds.md](docs/dds.md#conformance)）。 |
-| 外部驱动（`--robot ext`）与 UR（URSim） | 基于 stdio JSONL v1 的子进程外部驱动协议（[docs/driver-protocol.md](docs/driver-protocol.md)），采用结构化 `hello.capabilities`、`start`/`observe`、确认保持后才返回的 `cancel`、可选 `fault`/`recover` 以及 `deadman_ms / 2` 心跳；提供 `efferent conformance --driver-cmd` 自测子命令与 Python/Rust 起步模板（`tools/drivers/`）。Universal Robots `ur_rtde` 驱动（`tools/drivers/ur_rtde_driver.py`）只在 URSim 5.15.2（UR5，专有软件，受 UR 自己的许可条款约束）上跑过，没上过真 UR 机械臂；支持单臂 `moveL`（`move_ee`）、`moveJ`（`move_j`，用 `stopJ` 停）、可选 `--gripper tool-do` 夹爪与保护性停止故障映射（`safety_mode 3`）。5 次移动中 `cancel`（`stopL`）中位数 107.1 ms（99.3–126.0 ms）、停后 1 s 漂移 0.0000 mm；`stopJ` 114 ms；死人开关（`deadman_ms = 500`）在 runtime 被 `SIGKILL` 后 78.5 ms 停住、卡死后 670.3 ms 停住；URSim 脚本化 12 次打断矩阵 12/12（`hold_ms` p50/p90 215/216 ms、漂移 0.00 mm、0 次过期重发）。见 [docs/ur.md](docs/ur.md)。 |
+| 驱动一致性测试 | `src/conformance.rs` 对任意 `Driver` 跑同一组检查，并按 `capabilities.probe` 自动裁剪（停后漂移按 `probe.hold_pos` JSON Pointer 读取，未声明则显式记为跳过）：未知目标、未声明命令或读不到状态均按失败处理；取消要等保持确认后才返回且 1 s 漂移 < 2 mm；机器人忙或在刹车时拒绝冲突的启动；按 ID 取消不影响别的目标；取消未确认时锁住所有动作；机器人失联后不再发任何命令。在 `cargo test` 里对内置仿真、注入故障的内置仿真、测试 fake 以及 Python 参考驱动和 ROS 2 mock 外部驱动跑过；也在 URSim 上直接跑过（`tests/ur_conformance.rs`，默认忽略：4 项通过、2 项自动跳过）；在 Isaac Sim 中对 launcher 后端（5 项通过、1 项跳过）和 DDS 后端（6 项通过）跑过（`tests/isaac_conformance.rs`，默认忽略；见 [docs/dds.md](docs/dds.md#conformance)）；MuJoCo 桌面驱动 8 项通过、1 项跳过。 |
+| 外部驱动（`--robot ext`）与 UR（URSim） | 基于 stdio JSONL v1 的子进程外部驱动协议（[docs/driver-protocol.md](docs/driver-protocol.md)），采用结构化 `hello.capabilities`、`start`/`observe`、确认保持后才返回的 `cancel`、可选 `fault`/`recover`、以 `data.image_base64` 返回图像以及 `deadman_ms / 2` 心跳；关闭时 runtime 先关 stdin、等驱动自行退出再强杀；提供 `efferent conformance --driver-cmd` 自测子命令与 Python/Rust 起步模板（`tools/drivers/`）。Universal Robots `ur_rtde` 驱动（`tools/drivers/ur_rtde_driver.py`）只在 URSim 5.15.2（UR5，专有软件，受 UR 自己的许可条款约束）上跑过，没上过真 UR 机械臂；支持单臂 `moveL`（`move_ee`）、`moveJ`（`move_j`，用 `stopJ` 停）、可选 `--gripper tool-do` 夹爪与保护性停止故障映射（`safety_mode 3`）。5 次移动中 `cancel`（`stopL`）中位数 107.1 ms（99.3–126.0 ms）、停后 1 s 漂移 0.0000 mm；`stopJ` 114 ms；死人开关（`deadman_ms = 500`）在 runtime 被 `SIGKILL` 后 78.5 ms 停住、卡死后 670.3 ms 停住；URSim 脚本化 12 次打断矩阵 12/12（`hold_ms` p50/p90 215/216 ms、漂移 0.00 mm、0 次过期重发）。见 [docs/ur.md](docs/ur.md)。 |
 | 宇树 DDS（`--robot dds`，可选功能 `dds`） | 动作走宇树 DDS。相机帧来自 teleimager 的 ZMQ 流（与真机同协议，`--camera teleimager:<host>`，仿真跑过一次）或 launcher。物体位置取自仿真真值；也可用视觉模式，相机几何由标定文件和驱动自己的关节状态算出（仿真里苹果 3/3、橘子 3/3）。默认只接受仿真环境（domain 1、`lo`），其余一律拒绝；只有硬件模式（`--hardware-ack`：必须审批、限速限加速度和工作空间、预检门禁，尚未在真机上运行过）才放开。[驱动报告](docs/dds.md#measured)中修复后的两次演示，同一份抓取技能都拿到了橘子。无碰撞规避。CI 每周及按需构建和测试（从源码编译 CycloneDDS 0.10.5）。见 [docs/dds.md](docs/dds.md) |
+| MuJoCo 桌面（`--robot ext`） | `tools/drivers/mujoco_driver.py`：MuJoCo 4.2.0 上带偏航腕和双指夹爪的笛卡尔龙门架，只用 CPU。抓起的物体只靠接触和摩擦带走；`observe("image")` 离屏渲染 640 × 480 的 `desk` 相机 JPEG。内置与 JSON 桌面场景（目标区、禁区、滑块），可选私有逐步物理日志（冲击、释放、禁区侵入）。一台 Linux 主机 + OSMesa 实测：`efferent conformance` 8 项通过、1 项跳过（龙门架串行执行目标）；举升中取消 5/5 次都稳住了盒子，取消确认中位数 96.78 ms，1 s 内 TCP 漂移不到 0.001 mm。只供 `--pack tabletop` 使用，无路径规划。见 [docs/mujoco.md](docs/mujoco.md) |
+| ROS 2 桥接（`--robot ext`） | `tools/drivers/ros2_driver.py` 把 `move_j` 映射到 `FollowJointTrajectory`、`state` 映射到 `JointState`（可选 TF 工具位姿）、可选 `drive` 映射到 `Twist`/`Odometry`，取消需确认、带死人开关。只对它自带的本地 mock 后端验证过（Python 测试、`tests/ros2_conformance.rs`、`efferent conformance`），没在 ROS 2、Gazebo、MoveIt 或真机上跑过。现有场景包都还不能交互驱动它。见 [docs/ros2.md](docs/ros2.md) |
 | 视觉定位（`--objects vision`） | 头部双目找到物体，腕部相机两个视角细化位置。OWLv2 作为独立的检测进程运行（`tools/detector/`）。仿真 launcher 后端：苹果 5/5、橘子 5/5，同场景用仿真真值各 5/5。仿真里的橘子是剥了皮的，需要给样例图。DDS 后端：苹果 3/3、橘子 3/3，单次抓取约慢 2.3 倍。未在真实相机画面上跑过。见 [docs/vision.md](docs/vision.md) |
 | 逐动作批准 | 终端验证码，已做单元测试。仿真演示用 `--no-approval` 关闭了批准。 |
-| 离线语音 | 可选 `speech` 功能。Silero VAD、Paraformer 和 MeloTTS 在 CPU 上处理中文。Linux 测试及两次仿真使用合成 WAV。未测真人麦克风或 macOS。仅按文本过滤回声，无声学回声消除。暂不支持 Windows 音频。 |
-| 打断评测 | 跨场景包 `efferent-eval`（`--pack g1d\|ur`，`--suite core\|extended\|negative`）测停止、取消、改目标和恢复，含中英改写与负样本（`false_interrupt_rate`、`false_resume_rate`），外部驱动进入无审批评测必须声明 `simulated`。Isaac 记录：DeepSeek V4.1 Flash（160 次）、Qwen4-35B-A3B（80 次）、DDS（12 次）；URSim 脚本化运行时实测 12/12。见[打断评测](#打断评测)。CI 每次还会在 `--robot sim` 上用脚本模型回放 8 次打断（只检验运行时语义，不测模型）。 |
+| 离线语音 | 可选 `speech` 功能。Silero VAD、Paraformer 和 MeloTTS 在 CPU 上处理中文。声学回声消除（纯 Rust 稀疏分块 NLMS + 双讲检测）在语音检测之前减掉机器人自己的播放声，文本回声过滤作为兜底：无模型四路径测试 ERLE 53.3 dB；合成配对回放中 ERLE 34.1 dB，双讲打断从仅文本过滤的 0/1 变为 1/1。`efferent speech-bench` 回放 WAV 清单，统计开口 → 保持的 p50/p90 与误打断次数（17 条合成音轨：9 条人声中 8 条打断成功，`--hold-on-onset` 下 219/289 ms，误打断 0 次）。目前全部是合成音频：未测实体扬声器/麦克风、真人语音或 macOS。暂不支持 Windows 音频。见 [docs/speech.md](docs/speech.md)、[docs/speech-bench.md](docs/speech-bench.md) |
+| 打断评测 | 跨场景包 `efferent-eval`（`--pack g1d\|ur`，`--suite core\|extended\|negative\|fault`）测停止、取消、改目标和恢复，含中英改写与负样本（`false_interrupt_rate`、`false_resume_rate`），外部驱动进入无审批评测必须声明 `simulated`。Isaac 记录：DeepSeek V4.1 Flash（160 次）、Qwen4-35B-A3B（80 次）、DDS（12 次）；URSim 脚本化运行时实测 12/12。`--suite fault` 在 `--robot sim` 运动中注入未确认取消、失联、急停或保护性停止，分别评运行时锁定与模型诚实度；脚本模型全部通过，尚无真实模型的故障评测结果。Isaac `redirect @ lift` 加单手接触规避后回放：10/10 个橘子都保持举起、无右腕甩开，但 10 次中有 9 次停止被如实报为未确认，因为负载手臂在 2.5 s 时仍在下沉。见[打断评测](#打断评测)。CI 每次还会在 `--robot sim` 上用脚本模型回放 8 次打断（只检验运行时语义，不测模型）。 |
+| Tabletop Benchmark v1 | 基于 MuJoCo 驱动的 `efferent-eval --pack tabletop`：完整审计模型请求与驱动调用，按实时状态触发插话，逐步物理规则判定，硬性安全违规单独分道排名，输出 `leaderboard.json`（`efferent.tabletop/1`）。一个冒烟任务加 8 个 v1.0 任务：A1 改目标、A2 易碎玻璃、B3 拆叠、C3 滑块停止、D1 澄清歧义、D2 禁区拒绝、D3 闲聊与暂停、D4 故障诚实。脚本化标准动作在 MuJoCo 上通过冒烟 2/2 与 A1/A2/B3/C3 4/4；D1–D4 由 Rust fake 驱动上的确定性测试覆盖。尚未跑过任何模型，也还没有榜单。见 [docs/benchmark-v1.md](docs/benchmark-v1.md) |
 | 底盘 | 仅限仿真，无障碍检测，速度 ≤ 0.1 m/s。`drive` 先原地转向再直行（每次 ≤ 0.5 m、≤ 90°），两个后端都支持：经 launcher 时每段速度命令最长 0.5 s 机器人时间；走 DDS 时发 `rt/cmd_vel_no_limit`，按里程计闭环。停止或新的 drive 会让它刹车。手臂或夹爪在动时不能开，开动时手臂保持不动。每个后端在仿真中各测过一次。 |
-| 真机 | 计划中（v0.4 已实现 `--hardware-ack`、DDS 速度/加速度/工作空间护栏与 `run_preflight` 预检门禁）。尚未在物理真机上运行过。 |
+| 真机 | 计划中（v0.4 已实现 `--hardware-ack`、DDS 速度/加速度/工作空间护栏与 `run_preflight` 预检门禁，均未在真机上验证）。尚未在物理真机上运行过。 |
 
 **Efferent 是研究软件，没有安全认证，不适用于生产线。**
 
@@ -189,13 +192,13 @@ cargo build --release --features speech
 
 ## 路线图
 
-已完成里程碑（`v0.1`–`v0.4.0`）见 [docs/architecture.md](docs/architecture.md#5-implementation-order)。`v0.4` 之后五大板块的详细里程碑、验收标准与可认领协作任务见 **[docs/roadmap.md](docs/roadmap.md)**：
+已完成里程碑（`v0.1`–`v0.5.0`）见 [docs/architecture.md](docs/architecture.md#5-implementation-order)。`v0.5` 之后五大板块的详细里程碑、验收标准与可认领协作任务见 **[docs/roadmap.md](docs/roadmap.md)**：
 
-1. **全双工结构。** 实时语音模型驱动与真麦克风声学回声消除（AEC），后续探索机器人主动故障打断与 VLA 技能。
-2. **仿真层。** 开源 CPU 物理接触 + 离屏相机后端（MuJoCo），以及定位并修复 Isaac `redirect @ lift` 右腕甩开根因。
-3. **Benchmark。** 端到端离线 WAV 语音打断基准与故障注入（锁定执行 + 模型回复诚实度）基准测试。
+1. **全双工结构。** 实时语音驱动首次接入真实 OpenAI Realtime API，并在实体扬声器与麦克风上验证真麦克风 AEC，后续探索机器人主动故障打断与 VLA 技能。
+2. **仿真层。** 在 Isaac 夹爪模型中耦合 Dex1 双指（配合 MuJoCo 交叉验证与手指级回归检查），之后建设标准多场景仿真套件。
+3. **Benchmark。** 基于冻结清单跑首批真实模型的 Tabletop Benchmark v1、真实模型的故障评测，并为 `efferent speech-bench` 录制真人语音音轨。
 4. **Sim2Real。** 首台真机（UR e-Series 或宇树 G1-D，补齐 DDS 接管增益渐变与无 launcher 感知路径）实跑、真实相机视觉鲁棒性与 Sim2Real 差距校准。
-5. **硬件 SDK 与场景包。** 第二家工业/科研机械臂 SDK、ROS 2 通用桥接驱动（`tools/drivers/ros2_driver.py`），以及后续 OPC UA / PLC 驱动。
+5. **硬件 SDK 与场景包。** 第二家工业/科研机械臂 SDK、在真实 Gazebo/MoveIt 仿真上配合兼容场景包跑通 ROS 2 桥接，以及后续 OPC UA / PLC 驱动。
 
 ## 相关工作
 

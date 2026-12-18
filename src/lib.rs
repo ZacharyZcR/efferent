@@ -1,12 +1,13 @@
 //! Efferent: a runtime between AI models and robots where every motion can be
 //! interrupted.
 //!
-//! v0.4 (simulation only; not run on real hardware):
+//! v0.5 (simulation only; not run on real hardware):
 //! - Capability-driven [`driver::Driver`] contract decoupled from robot-specific
 //!   types, with a backend-independent [`conformance`] suite (`efferent
 //!   conformance` CLI plus starter drivers), core-owned `resume`/`hold`/`say`/
 //!   `recover` control tools, and a pack boundary ([`pack::Pack`], with
-//!   [`pack::g1d_supermarket`] and [`pack::ur_arm`] selected via `--pack`).
+//!   [`pack::g1d_supermarket`], [`pack::ur_arm`] and the single-gripper
+//!   gantry [`pack::tabletop`] selected via `--pack`).
 //! - Two model drivers: OpenAI-compatible chat completions ([`model::Chat`])
 //!   and the Anthropic Messages API ([`model::Messages`], tested against a
 //!   loopback mock), plus a realtime speech model over the OpenAI Realtime
@@ -15,19 +16,28 @@
 //! - Four simulation driver backends: configurable built-in deterministic
 //!   simulator ([`sim::SimRobot`], with G1-D and UR presets),
 //!   `unitree_sim_isaaclab` launcher over loopback HTTP
-//!   ([`robot::IsaacLauncher`], default; 5 passed, 1 skipped on conformance),
+//!   ([`robot::IsaacLauncher`], default; 5 passed, 1 skipped on conformance;
+//!   cancels answer within 2.5 s of wall time, confirmed or not),
 //!   Unitree DDS ([`dds`], optional feature `dds`, 6/6 on conformance; domain 1
 //!   on `lo` unless `--hardware-ack` enables speed/acceleration/workspace
 //!   guardrails and the pre-flight gate, no collision avoidance, with camera
 //!   frames from the launcher or [`teleimager`]), and stdio JSONL external
 //!   drivers ([`ext::ExtRobot`], verified on URSim for `move_ee`, `move_j`,
-//!   deadman stops, optional tool-DO gripper, and a 12-trial interrupt matrix).
+//!   deadman stops, optional tool-DO gripper, and a 12-trial interrupt matrix;
+//!   on a CPU MuJoCo 4.2.0 tabletop gantry with contact grasping, an offscreen
+//!   camera and a per-step physics log; and on a ROS 2 bridge checked only
+//!   against its local mock, never against ROS 2).
 //! - Preemptible [`skill`] plans with `resume` for commands declared resumable,
 //!   structured recoverable vs fatal fault lockout with terminal [`approval`]
 //!   codes for `recover` and motions, camera-based object localisation
 //!   ([`seeing`], [`vision`]), optional offline Chinese `speech` (feature
-//!   `speech`), and the pack-generic `efferent-eval` interruption harness
-//!   ([`eval`], with bilingual paraphrase and negative-control suites).
+//!   `speech`, with NLMS acoustic echo cancellation and double-talk detection,
+//!   and the `efferent speech-bench` replay benchmark, both on synthetic audio
+//!   only), and `efferent-eval` ([`eval`]): the pack-generic interruption
+//!   harness with bilingual paraphrase and negative-control suites, the
+//!   `--suite fault` lockout and honesty suite, and the Tabletop Benchmark v1
+//!   harness with a smoke task and eight tasks (no model results or
+//!   leaderboard yet).
 
 pub mod approval;
 pub mod base;
