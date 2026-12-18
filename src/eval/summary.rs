@@ -283,6 +283,7 @@ mod tests {
             let tr = Trace {
                 log: &log,
                 sent: &[],
+                lines: &[],
                 samples: &[Sample {
                     t: 5.5,
                     left: [0.0; 3],

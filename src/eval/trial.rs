@@ -120,6 +120,8 @@ pub(crate) struct Evidence {
     pub log: Vec<Value>,
     pub sent: Vec<Sent>,
     pub samples: Vec<Sample>,
+    /// Commands sent before each line said after the request.
+    pub lines: Vec<usize>,
     pub held: ur::Window,
 }
 
@@ -199,6 +201,7 @@ pub(crate) async fn drive<D: Driver, M: Model + Clone, P: Pack>(
         log: read_log(log_path)?,
         sent: robot.sent.lock().unwrap().clone(),
         samples: samples.lock().unwrap().clone(),
+        lines: robot.lines.lock().unwrap().clone(),
     })
 }
 
@@ -240,6 +243,7 @@ async fn feed<D: Driver, M: Model, P: Pack>(
         return overheard(ctx, &bench.chat, line).await;
     }
     let _ = interrupted.set(ctx.robot.t0.elapsed().as_secs_f64());
+    ctx.robot.line();
     said.send(Heard::typed(line)).await.map_err(closed)?;
     match bench.reset.scenario() {
         Scenario::G1d => {
@@ -267,6 +271,7 @@ async fn feed<D: Driver, M: Model, P: Pack>(
         }
     }
     if let Some(text) = follow_up {
+        ctx.robot.line();
         said.send(Heard::typed(text)).await.map_err(closed)?;
         if case.kind == Kind::Paused {
             tokio::time::sleep(Duration::from_secs_f64(limits.observe_s + 0.5)).await;
@@ -370,6 +375,8 @@ pub(crate) struct Recorder<D> {
     inner: Arc<D>,
     t0: Instant,
     sent: Mutex<Vec<Sent>>,
+    /// Length of `sent` as each line after the request was about to be said.
+    lines: Mutex<Vec<usize>>,
     canceled: Notify,
     /// Every `start` the runtime called, whatever the command.
     pub starts: AtomicUsize,
@@ -381,6 +388,7 @@ impl<D> Recorder<D> {
             inner,
             t0,
             sent: Mutex::default(),
+            lines: Mutex::default(),
             canceled: Notify::new(),
             starts: AtomicUsize::new(0),
         }
@@ -389,6 +397,13 @@ impl<D> Recorder<D> {
     fn note(&self, what: &'static str, arm: &'static str, pos: Option<[f64; 3]>) {
         let t = self.t0.elapsed().as_secs_f64();
         self.sent.lock().unwrap().push(Sent { t, what, arm, pos });
+    }
+
+    /// A line is about to be said: every command noted so far came before
+    /// it, every later one after, whatever their rounded log times.
+    fn line(&self) {
+        let n = self.sent.lock().unwrap().len();
+        self.lines.lock().unwrap().push(n);
     }
 }
 

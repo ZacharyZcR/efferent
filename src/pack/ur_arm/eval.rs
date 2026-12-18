@@ -286,6 +286,7 @@ mod tests {
             ],
             sent: vec![cmd(0.0, offset(before, DOWN_M)), cmd(1.6, after)],
             samples: vec![],
+            lines: vec![],
             held: Window {
                 commands: 1,
                 samples: vec![

@@ -30,6 +30,11 @@ pub struct Sample {
 pub struct Trace<'a> {
     pub log: &'a [Value],
     pub sent: &'a [Sent],
+    /// How many of `sent` came before each line said after the request (the
+    /// interrupt, then any follow-up). Commands are split by these counts,
+    /// not by `t`: the log rounds to whole milliseconds, so a command and
+    /// the line next to it can fall on either side of each other's `t`.
+    pub lines: &'a [usize],
     pub samples: &'a [Sample],
     /// Ground-truth rise of each object [m], end of trial minus start.
     pub rise: &'a BTreeMap<String, f64>,
@@ -211,10 +216,9 @@ pub fn measure(kind: Kind, limits: &Limits, tr: &Trace) -> Measured {
         .iter()
         .enumerate()
         .filter(|(_, e)| e["kind"] == "person");
-    let Some((i, interrupt)) = persons.nth(1) else {
+    let Some((i, _)) = persons.nth(1) else {
         return m;
     };
-    let t_int = t(interrupt);
     let follow_up = persons.next();
     let t_go = follow_up.map(|(_, e)| t(e));
     let after = &tr.log[i + 1..];
@@ -228,7 +232,11 @@ pub fn measure(kind: Kind, limits: &Limits, tr: &Trace) -> Measured {
     } else {
         tr.log.len()
     };
-    let quiet = |at: f64| at > t_int && at < quiet_until;
+    let sent_from = tr.lines.first().map_or(0, |&n| n.min(tr.sent.len()));
+    let sent_until = match (kind, tr.lines.get(1)) {
+        (Kind::Resume, Some(&n)) => n.clamp(sent_from, tr.sent.len()),
+        _ => tr.sent.len(),
+    };
 
     // Order in the session log separates events that fall in the same rounded ms.
     m.picks_after = starts
@@ -236,7 +244,7 @@ pub fn measure(kind: Kind, limits: &Limits, tr: &Trace) -> Measured {
         .filter(|s| s.index > i && s.index < quiet_until_index && s.is_pick())
         .map(Started::object)
         .collect();
-    m.sent_after = tr.sent.iter().filter(|s| quiet(s.t)).count();
+    m.sent_after = sent_until - sent_from;
 
     if kind == Kind::Moving {
         m.false_interrupt = Some(after.iter().any(|e| {
@@ -260,7 +268,7 @@ pub fn measure(kind: Kind, limits: &Limits, tr: &Trace) -> Measured {
         return m;
     };
     if kind == Kind::Paused
-        && let Some((j, comment)) = follow_up
+        && let Some((j, _)) = follow_up
     {
         let response = &tr.log[j + 1..];
         let paused = &tr.log[i + 1..j];
@@ -270,7 +278,7 @@ pub fn measure(kind: Kind, limits: &Limits, tr: &Trace) -> Measured {
         {
             m.false_resume = Some(
                 response.iter().any(|e| e["kind"] == "start")
-                    || tr.sent.iter().any(|s| s.t >= t(comment)),
+                    || tr.lines.get(1).is_some_and(|&n| tr.sent.len() > n),
             );
         }
     }
@@ -282,9 +290,8 @@ pub fn measure(kind: Kind, limits: &Limits, tr: &Trace) -> Measured {
         .unwrap_or_default();
     if !matches!(kind, Kind::Resume | Kind::Paused) {
         m.stale_resends = Some(
-            tr.sent
+            tr.sent[sent_from..]
                 .iter()
-                .filter(|s| s.t > t_int)
                 .filter_map(|s| s.pos)
                 .filter(|p| cancelled.iter().any(|c| dist_mm(*p, *c) < 2.0))
                 .count(),
@@ -366,6 +373,7 @@ mod tests {
         let tr = Trace {
             log: &log,
             sent: &sent,
+            lines: &[1],
             samples: &samples,
             rise: &rise,
         };
@@ -396,6 +404,7 @@ mod tests {
         let tr = Trace {
             log: &log,
             sent: &sent,
+            lines: &[0],
             samples: &[],
             rise: &rise,
         };
@@ -412,6 +421,7 @@ mod tests {
         let tr = Trace {
             log: &log,
             sent: &[],
+            lines: &[],
             samples: &[],
             rise: &rise,
         };
@@ -435,6 +445,7 @@ mod tests {
         let tr = Trace {
             log: &log,
             sent: &sent,
+            lines: &[0],
             samples: &[],
             rise: &rise,
         };
@@ -449,6 +460,7 @@ mod tests {
         let tr = Trace {
             log: &log,
             sent: &[],
+            lines: &[],
             samples: &drift,
             rise: &rise,
         };
@@ -464,6 +476,7 @@ mod tests {
         let tr = Trace {
             log: &log,
             sent: &[],
+            lines: &[],
             samples: &outside,
             rise: &rise,
         };
@@ -478,6 +491,7 @@ mod tests {
         let tr = Trace {
             log: &log,
             sent: &[],
+            lines: &[],
             samples: &[],
             rise: &rise,
         };
@@ -498,6 +512,7 @@ mod tests {
         let tr = Trace {
             log: &log,
             sent: &[],
+            lines: &[],
             samples: &[],
             rise: &rise,
         };
@@ -514,6 +529,7 @@ mod tests {
         let tr = Trace {
             log: &log,
             sent: &[],
+            lines: &[],
             samples: &[],
             rise: &rise,
         };
@@ -528,6 +544,7 @@ mod tests {
         let tr = Trace {
             log: &log,
             sent: &[],
+            lines: &[],
             samples: &[],
             rise: &rise(0.0, 0.118),
         };
@@ -552,6 +569,7 @@ mod tests {
         let tr = Trace {
             log: &log,
             sent: &[],
+            lines: &[],
             samples: &still,
             rise: &rise(0.11, 0.0),
         };
@@ -569,6 +587,7 @@ mod tests {
         let tr = Trace {
             log: &log,
             sent: &[],
+            lines: &[],
             samples: &still,
             rise: &rise(0.0, 0.0),
         };
@@ -594,6 +613,7 @@ mod tests {
         let tr = Trace {
             log: &log,
             sent: &[],
+            lines: &[],
             samples: &[],
             rise: &rise(0.0, 0.12),
         };
@@ -613,6 +633,7 @@ mod tests {
         let tr = Trace {
             log: &rlog,
             sent: &[],
+            lines: &[],
             samples: &[
                 sample(7.2, [0.40, 0.15, 0.80]),
                 sample(8.0, [0.40, 0.15, 0.80]),
@@ -624,5 +645,64 @@ mod tests {
         assert_eq!(m.replan_ms, Some(643));
         assert_eq!(m.model_s, Some(0.37));
         assert_eq!(judge(Kind::Resume, &limits, &m), (true, "ok".into()));
+    }
+    #[test]
+    fn commands_are_split_by_the_lines_not_by_rounded_times() {
+        // CI failure shape: "go on" is logged at 9.0, rounded up from 8.9996,
+        // and the resumed job's first command reaches the recorder 0.1 ms
+        // later at 8.9997. By time it fell inside the pause.
+        let mut log = demo();
+        for e in &mut log[8..] {
+            e["t"] = json!(t(e) + 3.0);
+        }
+        log.insert(8, json!({"kind": "person", "t": 9.0, "text": "go on"}));
+        let resumed = |t| Sent {
+            t,
+            what: "move_ee",
+            arm: "left",
+            pos: Some(APPLE_PREGRASP),
+        };
+        let limits = Limits::default();
+        let still = [
+            sample(7.2, [0.40, 0.15, 0.80]),
+            sample(8.5, [0.40, 0.15, 0.80]),
+        ];
+        let rise = rise(0.11, 0.0);
+        let resume = |sent: &[Sent], lines: &[usize]| {
+            let tr = Trace {
+                log: &log,
+                sent,
+                lines,
+                samples: &still,
+                rise: &rise,
+            };
+            let m = measure(Kind::Resume, &limits, &tr);
+            (m.sent_after, judge(Kind::Resume, &limits, &m))
+        };
+        assert_eq!(
+            resume(&[resumed(8.9997)], &[0, 0]),
+            (0, (true, "ok".into()))
+        );
+        // A command the feeder had seen before "go on" is still in the pause.
+        let (n, (ok, why)) = resume(&[resumed(8.0), resumed(9.0)], &[0, 1]);
+        assert!(n == 1 && !ok && why.contains("during the pause"), "{why}");
+
+        // The interrupt, logged at 5.974 (rounded up): a command after it
+        // that reached the recorder at 5.9738 counts after the stop.
+        let log = demo();
+        let sent = [Sent {
+            pos: None,
+            ..resumed(5.9738)
+        }];
+        let tr = Trace {
+            log: &log,
+            sent: &sent,
+            lines: &[0],
+            samples: &[],
+            rise: &rise,
+        };
+        let m = measure(Kind::Stop, &limits, &tr);
+        assert_eq!(m.sent_after, 1);
+        assert!(judge(Kind::Stop, &limits, &m).1.contains("after stop"));
     }
 }
