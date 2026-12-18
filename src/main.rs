@@ -11,10 +11,11 @@ use efferent::approval::Approver;
 use efferent::conformance;
 use efferent::driver::Driver;
 use efferent::log::Log;
-use efferent::model::{Api, Model};
+use efferent::model::{Api, Endpoint, Model};
 use efferent::pack::Pack;
 use efferent::pack::g1d_supermarket::G1dSupermarket;
 use efferent::pack::ur_arm::UrArm;
+use efferent::realtime;
 use efferent::robot::IsaacLauncher;
 use efferent::runner::Runner;
 use efferent::seeing::Seeing;
@@ -62,6 +63,8 @@ enum Command {
         vision: VisionArgs,
         #[command(flatten)]
         model: Box<ModelArgs>,
+        #[command(flatten)]
+        audio: AudioArgs,
         #[cfg(feature = "speech")]
         #[command(flatten)]
         speech: speech_cli::Args,
@@ -105,6 +108,58 @@ struct VisionArgs {
     examples: Vec<String>,
 }
 
+/// Audio of a realtime speech model (--provider openai-realtime).
+#[derive(Args)]
+struct AudioArgs {
+    /// The microphone for --provider openai-realtime: a shell command writing 24 kHz mono s16le PCM to stdout,
+    /// e.g. "arecord -q -f S16_LE -r 24000 -c 1 -t raw".
+    #[arg(long)]
+    mic_cmd: Option<String>,
+    /// Play the voice of --provider openai-realtime: a shell command reading 24 kHz mono s16le PCM on stdin,
+    /// e.g. "aplay -q -f S16_LE -r 24000 -c 1 -t raw". Without it the voice is not played.
+    #[arg(long)]
+    speaker_cmd: Option<String>,
+}
+
+/// The model side of a run: a chat model, or a realtime speech model with its audio.
+enum Brain {
+    Chat(Api),
+    Realtime {
+        endpoint: Endpoint,
+        mic: String,
+        speaker: Option<String>,
+    },
+}
+
+impl Brain {
+    fn new(model: &ModelArgs, audio: AudioArgs, script: bool) -> Result<Brain, String> {
+        let Some(endpoint) = model.realtime()? else {
+            if audio.mic_cmd.is_some() || audio.speaker_cmd.is_some() {
+                return Err("--mic-cmd and --speaker-cmd need --provider openai-realtime".into());
+            }
+            return model.model().map(Brain::Chat);
+        };
+        if script {
+            return Err("--provider openai-realtime hears --mic-cmd, not a --script".into());
+        }
+        let mic = audio
+            .mic_cmd
+            .ok_or("--provider openai-realtime needs --mic-cmd")?;
+        Ok(Brain::Realtime {
+            endpoint,
+            mic,
+            speaker: audio.speaker_cmd,
+        })
+    }
+
+    fn name(&self) -> &str {
+        match self {
+            Brain::Chat(chat) => chat.name(),
+            Brain::Realtime { endpoint, .. } => &endpoint.model,
+        }
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, ValueEnum)]
 enum PackKind {
     G1d,
@@ -119,7 +174,7 @@ enum Objects {
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() {
-    let (script, no_approval, launcher, pack, sim_scene, robot, see, model, speech) =
+    let (script, no_approval, launcher, pack, sim_scene, robot, see, model, audio, speech) =
         match Cli::parse().command {
             Command::Run {
                 script,
@@ -130,6 +185,7 @@ async fn main() {
                 robot,
                 vision,
                 model,
+                audio,
                 #[cfg(feature = "speech")]
                 speech,
             } => (
@@ -141,6 +197,7 @@ async fn main() {
                 robot,
                 vision,
                 model,
+                audio,
                 #[cfg(feature = "speech")]
                 speech,
                 #[cfg(not(feature = "speech"))]
@@ -169,8 +226,8 @@ async fn main() {
                 return;
             }
         };
-    let chat = match model.model() {
-        Ok(chat) => chat,
+    let brain = match Brain::new(&model, audio, script.is_some()) {
+        Ok(brain) => brain,
         Err(e) => {
             eprintln!("efferent: {e}");
             std::process::exit(2);
@@ -184,7 +241,7 @@ async fn main() {
         sim_scene,
         *robot,
         see,
-        chat,
+        brain,
         speech,
     )
     .await
@@ -203,7 +260,7 @@ async fn run(
     sim_scene: Option<PathBuf>,
     robot: RobotArgs,
     see: VisionArgs,
-    chat: Api,
+    brain: Brain,
     speech: Speech,
 ) -> Result<(), String> {
     if sim_scene.is_some() && robot.robot != RobotKind::Sim {
@@ -243,7 +300,7 @@ async fn run(
     log.event(
         "session",
         serde_json::json!({
-            "launcher": launcher, "model": chat.name(), "approval": !no_approval,
+            "launcher": launcher, "model": brain.name(), "approval": !no_approval,
             "hardware": hardware.is_some(),
             "script": script.as_ref().map(|p| p.display().to_string()),
             "robot": robot.name(),
@@ -278,7 +335,7 @@ async fn run(
                         Arc::new(Seeing::new($r, d, ex)),
                         hardware.is_some(),
                         pack,
-                        chat,
+                        brain,
                         approver,
                         log,
                         steps,
@@ -292,7 +349,7 @@ async fn run(
                         Arc::new($r),
                         hardware.is_some(),
                         pack,
-                        chat,
+                        brain,
                         approver,
                         log,
                         steps,
@@ -349,7 +406,7 @@ async fn drive<D: Driver>(
     robot: Arc<D>,
     preflight: bool,
     pack: PackKind,
-    chat: Api,
+    brain: Brain,
     approver: Approver,
     log: Log,
     steps: Option<Vec<ScriptStep>>,
@@ -362,7 +419,7 @@ async fn drive<D: Driver>(
                 robot,
                 preflight,
                 G1dSupermarket,
-                chat,
+                brain,
                 approver,
                 log,
                 steps,
@@ -374,7 +431,7 @@ async fn drive<D: Driver>(
         PackKind::Ur => {
             let pack = UrArm::for_driver(robot.capabilities());
             drive_pack(
-                robot, preflight, pack, chat, approver, log, steps, speech, stamp,
+                robot, preflight, pack, brain, approver, log, steps, speech, stamp,
             )
             .await
         }
@@ -386,7 +443,7 @@ async fn drive_pack<D: Driver, P: Pack>(
     robot: Arc<D>,
     preflight: bool,
     pack: P,
-    chat: Api,
+    brain: Brain,
     approver: Approver,
     log: Log,
     steps: Option<Vec<ScriptStep>>,
@@ -400,6 +457,28 @@ async fn drive_pack<D: Driver, P: Pack>(
     }
     let (events_tx, events_rx) = mpsc::unbounded_channel();
     let runner = Arc::new(Runner::new(robot.clone(), events_tx));
+    let chat = match brain {
+        Brain::Chat(chat) => chat,
+        Brain::Realtime {
+            endpoint,
+            mic,
+            speaker,
+        } => {
+            let update = realtime::session_update(&pack, &endpoint.extra);
+            let mic = realtime::mic(&mic).map_err(|e| e.to_string())?;
+            let speaker = match speaker {
+                Some(cmd) => realtime::speaker(&cmd),
+                None => mpsc::unbounded_channel().0,
+            };
+            let socket = realtime::connect(&endpoint)
+                .await
+                .map_err(|e| e.to_string())?;
+            let live = realtime::Live::new(&endpoint.model);
+            let ctx = Ctx::with_pack(robot, runner, live, pack, approver, log);
+            realtime::run(Arc::new(ctx), update, socket, mic, speaker, events_rx).await;
+            return Ok(());
+        }
+    };
     let ctx = Ctx::with_pack(robot, runner.clone(), chat, pack, approver, log);
     let (said_tx, said_rx) = mpsc::channel::<Heard>(16);
     #[cfg(feature = "speech")]

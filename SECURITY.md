@@ -34,6 +34,15 @@ Transport safeguards:
 - Requests to loopback model endpoints bypass environment proxies (`no_proxy()`).
 - Model replies that are truncated (`finish_reason` other than `stop` or `tool_calls`; for Anthropic, `stop_reason` other than `end_turn`, `tool_use` or `stop_sequence`), contain an error object, or carry a malformed `tool_use` block are rejected as a whole so none of their tool calls run.
 
+### Realtime speech model (`src/realtime.rs`, `--provider openai-realtime`)
+
+With `--provider openai-realtime`, Efferent opens a WebSocket to `<base_url>?model=<model>` (default `wss://api.openai.com/v1/realtime`) with the key in `Authorization: Bearer`. Unlike offline speech, **raw microphone audio from `--mic-cmd` is streamed to the model API** for the whole session, along with the system prompt, tool definitions, tool results, runtime notes and `look` images.
+
+- A key or credential header is refused over plain `ws://` unless the host is loopback (`localhost`, `127.0.0.1`, or `[::1]`).
+- The WebSocket handshake follows no redirects and uses no environment proxy.
+- `--mic-cmd` and `--speaker-cmd` run user-supplied shell commands via `sh -c "exec ..."`. Pass only trusted local commands.
+- Tested only against a loopback mock server ([docs/realtime.md](docs/realtime.md)).
+
 ### Simulator launcher (`src/robot.rs`, `src/eval/reset.rs`)
 
 The launcher HTTP client only connects to loopback (`http://127.0.0.1`, `http://localhost`, or `http://[::1]`), with proxies and HTTP redirects disabled (`no_proxy()`, `Policy::none()`). To reach a simulator on another host, forward it explicitly with `ssh -L`.

@@ -9,7 +9,9 @@
 //!   [`pack::g1d_supermarket`] and [`pack::ur_arm`] selected via `--pack`).
 //! - Two model drivers: OpenAI-compatible chat completions ([`model::Chat`])
 //!   and the Anthropic Messages API ([`model::Messages`], tested against a
-//!   loopback mock); no realtime speech model driver yet.
+//!   loopback mock), plus a realtime speech model over the OpenAI Realtime
+//!   WebSocket API ([`realtime`], with server barge-in; tested only against a
+//!   loopback mock server).
 //! - Four simulation driver backends: configurable built-in deterministic
 //!   simulator ([`sim::SimRobot`], with G1-D and UR presets),
 //!   `unitree_sim_isaaclab` launcher over loopback HTTP
@@ -39,6 +41,7 @@ pub mod kin;
 pub mod log;
 pub mod model;
 pub mod pack;
+pub mod realtime;
 pub mod robot;
 pub mod runner;
 pub mod seeing;

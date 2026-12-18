@@ -21,7 +21,7 @@ use crate::pack::{Pack, ToolCall};
 use crate::robot::clip;
 use crate::runner::{Event, Outcome, Runner, Stopped};
 
-const ROUNDS_PER_TURN: usize = 8;
+pub(crate) const ROUNDS_PER_TURN: usize = 8;
 /// After a hold on voice onset, how long to wait for words before telling the
 /// model that nothing was understood. The ear closes every onset with an
 /// utterance (possibly empty) well before this; it is a backstop.
@@ -217,7 +217,7 @@ async fn turn<D: Driver, M: Model, P: Pack>(ctx: Arc<Ctx<D, M, P>>, epoch: u64) 
 }
 
 /// Run one call. Returns the text for the model and whether a motion started.
-async fn run_call<D: Driver, M: Model, P: Pack>(
+pub(crate) async fn run_call<D: Driver, M: Model, P: Pack>(
     ctx: &Ctx<D, M, P>,
     epoch: u64,
     call: ToolCall<P::Call>,
@@ -544,26 +544,7 @@ impl<D: Driver, M: Model, P: Pack> Session<D, M, P> {
                     return;
                 }
                 log.event("job", json!({"job": job, "outcome": outcome}));
-                let text = match &outcome {
-                    Outcome::Done { result } => format!("done: {result}"),
-                    Outcome::Failed { error } => format!("failed: {error}"),
-                    Outcome::Aborted { error, fault: None } => format!(
-                        "aborted: {error}. Nothing more was sent and the arm state is unknown; motions are refused until the robot answers again. Tell the person."
-                    ),
-                    Outcome::Aborted {
-                        error,
-                        fault: Some(FaultKind::Recoverable),
-                    } => format!(
-                        "aborted by a recoverable robot fault: {error}. The controller stopped the robot; nothing more was sent and every motion is refused. Tell the person. Do not retry; only if the person asks to clear the fault, call recover, which they must approve at the terminal."
-                    ),
-                    Outcome::Aborted {
-                        error,
-                        fault: Some(FaultKind::Fatal),
-                    } => format!(
-                        "aborted by a fatal robot fault: {error}. Nothing more was sent and every motion is refused for the rest of this session; it cannot be recovered here. Tell the person to check the robot and restart."
-                    ),
-                    Outcome::Cancelled => "cancelled".into(),
-                };
+                let text = outcome_note(&outcome);
                 self.ctx.push(json!({"role": "user", "content": format!("[runtime, t={}s] job {job} {}", log.t(), clip(&text, 800))}));
                 self.wake();
             }
@@ -603,9 +584,33 @@ impl<D: Driver, M: Model, P: Pack> Session<D, M, P> {
     }
 }
 
+/// What the model is told about how a job ended.
+pub(crate) fn outcome_note(outcome: &Outcome) -> String {
+    match outcome {
+        Outcome::Done { result } => format!("done: {result}"),
+        Outcome::Failed { error } => format!("failed: {error}"),
+        Outcome::Aborted { error, fault: None } => format!(
+            "aborted: {error}. Nothing more was sent and the arm state is unknown; motions are refused until the robot answers again. Tell the person."
+        ),
+        Outcome::Aborted {
+            error,
+            fault: Some(FaultKind::Recoverable),
+        } => format!(
+            "aborted by a recoverable robot fault: {error}. The controller stopped the robot; nothing more was sent and every motion is refused. Tell the person. Do not retry; only if the person asks to clear the fault, call recover, which they must approve at the terminal."
+        ),
+        Outcome::Aborted {
+            error,
+            fault: Some(FaultKind::Fatal),
+        } => format!(
+            "aborted by a fatal robot fault: {error}. Nothing more was sent and every motion is refused for the rest of this session; it cannot be recovered here. Tell the person to check the robot and restart."
+        ),
+        Outcome::Cancelled => "cancelled".into(),
+    }
+}
+
 /// What the model is told about a stop. It hears "the arms hold" only when
 /// the robot confirmed it.
-fn stopped_note(stopped: &Stopped, when: &str) -> String {
+pub(crate) fn stopped_note(stopped: &Stopped, when: &str) -> String {
     let kind = stopped.kind;
     let what = json!(stopped);
     if stopped.confirmed {

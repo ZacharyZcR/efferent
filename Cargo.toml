@@ -18,6 +18,9 @@ serde_json = "1"
 roxmltree = "0.21"
 tokio = { version = "1", features = ["macros", "rt", "time", "sync", "signal", "io-std", "io-util", "net", "process"] }
 zune-jpeg = "0.5"
+# The realtime speech model (src/realtime.rs): WebSocket over the same rustls/ring stack as reqwest.
+tokio-tungstenite = { version = "0.30", default-features = false, features = ["connect", "rustls-tls-webpki-roots"] }
+futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
 sherpa-onnx = { version = "2.0.4", optional = true }
 
 [features]

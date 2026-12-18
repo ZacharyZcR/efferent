@@ -192,25 +192,29 @@ pub fn key(source: &str) -> Result<Option<Key>, String> {
 
 #[derive(Args)]
 pub struct ModelArgs {
-    /// `deepseek`, `openai` for any OpenAI-compatible chat API (needs --base-url and --model), or
+    /// `deepseek`, `openai` for any OpenAI-compatible chat API (needs --base-url and --model),
     /// `anthropic` for the Anthropic Messages API (default base URL https://api.anthropic.com, model
-    /// claude-opus-5-5).
+    /// claude-opus-5-5), or `openai-realtime` for the OpenAI Realtime speech API (default URL
+    /// wss://api.openai.com/v1/realtime, model gpt-realtime; `efferent run` only, with --mic-cmd).
     #[arg(long, value_enum, default_value_t = Provider::Deepseek)]
     provider: Provider,
-    /// Base URL of the API; `/chat/completions` (`/v1/messages` for anthropic) is appended.
+    /// Base URL of the API; `/chat/completions` (`/v1/messages` for anthropic) is appended. For
+    /// openai-realtime, the WebSocket URL (`?model=` is appended).
     #[arg(long)]
     base_url: Option<String>,
     /// Model name sent to the API.
     #[arg(long)]
     model: Option<String>,
     /// Where the key comes from: `auth:<entry>` (~/.pi/agent/auth.json), `env:<VAR>` or `none`.
-    /// Default: `auth:deepseek` for deepseek, `none` for openai, `env:ANTHROPIC_API_KEY` for anthropic.
+    /// Default: `auth:deepseek` for deepseek, `none` for openai, `env:ANTHROPIC_API_KEY` for anthropic,
+    /// `env:OPENAI_API_KEY` for openai-realtime.
     #[arg(long)]
     key: Option<String>,
     /// Extra request header, `Name: value`. Repeatable.
     #[arg(long = "header")]
     headers: Vec<String>,
-    /// JSON object merged into every request body, e.g. '{"reasoning_effort":"low"}'.
+    /// JSON object merged into every request body, e.g. '{"reasoning_effort":"low"}' (for
+    /// openai-realtime, into the session).
     #[arg(long)]
     extra: Option<String>,
 }
@@ -220,6 +224,7 @@ enum Provider {
     Deepseek,
     Openai,
     Anthropic,
+    OpenaiRealtime,
 }
 
 impl ModelArgs {
@@ -228,6 +233,15 @@ impl ModelArgs {
             Provider::Deepseek => "deepseek",
             Provider::Openai => "openai",
             Provider::Anthropic => "anthropic",
+            Provider::OpenaiRealtime => "openai-realtime",
+        }
+    }
+
+    /// The realtime speech endpoint, if `--provider openai-realtime`.
+    pub fn realtime(&self) -> Result<Option<Endpoint>, String> {
+        match self.provider {
+            Provider::OpenaiRealtime => self.endpoint().map(Some),
+            _ => Ok(None),
         }
     }
 
@@ -236,6 +250,12 @@ impl ModelArgs {
         match self.provider {
             Provider::Anthropic => Messages::new(endpoint).map(Api::Messages),
             Provider::Deepseek | Provider::Openai => Chat::new(endpoint).map(Api::Chat),
+            Provider::OpenaiRealtime => {
+                return Err(
+                    "--provider openai-realtime is a realtime speech model, not a chat model"
+                        .into(),
+                );
+            }
         }
         .map_err(|e| e.to_string())
     }
@@ -245,12 +265,16 @@ impl ModelArgs {
             Provider::Deepseek => "auth:deepseek",
             Provider::Openai => "none",
             Provider::Anthropic => "env:ANTHROPIC_API_KEY",
+            Provider::OpenaiRealtime => "env:OPENAI_API_KEY",
         };
         let key = key(self.key.as_deref().unwrap_or(default_key))?;
         let mut endpoint = match self.provider {
             Provider::Deepseek => Endpoint::deepseek(key.ok_or("deepseek needs a key")?),
             Provider::Openai => Endpoint::openai("", "", key),
             Provider::Anthropic => Endpoint::anthropic(key),
+            Provider::OpenaiRealtime => {
+                Endpoint::openai(crate::realtime::URL, crate::realtime::MODEL, key)
+            }
         };
         if let Some(base_url) = &self.base_url {
             endpoint.base_url.clone_from(base_url);
@@ -444,6 +468,18 @@ mod tests {
         for path in [ok, fast, wide, unknown, partial] {
             let _ = std::fs::remove_file(path);
         }
+    }
+
+    #[test]
+    fn openai_realtime_has_defaults_and_is_not_a_chat_model() {
+        let args = Cli::parse_from(["run", "--provider", "openai-realtime", "--key", "none"]).model;
+        assert_eq!(args.provider(), "openai-realtime");
+        let endpoint = args.realtime().unwrap().unwrap();
+        assert_eq!(endpoint.base_url, "wss://api.openai.com/v1/realtime");
+        assert_eq!(endpoint.model, "gpt-realtime");
+        assert!(args.model().is_err());
+        let chat = Cli::parse_from(["run", "--key", "none"]).model;
+        assert!(chat.realtime().unwrap().is_none());
     }
 
     #[test]

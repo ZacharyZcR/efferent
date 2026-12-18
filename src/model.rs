@@ -31,7 +31,7 @@ pub trait Model: Send + Sync + 'static {
 
 /// An API key. It is never printed: `Debug` shows a placeholder and errors
 /// never include it.
-pub struct Key(String);
+pub struct Key(pub(crate) String);
 
 impl fmt::Debug for Key {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -425,7 +425,7 @@ fn tool_call(block: &Value) -> Result<Value, Error> {
     }
 }
 
-fn is_auth_header(name: &str) -> bool {
+pub(crate) fn is_auth_header(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
     matches!(
         lower.as_str(),
@@ -434,17 +434,22 @@ fn is_auth_header(name: &str) -> bool {
         || lower.ends_with("-token")
 }
 
+/// Whether `url` points at this machine.
+pub(crate) fn loopback(url: &reqwest::Url) -> bool {
+    let host = url.host_str().unwrap_or("");
+    let ip = host.trim_start_matches('[').trim_end_matches(']');
+    host == "localhost"
+        || ip
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback())
+}
+
 /// Keys and credential headers only go over https, or plain http to this machine.
 /// `extra` cannot replace what the driver sends. Returns whether the endpoint is loopback.
 fn check(endpoint: &Endpoint, wire: &Wire) -> Result<bool, Error> {
     let url = reqwest::Url::parse(&endpoint.base_url)
         .map_err(|_| Error::new("model: base URL is not a URL"))?;
-    let host = url.host_str().unwrap_or("");
-    let ip = host.trim_start_matches('[').trim_end_matches(']');
-    let loopback = host == "localhost"
-        || ip
-            .parse::<std::net::IpAddr>()
-            .is_ok_and(|ip| ip.is_loopback());
+    let loopback = loopback(&url);
     let plain = match url.scheme() {
         "https" => false,
         "http" => true,
