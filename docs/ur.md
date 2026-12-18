@@ -4,6 +4,30 @@
 
 > **Status:** Tested against URSim 5.15.2 (UR5) in local CPU-only Docker, both directly (conformance) and model-driven through the `ur_arm` pack (`--pack ur`). **Not** run on a physical UR robot.
 
+## Built-in UR scene
+
+The same pack runs on the built-in simulator without an external driver or URSim. The script supplies the person's utterances. A configured model still supplies tool calls.
+
+```sh
+cargo run --bin efferent -- run --pack ur --robot sim --script examples/demo-ur.json --no-approval
+```
+
+To override the defaults, pass `--sim-scene path.json` with a [scene file](architecture.md#built-in-scenes) such as this one.
+
+```json
+{
+  "profile": "ur",
+  "initial_q": [0, -1.5708, 1.5708, -1.5708, -1.5708, 0],
+  "linear_mps": 0.1,
+  "angular_rad_s": 0.5,
+  "joint_rad_s": 0.3
+}
+```
+
+The preset starts at the pack's home joints with the tool pointing down at `[-0.4, -0.2, 0.4]` m. The first three joint offsets map to XYZ at 0.25 m/rad. The last three form a rotation vector relative to home. Both commands interpolate all six angles together under the per-joint speed cap. `move_ee` also limits translation and wrist rotation speed. Cancellation freezes the interpolated joints immediately. The simulator rejects concurrent motion and reports the RTDE state fields below with an additional `joints` alias for `q`. Its mode values are fixed.
+
+This mapping tests command sequencing, interruption and hold. It does not reproduce UR5e link geometry, controller IK, collision checks or stopping dynamics. The measurements below apply only to URSim.
+
 ## 1. Licensing and EULA boundary
 
 - **URSim (`universalrobots/ursim_e-series`):** Official Docker Hub image (`linux/amd64`) published by Universal Robots. URSim is proprietary Universal Robots software under UR's own license terms; review them before use. This repository contains no URSim images, binaries or installation files; pull the official image directly from Docker Hub yourself.

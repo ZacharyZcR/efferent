@@ -2,7 +2,7 @@
 
 Efferent aims to be a minimal agent runner for physical systems that is not tied to one model or one robot: the agent loop and interrupt/steer workflow of a coding agent, paired with the deterministic execution, cancellation, hold and approval guarantees required when commands move physical hardware.
 
-Simulation is meant to be a **first-class backend** on the same contract as real hardware and industrial SDKs: the same session, runner, skills, approval checks and interruption evaluation (`efferent-eval`) should run against a simulator or a real backend by changing configuration. Today only simulators have run—Unitree G1-D (Isaac Sim, Unitree DDS, built-in simulator) and Universal Robots e-Series (URSim, single-arm linear moves only)—and Efferent has not run on real hardware.
+Simulation is meant to be a **first-class backend** on the same contract as real hardware and industrial SDKs: the same session, runner, skills, approval checks and interruption evaluation (`efferent-eval`) should run against a simulator or a real backend by changing configuration. Today only simulators have run—Unitree G1-D (Isaac Sim, Unitree DDS, built-in simulator) and Universal Robots e-Series (URSim and a simplified single-arm model in the built-in simulator)—and Efferent has not run on real hardware.
 
 > **Design rule:** Abstractions follow the second real user, never imagined hardware. Every section below marks what is **Implemented** today (`v0.3`) versus **Planned**.
 
@@ -93,8 +93,34 @@ Capability metadata stays intentionally small:
 
 ### First-class simulation layer and conformance suite
 Simulation serves two roles on the exact same driver contract:
-1. **Built-in deterministic simulator (Implemented, `--robot sim`):** Pure Rust, no GPU, modelling kinematic arm speed limits, box objects with grasp checks, and a planar base with measured delay and deceleration (`0.14 s`, `1.2 m/s²` from G1-D sysid), with a manually stepped clock for deterministic tests and fault injection. No contact physics, joints or cameras. Every CI run replays 8 interrupts on it with a scripted model; that checks runtime semantics only, not a model. The full matrix with real models still runs in Isaac Sim (about 2.5 h on a GPU host).
-2. **High-fidelity physics / vendor simulators:** Isaac Sim (Implemented), Universal Robots URSim via the external `ur_rtde` driver (Implemented, single-arm linear moves only; proprietary software governed by UR's own license terms), and MuJoCo (Planned) for vision, contact dynamics and sim-to-real verification.
+1. **Built-in deterministic simulator (Implemented, `--robot sim`):** Pure Rust with a manually stepped clock for tests and fault injection. The G1-D scene models arm speed limits, box objects with grasp checks, and a planar base with measured delay and deceleration (`0.14 s`, `1.2 m/s²` from G1-D sysid). The UR scene models one arm with joint and Cartesian commands. Neither scene models contact physics or cameras. Every CI run replays 8 G1-D interrupts with a scripted model; that checks runtime semantics only, not a model. The full matrix with real models still runs in Isaac Sim (about 2.5 h on a GPU host).
+2. **High-fidelity physics / vendor simulators:** Isaac Sim (Implemented), Universal Robots URSim via the external `ur_rtde` driver (Implemented, single-arm linear and joint moves; proprietary software governed by UR's own license terms), and MuJoCo (Planned) for vision, contact dynamics and sim-to-real verification.
+
+#### Built-in scenes
+
+`efferent run --robot sim` selects the supermarket for `--pack g1d` (default) or a [single arm](ur.md#built-in-ur-scene) for `--pack ur`. Pass `--sim-scene path.json` to load a scene. The required `profile` sets the arm layout, commands, observations and conformance probes. Other fields default to the preset. Unknown fields, invalid poses or joint angles and nonpositive speeds or durations are rejected. The pack checks the resulting capabilities before the session starts.
+
+A G1-D scene can replace the object list and override the left and right starting poses in that order. Positions are in metres and object origins are at the bottom.
+
+```json
+{
+  "profile": "g1d",
+  "arms": [
+    {"pos": [0.42, 0.15, 0.87], "quat_xyzw": [0, 0.031, 0, 0.9995]},
+    {"pos": [0.42, -0.15, 0.87], "quat_xyzw": [0, 0.031, 0, 0.9995]}
+  ],
+  "linear_mps": 0.035,
+  "angular_rad_s": 0.4,
+  "grip_duration_s": 1.5,
+  "grippers": true,
+  "base": true,
+  "objects": [{"name": "apple", "pos_base": [0.43, 0.15, 0.67], "half_height_m": 0.036}]
+}
+```
+
+Disabling `grippers` or `base` removes `grip` or `drive` respectively. The supermarket pack requires both. In Rust, use `SimRobot::with_scene(Clock::manual(), scene)` with `SimScene::supermarket()`, `SimScene::ur5e()` or `SimScene::load(path)?`. Reset restores the configured starting state. The pack defines the target of `home` independently.
+
+#### Conformance
 
 **Driver conformance suite (Implemented, `src/conformance.rs`):** A backend-independent test suite generic over `D: Driver`, auto-trimmed from `capabilities.probe` with every passed or skipped check recorded in `ConformanceReport`:
 - `unknown_goal_fails_closed` and `unsupported_command_fails_closed` always run.
@@ -102,7 +128,7 @@ Simulation serves two roles on the exact same driver contract:
 - `busy_or_braking_refuses_conflicts` and `cancel_by_id_does_not_affect_other_goals` run when `probe.conflict` / `probe.independent` are declared and are recorded as `Skipped` otherwise.
 - Fault-injection checks verify unconfirmed-cancel lockout, missing goal status fail-closed, and zero outgoing commands after robot loss.
 
-Today it runs in `cargo test` against the built-in simulator (also with injected faults), a test fake, and the Python reference external driver, and runs directly against URSim (`tests/ur_conformance.rs`, ignored by default: 4 passed, 2 skipped); not yet against Isaac or DDS. A driver must pass this suite before it is permitted to drive real hardware.
+Today it runs in `cargo test` against both built-in presets (also with injected faults on G1-D), a test fake, and the Python reference external driver, and runs directly against URSim (`tests/ur_conformance.rs`, ignored by default: 4 passed, 2 skipped); not yet against Isaac or DDS. A driver must pass this suite before it is permitted to drive real hardware.
 
 ### External driver protocol — stdio JSONL v1 (Implemented, `docs/driver-protocol.md`)
 Sharing the cancellation-safe child-process JSONL transport (`src/stdio.rs`) with `ProcessDetector`, non-Rust drivers run as child processes (`--robot ext --driver-cmd '<cmd>'`, `src/ext.rs`) speaking newline-delimited JSON on stdin/stdout, with no listening socket required:
@@ -118,7 +144,7 @@ Sharing the cancellation-safe child-process JSONL transport (`src/stdio.rs`) wit
 
 Every request carries a monotonically increasing `id` echoed by the answer so cancelled waits never misread a late reply, and torn writes recover with a trailing newline and id-less error. Native high-rate C/C++ industrial SDKs (such as Unitree DDS, `libfranka`, or EtherCAT controllers) continue to use direct Rust FFI where bounded jitter matters.
 
-First industrial integration (Implemented on URSim, `docs/ur.md`): **Universal Robots via URSim** (`universalrobots/ursim_e-series:5.15`, CPU-only Docker, proprietary software governed by UR's own license terms, driven via `tools/drivers/ur_rtde_driver.py` using `moveL` and confirmed `stopL`; single-arm linear moves only, never run on a physical UR arm). The driver computes a live IK-feasible `probe.start` from `getActualTCPPose()` at startup with `hold_pos: "/tcp/pos"` and runs the conformance suite directly with no G1-D workarounds.
+First industrial integration (Implemented on URSim, `docs/ur.md`): **Universal Robots via URSim** (`universalrobots/ursim_e-series:5.15`, CPU-only Docker, proprietary software governed by UR's own license terms, driven via `tools/drivers/ur_rtde_driver.py` using `moveL`/`stopL` and `moveJ`/`stopJ`, never run on a physical UR arm). The driver computes a live IK-feasible `probe.start` from `getActualTCPPose()` at startup with `hold_pos: "/tcp/pos"` and runs the conformance suite directly with no G1-D workarounds.
 
 ---
 

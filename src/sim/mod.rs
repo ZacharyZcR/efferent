@@ -18,16 +18,17 @@ use crate::base::{self, Cmd, Leg, Odom, Stall};
 use crate::driver::{Capabilities, Observation, parse_field};
 use crate::kin::Pose;
 use crate::pack::g1d_supermarket::skills;
-use crate::robot::{Arm, GoalState, SceneObject, g1d_capabilities};
+use crate::robot::{Arm, GoalState, SceneObject};
+
+mod scene;
+mod ur;
+pub use scene::SimScene;
+use scene::{G1d, Profile};
 
 /// Fixed integration step [s] so stepping 1.0 s once or 100 × 10 ms yields the same trajectory.
 const DT: f64 = 0.01;
-/// Peak TCP linear [m/s] and angular [rad/s] speeds (roughly launcher 0.33× real-time wall speeds).
-const ARM_LIN_SPEED: f64 = 0.035;
-const ARM_ANG_SPEED: f64 = 0.40;
-/// Gripper full-stroke opening [m], stroke duration [s], grasped object width [m] and grasp radius [m].
+/// Gripper full-stroke opening [m], grasped object width [m] and grasp radius [m].
 const FULL_WIDTH_M: f64 = 0.082;
-const GRIP_DURATION_S: f64 = 1.5;
 const HELD_WIDTH_M: f64 = 0.068;
 const GRASP_RADIUS_M: f64 = 0.025;
 /// Base response parameters matching `crate::base` (G1-D sysid): command delay [s], decel [m/s², rad/s²], brake [s].
@@ -39,9 +40,6 @@ const BASE_BRAKE_S: f64 = 0.5;
 const STALL_STRETCH_S: f64 = 0.5;
 const POLL_STEP: Duration = Duration::from_millis(20);
 const KEPT_GOALS: usize = 64;
-
-const HOME_POS: [[f64; 3]; 2] = [[0.42, 0.15, 0.87], [0.42, -0.15, 0.87]];
-const REST_QUAT: [f64; 4] = [0.0, 0.031, 0.0, 0.9995];
 
 /// Clock driving simulated time.
 #[derive(Clone)]
@@ -111,7 +109,8 @@ pub struct Faults {
 }
 
 /// One simulated movable object (axis-aligned box represented by its bottom origin).
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Deserialize)]
+#[serde(from = "scene::Object")]
 pub struct SimObject {
     pub name: String,
     pub initial_pos: [f64; 3],
@@ -141,6 +140,7 @@ impl SimObject {
 #[derive(Clone, Copy)]
 enum GoalKind {
     Arm(usize),
+    Ur,
     Grip(usize),
     Base,
 }
@@ -195,9 +195,15 @@ struct SimDrive {
     commanded: f64,
 }
 
+enum Robot {
+    G1d(G1d),
+    Ur(ur::Arm),
+}
+
 struct World {
+    robot: Robot,
     time_s: f64,
-    arms: [Pose; 2],
+    arms: Vec<Pose>,
     arm_motion: [Option<ArmMotion>; 2],
     grip_width: [f64; 2],
     grip_motion: [Option<GripMotion>; 2],
@@ -253,13 +259,19 @@ fn approach(cur: f64, target: f64, max_delta: f64) -> f64 {
 }
 
 impl World {
-    fn new(objects: Vec<SimObject>) -> Self {
+    fn new(scene: SimScene) -> Self {
+        let (robot, arms, objects) = match scene.0 {
+            Profile::G1d(mut g) => {
+                let objects = std::mem::take(&mut g.objects);
+                let arms = g.initial_arms().into();
+                (Robot::G1d(g), arms, objects)
+            }
+            Profile::Ur(u) => (Robot::Ur(ur::Arm::new(u)), vec![], vec![]),
+        };
         Self {
+            robot,
             time_s: 0.0,
-            arms: [
-                Pose::from_xyzw(HOME_POS[0], REST_QUAT),
-                Pose::from_xyzw(HOME_POS[1], REST_QUAT),
-            ],
+            arms,
             arm_motion: [None, None],
             grip_width: [FULL_WIDTH_M, FULL_WIDTH_M],
             grip_motion: [None, None],
@@ -280,10 +292,10 @@ impl World {
     }
 
     fn reset(&mut self) {
-        self.arms = [
-            Pose::from_xyzw(HOME_POS[0], REST_QUAT),
-            Pose::from_xyzw(HOME_POS[1], REST_QUAT),
-        ];
+        match &mut self.robot {
+            Robot::G1d(g) => self.arms.copy_from_slice(&g.initial_arms()),
+            Robot::Ur(arm) => arm.reset(),
+        }
         self.arm_motion = [None, None];
         self.grip_width = [FULL_WIDTH_M, FULL_WIDTH_M];
         self.grip_motion = [None, None];
@@ -320,9 +332,14 @@ impl World {
 
     fn step(&mut self, dt: f64) {
         self.time_s += dt;
-        self.step_arms(dt);
-        self.step_grips(dt);
-        self.step_base(dt);
+        match &mut self.robot {
+            Robot::Ur(arm) => arm.step(dt, &mut self.goals),
+            Robot::G1d(_) => {
+                self.step_arms(dt);
+                self.step_grips(dt);
+                self.step_base(dt);
+            }
+        }
     }
 
     fn step_arms(&mut self, dt: f64) {
@@ -533,13 +550,16 @@ impl World {
         Ok(())
     }
 
-    fn base_idle(&self, what: &str) -> Result<(), Error> {
+    fn idle_g1d_base(&self, what: &str) -> Result<&G1d, Error> {
         if self.drive.is_some() || self.brake_left_s > 0.0 {
             return Err(Error::new(format!(
                 "{what}: the base is driving or braking; wait for it or stop it first"
             )));
         }
-        Ok(())
+        match &self.robot {
+            Robot::G1d(config) => Ok(config),
+            Robot::Ur(_) => Err(Error::new("sim: expected a G1-D scene")),
+        }
     }
 
     fn arms_idle(&self) -> Result<(), Error> {
@@ -588,18 +608,32 @@ pub struct SimRobot {
     world: Mutex<World>,
 }
 
+impl Default for SimRobot {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl SimRobot {
+    pub fn new() -> Self {
+        Self::supermarket()
+    }
+
     /// Default supermarket produce counter scene with a wall clock (for `--robot sim`).
     pub fn supermarket() -> Self {
-        Self::with_clock(Clock::wall(), supermarket_objects())
+        Self::with_scene(Clock::wall(), SimScene::supermarket())
     }
 
     /// Supermarket scene with a caller-controlled clock (for deterministic tests / CI).
     pub fn with_clock(clock: Clock, objects: Vec<SimObject>) -> Self {
+        Self::with_scene(clock, SimScene(Profile::G1d(G1d::with_objects(objects))))
+    }
+
+    pub fn with_scene(clock: Clock, scene: SimScene) -> Self {
         Self {
             clock,
-            caps: g1d_capabilities("sim", vec!["state".into(), "find".into()], true),
-            world: Mutex::new(World::new(objects)),
+            caps: scene.capabilities(),
+            world: Mutex::new(World::new(scene)),
         }
     }
 
@@ -663,7 +697,8 @@ impl SimRobot {
     async fn move_ee(&self, arm: Arm, pos: [f64; 3], quat_xyzw: [f64; 4]) -> Result<String, Error> {
         let mut w = self.synced();
         w.check_reachable(Some("move_ee"))?;
-        w.base_idle("move_ee")?;
+        let g = w.idle_g1d_base("move_ee")?;
+        let (linear, angular) = (g.linear_mps, g.angular_rad_s);
         let idx = arm_idx(arm);
         if let Some(old) = w.arm_motion[idx].take()
             && let Some(g) = w.goals.get_mut(&old.goal)
@@ -674,7 +709,7 @@ impl SimRobot {
         let start = w.arms[idx];
         let target = Pose::from_xyzw(pos, quat_xyzw);
         let (dist, angle) = start.error_to(&target);
-        let duration_s = (dist / ARM_LIN_SPEED).max(angle / ARM_ANG_SPEED).max(0.05);
+        let duration_s = (dist / linear).max(angle / angular).max(0.05);
         let id = w.insert_goal(GoalKind::Arm(idx));
         w.arm_motion[idx] = Some(ArmMotion {
             goal: id,
@@ -732,6 +767,15 @@ impl SimRobot {
             .ok_or_else(|| Error::new(format!("unknown goal {id}")))?
             .kind;
         match kind {
+            GoalKind::Ur => {
+                if let Robot::Ur(arm) = &mut w.robot
+                    && arm.cancel(n)
+                {
+                    let g = w.goals.get_mut(&n).unwrap();
+                    g.status = "canceled".into();
+                    g.message = "canceled: the arm holds where it is".into();
+                }
+            }
             GoalKind::Arm(idx) => {
                 if w.arm_motion[idx].as_ref().is_some_and(|m| m.goal == n) {
                     w.arm_motion[idx] = None;
@@ -764,7 +808,7 @@ impl SimRobot {
     async fn grip(&self, arm: Arm, close: bool) -> Result<String, Error> {
         let mut w = self.synced();
         w.check_reachable(Some("grip"))?;
-        w.base_idle("grip")?;
+        let duration_s = w.idle_g1d_base("grip")?.grip_duration_s;
         let idx = arm_idx(arm);
         if let Some(old) = w.grip_motion[idx].take()
             && let Some(g) = w.goals.get_mut(&old.goal)
@@ -780,7 +824,7 @@ impl SimRobot {
             from,
             to,
             close,
-            duration_s: GRIP_DURATION_S,
+            duration_s,
             elapsed_s: 0.0,
         });
         w.commands.push(format!(
@@ -842,6 +886,10 @@ impl SimRobot {
     async fn state(&self) -> Result<Value, Error> {
         let mut w = self.synced();
         w.check_reachable(None)?;
+        let config = match &w.robot {
+            Robot::Ur(arm) => return Ok(arm.state()),
+            Robot::G1d(g) => g,
+        };
         let pose = |idx: usize| {
             let p = w.arms[idx];
             json!({
@@ -849,20 +897,23 @@ impl SimRobot {
                 "quat_xyzw": p.quat_xyzw().map(|v| (v * 1e5).round() / 1e5),
             })
         };
-        Ok(json!({
+        let mut state = json!({
             "left": pose(0),
             "right": pose(1),
             "lift": 0.11,
             "waist_pitch": 0.34,
             "waist_yaw": 0.0,
-            "base": {
+        });
+        if config.base {
+            state["base"] = json!({
                 "x": (w.odom.x * 1e4).round() / 1e4,
                 "y": (w.odom.y * 1e4).round() / 1e4,
                 "yaw": (w.odom.yaw * 1e4).round() / 1e4,
                 "lin": (w.odom.lin * 1e4).round() / 1e4,
                 "ang": (w.odom.ang * 1e4).round() / 1e4,
-            }
-        }))
+            });
+        }
+        Ok(state)
     }
 
     async fn alive(&self) -> Result<(), Error> {
@@ -877,6 +928,21 @@ impl crate::driver::Driver for SimRobot {
     }
 
     async fn start(&self, command: &str, args: Value) -> Result<String, Error> {
+        if !self.caps.supports_command(command) {
+            return Err(Error::new(format!("unsupported command: {command}")));
+        }
+        if self.caps.supports_command("move_j") {
+            let mut w = self.synced();
+            w.check_reachable(Some(command))?;
+            let next = w.next_goal;
+            let Robot::Ur(arm) = &mut w.robot else {
+                return Err(Error::new("sim: expected a UR scene"));
+            };
+            arm.start(next, command, &args)?;
+            let id = goal_id(w.insert_goal(GoalKind::Ur));
+            w.commands.push(format!("{command} {id} {args}"));
+            return Ok(id);
+        }
         match command {
             "move_ee" => {
                 let arm: Arm = parse_field(&args, command, "arm")?;
@@ -909,7 +975,7 @@ impl crate::driver::Driver for SimRobot {
     async fn observe(&self, what: &str, args: Value) -> Result<Observation, Error> {
         match what {
             "state" => Ok(Observation::Json(self.state().await?)),
-            "find" => {
+            "find" if self.caps.supports_observation("find") => {
                 let query: String = parse_field(&args, "find", "query")?;
                 let objs = self.find(&query).await?;
                 Ok(Observation::Json(serde_json::to_value(objs).map_err(
@@ -929,6 +995,7 @@ impl crate::driver::Driver for SimRobot {
 mod tests {
     use super::*;
     use crate::runner::{Event, Outcome, Runner};
+    use scene::REST_QUAT;
     use tokio::sync::mpsc;
 
     fn manual_sim() -> Arc<SimRobot> {

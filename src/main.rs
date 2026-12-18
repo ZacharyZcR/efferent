@@ -18,7 +18,7 @@ use efferent::robot::IsaacLauncher;
 use efferent::runner::Runner;
 use efferent::seeing::Seeing;
 use efferent::session::{self, Ctx, Heard, ScriptStep, Session};
-use efferent::sim::SimRobot;
+use efferent::sim::{Clock, SimRobot, SimScene};
 use efferent::vision::{self, ProcessDetector};
 
 mod conformance_cli;
@@ -49,9 +49,12 @@ enum Command {
         #[arg(long, default_value = "http://127.0.0.1:8090")]
         launcher: String,
         /// Robot and task pack: `g1d` (Unitree G1-D supermarket) or `ur` (single UR e-Series arm, with
-        /// --robot ext and tools/drivers/ur_rtde_driver.py).
+        /// --robot sim or --robot ext and tools/drivers/ur_rtde_driver.py).
         #[arg(long, value_enum, default_value_t = PackKind::G1d)]
         pack: PackKind,
+        /// JSON scene for --robot sim. Defaults to the selected pack's built-in scene.
+        #[arg(long, value_name = "PATH")]
+        sim_scene: Option<PathBuf>,
         #[command(flatten)]
         robot: Box<RobotArgs>,
         #[command(flatten)]
@@ -108,13 +111,14 @@ enum Objects {
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() {
-    let (script, no_approval, launcher, pack, robot, see, model, speech) =
+    let (script, no_approval, launcher, pack, sim_scene, robot, see, model, speech) =
         match Cli::parse().command {
             Command::Run {
                 script,
                 no_approval,
                 launcher,
                 pack,
+                sim_scene,
                 robot,
                 vision,
                 model,
@@ -125,6 +129,7 @@ async fn main() {
                 no_approval,
                 launcher,
                 pack,
+                sim_scene,
                 robot,
                 vision,
                 model,
@@ -160,6 +165,7 @@ async fn main() {
         no_approval,
         &launcher,
         pack,
+        sim_scene,
         *robot,
         see,
         chat,
@@ -178,11 +184,15 @@ async fn run(
     no_approval: bool,
     launcher: &str,
     pack: PackKind,
+    sim_scene: Option<PathBuf>,
     robot: RobotArgs,
     see: VisionArgs,
     chat: Api,
     speech: Speech,
 ) -> Result<(), String> {
+    if sim_scene.is_some() && robot.robot != RobotKind::Sim {
+        return Err("--sim-scene needs --robot sim".into());
+    }
     let teleimager = robot.teleimager()?;
     if matches!(robot.robot, RobotKind::Sim | RobotKind::Ext) && see.objects == Objects::Vision {
         return Err(format!(
@@ -288,7 +298,14 @@ async fn run(
         }
         #[cfg(not(feature = "dds"))]
         RobotKind::Dds => Err("--robot dds needs a build with --features dds".into()),
-        RobotKind::Sim => go!(SimRobot::supermarket()),
+        RobotKind::Sim => {
+            let scene = match sim_scene {
+                Some(path) => SimScene::load(path).map_err(|e| e.to_string())?,
+                None if pack == PackKind::Ur => SimScene::ur5e(),
+                None => SimScene::supermarket(),
+            };
+            go!(SimRobot::with_scene(Clock::wall(), scene))
+        }
         RobotKind::Ext => {
             let r = robot.open_ext().await?;
             go!(r)
