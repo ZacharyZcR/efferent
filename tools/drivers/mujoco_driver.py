@@ -374,7 +374,7 @@ class PhysicsLog:
             "id": name,
             **pose(body),
             "pre_speed_mps": speed,
-            "bottom_z": float(body.xpos[2] - extent),
+            "bottom_z_m": float(body.xpos[2] - extent),
             "tilt_deg": math.degrees(math.acos(max(-1.0, min(1.0, row[2])))),
             "max_contact_n": max(forces.values(), default=0.0),
             "contacts_n": forces,
@@ -391,7 +391,7 @@ class PhysicsLog:
             if c.geom1 in self.hand or c.geom2 in self.hand:
                 touching.update(a.graspable[g] for g in c.geom if g in a.graspable)
         releases = [
-            {"id": o["id"], "bottom_z": o["bottom_z"]}
+            {"id": o["id"], "bottom_z_m": o["bottom_z_m"]}
             for o in objects
             if o["id"] in self.carried and o["id"] not in touching
         ]

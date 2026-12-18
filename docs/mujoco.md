@@ -150,7 +150,7 @@ public observations expose no trace fields beyond the shared measurements.
 
 - `step` starts at 1. `time_s`, `tcp`, `qd`, `width_m`, `normal_n` and
   `holding_id` describe the end of the step. `braking` marks a hold.
-- `objects[]` reports `id`, `pos`, `quat_xyzw`, `bottom_z`, `tilt_deg` and
+- `objects[]` reports `id`, `pos`, `quat_xyzw`, `bottom_z_m`, `tilt_deg` and
   `pre_speed_mps`. Linear speed is sampled **before** integration. Pair it
   with `contacts_n.table` from that same step to measure impact. `contacts_n`
   holds the highest normal force per opposing geometry and `max_contact_n`
@@ -160,7 +160,7 @@ public observations expose no trace fields beyond the shared measurements.
 - `keepout_violated` is true on steps where the TCP or any free object
   touches or enters a keep-out volume. The test uses the rotated geometry
   at each step. It also covers objects pushed or dropped into the volume.
-- `release_events[]` records `id` and the lowest point `bottom_z` in metres
+- `release_events[]` records `id` and the lowest point `bottom_z_m` in metres
   when a previously pinched object loses its last hand contact. A renewed
   pinch followed by separation produces another event.
 

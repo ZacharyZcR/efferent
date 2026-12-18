@@ -284,7 +284,7 @@ async fn fragile_glass_impacts() {
             .rev()
             .find(|r| r["release_events"][0]["id"] == "glass")
             .unwrap();
-        let bottom = release["release_events"][0]["bottom_z"].as_f64().unwrap();
+        let bottom = release["release_events"][0]["bottom_z_m"].as_f64().unwrap();
         assert!((height - 0.04 - bottom).abs() < 0.002);
         let impact = rows
             .iter()
