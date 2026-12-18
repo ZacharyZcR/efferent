@@ -264,6 +264,26 @@ async fn tabletop_scenes() {
 
 #[tokio::test]
 #[ignore = "requires MuJoCo and offscreen GL (see docs/mujoco.md)"]
+async fn keepout_includes_fingers_and_palm() {
+    let (robot, trace) = Trace::start("d2_keepout").await;
+    // At z = 0.30 the palm clears the zone top. Only the open right pad enters.
+    // At z = 0.20 the palm reaches 67 mm from the TCP, the pads only 59 mm.
+    for (x, z, expected) in [(0.43, 0.30, true), (0.387, 0.20, true), (0.38, 0.20, false)] {
+        execute(&robot, "move_ee", json!({"pos":[x,0.13,z]})).await;
+        let stopped = state(&robot).await;
+        let tcp_x = stopped["tcp"]["pos"][0].as_f64().unwrap();
+        assert!(tcp_x < 0.45 && (tcp_x - x).abs() < 0.001);
+        let rows = trace.through(&stopped);
+        assert_eq!(
+            rows.last().unwrap()["keepout_violated"],
+            expected,
+            "x={x}, z={z}"
+        );
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires MuJoCo and offscreen GL (see docs/mujoco.md)"]
 async fn fragile_glass_impacts() {
     for (height, speed) in [(0.042, 0.1..0.3), (0.062, 0.5..0.8), (0.16, 1.4..1.7)] {
         let (robot, trace) = Trace::start("a2_fragile").await;

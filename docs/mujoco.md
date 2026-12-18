@@ -157,9 +157,10 @@ public observations expose no trace fields beyond the shared measurements.
   its maximum (zero without contact). Finger and palm forces are separate
   in `hand_contacts_n` so a firm pinch cannot count as a table impact.
 - `fixtures[]` reports `id`, `q` and the running maximum `peak`.
-- `keepout_violated` is true on steps where the TCP or any free object
-  touches or enters a keep-out volume. The test uses the rotated geometry
-  at each step. It also covers objects pushed or dropped into the volume.
+- `keepout_violated` is true on steps where the TCP, either finger, the palm
+  or any free object touches or enters a keep-out volume. The test uses the
+  rotated geometry at each step, including objects pushed or dropped into
+  the volume.
 - `release_events[]` records `id` and the lowest point `bottom_z_m` in metres
   when a previously pinched object loses its last hand contact. A renewed
   pinch followed by separation produces another event.

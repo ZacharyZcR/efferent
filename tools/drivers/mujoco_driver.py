@@ -325,6 +325,7 @@ class PhysicsLog:
         self.stream = stream
         self.step = 0
         self.hand = {*arm.pads, arm.model.geom("palm").id}
+        self.keepout_geoms = (*self.hand, *arm.graspable)
         self.vel = {}
         for name in arm.graspable.values():
             start = int(arm.model.body(name).dofadr[0])
@@ -356,7 +357,8 @@ class PhysicsLog:
             zone = a.model.geom(z["id"]).id
             # Signed distance tests the actual rotated geom, including dropped objects.
             if any(
-                a.mj.mj_geomDistance(a.model, a.data, zone, g, 1.0, None) <= 0 for g in a.graspable
+                a.mj.mj_geomDistance(a.model, a.data, zone, g, 1.0, None) <= 0
+                for g in self.keepout_geoms
             ):
                 return True
         return False
