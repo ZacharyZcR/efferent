@@ -156,26 +156,27 @@ struct Inner {
 
 /// Why no motion may start: a stop the robot did not confirm (so `goal` may
 /// still be running), a lost robot, or a fault the robot reported.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Debug)]
 struct Blocked {
     goal: Option<String>,
     why: String,
     fault: Option<FaultKind>,
 }
 
-type Block = Arc<Mutex<Option<Blocked>>>;
+// Each report gets a distinct identity, even when the same fault recurs.
+type Block = Arc<Mutex<Option<Arc<Blocked>>>>;
 
 /// Lock out motions. An unsettled goal is never forgotten, and a lock only
 /// gets harder to clear: no fault < recoverable < fatal.
 fn block(blocked: &Block, goal: Option<String>, fault: Option<FaultKind>, why: String) {
     let mut slot = blocked.lock().unwrap();
-    let old = slot.take();
-    let goal = goal.or_else(|| old.as_ref().and_then(|b| b.goal.clone()));
+    let old = slot.as_ref();
+    let goal = goal.or_else(|| old.and_then(|b| b.goal.clone()));
     let (fault, why) = match old {
-        Some(b) if b.fault > fault => (b.fault, b.why),
+        Some(b) if b.fault > fault => (b.fault, b.why.clone()),
         _ => (fault, why),
     };
-    *slot = Some(Blocked { goal, why, fault });
+    *slot = Some(Arc::new(Blocked { goal, why, fault }));
 }
 
 /// Why motions are locked after `alive` failed with `e`.
@@ -192,7 +193,7 @@ fn lock_why(e: &Error) -> String {
 }
 
 /// The lock `recover` may clear: a recoverable fault and no unconfirmed stop.
-fn recoverable(blocked: Option<Blocked>) -> Result<Blocked, Error> {
+fn recoverable(blocked: Option<Arc<Blocked>>) -> Result<Arc<Blocked>, Error> {
     let b = blocked.ok_or_else(|| Error::new("nothing to recover: motions are not locked"))?;
     let refuse = |why: &str| Err(Error::new(format!("{}; {why}", b.why)));
     match (b.fault, &b.goal) {
@@ -518,7 +519,7 @@ impl<D: Driver> Runner<D> {
             return Ok(());
         };
         if blocked.fault.is_some() {
-            return Err(Error::new(blocked.why));
+            return Err(Error::new(blocked.why.clone()));
         }
         let limit = self.cancel_timeout;
         let refuse = |e: Error| Error::new(format!("{}; still not confirmed: {e}", blocked.why));
@@ -536,13 +537,12 @@ impl<D: Driver> Runner<D> {
                     .map_err(refuse)?;
             }
         }
-        self.unblock(&blocked);
-        Ok(())
+        self.unblock(&blocked)
     }
 
     /// The recoverable fault that `recover` may clear, or why it may not.
     pub fn recoverable(&self) -> Result<String, Error> {
-        recoverable(self.blocked.lock().unwrap().clone()).map(|b| b.why)
+        recoverable(self.blocked.lock().unwrap().clone()).map(|b| b.why.clone())
     }
 
     /// Clear a recoverable fault. Call it only after a person approved the
@@ -559,8 +559,7 @@ impl<D: Driver> Runner<D> {
             self.note_fault(&e);
             return Err(refuse(e));
         }
-        self.unblock(&blocked);
-        Ok(())
+        self.unblock(&blocked)
     }
 
     /// Record a fault seen while checking the robot, so it locks like one.
@@ -570,12 +569,16 @@ impl<D: Driver> Runner<D> {
         }
     }
 
-    /// Lift the lock, unless something locked it again meanwhile.
-    fn unblock(&self, seen: &Blocked) {
+    /// A successful driver check applies only to the lock it started with.
+    fn unblock(&self, seen: &Arc<Blocked>) -> Result<(), Error> {
         let mut current = self.blocked.lock().unwrap();
-        if current.as_ref() == Some(seen) {
-            *current = None;
+        if let Some(latest) = current.as_ref()
+            && !Arc::ptr_eq(latest, seen)
+        {
+            return Err(Error::new(latest.why.clone()));
         }
+        *current = None;
+        Ok(())
     }
 
     /// Wait until the last stopped or ended job has exited.
@@ -2297,6 +2300,47 @@ pub(crate) mod tests {
         );
         assert_eq!(ended(&mut rx, job).await, Outcome::Cancelled);
         assert!(runner.resume_plan().is_err());
+    }
+
+    #[tokio::test]
+    async fn stale_recovery_cannot_clear_a_repeated_protective_stop() {
+        let (robot, runner, _rx) = setup(Fake {
+            alive_gate: Some(Semaphore::new(0)),
+            ..Fake::default()
+        });
+        let fault = Error::with_fault(FaultKind::Recoverable, "protective stop");
+        runner.note_fault(&fault);
+
+        // The driver cleared the first stop. Another identical stop arrives
+        // before the health check for that recovery returns.
+        let (result, ()) = tokio::join!(biased; runner.recover(), async {
+            assert!(robot.alive_called.load(Ordering::SeqCst));
+            runner.note_fault(&fault);
+            robot.alive_gate.as_ref().unwrap().add_permits(1);
+        });
+        assert!(runner.start(runner.epoch(), apple()).is_err());
+        assert!(result.is_err());
+        assert!(runner.recoverable().is_ok());
+        assert_eq!(robot.commands(), ["recover"]);
+    }
+
+    #[tokio::test]
+    async fn stale_confirmation_reports_a_new_fatal_fault() {
+        let (robot, runner, _rx) = setup(Fake {
+            alive_gate: Some(Semaphore::new(0)),
+            ..Fake::default()
+        });
+        block(&runner.blocked, None, None, "lost robot".into());
+        let (result, ()) = tokio::join!(biased; runner.confirm(), async {
+            assert!(robot.alive_called.load(Ordering::SeqCst));
+            runner.note_fault(&Error::with_fault(FaultKind::Fatal, "emergency stop"));
+            robot.alive_gate.as_ref().unwrap().add_permits(1);
+        });
+        assert!(result.is_err());
+        assert!(runner.confirm().await.is_err());
+        assert!(runner.recoverable().is_err());
+        assert!(runner.start(runner.epoch(), apple()).is_err());
+        assert!(robot.commands().is_empty());
     }
 
     #[test]
