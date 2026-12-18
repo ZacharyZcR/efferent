@@ -1,9 +1,13 @@
 """Protocol checks without MuJoCo, OpenGL or a running subprocess."""
 
+import json
+import tempfile
 import unittest
-from unittest.mock import Mock
+from pathlib import Path
+from unittest.mock import MagicMock, Mock
 
 from tools.drivers import mujoco_driver as mj
+from tools.drivers import mujoco_scenes as scenes
 
 
 class ProtocolTest(unittest.TestCase):
@@ -87,6 +91,103 @@ class ProtocolTest(unittest.TestCase):
         self.driver.trip("EOF")
         self.arm.hold.assert_called_once()
         self.assertEqual(self.request("goal", goal_id=gid)["status"], "aborted")
+
+
+class SceneTest(unittest.TestCase):
+    def test_default_and_mirror(self):
+        self.assertIs(scenes.mjcf(mj.SCENE, scenes.load("default")), mj.SCENE)
+        for name in scenes.BUILTINS:
+            self.assertIn("<freejoint", scenes.mjcf(mj.SCENE, scenes.load(name)))
+        mirror = scenes.load("a1_redirect", mirror_y=True)
+        original = scenes.load("a1_redirect")
+        self.assertEqual(original["objects"][0]["pos"][1], -0.16)
+        self.assertEqual(mirror["objects"][0]["pos"][1], 0.16)
+        for a, b in zip(original["zones"], mirror["zones"]):
+            self.assertEqual(a["id"], b["id"])
+            self.assertEqual(a["lo"][1], -b["hi"][1])
+        with self.assertRaises(ValueError):
+            scenes.load("default", mirror_y=True)
+
+    def test_json_scene(self):
+        with tempfile.TemporaryDirectory(dir=".") as folder:
+            path = Path(folder) / "custom.json"
+            scene = scenes.load("a2_fragile")
+            scene["name"] = "custom"
+            path.write_text(json.dumps(scene))
+            self.assertEqual(scenes.load(str(path)), scene)
+            for raw in ("{", "null", "[]", '{"version":1,"version":1}', '{"objects":[]}'):
+                path.write_text(raw)
+                with self.assertRaises(ValueError):
+                    scenes.load(str(path))
+
+    def test_invalid_fields_and_bounds(self):
+        for section, field, value in (
+            ("objects", "id", "palm"),
+            ("objects", "id", 'a"/>'),
+            ("objects", "shape", "sphere"),
+            ("objects", "mass_kg", True),
+            ("objects", "mass_kg", -0.1),
+            ("objects", "friction", float("inf")),
+            ("objects", "fragile", 0),
+            ("objects", "size_m", [0, 1, 2]),
+            ("objects", "pos", [0.2, 0, 0.01]),
+            ("objects", "pos", [0.8, 0, 0.03]),
+            ("objects", "pos", [0.2, float("nan"), 0.03]),
+            ("objects", "peak", 1),
+            ("zones", "kind", "unknown"),
+            ("zones", "lo", [0.7, 0, 0]),
+            ("zones", "hi", [0.7, 0, 0.5]),
+        ):
+            scene = scenes.load("d1_ambiguous")
+            scene[section][0][field] = value
+            with (
+                self.subTest(section=section, field=field, value=value),
+                self.assertRaises(ValueError),
+            ):
+                scenes.validate(scene)
+        scene = scenes.load("d1_ambiguous")
+        scene["objects"] *= 2
+        with self.assertRaises(ValueError):
+            scenes.validate(scene)
+        scene = scenes.load("c3_slider")
+        scene["fixtures"][0]["range"][1] = 1
+        with self.assertRaises(ValueError):
+            scenes.validate(scene)
+
+    def test_pinch_requires_a_unique_shared_object(self):
+        arm = mj.Arm.__new__(mj.Arm)
+        arm.data = Mock(qpos=[0, 0, 0, 0, 0.02, 0.02])
+        arm.scene = scenes.load("d1_ambiguous")
+        arm.pads = [1, 2]
+        arm.graspable = {3: "r1", 4: "r2"}
+        contacts = [(1, 3, 1.0), (4, 2, 2.0)]
+        arm.contacts = lambda: contacts
+        self.assertFalse(arm.gripper()["holding"])
+        self.assertIsNone(arm.gripper()["holding_id"])
+        contacts.extend([(3, 2, 0.06), (2, 3, 0.06)])
+        self.assertEqual(arm.gripper()["holding_id"], "r1")
+        contacts.append((1, 4, 1.0))
+        self.assertIsNone(arm.gripper()["holding_id"])
+        arm.scene = None
+        self.assertNotIn("holding_id", arm.gripper())
+
+    def test_public_state_projects_only_contract_fields(self):
+        scene = scenes.load("c3_slider")
+        scene["zones"] = scenes.load("d2_keepout")["zones"]
+        for group in ("objects", "fixtures", "zones"):
+            scene[group][0].update(peak=1, pre_speed_mps=2, keepout_violated=True)
+        data = MagicMock()
+        data.joint.return_value.qpos = [0.1]
+        state = mj.public_scene(scene, data)
+        self.assertEqual(state.keys(), {"scene", "objects", "zones", "fixtures"})
+        self.assertEqual(
+            state["objects"][0].keys(),
+            {"id", "shape", "color", "size_m", "pos", "quat_xyzw", "fragile"},
+        )
+        self.assertEqual(state["zones"][0].keys(), {"id", "kind", "lo", "hi"})
+        self.assertEqual(
+            state["fixtures"][0].keys(), {"id", "kind", "axis", "q", "range", "handle_pos"}
+        )
 
 
 if __name__ == "__main__":

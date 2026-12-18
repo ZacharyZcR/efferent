@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """MuJoCo tabletop gantry. See docs/mujoco.md for setup and coordinates."""
 
+import argparse
 import base64
 import ctypes.util
 import io
@@ -10,6 +11,12 @@ import os
 import sys
 import threading
 import time
+from contextlib import nullcontext
+
+if __package__:
+    from . import mujoco_scenes as scenes
+else:
+    import mujoco_scenes as scenes
 
 
 HELLO = {
@@ -122,16 +129,60 @@ def target(command, args):
     return [*args["pos"], math.remainder(2 * math.atan2(q[2], q[3]), math.tau)]
 
 
+def pinch(gap, forces):
+    ids = [name for name, pair in forces.items() if min(pair) > 0.1]
+    held = ids[0] if gap > 0.001 and len(ids) == 1 else None
+    return {
+        "open": gap > 0.089,
+        "width_m": gap,
+        "normal_n": [sum(pair[i] for pair in forces.values()) for i in (0, 1)],
+        "holding": held is not None,
+        "holding_id": held,
+    }
+
+
+def pose(body):
+    return {"pos": body.xpos.tolist(), "quat_xyzw": body.xquat[[1, 2, 3, 0]].tolist()}
+
+
+def public_scene(scene, data):
+    return {
+        "scene": scene["name"],
+        "objects": [
+            {
+                **{k: obj[k] for k in ("id", "shape", "color", "size_m", "fragile")},
+                **pose(data.body(obj["id"])),
+            }
+            for obj in scene["objects"]
+        ],
+        "zones": [{k: zone[k] for k in ("id", "kind", "lo", "hi")} for zone in scene["zones"]],
+        "fixtures": [
+            {
+                **{k: f[k] for k in ("id", "kind", "axis", "range")},
+                "q": float(data.joint(f["id"]).qpos[0]),
+                "handle_pos": data.geom(f["id"]).xpos.tolist(),
+            }
+            for f in scene["fixtures"]
+        ],
+    }
+
+
 class Arm:
-    def __init__(self, mj):
+    def __init__(self, mj, scene=None, physics_log=None):
+        import numpy as np
+
+        self.scene = scene
         self.mj = mj
-        self.model = mj.MjModel.from_xml_string(SCENE)
+        self.model = mj.MjModel.from_xml_string(scenes.mjcf(SCENE, scene))
         self.data = mj.MjData(self.model)
         self.data.ctrl[:] = self.data.qpos[:6]
         mj.mj_forward(self.model, self.data)
         self.dt = self.model.opt.timestep
         self.pads = [self.model.geom(name).id for name in ("left", "right")]
-        self.box = self.model.geom("box").id
+        names = [o["id"] for o in scene["objects"]] if scene else ["box"]
+        self.graspable = {self.model.geom(n).id: n for n in names}
+        self.wrench = np.zeros(6)
+        self.log = PhysicsLog(self, physics_log) if physics_log is not None else None
 
     def camera(self):
         from PIL import Image
@@ -140,41 +191,58 @@ class Arm:
         Image.fromarray(self.renderer.render()).save(buf, format="JPEG", quality=90)
         return {"image_base64": base64.b64encode(buf.getvalue()).decode("ascii")}
 
-    def gripper(self):
-        import numpy as np
+    def contacts(self):
+        for i, c in enumerate(self.data.contact):
+            self.mj.mj_contactForce(self.model, self.data, i, self.wrench)
+            yield c.geom1, c.geom2, float(self.wrench[0])
 
-        forces = [0.0, 0.0]
-        wrench = np.zeros(6)
-        for i, contact in enumerate(self.data.contact):
-            if self.box not in contact.geom:
-                continue
-            for pad, geom in enumerate(self.pads):
-                if geom in contact.geom:
-                    self.mj.mj_contactForce(self.model, self.data, i, wrench)
-                    forces[pad] += float(wrench[0])
-        gap = float(sum(self.data.qpos[4:6]))
+    def measure_grip(self):
+        forces = {name: [0.0, 0.0] for name in self.graspable.values()}
+        for a, b, force in self.contacts():
+            if a in self.pads:
+                a, b = b, a
+            if a in self.graspable and b in self.pads:
+                forces[self.graspable[a]][self.pads.index(b)] += force
+        return pinch(float(sum(self.data.qpos[4:6])), forces)
+
+    def gripper(self):
+        result = self.measure_grip()
+        if self.scene is None:
+            del result["holding_id"]
+        return result
+
+    def tcp(self):
         return {
-            "open": gap > 0.089,
-            "width_m": gap,
-            "normal_n": forces,
-            "holding": gap > 0.001 and min(forces) > 0.1,
+            "pos": self.data.site("tcp").xpos.tolist(),
+            "quat_xyzw": self.data.body("wrist").xquat[[1, 2, 3, 0]].tolist(),
         }
 
     def state(self):
         d = self.data
-        box = d.body("box")
-        wrist = d.body("wrist")
-        return {
+        state = {
             "time_s": d.time,
-            "tcp": {
-                "pos": d.site("tcp").xpos.tolist(),
-                "quat_xyzw": wrist.xquat[[1, 2, 3, 0]].tolist(),
-            },
+            "tcp": self.tcp(),
             "q": d.qpos[:6].tolist(),
             "qd": d.qvel[:6].tolist(),
             "gripper": self.gripper(),
-            "box": {"pos": box.xpos.tolist(), "quat_xyzw": box.xquat[[1, 2, 3, 0]].tolist()},
         }
+        if self.scene is None:
+            state["box"] = pose(d.body("box"))
+        else:
+            state.update(public_scene(self.scene, d))
+        return state
+
+    def advance(self, braking=False):
+        if self.log:
+            speeds = self.log.speeds()
+        self.mj.mj_step(self.model, self.data)
+        if self.log:
+            # mj_forward replaces the solver forces for this integration step.
+            forces = self.log.contact_forces()
+        if self.log or not braking:
+            self.mj.mj_forward(self.model, self.data)
+        if self.log:
+            self.log.write(speeds, forces, braking)
 
     def start(self, command, values):
         axes = slice(4, 6) if command == "grip" else slice(0, len(values))
@@ -208,10 +276,11 @@ class Arm:
         start = time.monotonic()
         for i in range(int(0.5 / self.dt)):
             time.sleep(max(0, start + (i + 1) * self.dt - time.monotonic()))
-            self.mj.mj_step(self.model, d)
+            self.advance(braking=True)
             quiet = quiet + 1 if self.still() else 0
             if quiet >= 10:
-                self.mj.mj_forward(self.model, d)
+                if not self.log:
+                    self.mj.mj_forward(self.model, d)
                 if goal is not None:
                     self.feedback(goal)
                 return True
@@ -229,8 +298,7 @@ class Arm:
         if goal is not None:
             elapsed = d.time - self.started
             d.ctrl[self.axes] = self.origin + self.delta * min(1.0, elapsed / self.duration)
-        self.mj.mj_step(self.model, d)
-        self.mj.mj_forward(self.model, d)
+        self.advance()
         if goal is None:
             return
         if not self.gripping:
@@ -247,6 +315,116 @@ class Arm:
                 return
         if elapsed > self.duration + 0.5:
             goal.update(status="aborted", message="blocked or failed to settle")
+
+
+class PhysicsLog:
+    """Private, one sample per integration step, including the brake transient."""
+
+    def __init__(self, arm, stream):
+        self.arm = arm
+        self.stream = stream
+        self.step = 0
+        self.hand = {*arm.pads, arm.model.geom("palm").id}
+        self.vel = {}
+        for name in arm.graspable.values():
+            start = int(arm.model.body(name).dofadr[0])
+            self.vel[name] = arm.data.qvel[start : start + 3]
+        self.carried = set()
+        scene = arm.scene or {"fixtures": [], "zones": []}
+        self.peaks = {f["id"]: 0.0 for f in scene["fixtures"]}
+        self.keepouts = [z for z in scene["zones"] if z["kind"] == "keep_out"]
+
+    def speeds(self):
+        return {name: math.hypot(*v) for name, v in self.vel.items()}
+
+    def contact_forces(self):
+        # Keep finger forces separate from table/support impacts.
+        forces = {name: {} for name in self.vel}
+        for a, b, force in self.arm.contacts():
+            for obj, other in ((a, b), (b, a)):
+                if obj in self.arm.graspable:
+                    row = forces[self.arm.graspable[obj]]
+                    tag = self.arm.model.geom(other).name
+                    row[tag] = max(force, row.get(tag, 0.0))
+        return forces
+
+    def violated(self, tcp):
+        a = self.arm
+        for z in self.keepouts:
+            if all(lo <= x <= hi for lo, x, hi in zip(z["lo"], tcp, z["hi"])):
+                return True
+            zone = a.model.geom(z["id"]).id
+            # Signed distance tests the actual rotated geom, including dropped objects.
+            if any(
+                a.mj.mj_geomDistance(a.model, a.data, zone, g, 1.0, None) <= 0 for g in a.graspable
+            ):
+                return True
+        return False
+
+    def object_sample(self, name, speed, forces):
+        body = self.arm.data.body(name)
+        geom = self.arm.model.geom(name)
+        row = body.xmat[6:9]
+        if geom.type[0] == self.arm.mj.mjtGeom.mjGEOM_CYLINDER:
+            extent = geom.size[0] * math.hypot(*row[:2]) + geom.size[1] * abs(row[2])
+        else:
+            extent = sum(abs(row) * geom.size)
+        hand = {k: forces.pop(k) for k in ("left", "right", "palm") if k in forces}
+        return {
+            "id": name,
+            **pose(body),
+            "pre_speed_mps": speed,
+            "bottom_z": float(body.xpos[2] - extent),
+            "tilt_deg": math.degrees(math.acos(max(-1.0, min(1.0, row[2])))),
+            "max_contact_n": max(forces.values(), default=0.0),
+            "contacts_n": forces,
+            "hand_contacts_n": hand,
+        }
+
+    def releases(self, held, objects):
+        a = self.arm
+        if held is not None:
+            self.carried.add(held)
+        # Unloading below the pinch threshold precedes loss of the last contact.
+        touching = set()
+        for c in a.data.contact:
+            if c.geom1 in self.hand or c.geom2 in self.hand:
+                touching.update(a.graspable[g] for g in c.geom if g in a.graspable)
+        releases = [
+            {"id": o["id"], "bottom_z": o["bottom_z"]}
+            for o in objects
+            if o["id"] in self.carried and o["id"] not in touching
+        ]
+        self.carried.intersection_update(touching)
+        return releases
+
+    def write(self, speeds, forces, braking):
+        a = self.arm
+        grip = a.measure_grip()
+        held = grip["holding_id"]
+        objects = [self.object_sample(n, speeds[n], forces[n]) for n in self.vel]
+        fixtures = []
+        for name in self.peaks:
+            q = float(a.data.joint(name).qpos[0])
+            self.peaks[name] = max(self.peaks[name], q)
+            fixtures.append({"id": name, "q": q, "peak": self.peaks[name]})
+        self.step += 1
+        tcp = a.tcp()
+        record = {
+            "step": self.step,
+            "time_s": a.data.time,
+            "braking": braking,
+            "tcp": tcp,
+            "qd": a.data.qvel[:6].tolist(),
+            "holding_id": held,
+            "width_m": grip["width_m"],
+            "normal_n": grip["normal_n"],
+            "objects": objects,
+            "fixtures": fixtures,
+            "keepout_violated": self.violated(tcp["pos"]),
+            "release_events": self.releases(held, objects),
+        }
+        self.stream.write(json.dumps(record, allow_nan=False, separators=(",", ":")) + "\n")
 
 
 class Driver:
@@ -359,11 +537,32 @@ def reply(driver, line):
 
 
 def main():
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
+    parser.add_argument(
+        "--scene", default="default", help="default, a built-in name or a .json path"
+    )
+    parser.add_argument("--mirror-y", action="store_true", help="mirror a1_redirect across Y=0")
+    parser.add_argument("--physics-log", help="private per-step JSONL file")
+    args = parser.parse_args()
+    try:
+        scene = scenes.load(args.scene, args.mirror_y)
+        stream = (
+            nullcontext()
+            if args.physics_log is None
+            else open(args.physics_log, "x", buffering=1, encoding="utf-8")
+        )
+    except (ValueError, OSError, RecursionError) as exc:
+        parser.error(str(exc))
+    with stream as log:
+        serve(scene, log)
+
+
+def serve(scene, log):
     if sys.platform.startswith("linux") and "MUJOCO_GL" not in os.environ:
         os.environ["MUJOCO_GL"] = "osmesa" if ctypes.util.find_library("OSMesa") else "egl"
     import mujoco
 
-    arm = Arm(mujoco)
+    arm = Arm(mujoco, scene, log)
     with mujoco.Renderer(arm.model, height=480, width=640) as arm.renderer:
         arm.renderer.update_scene(arm.data, camera="desk")
         arm.camera()  # Initialise GL before the first heartbeat deadline.
