@@ -20,6 +20,9 @@
 //!   fault. A recoverable fault is cleared only by `recover` (after a person
 //!   approved it, and only if no stop is left unconfirmed); a fatal fault is
 //!   never cleared in this session.
+//! - A fault the robot reports on its own ([`Driver::fault`]) locks motions
+//!   at once, even while idle. A running job reports it when it ends;
+//!   otherwise `Event::Fault` does, unless motions were already locked as hard.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -58,6 +61,9 @@ pub enum Event {
         job: u64,
         outcome: Outcome,
     },
+    /// The robot reported a fault while no job was running; motions are
+    /// locked already.
+    Fault(Error),
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -206,22 +212,68 @@ fn recoverable(blocked: Option<Arc<Blocked>>) -> Result<Arc<Blocked>, Error> {
     }
 }
 
+/// Lock out motions as soon as the robot reports a fault, under the same
+/// lock a job starts with. Only a fault that makes the lock harder and comes
+/// while no job runs is an `Event::Fault`: a running job reports its own.
+async fn watch_faults<D: Driver>(
+    driver: Arc<D>,
+    inner: Arc<Mutex<Inner>>,
+    blocked: Block,
+    events: mpsc::UnboundedSender<Event>,
+) {
+    loop {
+        let e = driver.fault().await;
+        let inner = inner.lock().unwrap();
+        let known = blocked
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|b| b.fault >= e.fault());
+        block(&blocked, None, e.fault(), lock_why(&e));
+        let idle = inner
+            .current
+            .as_ref()
+            .is_none_or(|j| j.status.lock().unwrap().ended);
+        if idle && !known {
+            let _ = events.send(Event::Fault(e));
+        }
+    }
+}
+
 pub struct Runner<D> {
     driver: Arc<D>,
     events: mpsc::UnboundedSender<Event>,
-    inner: Mutex<Inner>,
+    inner: Arc<Mutex<Inner>>,
     blocked: Block,
     cancel_timeout: Duration,
+    /// Waits on [`Driver::fault`] for as long as the runner exists.
+    watcher: JoinHandle<()>,
+}
+
+impl<D> Drop for Runner<D> {
+    fn drop(&mut self) {
+        self.watcher.abort();
+    }
 }
 
 impl<D: Driver> Runner<D> {
+    /// Must be called within a Tokio runtime: it starts the fault watcher.
     pub fn new(driver: Arc<D>, events: mpsc::UnboundedSender<Event>) -> Self {
+        let inner = Arc::<Mutex<Inner>>::default();
+        let blocked = Block::default();
+        let watcher = tokio::spawn(watch_faults(
+            driver.clone(),
+            inner.clone(),
+            blocked.clone(),
+            events.clone(),
+        ));
         Self {
             driver,
             events,
-            inner: Mutex::default(),
-            blocked: Block::default(),
+            inner,
+            blocked,
             cancel_timeout: CANCEL_TIMEOUT,
+            watcher,
         }
     }
 
@@ -969,6 +1021,10 @@ pub(crate) mod tests {
         pub alive_called: AtomicBool,
         /// A fault `alive` reports while set; `recover` clears a recoverable one.
         pub fault: Mutex<Option<FaultKind>>,
+        /// Lets `fault()` report `fault` once per [`Fake::report`].
+        pub reported: Notify,
+        /// Faults `fault()` has reported.
+        pub faults_seen: std::sync::atomic::AtomicUsize,
     }
 
     impl Default for Fake {
@@ -993,6 +1049,8 @@ pub(crate) mod tests {
                 alive_gate: None,
                 alive_called: AtomicBool::new(false),
                 fault: Mutex::new(None),
+                reported: Notify::new(),
+                faults_seen: std::sync::atomic::AtomicUsize::new(0),
             }
         }
     }
@@ -1018,6 +1076,12 @@ pub(crate) mod tests {
 
         fn record(&self, line: String) {
             self.log.lock().unwrap().push(line);
+        }
+
+        /// The robot reports `fault` on its own, as a heartbeat would see it.
+        pub fn report(&self, fault: FaultKind) {
+            *self.fault.lock().unwrap() = Some(fault);
+            self.reported.notify_one();
         }
 
         pub fn commands(&self) -> Vec<String> {
@@ -1324,6 +1388,13 @@ pub(crate) mod tests {
 
         async fn alive(&self) -> Result<(), Error> {
             self.alive().await
+        }
+
+        async fn fault(&self) -> Error {
+            self.reported.notified().await;
+            self.faults_seen.fetch_add(1, Ordering::SeqCst);
+            let fault = self.fault.lock().unwrap().unwrap_or(FaultKind::Fatal);
+            Error::with_fault(fault, "fake: robot stopped")
         }
 
         async fn recover(&self) -> Result<(), Error> {
@@ -2376,5 +2447,85 @@ pub(crate) mod tests {
             "{err}"
         );
         assert!(recoverable(None).is_err());
+    }
+
+    /// The next fault event, skipping job progress.
+    async fn next_fault(rx: &mut mpsc::UnboundedReceiver<Event>) -> Error {
+        loop {
+            match tokio::time::timeout(Duration::from_secs(2), rx.recv()).await {
+                Ok(Some(Event::Fault(e))) => return e,
+                Ok(Some(_)) => {}
+                other => panic!("no fault event: {other:?}"),
+            }
+        }
+    }
+
+    fn no_fault_event(rx: &mut mpsc::UnboundedReceiver<Event>) {
+        while let Ok(e) = rx.try_recv() {
+            assert!(!matches!(e, Event::Fault(_)), "{e:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_fault_while_idle_locks_motions_at_once_and_is_reported() {
+        let (robot, runner, mut rx) = setup(Fake::default());
+        robot.report(FaultKind::Recoverable);
+        let e = next_fault(&mut rx).await;
+        assert_eq!(e.fault(), Some(FaultKind::Recoverable), "{e}");
+        let why = runner.blocked().expect("motions are locked");
+        assert!(why.contains("recoverable fault"), "{why}");
+        let refused = runner.start(runner.epoch(), apple()).unwrap_err();
+        assert!(refused.to_string().contains("rejected"), "{refused}");
+        assert!(
+            runner.confirm().await.is_err(),
+            "confirm never clears a fault"
+        );
+
+        runner.recover().await.unwrap();
+        assert!(runner.blocked().is_none());
+        runner.start(runner.epoch(), apple()).unwrap();
+        assert!(runner.stop().await.unwrap().confirmed);
+    }
+
+    #[tokio::test]
+    async fn an_idle_fault_is_reported_once_until_it_gets_worse() {
+        let (robot, runner, mut rx) = setup(Fake::default());
+        robot.report(FaultKind::Recoverable);
+        next_fault(&mut rx).await;
+        robot.report(FaultKind::Recoverable);
+        // The watcher handles a fault in the same poll that sees it.
+        until(|| robot.faults_seen.load(Ordering::SeqCst) == 2).await;
+        no_fault_event(&mut rx);
+
+        robot.report(FaultKind::Fatal);
+        let e = next_fault(&mut rx).await;
+        assert_eq!(e.fault(), Some(FaultKind::Fatal), "{e}");
+        let refused = runner.recover().await.unwrap_err();
+        assert!(refused.to_string().contains("fatal"), "{refused}");
+        assert!(runner.blocked().is_some());
+    }
+
+    #[tokio::test]
+    async fn a_fault_during_a_job_locks_motions_and_is_left_to_the_job() {
+        let (robot, runner, mut rx) = setup(Fake::default());
+        let job = runner.start(runner.epoch(), apple()).unwrap();
+        until(|| robot.commands().iter().any(|l| l == "move_ee g1 returned")).await;
+        robot.report(FaultKind::Recoverable);
+        until(|| runner.blocked().is_some()).await;
+        let refused = runner
+            .start_resume(runner.epoch(), job, apple())
+            .unwrap_err();
+        assert!(refused.to_string().contains("rejected"), "{refused}");
+        runner.stop().await.unwrap();
+        assert_eq!(ended(&mut rx, job).await, Outcome::Cancelled);
+        no_fault_event(&mut rx);
+    }
+
+    #[tokio::test]
+    async fn dropping_the_runner_stops_its_fault_watcher() {
+        let (robot, runner, _rx) = setup(Fake::default());
+        assert_eq!(Arc::strong_count(&robot), 3, "the runner and its watcher");
+        drop(runner);
+        until(|| Arc::strong_count(&robot) == 1).await;
     }
 }

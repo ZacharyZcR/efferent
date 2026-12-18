@@ -1094,12 +1094,12 @@ mod tests {
         let ctx = Arc::new(Ctx::new(
             sim.clone(),
             runner,
-            model,
             Approver::Off,
             crate::log::Log::create(&log).unwrap(),
         ));
         let (said, said_rx) = tokio::sync::mpsc::channel(4);
-        let session = tokio::spawn(Session::new(ctx.clone()).run(said_rx, events_rx));
+        let session =
+            tokio::spawn(Session::new(ctx.clone(), Arc::new(model)).run(said_rx, events_rx));
 
         let until = async |what: &str| {
             for _ in 0..400 {

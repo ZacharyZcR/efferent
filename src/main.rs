@@ -486,13 +486,12 @@ async fn drive_pack<D: Driver, P: Pack>(
             let socket = realtime::connect(&endpoint)
                 .await
                 .map_err(|e| e.to_string())?;
-            let live = realtime::Live::new(&endpoint.model);
-            let ctx = Ctx::with_pack(robot, runner, live, pack, approver, log);
+            let ctx = Ctx::with_pack(robot, runner, pack, approver, log);
             realtime::run(Arc::new(ctx), update, socket, mic, speaker, events_rx).await;
             return Ok(());
         }
     };
-    let ctx = Ctx::with_pack(robot, runner.clone(), chat, pack, approver, log);
+    let ctx = Ctx::with_pack(robot, runner.clone(), pack, approver, log);
     let (said_tx, said_rx) = mpsc::channel::<Heard>(16);
     #[cfg(feature = "speech")]
     let (ctx, play, has_ear) = speech_cli::wire(&speech, ctx, stamp, steps.as_deref(), &said_tx)?;
@@ -507,7 +506,9 @@ async fn drive_pack<D: Driver, P: Pack>(
             None
         }
     };
-    Session::new(ctx).run(said_rx, events_rx).await;
+    Session::new(ctx, Arc::new(chat))
+        .run(said_rx, events_rx)
+        .await;
     if let Some(feeder) = feeder {
         feeder.abort();
     }

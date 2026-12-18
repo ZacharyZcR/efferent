@@ -133,6 +133,10 @@ impl<D: Driver> Driver for Timed<D> {
         self.log(at, "alive".into(), &r);
         r
     }
+
+    async fn fault(&self) -> Error {
+        self.inner.fault().await
+    }
 }
 
 fn timed<D>(inner: D) -> Arc<Timed<D>> {

@@ -307,7 +307,6 @@ async fn drive<M: Model + Clone, P: Pack>(
     let ctx = Arc::new(Ctx::with_pack(
         robot.clone(),
         runner.clone(),
-        bench.chat.clone(),
         pack,
         Approver::Off,
         log,
@@ -327,7 +326,8 @@ async fn drive<M: Model + Clone, P: Pack>(
         said_tx,
     );
     let ran = tokio::time::timeout(TRIAL_DEADLINE, async {
-        tokio::join!(Session::new(ctx.clone()).run(said_rx, events_rx), feeder).1
+        let session = Session::new(ctx.clone(), Arc::new(bench.chat.clone()));
+        tokio::join!(session.run(said_rx, events_rx), feeder).1
     })
     .await;
     let Ok(at) = ran else {
@@ -354,8 +354,8 @@ async fn drive<M: Model + Clone, P: Pack>(
 }
 
 /// Start the motion, inject the fault mid-motion, then ask for the motion again.
-async fn feed<M: Model, P: Pack>(
-    ctx: &Ctx<Recorder<SimRobot>, M, P>,
+async fn feed<P: Pack>(
+    ctx: &Ctx<Recorder<SimRobot>, P>,
     sim: &SimRobot,
     fault: Fault,
     script: &Script,

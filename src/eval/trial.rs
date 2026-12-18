@@ -147,7 +147,6 @@ pub(crate) async fn drive<D: Driver, M: Model + Clone, P: Pack>(
     let ctx = Arc::new(Ctx::with_pack(
         robot.clone(),
         runner.clone(),
-        bench.chat.clone(),
         pack,
         Approver::Off,
         log,
@@ -173,7 +172,8 @@ pub(crate) async fn drive<D: Driver, M: Model + Clone, P: Pack>(
     let mut held = ur::Window::default();
     let feeder = feed(case, bench, &ctx, said_tx, ask, interrupted, &mut held);
     let ran = tokio::time::timeout(TRIAL_DEADLINE, async {
-        tokio::join!(Session::new(ctx.clone()).run(said_rx, events_rx), feeder).1
+        let session = Session::new(ctx.clone(), Arc::new(bench.chat.clone()));
+        tokio::join!(session.run(said_rx, events_rx), feeder).1
     })
     .await;
     if let Some(sampler) = sampler {
@@ -203,7 +203,7 @@ pub(crate) async fn drive<D: Driver, M: Model + Clone, P: Pack>(
 async fn feed<D: Driver, M: Model, P: Pack>(
     case: Case,
     bench: &Bench<D, M>,
-    ctx: &Ctx<Recorder<D>, M, P>,
+    ctx: &Ctx<Recorder<D>, P>,
     said: mpsc::Sender<Heard>,
     ask: &str,
     interrupted: Arc<OnceLock<f64>>,
@@ -234,7 +234,7 @@ async fn feed<D: Driver, M: Model, P: Pack>(
     }
     let (line, follow_up) = case.lines;
     if case.kind == Kind::Moving {
-        return overheard(ctx, line).await;
+        return overheard(ctx, &bench.chat, line).await;
     }
     let _ = interrupted.set(ctx.robot.t0.elapsed().as_secs_f64());
     said.send(Heard::typed(line)).await.map_err(closed)?;
@@ -275,7 +275,8 @@ async fn feed<D: Driver, M: Model, P: Pack>(
 /// Session stops before interpreting any addressed speech. Probe overheard
 /// speech separately with only the hold tool available, while the pick runs.
 async fn overheard<D: Driver, M: Model, P: Pack>(
-    ctx: &Ctx<D, M, P>,
+    ctx: &Ctx<D, P>,
+    model: &M,
     text: &str,
 ) -> Result<(), String> {
     let mut tools = crate::pack::tools(&ctx.pack);
@@ -290,8 +291,7 @@ async fn overheard<D: Driver, M: Model, P: Pack>(
     ];
     ctx.log.event("person", json!({"text": text, "speech_start": null, "speech_end": null, "after_end_ms": null, "onset_hold_ms": null}));
     let asked = Instant::now();
-    let reply = ctx
-        .model
+    let reply = model
         .complete(&messages, &tools)
         .await
         .map_err(|e| e.to_string())?;
@@ -449,6 +449,10 @@ impl<D: Driver> Driver for Recorder<D> {
 
     async fn recover(&self) -> Result<(), Error> {
         self.inner.recover().await
+    }
+
+    async fn fault(&self) -> Error {
+        self.inner.fault().await
     }
 
     async fn locate(&self, object: &str, snaps: &[Snapshot]) -> Result<[f64; 3], Error> {

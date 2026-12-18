@@ -106,6 +106,10 @@ impl<R: Driver, D: Detector> Driver for Seeing<R, D> {
         self.robot.recover().await
     }
 
+    async fn fault(&self) -> Error {
+        self.robot.fault().await
+    }
+
     /// One head picture: the nearest object the stereo pair sees. Several wrist pictures: their views intersected.
     async fn locate(&self, object: &str, snaps: &[Snapshot]) -> Result<[f64; 3], Error> {
         match snaps {

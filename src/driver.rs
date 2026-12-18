@@ -12,6 +12,7 @@
 //!   without pushing images through JSON.
 //! - An error from [`Driver::alive`] may carry a [`FaultKind`];
 //!   [`Driver::recover`] clears a recoverable fault after a person approved it.
+//!   [`Driver::fault`] reports one as it appears, even while nothing runs.
 
 use std::future::Future;
 use std::time::Duration;
@@ -186,6 +187,14 @@ pub trait Driver: Send + Sync + 'static {
                 "unsupported: this driver cannot clear faults; restart after checking the robot",
             ))
         }
+    }
+
+    /// The next fault the robot reports at any time, idle or not: an error
+    /// with [`Error::fault`] set. `Runner` waits on it to lock out motions
+    /// as soon as the fault appears, rather than at the next command.
+    /// Wrappers must forward it. Default: never.
+    fn fault(&self) -> impl Future<Output = Error> + Send {
+        std::future::pending()
     }
 
     /// Locate `object` from previously captured camera snapshots (overridden

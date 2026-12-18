@@ -95,7 +95,8 @@ fn fruit() -> Fake {
 
 struct Harness<M: Model = Scripted> {
     robot: Arc<Fake>,
-    ctx: Arc<Ctx<Fake, M>>,
+    ctx: Arc<Ctx<Fake>>,
+    model: Arc<M>,
     said: mpsc::Sender<Heard>,
     session: JoinHandle<()>,
     log: PathBuf,
@@ -115,7 +116,7 @@ impl Harness {
 
     /// The conversation the model saw on its `n`th request (from 1).
     fn asked(&self, n: usize) -> Vec<Value> {
-        self.ctx.model.asked.lock().unwrap()[n - 1].clone()
+        self.model.asked.lock().unwrap()[n - 1].clone()
     }
 }
 
@@ -134,17 +135,19 @@ impl<M: Model> Harness<M> {
             Ctx::new(
                 robot.clone(),
                 runner,
-                model,
                 Approver::Off,
                 Log::create(&log).unwrap(),
             )
             .with_mouth(mouth),
         );
+        let model = Arc::new(model);
         let (said, said_rx) = mpsc::channel(16);
-        let session = tokio::spawn(Session::new(ctx.clone()).run(said_rx, events_rx));
+        let session =
+            tokio::spawn(Session::new(ctx.clone(), model.clone()).run(said_rx, events_rx));
         Harness {
             robot,
             ctx,
+            model,
             said,
             session,
             log,
@@ -528,14 +531,14 @@ async fn quit_while_stopping(interrupt: Heard) {
         std::process::id(),
         RUN.fetch_add(1, Ordering::SeqCst)
     ));
+    let model = Arc::new(model);
     let ctx = Arc::new(Ctx::new(
         robot.clone(),
         runner,
-        model,
         Approver::Off,
         Log::create(&log).unwrap(),
     ));
-    let session = Session::new(ctx);
+    let session = Session::new(ctx, model);
     let quit = session.quit_handle();
     let (said, said_rx) = mpsc::channel(16);
     let running = tokio::spawn(session.run(said_rx, events_rx));
@@ -880,24 +883,24 @@ async fn resume_requires_approval() {
         path: "/dev/null".into(), // not a terminal -> always refuses
         code: || "1234".into(),
     };
+    let model = Arc::new(model);
     let ctx = Arc::new(Ctx::new(
         robot.clone(),
         runner.clone(),
-        model,
         approver,
         Log::create(&log).unwrap(),
     ));
     let (said, said_rx) = mpsc::channel(16);
-    let session = tokio::spawn(Session::new(ctx.clone()).run(said_rx, events_rx));
+    let session = tokio::spawn(Session::new(ctx.clone(), model.clone()).run(said_rx, events_rx));
     let before_cmds = robot.commands().len();
     said.send(Heard::typed("go on")).await.unwrap();
     for _ in 0..400 {
-        if ctx.model.asked.lock().unwrap().len() >= 2 {
+        if model.asked.lock().unwrap().len() >= 2 {
             break;
         }
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
-    let seen = ctx.model.asked.lock().unwrap()[1].clone();
+    let seen = model.asked.lock().unwrap()[1].clone();
     let reply = seen.iter().find(|m| m["tool_call_id"] == "c1").unwrap();
     assert!(content(reply).contains("refused by the person"), "{reply}");
     assert!(
@@ -1241,6 +1244,38 @@ fn reply_to<'a>(seen: &'a [Value], id: &str) -> &'a str {
 }
 
 #[tokio::test]
+async fn a_fault_while_idle_is_told_to_the_model_and_refuses_the_next_motion() {
+    let h = Harness::start(
+        fruit(),
+        vec![
+            (0, calls(&[("c1", "pick", json!({"object": "apple"}))])),
+            (0, text("The robot stays stopped.")),
+        ],
+    );
+    h.robot.report(FaultKind::Recoverable);
+    h.until("model 2 asked").await;
+    let told = h.asked(1);
+    let note = content(told.last().unwrap());
+    assert!(
+        note.starts_with("[runtime, t=")
+            && note.contains("recoverable fault while nothing was running")
+            && note.contains("call recover"),
+        "{note}"
+    );
+    let rejected = reply_to(&h.asked(2), "c1").to_string();
+    assert!(
+        rejected.contains("rejected, nothing moved") && rejected.contains("recoverable fault"),
+        "{rejected}"
+    );
+    assert!(h.kinds().iter().any(|k| k == "fault"));
+    let timeline = h.timeline();
+    assert!(
+        !timeline.iter().any(|l| l.starts_with("move_ee")),
+        "{timeline:?}"
+    );
+}
+
+#[tokio::test]
 async fn a_recoverable_fault_is_reported_and_no_approval_never_clears_it() {
     let h = fault_during_pick(FaultKind::Recoverable).await;
     let told = h.asked(2);
@@ -1358,23 +1393,23 @@ async fn a_refused_recovery_on_the_terminal_keeps_the_lock() {
         path: "/dev/null".into(), // not a terminal -> always refuses
         code: || "1234".into(),
     };
+    let model = Arc::new(model);
     let ctx = Arc::new(Ctx::new(
         robot.clone(),
         runner.clone(),
-        model,
         approver,
         Log::create(&log).unwrap(),
     ));
     let (said, said_rx) = mpsc::channel(16);
-    let session = tokio::spawn(Session::new(ctx.clone()).run(said_rx, events_rx));
+    let session = tokio::spawn(Session::new(ctx.clone(), model.clone()).run(said_rx, events_rx));
     said.send(Heard::typed("clear the stop")).await.unwrap();
     for _ in 0..400 {
-        if ctx.model.asked.lock().unwrap().len() >= 2 {
+        if model.asked.lock().unwrap().len() >= 2 {
             break;
         }
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
-    let seen = ctx.model.asked.lock().unwrap()[1].clone();
+    let seen = model.asked.lock().unwrap()[1].clone();
     assert!(reply_to(&seen, "c1").contains("refused by the person"));
     assert!(runner.blocked().is_some());
     assert!(!robot.commands().iter().any(|l| l == "recover"));

@@ -4,13 +4,14 @@
 //! over [`JsonlProcess`] and maintains a background `alive` heartbeat task at
 //! half the driver's declared `deadman_ms`. An `alive` error keeps the
 //! driver's `fault` class; a driver that died or broke the protocol is a fatal
-//! fault.
+//! fault. A fault a heartbeat sees is reported through [`Driver::fault`].
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
+use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
 use crate::Error;
@@ -130,6 +131,9 @@ pub struct ExtRobot {
     heartbeat: Mutex<Option<JoinHandle<()>>>,
     /// Heartbeats the driver answered.
     beats: Arc<AtomicU64>,
+    /// The error of the last heartbeat, if it failed; changes only when its
+    /// fault class does.
+    health: watch::Sender<Option<Error>>,
     commands: Mutex<Vec<String>>,
 }
 
@@ -152,6 +156,8 @@ impl ExtRobot {
         let weak = Arc::downgrade(&proc);
         let beats = Arc::new(AtomicU64::new(0));
         let answered = beats.clone();
+        let health = watch::channel(None).0;
+        let seen = health.clone();
         // Runs on the runtime's own executor: if the runtime stalls, deadlocks,
         // or dies, heartbeats stop and the driver's deadman switch trips.
         let heartbeat = tokio::spawn(async move {
@@ -166,10 +172,24 @@ impl ExtRobot {
                 // An error reply (a protective stop, say) still proves the
                 // runtime is alive: keep beating so the driver's deadman does
                 // not turn a fault a person may still clear into a fatal one.
-                if proc.ask_reply(json!({"op": "alive"})).await.is_err() {
+                let (error, gone) = match proc.ask_reply(json!({"op": "alive"})).await {
+                    Ok(reply) => {
+                        answered.fetch_add(1, Ordering::SeqCst);
+                        (classify(reply).err(), false)
+                    }
+                    Err(e) => (Some(lost(e)), true),
+                };
+                seen.send_if_modified(|last| {
+                    let changed =
+                        last.as_ref().map(Error::fault) != error.as_ref().map(Error::fault);
+                    if changed {
+                        *last = error;
+                    }
+                    changed
+                });
+                if gone {
                     break;
                 }
-                answered.fetch_add(1, Ordering::SeqCst);
             }
         });
         Ok(Self {
@@ -177,6 +197,7 @@ impl ExtRobot {
             hello,
             heartbeat: Mutex::new(Some(heartbeat)),
             beats,
+            health,
             commands: Mutex::new(Vec::new()),
         })
     }
@@ -202,24 +223,7 @@ impl ExtRobot {
     /// driver that died, hung or broke the protocol is a fatal fault: it
     /// cannot come back in this session.
     async fn ask_classified(&self, request: Value) -> Result<Value, Error> {
-        let ans = self
-            .proc
-            .ask_reply(request)
-            .await
-            .map_err(|e| Error::with_fault(FaultKind::Fatal, e.to_string()))?;
-        let Some(e) = ans["error"].as_str() else {
-            return Ok(ans);
-        };
-        let message = format!("driver: {}", clip(e, 200));
-        let fault = match ans.get("fault") {
-            None | Some(Value::Null) => None,
-            Some(f) if f == "recoverable" => Some(FaultKind::Recoverable),
-            Some(_) => Some(FaultKind::Fatal),
-        };
-        Err(match fault {
-            Some(fault) => Error::with_fault(fault, message),
-            None => Error::new(message),
-        })
+        classify(self.proc.ask_reply(request).await.map_err(lost)?)
     }
 
     #[cfg(test)]
@@ -441,6 +445,21 @@ impl Driver for ExtRobot {
         }
     }
 
+    /// The next change of the heartbeat's answer to a fault (a lost driver
+    /// is fatal). Seen within `deadman_ms / 2` without a protocol change.
+    fn fault(&self) -> impl Future<Output = Error> + Send {
+        let mut health = self.health.subscribe();
+        async move {
+            while health.changed().await.is_ok() {
+                let last = health.borrow_and_update().clone();
+                if let Some(e) = last.filter(|e| e.fault().is_some()) {
+                    return e;
+                }
+            }
+            std::future::pending().await
+        }
+    }
+
     /// Sent only to a driver that declared `capabilities.recover`.
     async fn recover(&self) -> Result<(), Error> {
         if !self.hello.recover {
@@ -457,6 +476,28 @@ impl Driver for ExtRobot {
             Err(Error::new("driver: recover did not return ok=true"))
         }
     }
+}
+
+/// A reply, or its error with the driver's fault class.
+fn classify(reply: Value) -> Result<Value, Error> {
+    let Some(e) = reply["error"].as_str() else {
+        return Ok(reply);
+    };
+    let message = format!("driver: {}", clip(e, 200));
+    let fault = match reply.get("fault") {
+        None | Some(Value::Null) => None,
+        Some(f) if f == "recoverable" => Some(FaultKind::Recoverable),
+        Some(_) => Some(FaultKind::Fatal),
+    };
+    Err(match fault {
+        Some(fault) => Error::with_fault(fault, message),
+        None => Error::new(message),
+    })
+}
+
+/// A driver that died, hung or broke the protocol cannot come back.
+fn lost(e: Error) -> Error {
+    Error::with_fault(FaultKind::Fatal, e.to_string())
 }
 
 fn decode_observation(what: &str, data: &Value) -> Result<Observation, Error> {
@@ -983,6 +1024,63 @@ for line in sys.stdin:
         assert!(robot.proc.is_dead());
         let e = robot.alive().await.unwrap_err();
         assert_eq!(e.fault(), Some(FaultKind::Fatal), "{e}");
+    }
+
+    /// Wait for the runner's idle fault report; returns it and how long it took.
+    async fn idle_fault(rx: &mut mpsc::UnboundedReceiver<Event>) -> (Error, Duration) {
+        let t0 = Instant::now();
+        loop {
+            match tokio::time::timeout(Duration::from_secs(3), rx.recv()).await {
+                Ok(Some(Event::Fault(e))) => return (e, t0.elapsed()),
+                Ok(Some(_)) => {}
+                other => panic!("no fault reported: {other:?}"),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn faults_while_idle_lock_the_runner_within_a_heartbeat() {
+        // deadman_ms 200: a beat every 100 ms; two answered, then the fault.
+        let cases = [
+            (
+                r#"{"error": "protective stop", "fault": "recoverable"}"#,
+                FaultKind::Recoverable,
+            ),
+            (
+                r#"{"error": "emergency stop", "fault": "fatal"}"#,
+                FaultKind::Fatal,
+            ),
+            ("exit", FaultKind::Fatal),
+        ];
+        for (then, kind) in cases {
+            let robot = flaky(2, then).await;
+            let (tx, mut rx) = mpsc::unbounded_channel();
+            let runner = Runner::new(robot.clone(), tx);
+            let (e, after) = idle_fault(&mut rx).await;
+            assert_eq!(e.fault(), Some(kind), "{then}: {e}");
+            // Three heartbeat periods to the faulty beat, plus one of slack.
+            assert!(
+                after < Duration::from_millis(400 + 300),
+                "{then}: {after:?}"
+            );
+            assert!(runner.blocked().is_some(), "{then}");
+            let plan =
+                skills::reach(Arm::Left, [0.40, 0.15, 0.78], [0.0, 0.5736, 0.0, 0.8192]).unwrap();
+            let refused = runner.start(runner.epoch(), plan).unwrap_err();
+            assert!(
+                refused.to_string().contains("rejected"),
+                "{then}: {refused}"
+            );
+            match kind {
+                FaultKind::Recoverable => {
+                    // The person takes longer than the deadman to approve.
+                    tokio::time::sleep(Duration::from_millis(2 * 200 + 100)).await;
+                    runner.recover().await.unwrap();
+                    assert!(runner.blocked().is_none());
+                }
+                FaultKind::Fatal => assert!(runner.recover().await.is_err(), "{then}"),
+            }
+        }
     }
 
     #[tokio::test]

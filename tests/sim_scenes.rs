@@ -272,13 +272,12 @@ async fn run_session() {
     let ctx = Arc::new(Ctx::with_pack(
         sim.clone(),
         runner.clone(),
-        DemoModel,
         UrArm::for_driver(sim.capabilities()),
         Approver::Off,
         log,
     ));
     let (tx, rx) = mpsc::channel(1);
-    let session = tokio::spawn(Session::new(ctx.clone()).run(rx, events_rx));
+    let session = tokio::spawn(Session::new(ctx.clone(), Arc::new(DemoModel)).run(rx, events_rx));
     let steps: Vec<ScriptStep> =
         serde_json::from_str(include_str!("../examples/demo-ur.json")).unwrap();
     check_script(&steps).unwrap();

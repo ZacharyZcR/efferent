@@ -160,7 +160,6 @@ async fn rig() -> Rig {
     let ctx = Ctx::with_pack(
         sim.clone(),
         runner.clone(),
-        Live::new(MODEL),
         G1dSupermarket,
         Approver::Off,
         Log::create(&log).unwrap(),

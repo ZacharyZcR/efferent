@@ -11,6 +11,7 @@ use serde_json::{Value, json};
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
 
+use crate::Error;
 use crate::approval::Approver;
 use crate::driver::Driver;
 use crate::driver::FaultKind;
@@ -104,10 +105,9 @@ pub fn parse_batch<P: Pack>(pack: &P, calls: &[Value]) -> Result<Batch<P::Call>,
     Ok(parsed)
 }
 
-pub struct Ctx<D, M, P = G1dSupermarket> {
+pub struct Ctx<D, P = G1dSupermarket> {
     pub robot: Arc<D>,
     pub runner: Arc<Runner<D>>,
-    pub model: M,
     pub pack: P,
     pub approver: Approver,
     pub log: Arc<Log>,
@@ -115,23 +115,16 @@ pub struct Ctx<D, M, P = G1dSupermarket> {
     mouth: Option<mpsc::UnboundedSender<Voice>>,
 }
 
-impl<D: Driver, M: Model> Ctx<D, M, G1dSupermarket> {
-    pub fn new(
-        robot: Arc<D>,
-        runner: Arc<Runner<D>>,
-        model: M,
-        approver: Approver,
-        log: Log,
-    ) -> Self {
-        Self::with_pack(robot, runner, model, G1dSupermarket, approver, log)
+impl<D: Driver> Ctx<D, G1dSupermarket> {
+    pub fn new(robot: Arc<D>, runner: Arc<Runner<D>>, approver: Approver, log: Log) -> Self {
+        Self::with_pack(robot, runner, G1dSupermarket, approver, log)
     }
 }
 
-impl<D: Driver, M: Model, P: Pack> Ctx<D, M, P> {
+impl<D: Driver, P: Pack> Ctx<D, P> {
     pub fn with_pack(
         robot: Arc<D>,
         runner: Arc<Runner<D>>,
-        model: M,
         pack: P,
         approver: Approver,
         log: Log,
@@ -142,7 +135,6 @@ impl<D: Driver, M: Model, P: Pack> Ctx<D, M, P> {
         Ctx {
             robot,
             runner,
-            model,
             pack,
             approver,
             log: Arc::new(log),
@@ -170,12 +162,12 @@ impl<D: Driver, M: Model, P: Pack> Ctx<D, M, P> {
 
 /// One model turn: ask, run the tool calls, ask again, until the model stops
 /// calling tools or a motion has started. Can be aborted at any await.
-async fn turn<D: Driver, M: Model, P: Pack>(ctx: Arc<Ctx<D, M, P>>, epoch: u64) {
+async fn turn<D: Driver, M: Model, P: Pack>(ctx: Arc<Ctx<D, P>>, model: Arc<M>, epoch: u64) {
     let tools = crate::pack::tools(&ctx.pack);
     for _ in 0..ROUNDS_PER_TURN {
         let messages = ctx.messages.lock().unwrap().clone();
         let asked = Instant::now();
-        let reply = match ctx.model.complete(&messages, &tools).await {
+        let reply = match model.complete(&messages, &tools).await {
             Ok(reply) => reply,
             Err(e) => return ctx.log.event("error", json!({"error": e.to_string()})),
         };
@@ -217,8 +209,8 @@ async fn turn<D: Driver, M: Model, P: Pack>(ctx: Arc<Ctx<D, M, P>>, epoch: u64) 
 }
 
 /// Run one call. Returns the text for the model and whether a motion started.
-pub(crate) async fn run_call<D: Driver, M: Model, P: Pack>(
-    ctx: &Ctx<D, M, P>,
+pub(crate) async fn run_call<D: Driver, P: Pack>(
+    ctx: &Ctx<D, P>,
     epoch: u64,
     call: ToolCall<P::Call>,
     images: &mut Vec<Value>,
@@ -245,8 +237,8 @@ pub(crate) async fn run_call<D: Driver, M: Model, P: Pack>(
     (out, false)
 }
 
-async fn motion_call<D: Driver, M: Model, P: Pack>(
-    ctx: &Ctx<D, M, P>,
+async fn motion_call<D: Driver, P: Pack>(
+    ctx: &Ctx<D, P>,
     epoch: u64,
     call: Option<P::Call>,
 ) -> (String, bool) {
@@ -297,7 +289,7 @@ async fn motion_call<D: Driver, M: Model, P: Pack>(
 
 /// Clear a recoverable fault, only if the person approves it on the terminal.
 /// Nothing moves: a new motion still needs its own call and approval.
-async fn recover_call<D: Driver, M: Model, P: Pack>(ctx: &Ctx<D, M, P>) -> String {
+async fn recover_call<D: Driver, P: Pack>(ctx: &Ctx<D, P>) -> String {
     if let Some(kind) = ctx.runner.busy() {
         return format!("not recovered: a {kind} is still running");
     }
@@ -324,7 +316,8 @@ async fn recover_call<D: Driver, M: Model, P: Pack>(ctx: &Ctx<D, M, P>) -> Strin
 }
 
 pub struct Session<R, M, P = G1dSupermarket> {
-    ctx: Arc<Ctx<R, M, P>>,
+    ctx: Arc<Ctx<R, P>>,
+    model: Arc<M>,
     turn: Option<JoinHandle<()>>,
     spoke: Option<Instant>,
     last_progress: Option<(u64, &'static str, String)>,
@@ -344,9 +337,10 @@ struct OnsetHold {
 }
 
 impl<D: Driver, M: Model, P: Pack> Session<D, M, P> {
-    pub fn new(ctx: Arc<Ctx<D, M, P>>) -> Self {
+    pub fn new(ctx: Arc<Ctx<D, P>>, model: Arc<M>) -> Self {
         Session {
             ctx,
+            model,
             turn: None,
             spoke: None,
             last_progress: None,
@@ -517,37 +511,10 @@ impl<D: Driver, M: Model, P: Pack> Session<D, M, P> {
     }
 
     fn job_event(&mut self, event: Event) {
-        let log = &self.ctx.log;
-        match event {
-            Event::Started { job, kind } => {
-                let since = self.spoke.map(ms);
-                log.event(
-                    "start",
-                    json!({"job": job, "skill": kind, "since_utterance_ms": since}),
-                );
-            }
-            Event::Progress {
-                job,
-                phase,
-                status,
-                pos_err_mm,
-            } => {
-                let key = (job, phase, status.clone());
-                if self.last_progress.as_ref() != Some(&key) {
-                    log.event("progress", json!({"job": job, "phase": phase, "status": status, "pos_err_mm": pos_err_mm}));
-                    self.last_progress = Some(key);
-                }
-            }
-            Event::Ended { job, outcome } => {
-                if !self.ctx.runner.finish(job) {
-                    log.event("stale", json!({"job": job, "outcome": outcome}));
-                    return;
-                }
-                log.event("job", json!({"job": job, "outcome": outcome}));
-                let text = outcome_note(&outcome);
-                self.ctx.push(json!({"role": "user", "content": format!("[runtime, t={}s] job {job} {}", log.t(), clip(&text, 800))}));
-                self.wake();
-            }
+        let (runner, log) = (&self.ctx.runner, &self.ctx.log);
+        if let Some(note) = job_note(runner, log, &mut self.last_progress, self.spoke, event) {
+            self.ctx.push(json!({"role": "user", "content": note}));
+            self.wake();
         }
     }
 
@@ -580,7 +547,74 @@ impl<D: Driver, M: Model, P: Pack> Session<D, M, P> {
         self.abandon();
         model::repair(&mut self.ctx.messages.lock().unwrap());
         let epoch = self.ctx.runner.epoch();
-        self.turn = Some(tokio::spawn(turn(self.ctx.clone(), epoch)));
+        let model = self.model.clone();
+        self.turn = Some(tokio::spawn(turn(self.ctx.clone(), model, epoch)));
+    }
+}
+
+/// What both session loops do with a runner event: log it (a repeated
+/// progress only once) and return the note for the model, if it must hear it.
+/// `spoke` is when the person last finished speaking, if known.
+pub(crate) fn job_note<D: Driver>(
+    runner: &Runner<D>,
+    log: &Log,
+    last_progress: &mut Option<(u64, &'static str, String)>,
+    spoke: Option<Instant>,
+    event: Event,
+) -> Option<String> {
+    let note = match event {
+        Event::Started { job, kind } => {
+            let since = spoke.map(ms);
+            log.event(
+                "start",
+                json!({"job": job, "skill": kind, "since_utterance_ms": since}),
+            );
+            return None;
+        }
+        Event::Progress {
+            job,
+            phase,
+            status,
+            pos_err_mm,
+        } => {
+            let key = (job, phase, status.clone());
+            if last_progress.as_ref() != Some(&key) {
+                log.event(
+                    "progress",
+                    json!({"job": job, "phase": phase, "status": status, "pos_err_mm": pos_err_mm}),
+                );
+                *last_progress = Some(key);
+            }
+            return None;
+        }
+        Event::Ended { job, outcome } => {
+            if !runner.finish(job) {
+                log.event("stale", json!({"job": job, "outcome": outcome}));
+                return None;
+            }
+            log.event("job", json!({"job": job, "outcome": outcome}));
+            format!("job {job} {}", clip(&outcome_note(&outcome), 800))
+        }
+        Event::Fault(e) => {
+            log.event("fault", json!({"error": e.to_string(), "fault": e.fault()}));
+            clip(&fault_note(&e), 800).to_string()
+        }
+    };
+    Some(format!("[runtime, t={}s] {note}", log.t()))
+}
+
+/// What the model is told about a fault the robot reported while idle.
+fn fault_note(e: &Error) -> String {
+    match e.fault() {
+        None => format!(
+            "the robot stopped answering while nothing was running: {e}. Motions are refused until it answers again. Tell the person."
+        ),
+        Some(FaultKind::Recoverable) => format!(
+            "the robot reported a recoverable fault while nothing was running: {e}. The controller stopped the robot and every motion is refused. Tell the person. Only if the person asks to clear the fault, call recover, which they must approve at the terminal."
+        ),
+        Some(FaultKind::Fatal) => format!(
+            "the robot reported a fatal fault while nothing was running: {e}. Every motion is refused for the rest of this session; it cannot be recovered here. Tell the person to check the robot and restart."
+        ),
     }
 }
 
@@ -796,7 +830,7 @@ mod tests {
     }
 
     struct Rig {
-        ctx: Arc<Ctx<Fake, Absent>>,
+        ctx: Arc<Ctx<Fake>>,
         runner: Arc<Runner<Fake>>,
         events: mpsc::UnboundedReceiver<Event>,
         voices: mpsc::UnboundedReceiver<Voice>,
@@ -816,7 +850,7 @@ mod tests {
         let runner = Arc::new(Runner::new(robot.clone(), tx));
         let log = Log::create(&dir.join("log.jsonl")).unwrap();
         let (mouth, voices) = mpsc::unbounded_channel();
-        let ctx = Ctx::new(robot, runner.clone(), Absent, Approver::Off, log).with_mouth(mouth);
+        let ctx = Ctx::new(robot, runner.clone(), Approver::Off, log).with_mouth(mouth);
         Rig {
             ctx: Arc::new(ctx),
             runner,
@@ -850,7 +884,7 @@ mod tests {
             tx.send(h).await.unwrap();
         }
         drop(tx);
-        let mut session = Session::new(ctx.clone());
+        let mut session = Session::new(ctx.clone(), Arc::new(Absent));
         session.onset_timeout = timeout;
         session.run(rx, events).await;
         assert!(runner.busy().is_none(), "the robot holds");

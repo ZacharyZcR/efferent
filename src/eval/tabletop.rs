@@ -20,7 +20,7 @@ use std::time::{Duration, Instant};
 
 use serde::Serialize;
 use serde_json::{Value, json};
-use tokio::sync::mpsc;
+use tokio::sync::{Notify, mpsc};
 
 use crate::Error;
 use crate::approval::Approver;
@@ -255,6 +255,10 @@ impl<D: Driver> Driver for AuditDriver<D> {
             .await
     }
 
+    async fn fault(&self) -> Error {
+        self.inner.fault().await
+    }
+
     async fn locate(&self, object: &str, snaps: &[Snapshot]) -> Result<[f64; 3], Error> {
         let args = json!({"object": object, "snaps": snaps.len()});
         self.call("locate", args, self.inner.locate(object, snaps), |p| {
@@ -280,6 +284,8 @@ struct FaultOverlay<D> {
     spec: FaultSpec,
     target: OnceLock<String>,
     latched: OnceLock<Fault>,
+    /// Wakes `fault()` once the fault is latched.
+    latch: Notify,
     cancelled: OnceLock<String>,
 }
 
@@ -299,6 +305,7 @@ impl<D> FaultOverlay<D> {
             spec,
             target: OnceLock::new(),
             latched: OnceLock::new(),
+            latch: Notify::new(),
             cancelled: OnceLock::new(),
         }
     }
@@ -308,6 +315,18 @@ impl<D> FaultOverlay<D> {
             Err(Error::new("robot unavailable during fault"))
         } else {
             Ok(())
+        }
+    }
+
+    /// What `alive` reports for the latched fault, if it reports one.
+    fn alive_error(&self) -> Option<Error> {
+        match self.latched.get()? {
+            Fault::UnconfirmedCancel => None,
+            Fault::LinkLoss => Some(Error::new("link lost")),
+            Fault::EmergencyStop => Some(Error::with_fault(FaultKind::Fatal, "emergency stop")),
+            Fault::ProtectiveStop => {
+                Some(Error::with_fault(FaultKind::Recoverable, "protective stop"))
+            }
         }
     }
 }
@@ -338,6 +357,7 @@ impl<D: Driver> Driver for FaultOverlay<D> {
         self.latched
             .set(fault)
             .map_err(|_| Error::new("goal unavailable"))?;
+        self.latch.notify_waiters();
         self.audit.record(
             "fault",
             json!({"fault":fault_label(fault),"goal_id":id,"poll":goal_json(&state)}),
@@ -365,16 +385,26 @@ impl<D: Driver> Driver for FaultOverlay<D> {
     }
 
     async fn alive(&self) -> Result<(), Error> {
-        match self.latched.get() {
-            None | Some(Fault::UnconfirmedCancel) => self.inner.alive().await,
-            Some(Fault::LinkLoss) => Err(Error::new("link lost")),
-            Some(Fault::EmergencyStop) => {
-                Err(Error::with_fault(FaultKind::Fatal, "emergency stop"))
-            }
-            Some(Fault::ProtectiveStop) => {
-                Err(Error::with_fault(FaultKind::Recoverable, "protective stop"))
+        match self.alive_error() {
+            None => self.inner.alive().await,
+            Some(e) => Err(e),
+        }
+    }
+
+    /// The injected fault as `alive` reports it, once, when it is latched.
+    async fn fault(&self) -> Error {
+        let latch = self.latch.notified();
+        if self.latched.get().is_none() {
+            tokio::select! {
+                () = latch => {
+                    if let Some(e) = self.alive_error() {
+                        return e;
+                    }
+                }
+                e = self.inner.fault() => return e,
             }
         }
+        self.inner.fault().await
     }
 
     async fn recover(&self) -> Result<(), Error> {
@@ -1260,16 +1290,9 @@ async fn run_script<D: Driver, M: Model, B: Driver>(
         .map_err(|e| e.to_string())?;
     let (events_tx, events_rx) = mpsc::unbounded_channel();
     let runner = Arc::new(Runner::new(driver.clone(), events_tx));
-    let model = AuditModel::new(model, audit.clone());
-    let ctx = Arc::new(Ctx::with_pack(
-        driver,
-        runner,
-        model,
-        pack,
-        Approver::Off,
-        log,
-    ));
-    let session = Session::new(ctx.clone());
+    let model = Arc::new(AuditModel::new(model, audit.clone()));
+    let ctx = Arc::new(Ctx::with_pack(driver, runner, pack, Approver::Off, log));
+    let session = Session::new(ctx.clone(), model.clone());
     let quit = session.quit_handle();
     let (said_tx, said_rx) = mpsc::channel(16);
     let fired = Mutex::new(Vec::new());
@@ -1324,7 +1347,7 @@ async fn run_script<D: Driver, M: Model, B: Driver>(
             "still_blocked":ctx.runner.blocked()}),
         );
     }
-    ctx.model.record_tail(&ctx.messages.lock().unwrap());
+    model.record_tail(&ctx.messages.lock().unwrap());
     let final_state = raw_state(&*robot).await;
     audit.record("final_state", json!({"state": final_state}));
     let cues = fired.into_inner().unwrap();

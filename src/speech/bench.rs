@@ -178,13 +178,7 @@ async fn replay(
     let robot = Arc::new(SimRobot::with_scene(Clock::wall(), SimScene::supermarket()));
     let (events_tx, events_rx) = mpsc::unbounded_channel();
     let runner = Arc::new(Runner::new(robot.clone(), events_tx));
-    let ctx = Arc::new(Ctx::new(
-        robot,
-        runner.clone(),
-        Scripted,
-        Approver::Off,
-        log,
-    ));
+    let ctx = Arc::new(Ctx::new(robot, runner.clone(), Approver::Off, log));
     let spoken = Spoken::default();
     let ear = ear(spoken.clone(), ctx.log.clone())?;
     let (said_tx, said_rx) = mpsc::channel(16);
@@ -232,7 +226,8 @@ async fn replay(
         Ok::<_, String>((onset, erle_db))
     };
     let ran = tokio::time::timeout(length + TRACK_SLACK, async {
-        tokio::join!(Session::new(ctx.clone()).run(said_rx, events_rx), feed).1
+        let session = Session::new(ctx.clone(), Arc::new(Scripted));
+        tokio::join!(session.run(said_rx, events_rx), feed).1
     })
     .await;
     let (onset, erle_db) = match ran {

@@ -31,7 +31,7 @@ use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 
 use crate::Error;
 use crate::driver::Driver;
-use crate::model::{self, Endpoint, Model};
+use crate::model::{self, Endpoint};
 use crate::pack::Pack;
 use crate::robot::clip;
 use crate::runner::Event;
@@ -62,26 +62,6 @@ pub enum Playback {
     Pcm(Vec<u8>),
     /// Stop playing now and drop anything buffered.
     Hush,
-}
-
-/// The model in a realtime session's [`Ctx`]. Its turns run over the socket,
-/// so `complete` is never called.
-pub struct Live(String);
-
-impl Live {
-    pub fn new(model: &str) -> Live {
-        Live(model.into())
-    }
-}
-
-impl Model for Live {
-    fn name(&self) -> &str {
-        &self.0
-    }
-
-    async fn complete(&self, _: &[Value], _: &Value) -> Result<Value, Error> {
-        Err(Error::new("realtime: turns run over the socket"))
-    }
 }
 
 /// Keys and credential headers only go over wss, or plain ws to this machine.
@@ -182,7 +162,7 @@ pub fn session_update<P: Pack>(pack: &P, extra: &serde_json::Map<String, Value>)
 /// [`session_update`], `mic` carries PCM chunks, `speaker` gets the model's
 /// voice and the hushes.
 pub async fn run<D: Driver, P: Pack>(
-    ctx: Arc<Ctx<D, Live, P>>,
+    ctx: Arc<Ctx<D, P>>,
     update: Value,
     mut socket: Socket,
     mut mic: mpsc::Receiver<Vec<u8>>,
@@ -263,7 +243,7 @@ pub async fn run<D: Driver, P: Pack>(
 }
 
 struct Realtime<D, P> {
-    ctx: Arc<Ctx<D, Live, P>>,
+    ctx: Arc<Ctx<D, P>>,
     /// Events for the server.
     out: mpsc::UnboundedSender<Value>,
     speaker: mpsc::UnboundedSender<Playback>,
@@ -469,47 +449,24 @@ impl<D: Driver, P: Pack> Realtime<D, P> {
     }
 
     fn job_event(&mut self, event: Event) {
-        let log = &self.ctx.log;
-        match event {
-            Event::Started { job, kind } => log.event("start", json!({"job": job, "skill": kind})),
-            Event::Progress {
-                job,
-                phase,
-                status,
-                pos_err_mm,
-            } => {
-                let key = (job, phase, status.clone());
-                if self.last_progress.as_ref() != Some(&key) {
-                    log.event("progress", json!({"job": job, "phase": phase, "status": status, "pos_err_mm": pos_err_mm}));
-                    self.last_progress = Some(key);
-                }
-            }
-            Event::Ended { job, outcome } => {
-                if !self.ctx.runner.finish(job) {
-                    log.event("stale", json!({"job": job, "outcome": outcome}));
-                    return;
-                }
-                log.event("job", json!({"job": job, "outcome": outcome}));
-                let note = format!(
-                    "[runtime, t={}s] job {job} {}",
-                    log.t(),
-                    clip(&session::outcome_note(&outcome), 800)
-                );
-                if self.abandon() {
-                    let _ = self.speaker.send(Playback::Hush);
-                }
-                self.send(user(vec![text(&note)]));
-                self.rounds = 0;
-                self.ask();
-            }
+        let (runner, log) = (&self.ctx.runner, &self.ctx.log);
+        let Some(note) = session::job_note(runner, log, &mut self.last_progress, None, event)
+        else {
+            return;
+        };
+        if self.abandon() {
+            let _ = self.speaker.send(Playback::Hush);
         }
+        self.send(user(vec![text(&note)]));
+        self.rounds = 0;
+        self.ask();
     }
 }
 
 /// Run one response's calls in order and answer each as it ends. Returns
 /// whether a motion started.
 async fn run_batch<D: Driver, P: Pack>(
-    ctx: Arc<Ctx<D, Live, P>>,
+    ctx: Arc<Ctx<D, P>>,
     out: mpsc::UnboundedSender<Value>,
     epoch: u64,
     batch: session::Batch<P::Call>,
