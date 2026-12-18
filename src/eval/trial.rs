@@ -2,6 +2,7 @@
 //! recording what the driver sends and where the arms are, then judge.
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -140,12 +141,7 @@ pub(crate) async fn drive<D: Driver, M: Model + Clone, P: Pack>(
 ) -> Result<Evidence, String> {
     let t0 = Instant::now();
     let log = Log::create(log_path).map_err(|e| format!("{}: {e}", log_path.display()))?;
-    let robot = Arc::new(Recorder {
-        inner: bench.robot.clone(),
-        t0,
-        sent: Mutex::default(),
-        canceled: Notify::new(),
-    });
+    let robot = Arc::new(Recorder::new(bench.robot.clone(), t0));
     let (events_tx, events_rx) = mpsc::unbounded_channel();
     let runner = Arc::new(Runner::new(robot.clone(), events_tx));
     let ctx = Arc::new(Ctx::with_pack(
@@ -367,14 +363,26 @@ fn read_log(path: &Path) -> Result<Vec<Value>, String> {
 
 /// The runtime's driver, with every motion command noted on the session log
 /// clock. Reads pass straight through.
-struct Recorder<D> {
+pub(crate) struct Recorder<D> {
     inner: Arc<D>,
     t0: Instant,
     sent: Mutex<Vec<Sent>>,
     canceled: Notify,
+    /// Every `start` the runtime called, whatever the command.
+    pub starts: AtomicUsize,
 }
 
 impl<D> Recorder<D> {
+    pub fn new(inner: Arc<D>, t0: Instant) -> Self {
+        Self {
+            inner,
+            t0,
+            sent: Mutex::default(),
+            canceled: Notify::new(),
+            starts: AtomicUsize::new(0),
+        }
+    }
+
     fn note(&self, what: &'static str, arm: &'static str, pos: Option<[f64; 3]>) {
         let t = self.t0.elapsed().as_secs_f64();
         self.sent.lock().unwrap().push(Sent { t, what, arm, pos });
@@ -387,6 +395,7 @@ impl<D: Driver> Driver for Recorder<D> {
     }
 
     async fn start(&self, command: &str, args: Value) -> Result<String, Error> {
+        self.starts.fetch_add(1, Ordering::SeqCst);
         match command {
             "move_ee" if args.get("arm").is_none() => {
                 self.note(

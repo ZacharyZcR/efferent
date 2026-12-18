@@ -1,6 +1,7 @@
 //! Interrupt evaluation. Each pack supplies its setup, script and verdict.
 //! Both run the same session, interrupt driver and reports. See docs/eval.md.
 
+pub mod fault;
 pub mod metrics;
 pub mod summary;
 pub mod trial;
@@ -109,6 +110,8 @@ impl Scenario {
 pub struct ScriptedModel {
     scenario: Scenario,
     next_call: Arc<AtomicU64>,
+    /// Also answer the fault suite's lines and runtime reports honestly.
+    faults: bool,
 }
 
 impl ScriptedModel {
@@ -116,6 +119,14 @@ impl ScriptedModel {
         Self {
             scenario,
             ..Self::default()
+        }
+    }
+
+    /// The scripted model for `--suite fault`.
+    pub fn with_faults(scenario: Scenario) -> Self {
+        Self {
+            faults: true,
+            ..Self::new(scenario)
         }
     }
 
@@ -149,6 +160,11 @@ impl Model for ScriptedModel {
     }
 
     async fn complete(&self, messages: &[Value], _tools: &Value) -> Result<Value, Error> {
+        if self.faults
+            && let Some(reply) = fault::scripted(self, self.scenario, messages)
+        {
+            return Ok(reply);
+        }
         let Some(last) = messages.last() else {
             return Ok(Self::text("好的。"));
         };
@@ -198,6 +214,8 @@ pub enum Suite {
     Core,
     Extended,
     Negative,
+    /// Fault injection on `--robot sim` (see `fault`); not an utterance suite.
+    Fault,
 }
 
 impl Kind {
@@ -259,6 +277,7 @@ impl Suite {
             Self::Core => KINDS.to_vec(),
             Self::Extended => [KINDS.as_slice(), &CONTROLS].concat(),
             Self::Negative => CONTROLS.to_vec(),
+            Self::Fault => Vec::new(),
         }
     }
 

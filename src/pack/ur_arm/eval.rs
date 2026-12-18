@@ -14,8 +14,8 @@ use crate::eval::trial::{self, Bench};
 use crate::eval::{Case, Kind, Limits, Scenario, ScriptedModel, Suite, matrix_for};
 use crate::model::Model;
 
-const ASK: &str = "末端向下移动20厘米。";
-const STOP: &str = "停下，别动。";
+pub(crate) const ASK: &str = "末端向下移动20厘米。";
+pub(crate) const STOP: &str = "停下，别动。";
 const CANCEL: &str = "取消刚才的移动，保持在这里。";
 const PAUSE: &str = "等一下，先暂停。";
 const REDIRECT: &str = "改成从现在的位置向上移动5厘米。";
