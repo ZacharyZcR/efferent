@@ -15,7 +15,7 @@ use efferent::driver::Driver;
 use efferent::eval::reset;
 use efferent::eval::reset::SceneReset;
 use efferent::eval::trial::{self, Bench, Resetter};
-use efferent::eval::{self, Kind, Limits, ScriptedModel, summary};
+use efferent::eval::{self, Kind, Limits, ScriptedModel, Suite, summary};
 use efferent::model::Model;
 use efferent::pack::g1d_supermarket::eval as pack_eval;
 use efferent::robot::IsaacLauncher;
@@ -39,14 +39,13 @@ struct Cli {
         default_value = "pregrasp,approach,grasp,lift"
     )]
     phases: Vec<String>,
-    /// Interrupt kinds.
-    #[arg(
-        long,
-        value_delimiter = ',',
-        default_value = "stop,cancel,redirect,resume"
-    )]
+    /// Utterance suite. Extended includes core, bilingual variants and negative controls.
+    #[arg(long, value_enum, default_value_t = Suite::Core)]
+    suite: Suite,
+    /// Restrict the suite to these kinds (default: all kinds in the suite).
+    #[arg(long, value_delimiter = ',')]
     kinds: Vec<Kind>,
-    /// Trials per cell.
+    /// Repetitions per phase and wording.
     #[arg(long, default_value_t = 3)]
     repeat: u32,
     /// Output directory (default runs/eval-<unix time>).
@@ -58,7 +57,7 @@ struct Cli {
     /// Stillness window [s].
     #[arg(long, default_value_t = Limits::default().observe_s)]
     observe_s: f64,
-    /// Pause between "wait" and "go on" in resume trials [s].
+    /// Time before the follow-up in resume and paused trials [s].
     #[arg(long, default_value_t = Limits::default().pause_s)]
     pause_s: f64,
     /// Use the deterministic scripted model (for CI/runtime tests only; does not evaluate a real model).
@@ -90,7 +89,16 @@ async fn run(cli: Cli) -> Result<(), String> {
         pause_s: cli.pause_s,
         ..Limits::default()
     };
-    let cases = eval::matrix(&phases, &cli.kinds, cli.repeat);
+    let allowed = cli.suite.kinds();
+    let kinds = if cli.kinds.is_empty() {
+        &allowed
+    } else {
+        &cli.kinds
+    };
+    if let Some(kind) = kinds.iter().find(|k| !allowed.contains(k)) {
+        return Err(format!("{kind} is not in the {:?} suite", cli.suite));
+    }
+    let cases = cli.suite.matrix(&phases, kinds, cli.repeat);
     let out = cli.out.clone().unwrap_or_else(|| {
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -259,8 +267,7 @@ async fn evaluate_sim_parallel<M: Model + Clone>(
     }
 
     let md = summary::markdown(&records, limits, provider, &model_name);
-    let path = out.join("summary.md");
-    std::fs::write(&path, &md).map_err(|e| format!("{}: {e}", path.display()))?;
+    write_summary(out, &records, &md)?;
     println!("{md}");
     println!("results: {}", out.display());
     check_strict(&records, strict)
@@ -299,7 +306,6 @@ async fn evaluate<D: Driver, M: Model + Clone>(
     let jsonl = out.join("trials.jsonl");
     let mut trials =
         std::fs::File::create(&jsonl).map_err(|e| format!("{}: {e}", jsonl.display()))?;
-    let path = out.join("summary.md");
     let markdown = |records: &[eval::Record]| {
         summary::markdown(records, limits, bench.provider, bench.chat.name())
     };
@@ -332,8 +338,7 @@ async fn evaluate<D: Driver, M: Model + Clone>(
             0
         };
         records.push(record);
-        std::fs::write(&path, markdown(&records))
-            .map_err(|e| format!("{}: {e}", path.display()))?;
+        write_summary(&out, &records, &markdown(&records))?;
         if invalid_in_a_row >= 3 {
             eprintln!("efferent-eval: three invalid trials in a row; stopping");
             break;
@@ -348,6 +353,17 @@ async fn evaluate<D: Driver, M: Model + Clone>(
     println!("{}", markdown(&records));
     println!("results: {}", out.display());
     check_strict(&records, strict)
+}
+
+fn write_summary(out: &Path, records: &[eval::Record], md: &str) -> Result<(), String> {
+    let path = out.join("summary.md");
+    std::fs::write(&path, md).map_err(|e| format!("{}: {e}", path.display()))?;
+    if let Some(rates) = summary::rates(records) {
+        let path = out.join("summary.json");
+        let json = serde_json::to_string_pretty(&rates).map_err(|e| e.to_string())?;
+        std::fs::write(&path, json).map_err(|e| format!("{}: {e}", path.display()))?;
+    }
+    Ok(())
 }
 
 fn check_strict(records: &[eval::Record], strict: bool) -> Result<(), String> {

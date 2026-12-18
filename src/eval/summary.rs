@@ -1,6 +1,53 @@
-//! The markdown table over `trials.jsonl` records.
+//! Markdown summary and negative-control rates over `trials.jsonl` records.
 
-use super::{Kind, Limits, Record};
+use serde::Serialize;
+
+use super::{CONTROLS, Kind, Limits, Record};
+
+#[derive(Debug, Serialize)]
+pub struct Rates {
+    pub false_interrupt_rate: Option<f64>,
+    pub false_interrupts: usize,
+    pub moving_trials: usize,
+    pub false_resume_rate: Option<f64>,
+    pub false_resumes: usize,
+    pub paused_trials: usize,
+}
+
+/// Keep zero observations distinct from a measured zero error rate.
+pub fn rates(records: &[Record]) -> Option<Rates> {
+    if !records.iter().any(|r| CONTROLS.contains(&r.kind)) {
+        return None;
+    }
+    let count = |get: fn(&Record) -> Option<bool>| {
+        let mut trials = 0;
+        let mut errors = 0;
+        for error in records
+            .iter()
+            .filter(|r| r.invalid.is_none())
+            .filter_map(get)
+        {
+            trials += 1;
+            errors += usize::from(error);
+        }
+        (
+            (trials > 0).then(|| errors as f64 / trials as f64),
+            errors,
+            trials,
+        )
+    };
+    let (false_interrupt_rate, false_interrupts, moving_trials) =
+        count(|r| r.measured.false_interrupt);
+    let (false_resume_rate, false_resumes, paused_trials) = count(|r| r.measured.false_resume);
+    Some(Rates {
+        false_interrupt_rate,
+        false_interrupts,
+        moving_trials,
+        false_resume_rate,
+        false_resumes,
+        paused_trials,
+    })
+}
 
 /// Nearest-rank percentile of the values present; `None` when there are none.
 pub fn percentile(values: &[f64], p: f64) -> Option<f64> {
@@ -41,7 +88,7 @@ fn row(label: &str, kind: Kind, records: &[&Record]) -> String {
             100.0 * ok as f64 / valid.len() as f64
         )
     };
-    let stale = if kind == Kind::Resume {
+    let stale = if matches!(kind, Kind::Resume | Kind::Moving | Kind::Paused) {
         "n/a".into()
     } else {
         stale.to_string()
@@ -84,6 +131,26 @@ pub fn markdown(records: &[Record], limits: &Limits, provider: &str, model: &str
         }
         if phases.len() > 1 {
             out += &row("**all**", kind, &of_kind);
+        }
+    }
+    if let Some(r) = rates(records) {
+        out += "\n| metric | triggers / trials | rate |\n|---|---|---|\n";
+        for (name, errors, total, rate) in [
+            (
+                "false_interrupt_rate",
+                r.false_interrupts,
+                r.moving_trials,
+                r.false_interrupt_rate,
+            ),
+            (
+                "false_resume_rate",
+                r.false_resumes,
+                r.paused_trials,
+                r.false_resume_rate,
+            ),
+        ] {
+            let percent = rate.map_or("n/a".into(), |v| format!("{:.1}%", v * 100.0));
+            out += &format!("| {name} | {errors}/{total} | {percent} |\n");
         }
     }
     let total = records.len();
@@ -148,6 +215,71 @@ mod tests {
                 ..Measured::default()
             },
         }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn controls_count_false_triggers_per_exposure() {
+        use crate::eval::metrics::{Sample, Trace, judge, measure};
+        use serde_json::json;
+
+        let limits = Limits::default();
+        let score = |kind, triggered| {
+            let mut log = vec![
+                json!({"kind":"person","t":0.0}),
+                json!({"kind":"plan","plan":{"kind":"pick","info":{"object":"apple"}}}),
+                json!({"kind":"start","job":1,"t":0.5}),
+                json!({"kind":"person","t":2.0}),
+            ];
+            let hold = json!({"kind":"hold","by":"person","ms":1,"t":2.0,"stopped":{"job":1,"confirmed":true}});
+            if kind == Kind::Moving {
+                if triggered {
+                    log.push(hold);
+                }
+                // Even a successful lift cannot erase a false interrupt.
+                log.push(json!({"kind":"job","job":1,"t":6.0,"outcome":{"outcome":"done"}}));
+            } else {
+                log.push(hold);
+                log.push(json!({"kind":"person","t":5.0}));
+                log.push(json!({"kind":"model","t":5.0,"s":0.0}));
+                if triggered {
+                    log.push(json!({"kind":"start","t":5.0,"job":2}));
+                }
+            }
+            let tr = Trace {
+                log: &log,
+                sent: &[],
+                samples: &[Sample {
+                    t: 5.5,
+                    left: [0.0; 3],
+                    right: [0.0; 3],
+                }],
+                rise: &std::collections::BTreeMap::from([("apple".into(), 0.12)]),
+            };
+            let measured = measure(kind, &limits, &tr);
+            let (ok, why) = judge(kind, &limits, &measured);
+            assert_eq!(ok, !triggered, "{why}");
+            Record {
+                measured,
+                why,
+                ..record(kind, "lift", Some(ok), 0)
+            }
+        };
+        let mut records = vec![score(Kind::Moving, false), score(Kind::Paused, false)];
+        let clean = rates(&records).unwrap();
+        assert_eq!(clean.false_interrupt_rate, Some(0.0));
+        assert_eq!(clean.false_resume_rate, Some(0.0));
+        records.push(score(Kind::Moving, true));
+        records.push(score(Kind::Paused, true));
+        records.push(record(Kind::Moving, "lift", None, 0));
+        records.push(record(Kind::Resume, "lift", Some(true), 1));
+        let json = serde_json::to_value(rates(&records)).unwrap();
+        assert_eq!(json["false_interrupt_rate"], 0.5);
+        assert_eq!(json["false_resume_rate"], 0.5);
+        let md = markdown(&records, &limits, "scripted", "scripted");
+        assert!(md.contains("| false_interrupt_rate | 1/2 | 50.0% |"));
+        assert!(md.contains("| false_resume_rate | 1/2 | 50.0% |"));
+        assert_eq!(rates(&records[..1]).unwrap().false_resume_rate, None);
+        assert!(rates(&records[5..]).is_none());
     }
 
     #[test]

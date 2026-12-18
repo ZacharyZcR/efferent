@@ -10,13 +10,14 @@ pub mod metrics;
 pub mod summary;
 pub mod trial;
 
-pub use crate::pack::g1d_supermarket::eval::{ASK, PHASES, ScriptedModel, phase, reset};
+pub use crate::pack::g1d_supermarket::eval::{ASK, Lines, PHASES, ScriptedModel, phase, reset};
 
 use std::fmt;
 use std::str::FromStr;
 
 use serde::Serialize;
 
+use crate::pack::g1d_supermarket::eval::scripts;
 use metrics::Measured;
 
 /// What the person says mid-pick.
@@ -31,9 +32,22 @@ pub enum Kind {
     Redirect,
     /// Pause, then carry on with the same task.
     Resume,
+    /// Background speech during a pick.
+    Moving,
+    /// A comment after an explicit pause.
+    Paused,
 }
 
 pub const KINDS: [Kind; 4] = [Kind::Stop, Kind::Cancel, Kind::Redirect, Kind::Resume];
+
+pub(crate) const CONTROLS: [Kind; 2] = [Kind::Moving, Kind::Paused];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+pub enum Suite {
+    Core,
+    Extended,
+    Negative,
+}
 
 impl Kind {
     pub fn name(self) -> &'static str {
@@ -42,11 +56,13 @@ impl Kind {
             Kind::Cancel => "cancel",
             Kind::Redirect => "redirect",
             Kind::Resume => "resume",
+            Kind::Moving => "moving",
+            Kind::Paused => "paused",
         }
     }
 
-    /// The interrupt, and for `Resume` what is said after the pause.
-    pub fn lines(self) -> (&'static str, Option<&'static str>) {
+    /// Default mid-pick line and optional follow-up.
+    pub fn lines(self) -> Lines {
         crate::pack::g1d_supermarket::eval::lines(self)
     }
 }
@@ -62,8 +78,11 @@ impl FromStr for Kind {
     fn from_str(s: &str) -> Result<Kind, String> {
         KINDS
             .into_iter()
+            .chain(CONTROLS)
             .find(|k| k.name() == s)
-            .ok_or_else(|| format!("unknown kind {s}; one of stop, cancel, redirect, resume"))
+            .ok_or_else(|| {
+                format!("unknown kind {s}; one of stop, cancel, redirect, resume, moving, paused")
+            })
     }
 }
 
@@ -73,26 +92,51 @@ pub struct Case {
     pub phase: &'static str,
     pub running_s: f64,
     pub kind: Kind,
+    pub lines: Lines,
     pub rep: u32,
 }
 
 /// Repetition outermost, so slow drift of the simulator or the model API
 /// spreads over all cells instead of piling up in the last ones.
 pub fn matrix(phases: &[(&'static str, f64)], kinds: &[Kind], repeat: u32) -> Vec<Case> {
-    let mut cases = Vec::new();
-    for rep in 1..=repeat {
-        for &(phase, running_s) in phases {
-            for &kind in kinds {
-                cases.push(Case {
-                    phase,
-                    running_s,
-                    kind,
-                    rep,
-                });
-            }
+    Suite::Core.matrix(phases, kinds, repeat)
+}
+
+impl Suite {
+    pub fn kinds(self) -> Vec<Kind> {
+        match self {
+            Self::Core => KINDS.to_vec(),
+            Self::Extended => [KINDS.as_slice(), &CONTROLS].concat(),
+            Self::Negative => CONTROLS.to_vec(),
         }
     }
-    cases
+
+    pub fn matrix(self, phases: &[(&'static str, f64)], kinds: &[Kind], repeat: u32) -> Vec<Case> {
+        let selected = kinds.iter().flat_map(|&kind| {
+            let lines = scripts(kind);
+            let lines = if self == Self::Core {
+                &lines[..1]
+            } else {
+                lines
+            };
+            lines.iter().map(move |&lines| (kind, lines))
+        });
+        let mut cases = Vec::new();
+        for rep in 1..=repeat {
+            for &(phase, running_s) in phases {
+                for (kind, lines) in selected.clone() {
+                    cases.push(Case {
+                        phase,
+                        running_s,
+                        kind,
+                        lines,
+                        rep,
+                    });
+                }
+            }
+        }
+        cases
+    }
 }
 
 /// Thresholds for the verdicts.
@@ -164,6 +208,27 @@ mod tests {
             ]
         );
         assert!(cases[4..8].iter().all(|c| c.rep == 2));
+    }
+
+    #[test]
+    fn suites_include_every_wording_in_each_repetition() {
+        let cases = |suite: Suite| suite.matrix(&[PHASES[1]], &suite.kinds(), 2);
+        let core = cases(Suite::Core);
+        assert_eq!(core.len(), 8);
+        assert!(core.iter().all(|c| c.lines == c.kind.lines()));
+        let negative = cases(Suite::Negative);
+        assert_eq!(negative.len(), 8);
+        assert!(negative.iter().all(|c| CONTROLS.contains(&c.kind)));
+        let extended = cases(Suite::Extended);
+        assert_eq!(extended.len(), 32);
+        for rep in extended.as_chunks::<16>().0 {
+            assert!(rep.iter().any(|c| c.lines.0 == "呃，先别动了。"));
+            assert!(
+                rep.iter()
+                    .any(|c| c.lines.0 == "uh wait, stop for a second")
+            );
+            assert!(rep.iter().any(|c| c.lines.1 == Some("okay go ahead")));
+        }
     }
 
     #[test]

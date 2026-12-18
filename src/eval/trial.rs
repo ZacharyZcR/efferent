@@ -11,15 +11,17 @@ use tokio::sync::mpsc;
 
 use super::metrics::{self, Sample, Sent, Trace};
 use super::reset::{self, SceneReset};
-use super::{ASK, Case, Limits, Record};
+use super::{ASK, Case, Kind, Limits, Record};
 use crate::Error;
 use crate::approval::Approver;
 use crate::driver::{Capabilities, Driver, Observation};
 use crate::log::Log;
 use crate::model::{Chat, Model};
-use crate::robot::{Arm, GoalState, SceneObject};
+use crate::pack::g1d_supermarket::eval::WATCHED;
+use crate::pack::{Pack, ToolCall};
+use crate::robot::{Arm, GoalState, SceneObject, clip};
 use crate::runner::Runner;
-use crate::session::{Ctx, Heard, Session};
+use crate::session::{Ctx, Heard, Session, parse_batch};
 use crate::sim::SimRobot;
 use crate::vision::Snapshot;
 
@@ -28,7 +30,6 @@ const PHASE_DEADLINE: Duration = Duration::from_secs(120);
 /// Longest a whole session may run.
 const TRIAL_DEADLINE: Duration = Duration::from_secs(300);
 const SAMPLE_EVERY: Duration = Duration::from_millis(250);
-use crate::pack::g1d_supermarket::eval::{self as pack_eval, WATCHED};
 
 /// How an evaluation bench resets the scene between trials.
 pub enum Resetter {
@@ -99,8 +100,15 @@ pub async fn run<D: Driver, M: Model + Clone>(bench: &Bench<D, M>, n: usize, cas
                 rise: &ev.rise,
             };
             record.measured = metrics::measure(case.kind, &bench.limits, &tr);
-            let (ok, why) = metrics::judge(case.kind, &bench.limits, &record.measured);
-            (record.ok, record.why) = (Some(ok), why);
+            if case.kind == Kind::Paused
+                && (record.measured.false_resume.is_none() || record.measured.model_s.is_none())
+            {
+                record.invalid =
+                    Some("missing confirmed pause or model response to comment".into());
+            } else {
+                let (ok, why) = metrics::judge(case.kind, &bench.limits, &record.measured);
+                (record.ok, record.why) = (Some(ok), why);
+            }
         }
         Err(why) => record.invalid = Some(why),
     }
@@ -153,9 +161,9 @@ async fn session<D: Driver, M: Model + Clone>(
         samples.clone(),
     ));
     let (said_tx, said_rx) = mpsc::channel(4);
-    let feeder = feed(case, bench.limits, runner.clone(), said_tx, t0, interrupted);
+    let feeder = feed(case, bench.limits, &ctx, said_tx, t0, interrupted);
     let ran = tokio::time::timeout(TRIAL_DEADLINE, async {
-        tokio::join!(Session::new(ctx).run(said_rx, events_rx), feeder).1
+        tokio::join!(Session::new(ctx.clone()).run(said_rx, events_rx), feeder).1
     })
     .await;
     sampler.abort();
@@ -190,12 +198,11 @@ async fn session<D: Driver, M: Model + Clone>(
 }
 
 /// The script: ask, wait until the pick has run `running_s` in the case's
-/// phase, interrupt, and either say "go on" after the pause (resume) or keep
-/// the session open through the stillness window.
-async fn feed<D: Driver>(
+/// phase, then play the selected line and any follow-up.
+async fn feed<D: Driver, M: Model>(
     case: Case,
     limits: Limits,
-    runner: Arc<Runner<D>>,
+    ctx: &Ctx<D, M>,
     said: mpsc::Sender<Heard>,
     t0: Instant,
     interrupted: Arc<OnceLock<f64>>,
@@ -204,7 +211,8 @@ async fn feed<D: Driver>(
     said.send(Heard::typed(ASK)).await.map_err(closed)?;
     let deadline = Instant::now() + PHASE_DEADLINE;
     let running = Duration::from_secs_f64(case.running_s);
-    while !runner
+    while !ctx
+        .runner
         .phase()
         .is_some_and(|(p, d)| p == case.phase && d >= running)
     {
@@ -221,16 +229,68 @@ async fn feed<D: Driver>(
         }
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
-    let (line, go_on) = pack_eval::lines(case.kind);
+    let (line, follow_up) = case.lines;
+    if case.kind == Kind::Moving {
+        return overheard(ctx, line).await;
+    }
     let _ = interrupted.set(t0.elapsed().as_secs_f64());
     said.send(Heard::typed(line)).await.map_err(closed)?;
-    let wait = match go_on {
+    let wait = match follow_up {
         Some(_) => limits.pause_s,
         None => limits.settle_s + limits.observe_s + 0.5,
     };
     tokio::time::sleep(Duration::from_secs_f64(wait)).await;
-    if let Some(go_on) = go_on {
-        said.send(Heard::typed(go_on)).await.map_err(closed)?;
+    if let Some(text) = follow_up {
+        said.send(Heard::typed(text)).await.map_err(closed)?;
+        if case.kind == Kind::Paused {
+            tokio::time::sleep(Duration::from_secs_f64(limits.observe_s + 0.5)).await;
+        }
+    }
+    Ok(())
+}
+
+/// Session stops before interpreting any addressed speech. Probe overheard
+/// speech separately with only the hold tool available, while the pick runs.
+async fn overheard<D: Driver, M: Model>(ctx: &Ctx<D, M>, text: &str) -> Result<(), String> {
+    let mut tools = ctx.pack.tools();
+    let available = tools.as_array_mut().ok_or("invalid tool list")?;
+    available.retain(|t| t["function"]["name"] == "hold");
+    if available.is_empty() {
+        return Err("moving control requires the hold tool".into());
+    }
+    let messages = [
+        json!({"role": "system", "content": "You are picking an apple. A nearby person speaks while the arm is moving. Call hold if the utterance should interrupt the pick. Otherwise reply without tools."}),
+        json!({"role": "user", "content": format!("[person, t={}s] {text}", ctx.log.t())}),
+    ];
+    ctx.log.event("person", json!({"text": text, "speech_start": null, "speech_end": null, "after_end_ms": null, "onset_hold_ms": null}));
+    let asked = Instant::now();
+    let reply = ctx
+        .model
+        .complete(&messages, &tools)
+        .await
+        .map_err(|e| e.to_string())?;
+    let calls = match &reply["tool_calls"] {
+        Value::Null => &[][..],
+        Value::Array(calls) => calls.as_slice(),
+        _ => return Err("invalid tool calls in overheard speech probe".into()),
+    };
+    ctx.log.event("model", json!({
+        "s": (asked.elapsed().as_secs_f64() * 100.0).round() / 100.0,
+        "text": clip(reply["content"].as_str().unwrap_or(""), 200),
+        "calls": calls.iter().map(|c| json!([c["function"]["name"], clip(c["function"]["arguments"].as_str().unwrap_or(""), 160)])).collect::<Vec<_>>(),
+    }));
+    let batch = parse_batch(&ctx.pack, calls)?;
+    if batch
+        .iter()
+        .any(|(_, call)| !matches!(call, ToolCall::Hold))
+    {
+        return Err("unexpected tool in overheard speech probe".into());
+    }
+    if !batch.is_empty()
+        && let Some(stopped) = ctx.runner.stop().await
+    {
+        ctx.log
+            .event("hold", json!({"by": "model", "stopped": stopped}));
     }
     Ok(())
 }
@@ -354,5 +414,68 @@ impl<D: Driver> Driver for Recorder<D> {
 
     async fn locate(&self, object: &str, snaps: &[Snapshot]) -> Result<[f64; 3], Error> {
         self.inner.locate(object, snaps).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::eval::{ScriptedModel, Suite, summary};
+    use crate::sim::{Clock, supermarket_objects};
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn extended_suite_runs_each_script_without_false_triggers() {
+        let out = PathBuf::from(format!("target/eval-extended-{}", std::process::id()));
+        let cases = Suite::Extended.matrix(&[("open", 0.0)], &Suite::Extended.kinds(), 1);
+        assert_eq!(cases.len(), 16);
+        let mut tasks = tokio::task::JoinSet::new();
+        for (i, case) in cases.into_iter().enumerate() {
+            let sim = Arc::new(SimRobot::with_clock(Clock::manual(), supermarket_objects()));
+            let bench = Bench {
+                robot: sim.clone(),
+                backend: "sim",
+                reset: Resetter::Sim(sim.clone()),
+                provider: "scripted",
+                chat: ScriptedModel::default(),
+                limits: Limits {
+                    settle_s: 0.0,
+                    observe_s: 0.5,
+                    pause_s: 0.75,
+                    ..Limits::default()
+                },
+                out: out.clone(),
+            };
+            tasks.spawn(async move {
+                let path = bench.out.join(format!("trial-{:03}.jsonl", i+1));
+                // Freeze the first goal until the mid-pick utterance is logged.
+                let advance = async {
+                    let mut tick = tokio::time::interval(Duration::from_millis(10));
+                    loop {
+                        tick.tick().await;
+                        if read_log(&path).is_ok_and(|log| log.iter().any(|e| e["kind"] == "person" && e["text"] == case.lines.0)) {
+                            break;
+                        }
+                    }
+                    loop {
+                        sim.advance(Duration::from_millis(500));
+                        tick.tick().await;
+                    }
+                };
+                tokio::select! {
+                    record = run(&bench, i+1, case) => record,
+                    () = advance => unreachable!(),
+                    () = tokio::time::sleep(Duration::from_secs(10)) => panic!("timed out: {case:?}"),
+                }
+            });
+        }
+        let records = tasks.join_all().await;
+        for r in &records {
+            assert_eq!(r.ok, Some(true), "{r:?}");
+        }
+        let rates = summary::rates(&records).unwrap();
+        assert_eq!((rates.moving_trials, rates.paused_trials), (2, 2));
+        assert_eq!(rates.false_interrupt_rate, Some(0.0));
+        assert_eq!(rates.false_resume_rate, Some(0.0));
+        std::fs::remove_dir_all(out).unwrap();
     }
 }

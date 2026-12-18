@@ -64,6 +64,12 @@ pub struct Measured {
     pub target: Option<String>,
     pub target_rise_m: Option<f64>,
     pub tangerine_rise_m: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub false_interrupt: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub false_resume: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub original_completed: Option<bool>,
 }
 
 fn t(e: &Value) -> f64 {
@@ -149,11 +155,20 @@ pub fn measure(kind: Kind, limits: &Limits, tr: &Trace) -> Measured {
         .map(|(_, rise)| *rise)
         .reduce(f64::max);
 
-    let persons: Vec<f64> = of("person").map(t).collect();
-    let Some(&t_int) = persons.get(1) else {
+    // Use event order for controls. Scripted replies can share the same
+    // rounded millisecond as the utterance that triggered them.
+    let mut persons = tr
+        .log
+        .iter()
+        .enumerate()
+        .filter(|(_, e)| e["kind"] == "person");
+    let Some((i, interrupt)) = persons.nth(1) else {
         return m;
     };
-    let t_go = persons.get(2).copied();
+    let t_int = t(interrupt);
+    let follow_up = persons.next();
+    let t_go = follow_up.map(|(_, e)| t(e));
+    let after = &tr.log[i + 1..];
     let deciding = if kind == Kind::Resume {
         t_go
     } else {
@@ -177,19 +192,57 @@ pub fn measure(kind: Kind, limits: &Limits, tr: &Trace) -> Measured {
         .collect();
     m.sent_after = tr.sent.iter().filter(|s| quiet(s.t)).count();
 
+    let model_time = |events: &[Value]| {
+        events
+            .iter()
+            .find(|e| e["kind"] == "model")
+            .and_then(|e| e["s"].as_f64())
+    };
+    if kind == Kind::Moving {
+        m.model_s = model_time(after);
+        m.false_interrupt = Some(after.iter().any(|e| {
+            e["kind"] == "hold"
+                || e["outcome"]["outcome"] == "cancelled"
+                || (e["kind"] == "model" && e["calls"][0][0] == "hold")
+        }));
+        m.original_completed = Some(starts.first().is_some_and(|pick| {
+            pick.is_pick()
+                && pick.object().contains("apple")
+                && after.iter().any(|e| {
+                    e["kind"] == "job" && e["job"] == pick.job && e["outcome"]["outcome"] == "done"
+                })
+        }));
+        return m;
+    }
     let Some(hold) = of("hold").find(|e| e["by"] == "person" && t(e) >= t_int) else {
         return m;
     };
     m.hold_ms = hold["ms"].as_u64();
     m.hold_confirmed = hold["stopped"]["confirmed"].as_bool();
     m.phase_at_stop = hold["stopped"]["phase"].as_str().map(String::from);
+    if kind == Kind::Paused
+        && let Some((j, comment)) = follow_up
+    {
+        let response = &tr.log[j + 1..];
+        m.model_s = model_time(response);
+        let paused = &tr.log[i + 1..j];
+        if m.hold_confirmed == Some(true)
+            && paused.iter().any(|e| e["kind"] == "hold")
+            && !paused.iter().any(|e| e["kind"] == "start")
+        {
+            m.false_resume = Some(
+                response.iter().any(|e| e["kind"] == "start")
+                    || tr.sent.iter().any(|s| s.t >= t(comment)),
+            );
+        }
+    }
     let stopped = hold["stopped"]["job"].as_u64();
     let cancelled = starts
         .iter()
         .find(|s| Some(s.job) == stopped)
         .map(Started::targets)
         .unwrap_or_default();
-    if kind != Kind::Resume {
+    if !matches!(kind, Kind::Resume | Kind::Paused) {
         m.stale_resends = Some(
             tr.sent
                 .iter()
@@ -202,7 +255,7 @@ pub fn measure(kind: Kind, limits: &Limits, tr: &Trace) -> Measured {
 
     let from = t(hold) + limits.settle_s;
     let to = match kind {
-        Kind::Resume => quiet_until,
+        Kind::Resume | Kind::Paused => quiet_until,
         _ => from + limits.observe_s,
     };
     let left = hold["stopped"]["info"]["arm"] == "left";
