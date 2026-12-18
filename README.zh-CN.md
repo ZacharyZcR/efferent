@@ -42,7 +42,7 @@
 
 ## 实测数据
 
-以下为单次仿真记录，均用墙钟计时，不能据此比较性能。手臂运动按仿真速度进行。**确认保持**指仿真确认目标已取消，双臂转入保持。此时手臂可能还没静止。
+以下为单次仿真记录，均用墙钟计时，不能据此比较性能。手臂运动按仿真速度进行。**确认保持**指仿真确认目标已取消，双臂转入保持。此时手臂可能还没静止。（这些记录早于 2026-12-18；此后 launcher 后端的取消要等双臂静止才返回。）
 
 ### 文本注入
 
@@ -92,7 +92,7 @@ DeepSeek V4.1 Flash 通过 157/160 次，Qwen4-35B-A3B 通过 78/80 次。240 �
 
 **切换后端。** 一个小矩阵（停下和改目标 × pregrasp 和 grasp × 3 次）用同一个二进制分别跑了 launcher 后端和 DDS 后端，都是 12/12。确认保持 p50 / p90 在 launcher 上是 3 / 4 ms（停下）与 3 / 3 ms（改目标），在 DDS 上是 8 / 10 ms；DDS 这里指冻结的命令帧已发出，不是仿真确认了取消。这两组直接在仿真主机上跑，没有上面那样的 SSH 隧道，所以时间不能和上表比较。[launcher](eval/results/eval-small-launcher-20261217-091342/summary.md) · [DDS](eval/results/eval-small-dds-20261217-092358/summary.md)
 
-限定：只在仿真中（Isaac Sim，经 `unitree_sim_isaaclab`）；话语以文本注入，不含语音识别；每类一句固定中文；主机上同时跑三个仿真，约 0.26 倍实时；运行时经 SSH 隧道连仿真。**确认保持**指仿真确认取消，不是手臂物理上已静止。模型输出有随机性，每格 5 或 10 次，置信区间很宽：比例只表示“这几轮里出现的频率”，不是精确的成功概率。两个模型分开跑，不比高低。
+限定：只在仿真中（Isaac Sim，经 `unitree_sim_isaaclab`）；话语以文本注入，不含语音识别；每类一句固定中文；主机上同时跑三个仿真，约 0.26 倍实时；运行时经 SSH 隧道连仿真。**确认保持**指仿真确认取消，不是手臂物理上已静止（这些记录早于 2026-12-18，此后 launcher 后端的取消要等双臂静止才返回）。模型输出有随机性，每格 5 或 10 次，置信区间很宽：比例只表示“这几轮里出现的频率”，不是精确的成功概率。两个模型分开跑，不比高低。
 
 ## 运行
 
@@ -171,7 +171,7 @@ cargo build --release --features speech
 | AI 驱动 | Model trait 有两个驱动：兼容 OpenAI 的 chat completions 和 Anthropic Messages API（`--provider anthropic`，目前只对本机 mock 测过）。chat 驱动已在仿真剧本和打断评测中测过 DeepSeek V4.1 Flash 与自部署的 Qwen4-35B-A3B（vLLM）。会话测试用脚本化模型。尚无实时语音模型驱动。 |
 | Isaac launcher | v0.1 起的默认 `Driver` 后端。HTTP 只连本机，工具使用白名单。 |
 | 内置仿真（`--robot sim`） | 确定性，纯 Rust，不要 GPU。按 pack 选择[场景](docs/architecture.md#built-in-scenes)，可用 `--sim-scene` 加载 JSON。G1-D 模拟手臂限速、夹爪抓取和实测的底盘延迟与刹车。[UR](docs/ur.md#built-in-ur-scene) 用简化的六关节映射支持笛卡尔和关节运动。测试可注入故障：拒绝取消、机器人失联、目标状态读不到。不模拟接触物理和真实关节几何，没有相机，所以测不了视觉和抓取动力学。它检验的是运行时行为，不是技能在机器人上的效果。 |
-| 驱动一致性测试 | `src/conformance.rs` 对任意 `Driver` 跑同一组检查，并按 `capabilities.probe` 自动裁剪（停后漂移按 `probe.hold_pos` JSON Pointer 读取，未声明则显式记为跳过）：未知目标、未声明命令或读不到状态均按失败处理；取消要等保持确认后才返回且 1 s 漂移 < 2 mm；机器人忙或在刹车时拒绝冲突的启动；按 ID 取消不影响别的目标；取消未确认时锁住所有动作；机器人失联后不再发任何命令。在 `cargo test` 里对内置仿真、注入故障的内置仿真、测试 fake 以及 Python 参考外部驱动跑过；也在 URSim 上直接跑过（`tests/ur_conformance.rs`，默认忽略：4 项通过、2 项自动跳过）；还没对 Isaac launcher 或 DDS 跑过。 |
+| 驱动一致性测试 | `src/conformance.rs` 对任意 `Driver` 跑同一组检查，并按 `capabilities.probe` 自动裁剪（停后漂移按 `probe.hold_pos` JSON Pointer 读取，未声明则显式记为跳过）：未知目标、未声明命令或读不到状态均按失败处理；取消要等保持确认后才返回且 1 s 漂移 < 2 mm；机器人忙或在刹车时拒绝冲突的启动；按 ID 取消不影响别的目标；取消未确认时锁住所有动作；机器人失联后不再发任何命令。在 `cargo test` 里对内置仿真、注入故障的内置仿真、测试 fake 以及 Python 参考外部驱动跑过；也在 URSim 上直接跑过（`tests/ur_conformance.rs`，默认忽略：4 项通过、2 项自动跳过）；在 Isaac Sim 中对 launcher 后端（5 项通过、1 项跳过）和 DDS 后端（6 项通过）跑过（`tests/isaac_conformance.rs`，默认忽略；见 [docs/dds.md](docs/dds.md#conformance)）。 |
 | 外部驱动（`--robot ext`）与 UR（URSim） | 基于 stdio JSONL v1 的子进程外部驱动协议（[docs/driver-protocol.md](docs/driver-protocol.md)），采用结构化 `hello.capabilities`、`start`/`observe`、确认保持后才返回的 `cancel` 以及 `deadman_ms / 2` 心跳。Python 标准库参考驱动（`tools/drivers/fake_arm.py`）在 `cargo test` 中通过一致性与死人开关测试。Universal Robots `ur_rtde` 驱动（`tools/drivers/ur_rtde_driver.py`）只在 URSim 5.15.2（UR5，专有软件，受 UR 自己的许可条款约束）上跑过，没上过真 UR 机械臂；仅支持单臂直线运动 `moveL`（未声明的 `grip`/`drive`/`find` 均按不支持拒绝），启动时按实时位姿计算安全且 IK 有解的 `probe.start` 并声明 `hold_pos: "/tcp/pos"`；5 次移动中 `cancel`（`stopL`）确认延迟中位数 107.1 ms（99.3–126.0 ms）、停后 1 s 漂移 0.0000 mm；死人开关（`deadman_ms = 500`）在 runtime 被 `SIGKILL` 后 78.5 ms 停住、在 runtime 卡死无心跳后 670.3 ms 停住。见 [docs/ur.md](docs/ur.md)。 |
 | 宇树 DDS（`--robot dds`，可选功能 `dds`） | 动作走宇树 DDS。相机帧来自 teleimager 的 ZMQ 流（与真机同协议，`--camera teleimager:<host>`，仿真跑过一次）或 launcher。物体位置取自仿真真值；也可用视觉模式，相机几何由标定文件和驱动自己的关节状态算出（仿真里苹果 3/3、橘子 3/3）。默认只接受仿真环境（domain 1、`lo`），其余一律拒绝；只有硬件模式（`--hardware-ack`：必须审批、限速限加速度和工作空间、预检门禁，尚未在真机上运行过）才放开。[驱动报告](docs/dds.md#measured)中修复后的两次演示，同一份抓取技能都拿到了橘子。无碰撞规避。CI 每周及按需构建和测试（从源码编译 CycloneDDS 0.10.5）。见 [docs/dds.md](docs/dds.md) |
 | 视觉定位（`--objects vision`） | 头部双目找到物体，腕部相机两个视角细化位置。OWLv2 作为独立的检测进程运行（`tools/detector/`）。仿真 launcher 后端：苹果 5/5、橘子 5/5，同场景用仿真真值各 5/5。仿真里的橘子是剥了皮的，需要给样例图。DDS 后端：苹果 3/3、橘子 3/3，单次抓取约慢 2.3 倍。未在真实相机画面上跑过。见 [docs/vision.md](docs/vision.md) |

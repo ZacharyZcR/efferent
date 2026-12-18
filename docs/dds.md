@@ -97,10 +97,10 @@ Hold means the fast loop keeps sending the current setpoint; it never means it s
 `drive` turns the base in place, then drives straight (at most 0.5 m and 90° per call, 0.1 m/s, 0.3 rad/s; limits and control law in `src/base.rs`, shared with the launcher backend).
 
 - **Twist goes out only while a drive runs**, on `rt/cmd_vel_no_limit`, once per fast-loop cycle, closed loop on `rt/slamware_ros_sdk_server_node/odom`. The speed is proportional to the distance left after the predicted coast (0.14 s delay and 1.2 m/s² braking measured on the real base), so the base slows down near the goal instead of relying on the brake. Arrived within 1.5 cm / 0.02 rad and still.
-- **Every end of a drive brakes**: arrived, cancelled, preempted by a new drive or aborted, the loop sends zero velocity for 0.5 s of robot time, then nothing. A new drive starts after the brake.
+- **Every end of a drive brakes**: arrived, cancelled, preempted by a new drive or aborted, the loop sends zero velocity for 0.5 s of robot time, then nothing. A new drive that preempts a running one starts after that brake; while the base brakes, a new drive is refused.
 - **Blocked**: when over 1.5 s of robot time the base moved less than 40% of what was commanded, the goal is aborted (`blocked: …`) and the base brakes. Unit-tested only; not provoked in the simulator.
 - **Another `rt/cmd_vel_no_limit` writer** ends the drive without a brake (no fighting another sender) and refuses new drives for 2 s.
-- **Arms and base**: a drive is refused while an arm or gripper goal runs, and arm and gripper goals while the base drives. The arms are held throughout.
+- **Arms and base**: a drive is refused while an arm or gripper goal runs, and arm and gripper goals while the base drives or brakes. The arms are held throughout.
 - No odometry, or robot state lost: the drive is aborted and brakes. If the process dies, the simulator stops the base by itself after 0.3 s without a command.
 
 On 2026-12-17 (instance at about 0.3× real time, arms held by this driver): backing 15 cm ended 12.5 mm short, a return of 0.225 m 12.3 mm short, turns of ±0.3 rad 9 mrad short, all within tolerance; cancelled at 0.1 m/s, the base slid 34 mm. Arm TCPs moved at most 0.7 mm during the drives. One run.
@@ -111,7 +111,7 @@ On 2026-12-17, in `unitree_sim_isaaclab` (supermarket task, robot at the produce
 
 | | Launcher backend | DDS backend |
 |---|---|---|
-| Interrupt → hold confirmed | 3 ms | 2 ms (the frozen frame has been sent) |
+| Interrupt → hold confirmed | 3 ms (the launcher's acknowledgement; since 2026-12-18 the cancel waits for the arms to be at rest, [below](#conformance)) | 2 ms (the frozen frame has been sent) |
 | Interrupt → arm joints below 0.05 rad/s | 344 ms (from a passive `rt/lowstate` reader) | under 1 ms: the arm had barely started (below) |
 | Result | Right arm holding the tangerine (68.7 mm), tangerine lifted 0.118 m, apples not touched | Right arm holding the tangerine (68.9 mm), tangerine lifted 0.118 m, apples not touched |
 | TCP error, grasp / after lifting | 1.93 / 0.79 mm | 2.29 / 2.71 mm |
@@ -126,6 +126,40 @@ A later run (the first attempt of the DDS recording, [media/runs/20261217-083631
 The demo ran twice on the DDS backend after the fix, both picked the tangerine; the table shows the second.
 
 On 2026-12-17, the same setup (simulator instance on its own GPU, about 0.3× real time) ran once with `--camera teleimager:127.0.0.1`, the demo preceded by "look at the counter with the head camera and tell me which fruit you see". The model called `look` (head); the frame came back 0.1 s later and the model described the baskets. Packet capture on the simulator's loopback during the run: one connection to 60000 at start, one to 55555 at the `look`, no `/api/camera` request to the launcher. The rest of the demo went as above: the reach to the apple held 6 ms after the interrupt, the right arm lifted the tangerine 0.119 m, the apples were not moved.
+
+## Conformance
+
+`tests/isaac_conformance.rs` runs the driver conformance suite (`src/conformance.rs`) against both backends in Isaac Sim 6.2 (`unitree_sim_isaaclab`, supermarket task). Both tests are ignored by default and move the simulated robot:
+
+```sh
+export EFFERENT_ISAAC_URL=http://127.0.0.1:8090
+cargo test --test isaac_conformance -- --ignored --nocapture isaac_launcher
+EFFERENT_G1D_URDF=/path/to/g1_d_with_dex1_1.urdf \
+  cargo test --features dds --test isaac_conformance -- --ignored --nocapture dds_robot
+```
+
+The DDS test takes `EFFERENT_DDS_DOMAIN` (1) and `EFFERENT_DDS_IFACE` (`lo`) like `--dds-domain` / `--dds-iface`, writes its driver trace to the temporary directory, and at the end drops the driver and waits 2.5 s, so the launcher can take the arms back. The suite's clock runs in robot time: each wait is divided by the real-time factor measured on the launcher's clock just before the suite (0.26–0.29 in these runs), so the 1 s drift check spans 1 s of robot time.
+
+On 2026-12-18, in simulation only (Isaac Sim 6.2 at about 0.26–0.29× real time, the tests on the simulator's machine, arms at the launcher's home at start). Not a real robot.
+
+| Check | Launcher backend | DDS backend |
+|---|---|---|
+| `unknown_goal_fails_closed` | PASS | PASS |
+| `unsupported_command_fails_closed` | PASS | PASS |
+| `cancel_confirms_hold` | PASS: confirmed 477 / 576 ms after the cancel | PASS: 6 ms (the frozen frame has been sent) |
+| `cancel_hold_drift` (1 s robot time, < 2 mm) | PASS: 0.24 / 0.09 mm | PASS: 0.04 mm |
+| `busy_or_braking_refuses_conflicts` | PASS (declares no braking, below) | PASS: arm and drive refused while braking, the arm accepted 0.6 s of robot time later |
+| `cancel_by_id_does_not_affect_other_goals` | SKIP: the launcher runs one `move_ee` goal for both arms | PASS: the right arm kept executing while the left was cancelled |
+| Suite | 6.7 / 6.9 s, two runs | 9.9 s, one run |
+
+What the first runs found, and what changed:
+
+- **Launcher: cancel returned before the arm held.** The launcher's `cancel_goal` only marks the goal; its next control step commands the measured joints, and an arm that was moving settles under that hold. Cancelled during the probe, the left TCP moved 3.39 mm after the cancel returned (2.8 mm within 30 ms of robot time, still within about 100 ms). The launcher backend now confirms a cancel once both TCPs moved less than 0.2 mm over 50 ms of robot time (at most 1 s of robot time and 5 s of wall time, otherwise the cancel is not confirmed). That makes its hold confirmation 140–580 ms of wall time here instead of 3 ms; the eval results recorded before 2026-12-18 measured the acknowledgement.
+- **Launcher: no braking window.** The probe declared one, but nothing in the backend refused a start after a stop. After `stop_activity` the launcher sends zero velocity for about 0.2 s; a drive's cancel now returns only once the launcher reports no base command and the odometry shows the base still (below 0.01 m/s and 0.02 rad/s), so no braking outlives the cancel, and the probe declares no braking. Unit-tested; the probe's drive is cancelled before its first velocity segment, so these runs did not exercise it.
+- **Launcher: arms are not independent.** A `move_ee` goal for one arm preempts the running goal of the other (the launcher has one active goal), so the backend declares no independent probe and the check is skipped.
+- **DDS: starts waited for the brake.** An arm goal started during the post-drive brake waited for the brake to end (1.8 s of wall time) and then ran; a new drive was accepted too. Both are now refused while the base brakes, as on the built-in simulator.
+
+On DDS the probe is a straight line timed for 8.6 s of robot time on a minimum-jerk profile, so 0.4 s into it the left TCP had moved less than 1 mm: the drift check says little about stopping a fast arm there (for that, see the mid-reach cancel [above](#measured)). The conflict probe's drive ran 0.3 s of robot time before its cancel and moved the base back about 20 mm, brake included. Raw output of every run is kept outside the repository.
 
 ## Vision
 

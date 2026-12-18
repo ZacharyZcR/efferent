@@ -64,7 +64,7 @@ These are hard runtime assertions, not guidelines. Tests and the conformance sui
 ### Drivers and physical boundaries (Implemented, except where marked Planned)
 - **Loopback / simulator guards:** The launcher client only connects to loopback HTTP and restricts calls to an explicit allowlist (`PERCEPTION_TOOLS` for DDS cannot move anything). The DDS driver refuses anything other than domain 1 on `lo` unless hardware mode (`--hardware-ack`) is on; hardware mode caps joint and TCP speed and acceleration and restricts `move_ee` targets to a workspace box, all within a fixed ceiling that a limits file cannot exceed ([docs/dds.md](dds.md#hardware-mode)).
 - **Pre-flight gate (hardware mode):** No model turn happens before every [pre-flight check](#pre-flight-gate) passed; its probe motion needs terminal approval first. Hardware mode has never run on a real robot.
-- **Mutual exclusion and braking:** Arms/grippers and mobile base never run simultaneously; every end of a base drive brakes to zero velocity, and arm/gripper starts wait for the DDS brake window to finish.
+- **Mutual exclusion and braking:** Arms/grippers and mobile base never run simultaneously; every end of a base drive brakes to zero velocity. On DDS and the built-in simulator, arm, gripper and new drive starts are refused during the brake window; the launcher backend's drive cancel returns only once the base is at rest, so no brake window follows it.
 - **Conflict yield (DDS):** Another writer on `rt/lowcmd` stops commanding immediately; another writer on `rt/cmd_vel_no_limit` stops driving and clears any active brake so the driver never fights another sender.
 - **Deadman switch (Implemented, external drivers):** An external driver must stop and hold the device on its own if no heartbeat arrives from the runtime within `deadman_ms` or if `stdin` hits `EOF`, mirroring the `0.5 s` robot-time cap on launcher base segments.
 
@@ -131,7 +131,7 @@ Disabling `grippers` or `base` removes `grip` or `drive` respectively. The super
 - `busy_or_braking_refuses_conflicts` and `cancel_by_id_does_not_affect_other_goals` run when `probe.conflict` / `probe.independent` are declared and are recorded as `Skipped` otherwise.
 - Fault-injection checks verify unconfirmed-cancel lockout, missing goal status fail-closed, and zero outgoing commands after robot loss.
 
-Today it runs in `cargo test` against both built-in presets (also with injected faults on G1-D), a test fake, and the Python reference external driver, and runs directly against URSim (`tests/ur_conformance.rs`, ignored by default: 4 passed, 2 skipped); not yet against Isaac or DDS. A driver must pass this suite before it is permitted to drive real hardware.
+Today it runs in `cargo test` against both built-in presets (also with injected faults on G1-D), a test fake, and the Python reference external driver, and runs directly against URSim (`tests/ur_conformance.rs`, ignored by default: 4 passed, 2 skipped) and against the Isaac launcher and Unitree DDS backends in Isaac Sim 6.2 (`tests/isaac_conformance.rs`, ignored by default: launcher 5 passed, 1 skipped; DDS 6 passed; [docs/dds.md](dds.md#conformance)). A driver must pass this suite before it is permitted to drive real hardware.
 
 #### Pre-flight gate
 

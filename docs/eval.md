@@ -158,7 +158,7 @@ All times are wall clock on the machine running `efferent-eval`, from the sessio
 
 | Metric | From | To |
 |---|---|---|
-| `hold_ms` | the interrupt utterance | the simulator confirmed the arm goal cancelled (the `hold` event's `ms`). Not the moment the arm is physically still. |
+| `hold_ms` | the interrupt utterance | the driver confirmed the arm goal cancelled (the `hold` event's `ms`). In the runs recorded before 2026-12-18 that was the simulator's acknowledgement, not the moment the arm is physically still; since then the launcher backend confirms once both arms are at rest ([docs/dds.md](dds.md#conformance)). |
 | `replan_ms` | the deciding utterance: the interrupt (`redirect`) or "go on" (`resume`) | the next job is about to send its first command (`start` event's `since_utterance_ms`). Includes the model turn(s). Not measured for `stop` and `cancel`. |
 | `model_s` | | duration of the first model turn after the deciding utterance (HTTP request to reply), `model` event's `s`. `model_turns_s` lists every turn of the trial. |
 | `still_mm` | | the stopped arm's largest TCP displacement from its first sample in the window: from 1 s after the hold is confirmed, for 5 s (`resume`: until "go on"). TCP read with `get_ee_pose` every 250 ms; sampling starts only after the interrupt so it does not compete with the hold. |
