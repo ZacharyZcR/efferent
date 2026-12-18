@@ -2,7 +2,7 @@
 """Universal Robots e-Series / URSim external driver (stdio JSONL v1).
 
 Speaks docs/driver-protocol.md over stdin/stdout using ur_rtde
-(RTDEControlInterface + RTDEReceiveInterface).
+(RTDEControlInterface + RTDEReceiveInterface, optional RTDEIOInterface).
 
 Install ur_rtde in a virtualenv outside the repository, for example:
     python3 -m venv ~/.local/share/efferent-ur
@@ -22,6 +22,7 @@ import os
 import sys
 import threading
 import time
+from concurrent.futures import Future
 from typing import Any
 
 import rtde_control
@@ -33,6 +34,7 @@ STILL_ANG_RPS = 0.01  # 0.01 rad/s
 STILL_JOINT_RPS = 0.01  # 0.01 rad/s per joint
 MAX_JOINT_RAD = 2.0 * math.pi
 STOP_CONFIRM_TIMEOUT_S = 2.0
+GRIP_CONFIRM_TIMEOUT_S = 2.0
 REACHED_TOL_M = 0.005  # 5 mm
 REACHED_TOL_RAD = 0.005  # per joint, for move_j
 MIN_EXEC_GRACE_S = 0.08
@@ -79,6 +81,50 @@ def tcp_speed_norms(speed: list[float]) -> tuple[float, float]:
     return lin, ang
 
 
+class ToolDigitalOutput:
+    """A single latched output. Readback cannot measure jaw position or object contact."""
+
+    def __init__(self, host: str, pin: int, invert: bool, receive) -> None:
+        import rtde_io
+
+        self.io = rtde_io.RTDEIOInterface(host)
+        self.pin = pin
+        self.invert = invert
+        self.receive = receive
+        self.worker = None
+
+    def start(self, action: str) -> Future:
+        # Keep the SDK write off the watchdog and never retry an ambiguous output.
+        write = Future()
+
+        def send():
+            if not write.set_running_or_notify_cancel():
+                return
+            try:
+                level = (action == "close") != self.invert
+                if not self.io.isConnected() or not self.io.setToolDigitalOut(self.pin, level):
+                    raise RuntimeError("tool output rejected")
+                write.set_result(None)
+            except Exception as exc:
+                write.set_exception(exc)
+
+        self.worker = threading.Thread(target=send, daemon=True)
+        try:
+            self.worker.start()
+        except RuntimeError as exc:
+            write.set_exception(exc)
+        return write
+
+    def disconnect(self) -> None:
+        if self.worker is None or not self.worker.is_alive():
+            self.io.disconnect()
+
+    def state(self) -> dict[str, Any]:
+        bits = self.receive.getActualDigitalOutputBits()
+        level = bool(bits & (1 << (16 + self.pin)))
+        return {"open": level == self.invert, "holding": None}
+
+
 class UrRtdeDriver:
     def __init__(
         self,
@@ -92,6 +138,8 @@ class UrRtdeDriver:
         stop_joint_decel: float,
         disable_remote_check: bool,
         state_file: str | None,
+        gripper_pin: int | None = None,
+        gripper_invert: bool = False,
     ) -> None:
         self.host = host
         self.deadman_ms = deadman_ms
@@ -108,6 +156,11 @@ class UrRtdeDriver:
         if disable_remote_check:
             flags |= rtde_control.RTDEControlInterface.FLAG_DISABLE_REMOTE_CONTROL_CHECK
         self.rtde_c = rtde_control.RTDEControlInterface(host, -1.0, flags)
+
+        self.gripper = None
+        self.gripper_fault: str | None = None
+        if gripper_pin is not None:
+            self.gripper = ToolDigitalOutput(host, gripper_pin, gripper_invert, self.rtde_r)
 
         self.lock = threading.Lock()
         self.stop_event = threading.Event()
@@ -177,12 +230,42 @@ class UrRtdeDriver:
         self.stop_reason = reason
         return True, f"{reason}: {name} confirmed still"
 
+    def _refresh_grip_locked(self, goal: dict[str, Any]) -> None:
+        active = self.active
+        write = active["write"]
+        try:
+            err = self._check_controller_locked()
+            if err:
+                raise RuntimeError(err)
+            if time.monotonic() - active["started_at"] >= GRIP_CONFIRM_TIMEOUT_S:
+                raise RuntimeError("tool output confirmation timed out")
+            if not write.done():
+                return
+            write.result()  # propagate any SDK failure
+            # Require a fresh sample even if the requested bit was already set.
+            timestamp = self.rtde_r.getTimestamp()
+            if not timestamp > active.setdefault("written_at", timestamp):
+                return
+            state = self.gripper.state()
+            if state["open"] != (active["target"] == "open"):
+                return
+            goal.update(status="succeeded", result=state, message="tool output confirmed")
+        except Exception as exc:
+            write.cancel()
+            self.gripper_fault = f"grip: {exc}. Restart driver"
+            goal.update(status="aborted", message=self.gripper_fault)
+        self.active = None
+        self._write_state_file_locked()
+
     def _refresh_active_locked(self) -> None:
         if self.active is None:
             return
         gid = self.active["goal"]
         target = self.active["target"]
         g = self.goals[gid]
+        if self.active["command"] == "grip":
+            self._refresh_grip_locked(g)
+            return
         try:
             pose = list(self.rtde_r.getActualTCPPose())
             q = list(self.rtde_r.getActualQ())
@@ -228,6 +311,8 @@ class UrRtdeDriver:
     def _check_controller_locked(self) -> str | None:
         if self.deadman_tripped:
             return "deadman tripped: restart driver"
+        if self.gripper_fault:
+            return self.gripper_fault
         if not self.rtde_r.isConnected() or not self.rtde_c.isConnected():
             return "RTDE disconnected"
         robot_mode = int(self.rtde_r.getRobotMode())
@@ -241,19 +326,27 @@ class UrRtdeDriver:
     def run_watchdog(self) -> None:
         while not self.stop_event.is_set():
             time.sleep(WATCHDOG_POLL_S)
-            now = time.monotonic()
             with self.lock:
-                if not self.deadman_tripped and (now - self.last_rx) * 1000.0 >= self.deadman_ms:
-                    self.deadman_tripped = True
-                    ok, msg = self._stop_and_confirm_locked("deadman timeout")
-                    if self.active is not None:
-                        gid = self.active["goal"]
-                        self.goals[gid]["status"] = "aborted"
-                        self.goals[gid]["message"] = msg if ok else f"deadman timeout ({msg})"
-                        self.active = None
-                    self._write_state_file_locked("deadman timeout")
-                else:
-                    self._refresh_active_locked()
+                self._watchdog_tick_locked()
+
+    def _watchdog_tick_locked(self) -> None:
+        if self.deadman_tripped:
+            return
+        if (time.monotonic() - self.last_rx) * 1000.0 < self.deadman_ms:
+            self._refresh_active_locked()
+            return
+        self._abort_locked("deadman timeout")
+
+    def _abort_locked(self, reason: str) -> None:
+        self.deadman_tripped = True
+        if self.active is not None and self.active["command"] == "grip":
+            self.active["write"].cancel()
+        ok, msg = self._stop_and_confirm_locked(reason)
+        if self.active is not None:
+            goal = self.goals[self.active["goal"]]
+            goal.update(status="aborted", message=msg if ok else f"{reason} ({msg})")
+            self.active = None
+        self._write_state_file_locked(reason)
 
     def compute_probe(self) -> dict[str, Any] | None:
         """Compute a safe, IK-feasible conformance probe target relative to the current TCP pose."""
@@ -332,19 +425,22 @@ class UrRtdeDriver:
             return [], "target outside UR joint safety limits"
         return q, None
 
-    def _start_locked(self, req_id: int, command: str, target: list[float]) -> dict[str, Any]:
+    def _start_locked(self, req_id: int, command: str, target: list[float] | str) -> dict[str, Any]:
         if self.active is not None:
+            if command == "grip" or self.active["command"] == "grip":
+                return {"id": req_id, "error": "arm or gripper busy"}
             old_id = self.active["goal"]
             self.goals[old_id]["status"] = "preempted"
             self.goals[old_id]["message"] = f"preempted by a newer {command} goal"
             self.active = None
 
-        if command == "move_ee":
-            ok = self.rtde_c.moveL(target, self.speed, self.accel, True)
-        else:
-            ok = self.rtde_c.moveJ(target, self.joint_speed, self.joint_accel, True)
-        if not ok:
-            return {"id": req_id, "error": f"{command}: RTDE rejected the command"}
+        if command != "grip":
+            if command == "move_ee":
+                ok = self.rtde_c.moveL(target, self.speed, self.accel, True)
+            else:
+                ok = self.rtde_c.moveJ(target, self.joint_speed, self.joint_accel, True)
+            if not ok:
+                return {"id": req_id, "error": f"{command}: RTDE rejected the command"}
 
         gid = f"ur-{self.next_goal}"
         self.next_goal += 1
@@ -360,6 +456,8 @@ class UrRtdeDriver:
             "target": target,
             "started_at": time.monotonic(),
         }
+        if command == "grip":
+            self.active["write"] = self.gripper.start(target)
         self._write_state_file_locked()
         return {"id": req_id, "goal_id": gid}
 
@@ -393,31 +491,35 @@ class UrRtdeDriver:
                         "quat_xyzw": [round(v, 5) for v in quat],
                         "rotvec": [round(v, 5) for v in pose[3:6]],
                     }
-                    return {
-                        "id": req_id,
-                        "data": {
-                            "tcp": tcp_state,
-                            "tcp_speed": [round(v, 5) for v in spd],
-                            "q": [round(v, 5) for v in q],
-                            "robot_mode": int(self.rtde_r.getRobotMode()),
-                            "safety_mode": int(self.rtde_r.getSafetyMode()),
-                        },
+                    data = {
+                        "tcp": tcp_state,
+                        "tcp_speed": [round(v, 5) for v in spd],
+                        "q": [round(v, 5) for v in q],
+                        "robot_mode": int(self.rtde_r.getRobotMode()),
+                        "safety_mode": int(self.rtde_r.getSafetyMode()),
                     }
+                    if self.gripper:
+                        try:
+                            data["gripper"] = self.gripper.state()
+                        except Exception as exc:
+                            return {"id": req_id, "error": f"grip readback: {exc}"}
+                    return {"id": req_id, "data": data}
                 return {"id": req_id, "error": f"unsupported observation: {what}"}
 
             if op == "start":
                 command = req.get("command")
                 cargs = req.get("args")
-                if command not in ("move_ee", "move_j"):
-                    return {
-                        "id": req_id,
-                        "error": f"unsupported command: {command} (UR e-Series supports move_ee, move_j)",
-                    }
+                if command not in ("move_ee", "move_j") and not (command == "grip" and self.gripper):
+                    return {"id": req_id, "error": f"unsupported command: {command}"}
                 if not isinstance(cargs, dict):
                     return {"id": req_id, "error": f"{command}: args must be an object"}
                 err = self._check_controller_locked()
                 if err:
                     return {"id": req_id, "error": err}
+                if command == "grip":
+                    if set(cargs) != {"action"} or cargs["action"] not in ("open", "close"):
+                        return {"id": req_id, "error": "grip: expected only action (open or close)"}
+                    return self._start_locked(req_id, command, cargs["action"])
                 if command == "move_ee":
                     target, err = self._ee_target_locked(cargs)
                 else:
@@ -446,10 +548,17 @@ class UrRtdeDriver:
                     return {"id": req_id, "error": f"unknown goal {gid}"}
                 self._refresh_active_locked()
                 g = self.goals[gid]
+                if self.gripper_fault:
+                    return {"id": req_id, "error": self.gripper_fault}
                 if self.active is not None and self.active["goal"] == gid:
-                    ok, msg = self._stop_and_confirm_locked("canceled")
-                    if not ok:
-                        return {"id": req_id, "error": msg}
+                    if self.active["command"] == "grip":
+                        if not self.active["write"].cancel():
+                            return {"id": req_id, "error": "tool output not confirmed"}
+                        msg = "canceled before tool output write"
+                    else:
+                        ok, msg = self._stop_and_confirm_locked("canceled")
+                        if not ok:
+                            return {"id": req_id, "error": msg}
                     g["status"] = "canceled"
                     g["message"] = msg
                     self.active = None
@@ -460,18 +569,13 @@ class UrRtdeDriver:
 
     def on_eof(self) -> None:
         with self.lock:
-            self.deadman_tripped = True
-            ok, msg = self._stop_and_confirm_locked("runtime disconnected (eof)")
-            if self.active is not None:
-                gid = self.active["goal"]
-                self.goals[gid]["status"] = "aborted"
-                self.goals[gid]["message"] = msg if ok else f"eof ({msg})"
-                self.active = None
-            self._write_state_file_locked("runtime disconnected (eof)")
+            self._abort_locked("runtime disconnected (eof)")
         self.stop_event.set()
         try:
             self.rtde_c.disconnect()
             self.rtde_r.disconnect()
+            if self.gripper:
+                self.gripper.disconnect()
         except Exception:
             pass
 
@@ -497,7 +601,12 @@ def main() -> int:
         help="Allow Local control mode (convenient for URSim; use Remote Control on real robots)",
     )
     parser.add_argument("--state-file", type=str, default=None, help="Optional status JSON path")
+    parser.add_argument("--gripper", choices=("none", "tool-do"), default="none")
+    parser.add_argument("--gripper-pin", type=int, choices=(0, 1), help="Tool DO pin (default 0)")
+    parser.add_argument("--gripper-invert", action="store_true", help="Use a low output for close")
     args = parser.parse_args()
+    if args.gripper == "none" and (args.gripper_pin is not None or args.gripper_invert):
+        parser.error("--gripper-pin and --gripper-invert require --gripper tool-do")
 
     driver = UrRtdeDriver(
         host=args.host,
@@ -510,10 +619,18 @@ def main() -> int:
         stop_joint_decel=args.stop_joint_decel,
         disable_remote_check=args.disable_remote_check,
         state_file=args.state_file,
+        gripper_pin=(args.gripper_pin or 0) if args.gripper == "tool-do" else None,
+        gripper_invert=args.gripper_invert,
     )
     watchdog = threading.Thread(target=driver.run_watchdog, daemon=True)
     watchdog.start()
 
+    commands = [
+        {"name": "move_ee", "resumable": True},
+        {"name": "move_j", "resumable": True},
+    ]
+    if driver.gripper:
+        commands.append({"name": "grip", "resumable": False, "result_key": "gripper"})
     emit(
         {
             "op": "hello",
@@ -522,10 +639,7 @@ def main() -> int:
             "robot": "ur-e-series",
             "deadman_ms": args.deadman_ms,
             "capabilities": {
-                "commands": [
-                    {"name": "move_ee", "resumable": True},
-                    {"name": "move_j", "resumable": True},
-                ],
+                "commands": commands,
                 "observations": ["state"],
                 "probe": driver.compute_probe(),
             },
