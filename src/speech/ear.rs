@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use serde_json::json;
 use sherpa_onnx::{
     OfflineModelConfig, OfflineParaformerModelConfig, OfflineRecognizer, OfflineRecognizerConfig,
-    SileroVadModelConfig, SpeechSegment, VadModelConfig, VoiceActivityDetector,
+    SileroVadModelConfig, VadModelConfig, VoiceActivityDetector,
 };
 use tokio::sync::mpsc;
 
@@ -65,9 +65,57 @@ impl Default for EarConfig {
     }
 }
 
+/// Finds where speech starts and ends: Silero VAD, or a stand-in in tests.
+pub trait Vad: Send {
+    fn accept(&mut self, samples: &[f32]);
+    /// Whether a voice is present now.
+    fn detected(&self) -> bool;
+    /// Close a segment still open.
+    fn flush(&mut self);
+    /// The next finished segment: the index of its first sample, and its samples.
+    fn segment(&mut self) -> Option<(i64, Vec<f32>)>;
+}
+
+/// Recognises one utterance: Paraformer, or a stand-in in tests.
+pub trait Asr: Send {
+    fn recognise(&self, samples: &[f32]) -> String;
+}
+
+impl Vad for VoiceActivityDetector {
+    fn accept(&mut self, samples: &[f32]) {
+        self.accept_waveform(samples);
+    }
+
+    fn detected(&self) -> bool {
+        VoiceActivityDetector::detected(self)
+    }
+
+    fn flush(&mut self) {
+        VoiceActivityDetector::flush(self);
+    }
+
+    fn segment(&mut self) -> Option<(i64, Vec<f32>)> {
+        let segment = self.front()?;
+        self.pop();
+        Some((segment.start(), segment.samples().to_vec()))
+    }
+}
+
+impl Asr for OfflineRecognizer {
+    fn recognise(&self, samples: &[f32]) -> String {
+        let stream = self.create_stream();
+        stream.accept_waveform(RATE, samples);
+        self.decode(&stream);
+        stream
+            .get_result()
+            .map(|r| r.text.trim().to_string())
+            .unwrap_or_default()
+    }
+}
+
 pub struct Ear {
-    vad: VoiceActivityDetector,
-    asr: OfflineRecognizer,
+    vad: Box<dyn Vad>,
+    asr: Box<dyn Asr>,
     config: EarConfig,
     spoken: Spoken,
     log: Arc<Log>,
@@ -113,7 +161,18 @@ impl Ear {
             ..OfflineRecognizerConfig::default()
         };
         let asr = OfflineRecognizer::create(&asr).ok_or("cannot load the recognition model")?;
-        Ok(Ear {
+        Ok(Ear::with(Box::new(vad), Box::new(asr), config, spoken, log))
+    }
+
+    /// An ear on other voice activity and recognition backends.
+    pub fn with(
+        vad: Box<dyn Vad>,
+        asr: Box<dyn Asr>,
+        config: EarConfig,
+        spoken: Spoken,
+        log: Arc<Log>,
+    ) -> Ear {
+        Ear {
             vad,
             asr,
             config,
@@ -123,14 +182,14 @@ impl Ear {
             last: Instant::now(),
             in_voice: false,
             onset_sent: false,
-        })
+        }
     }
 
     /// Hear 16 kHz mono samples whose last sample arrived at `at`.
     pub fn hear(&mut self, samples: &[f32], at: Instant) -> Vec<Heard> {
         self.total += samples.len() as i64;
         self.last = at;
-        self.vad.accept_waveform(samples);
+        self.vad.accept(samples);
         let mut heard = Vec::new();
         if self.vad.detected() && !self.in_voice {
             self.in_voice = true;
@@ -159,25 +218,18 @@ impl Ear {
     }
 
     fn drain(&mut self, heard: &mut Vec<Heard>) {
-        while let Some(segment) = self.vad.front() {
-            self.vad.pop();
-            heard.extend(self.recognise(&segment));
+        while let Some((start, samples)) = self.vad.segment() {
+            heard.extend(self.recognise(start, &samples));
             self.in_voice = false;
             self.onset_sent = false;
         }
     }
 
-    fn recognise(&self, segment: &SpeechSegment) -> Option<Heard> {
-        let started = self.time(segment.start());
-        let ended = self.time(segment.start() + i64::from(segment.n()));
+    fn recognise(&self, start: i64, samples: &[f32]) -> Option<Heard> {
+        let started = self.time(start);
+        let ended = self.time(start + samples.len() as i64);
         let asked = Instant::now();
-        let stream = self.asr.create_stream();
-        stream.accept_waveform(RATE, segment.samples());
-        self.asr.decode(&stream);
-        let text = stream
-            .get_result()
-            .map(|r| r.text.trim().to_string())
-            .unwrap_or_default();
+        let text = self.asr.recognise(samples);
         let dropped = if self.onset_sent {
             None // an onset was sent for this utterance; it must be closed
         } else {
