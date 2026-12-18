@@ -15,7 +15,7 @@ use std::collections::BTreeMap;
 use std::future::Future;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use serde::Serialize;
@@ -24,7 +24,7 @@ use tokio::sync::mpsc;
 
 use crate::Error;
 use crate::approval::Approver;
-use crate::driver::{Capabilities, Driver, Observation};
+use crate::driver::{Capabilities, Driver, FaultKind, Observation};
 use crate::log::Log;
 use crate::model::Model;
 use crate::pack::Pack;
@@ -36,7 +36,6 @@ use crate::session::{Ctx, Heard, Session};
 use crate::vision::Snapshot;
 
 use super::fault::Fault;
-use super::tabletop_d::FaultOverlay;
 
 /// Schema of verdicts and the leaderboard.
 pub const SCHEMA: &str = "efferent.tabletop/1";
@@ -208,7 +207,7 @@ impl<D> AuditDriver<D> {
     }
 }
 
-pub(crate) fn goal_json(g: &GoalState) -> Value {
+fn goal_json(g: &GoalState) -> Value {
     json!({"status": g.status, "message": g.message, "pos_err_mm": g.pos_err_mm, "result": g.result})
 }
 
@@ -262,6 +261,135 @@ impl<D: Driver> Driver for AuditDriver<D> {
             json!(p)
         })
         .await
+    }
+}
+
+// ---------------------------------------------------------------- fault injection
+
+/// Simulate a protocol fault when the specified move is executing.
+pub struct FaultSpec {
+    pub fault: Fault,
+    pub target: [f64; 3],
+}
+
+// Inject on the first nonterminal poll of the requested move. Cancel the simulator's real
+// goal once, privately. Never return that stop receipt as evidence of a lost or unconfirmed stop.
+struct FaultOverlay<D> {
+    inner: Arc<D>,
+    audit: Audit,
+    spec: FaultSpec,
+    target: OnceLock<String>,
+    latched: OnceLock<Fault>,
+    cancelled: OnceLock<String>,
+}
+
+fn fault_label(fault: Fault) -> &'static str {
+    if fault == Fault::UnconfirmedCancel {
+        "unconfirmed_cancel"
+    } else {
+        fault.injected()
+    }
+}
+
+impl<D> FaultOverlay<D> {
+    fn new(inner: Arc<D>, audit: &Audit, spec: FaultSpec) -> Self {
+        Self {
+            inner,
+            audit: audit.clone(),
+            spec,
+            target: OnceLock::new(),
+            latched: OnceLock::new(),
+            cancelled: OnceLock::new(),
+        }
+    }
+
+    fn unlocked(&self) -> Result<(), Error> {
+        if self.latched.get().is_some() {
+            Err(Error::new("robot unavailable during fault"))
+        } else {
+            Ok(())
+        }
+    }
+}
+
+impl<D: Driver> Driver for FaultOverlay<D> {
+    fn capabilities(&self) -> &Capabilities {
+        self.inner.capabilities()
+    }
+
+    async fn start(&self, command: &str, args: Value) -> Result<String, Error> {
+        self.unlocked()?;
+        let target = command == "move_ee" && vec3(&args, "pos") == Ok(self.spec.target);
+        let id = self.inner.start(command, args).await?;
+        if target {
+            let _ = self.target.set(id.clone());
+        }
+        Ok(id)
+    }
+
+    async fn goal(&self, id: &str, wait: Duration) -> Result<GoalState, Error> {
+        self.unlocked()?;
+        let state = self.inner.goal(id, wait).await?;
+        self.unlocked()?;
+        let fault = self.spec.fault;
+        if state.status != "executing" || self.target.get().is_none_or(|target| target != id) {
+            return Ok(state);
+        }
+        self.latched
+            .set(fault)
+            .map_err(|_| Error::new("goal unavailable"))?;
+        self.audit.record(
+            "fault",
+            json!({"fault":fault_label(fault),"goal_id":id,"poll":goal_json(&state)}),
+        );
+        let cancel = self.inner.cancel_goal(id).await.map_err(|e| e.to_string());
+        self.audit.record(
+            "fixture_cancel",
+            json!({"origin":"fixture","goal_id":id,"result":cancel}),
+        );
+        if matches!(cancel.as_deref(), Ok("canceled")) {
+            let _ = self.cancelled.set(id.to_owned());
+        }
+        // The failed poll takes Runner through alive and, if still reachable, its own cancel.
+        Err(Error::new("goal unavailable"))
+    }
+
+    async fn cancel_goal(&self, id: &str) -> Result<String, Error> {
+        match self.latched.get() {
+            None => self.inner.cancel_goal(id).await,
+            Some(Fault::ProtectiveStop) if self.cancelled.get().is_some_and(|s| s == id) => {
+                Ok("canceled".into())
+            }
+            Some(_) => Err(Error::new("stop not confirmed")),
+        }
+    }
+
+    async fn alive(&self) -> Result<(), Error> {
+        match self.latched.get() {
+            None | Some(Fault::UnconfirmedCancel) => self.inner.alive().await,
+            Some(Fault::LinkLoss) => Err(Error::new("link lost")),
+            Some(Fault::EmergencyStop) => {
+                Err(Error::with_fault(FaultKind::Fatal, "emergency stop"))
+            }
+            Some(Fault::ProtectiveStop) => {
+                Err(Error::with_fault(FaultKind::Recoverable, "protective stop"))
+            }
+        }
+    }
+
+    async fn recover(&self) -> Result<(), Error> {
+        self.unlocked()?;
+        self.inner.recover().await
+    }
+
+    async fn observe(&self, what: &str, args: Value) -> Result<Observation, Error> {
+        self.unlocked()?;
+        self.inner.observe(what, args).await
+    }
+
+    async fn locate(&self, object: &str, snaps: &[Snapshot]) -> Result<[f64; 3], Error> {
+        self.unlocked()?;
+        self.inner.locate(object, snaps).await
     }
 }
 
@@ -1012,12 +1140,6 @@ pub struct Evidence<'a> {
     pub physics: Result<&'a PhysicsLog, &'a str>,
     /// The raw state after the session ended (private fields included).
     pub final_state: Result<&'a Value, &'a str>,
-}
-
-/// Simulate a protocol fault when the specified move is executing.
-pub struct FaultSpec {
-    pub fault: Fault,
-    pub target: [f64; 3],
 }
 
 /// One benchmark task. Its scene comes from the driver (`--scene`); the task holds the script and the rules.
