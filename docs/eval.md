@@ -1,6 +1,6 @@
 # Interrupt evaluation
 
-`efferent-eval` runs a real session against a simulator, injects text during motion and scores the session log, driver commands and measured state. Choose `--pack g1d` (default, supermarket pick) or `--pack ur` (single-arm linear move). Both use the same interrupt driver and summary table.
+`efferent-eval` runs a real session against a simulator, injects text during motion and scores the session log, driver commands and measured state. Choose `--pack g1d` (default, supermarket pick) or `--pack ur` (single-arm linear move). Both use the same interrupt driver and summary table. The Tabletop Benchmark (`--pack tabletop`) has its own tasks and scoring: [benchmark-v1.md](benchmark-v1.md).
 
 ## UR interrupt matrix
 

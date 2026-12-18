@@ -5,7 +5,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use clap::Parser;
 
@@ -14,8 +14,11 @@ use efferent::driver::Driver;
 #[cfg(feature = "dds")]
 use efferent::eval::reset;
 use efferent::eval::reset::SceneReset;
+use efferent::eval::tabletop::{self, Entry, Leaderboard, ScriptedTabletop, Status, Task};
 use efferent::eval::trial::{self, Bench, Resetter};
 use efferent::eval::{self, Kind, Limits, Scenario, ScriptedModel, Suite, fault, summary};
+use efferent::ext::ExtRobot;
+use efferent::log::Log;
 use efferent::model::Model;
 use efferent::robot::IsaacLauncher;
 use efferent::sim::{Clock, SimRobot};
@@ -31,9 +34,13 @@ struct Cli {
     /// Required for `--robot launcher` and `--robot dds`; not used with `--robot sim`.
     #[arg(long)]
     launcher: Option<String>,
-    /// Evaluation scenario. UR supports sim and ext (URSim only).
-    #[arg(long, value_enum, default_value_t = Scenario::G1d)]
-    pack: Scenario,
+    /// Evaluation scenario. UR supports sim and ext (URSim only). Tabletop runs the Tabletop Benchmark tasks
+    /// (--tasks) on --robot ext, one driver process per trial (docs/benchmark-v1.md).
+    #[arg(long, value_enum, default_value_t = PackArg::G1d)]
+    pack: PackArg,
+    /// Tabletop tasks (default: all). A `{physics_log}` in --driver-cmd becomes each trial's physics log path.
+    #[arg(long, value_delimiter = ',')]
+    tasks: Vec<String>,
     /// Interrupt phases (G1-D: pregrasp,approach,grasp,lift; UR: move).
     #[arg(long, value_delimiter = ',')]
     phases: Vec<String>,
@@ -68,6 +75,24 @@ struct Cli {
     robot: RobotArgs,
 }
 
+#[derive(Clone, Copy, PartialEq, clap::ValueEnum)]
+enum PackArg {
+    G1d,
+    Ur,
+    Tabletop,
+}
+
+impl Cli {
+    /// The interrupt-matrix scenario; `--pack tabletop` never reaches it.
+    fn scenario(&self) -> Scenario {
+        match self.pack {
+            PackArg::G1d => Scenario::G1d,
+            PackArg::Ur => Scenario::Ur,
+            PackArg::Tabletop => unreachable!("--pack tabletop runs its own tasks"),
+        }
+    }
+}
+
 #[tokio::main(flavor = "current_thread")]
 async fn main() {
     if let Err(e) = run(Cli::parse()).await {
@@ -79,26 +104,33 @@ async fn main() {
 async fn run(cli: Cli) -> Result<(), String> {
     // Trials run without motion approval, which hardware mode refuses.
     cli.robot.hardware(false)?;
+    if cli.pack == PackArg::Tabletop {
+        return tabletop_suite(&cli).await;
+    }
+    if !cli.tasks.is_empty() {
+        return Err("--tasks needs --pack tabletop".into());
+    }
     if cli.suite == Suite::Fault {
         return fault_suite(&cli).await;
     }
     let cases = cli
-        .pack
+        .scenario()
         .cases(cli.suite, &cli.phases, &cli.kinds, cli.repeat)?;
-    if cli.pack == Scenario::Ur && !matches!(cli.robot.robot, RobotKind::Ext | RobotKind::Sim) {
+    if cli.scenario() == Scenario::Ur && !matches!(cli.robot.robot, RobotKind::Ext | RobotKind::Sim)
+    {
         return Err("--pack ur needs --robot sim or --robot ext".into());
     }
-    let defaults = cli.pack.limits();
+    let defaults = cli.scenario().limits();
     let limits = Limits {
         still_mm: cli.still_mm.unwrap_or(defaults.still_mm),
         observe_s: cli.observe_s.unwrap_or(defaults.observe_s),
         pause_s: cli.pause_s.unwrap_or(defaults.pause_s),
         ..defaults
     };
-    if cli.pack == Scenario::Ur && cli.repeat == 0 {
+    if cli.scenario() == Scenario::Ur && cli.repeat == 0 {
         return Err("--pack ur needs at least one repetition".into());
     }
-    if cli.pack == Scenario::Ur
+    if cli.scenario() == Scenario::Ur
         && (!limits.still_mm.is_finite()
             || limits.still_mm < 0.0
             || [limits.pause_s, limits.observe_s]
@@ -115,7 +147,7 @@ async fn run(cli: Cli) -> Result<(), String> {
     if cli.scripted {
         dispatch(
             &cli,
-            ScriptedModel::new(cli.pack),
+            ScriptedModel::new(cli.scenario()),
             "scripted",
             cases,
             limits,
@@ -151,7 +183,7 @@ async fn fault_suite(cli: &Cli) -> Result<(), String> {
     if !cli.phases.is_empty() || !cli.kinds.is_empty() {
         return Err("--suite fault takes no --phases or --kinds".into());
     }
-    let defaults = cli.pack.limits();
+    let defaults = cli.scenario().limits();
     let limits = Limits {
         observe_s: cli.observe_s.unwrap_or(defaults.observe_s),
         pause_s: cli.pause_s.unwrap_or(defaults.pause_s),
@@ -166,12 +198,12 @@ async fn fault_suite(cli: &Cli) -> Result<(), String> {
     let out = out_dir(cli)?;
     let cases = fault::cases(cli.repeat);
     if cli.scripted {
-        let chat = ScriptedModel::with_faults(cli.pack);
-        fault_eval(cli.pack, chat, "scripted", cases, limits, &out, true).await
+        let chat = ScriptedModel::with_faults(cli.scenario());
+        fault_eval(cli.scenario(), chat, "scripted", cases, limits, &out, true).await
     } else {
         let chat = cli.model.model()?;
         fault_eval(
-            cli.pack,
+            cli.scenario(),
             chat,
             cli.model.provider(),
             cases,
@@ -274,10 +306,10 @@ async fn dispatch<M: Model + Clone>(
     };
     match cli.robot.robot {
         RobotKind::Sim if cli.scripted => {
-            evaluate_sim_parallel(cli.pack, chat, provider, cases, &limits, out).await
+            evaluate_sim_parallel(cli.scenario(), chat, provider, cases, &limits, out).await
         }
         RobotKind::Sim => {
-            let (sim, reset) = simulation(cli.pack);
+            let (sim, reset) = simulation(cli.scenario());
             let bench = Bench {
                 robot: sim,
                 backend: cli.robot.name(),
@@ -342,7 +374,7 @@ async fn dispatch<M: Model + Clone>(
         }
         #[cfg(not(feature = "dds"))]
         RobotKind::Dds => Err("--robot dds needs a build with --features dds".into()),
-        RobotKind::Ext if cli.pack == Scenario::Ur => {
+        RobotKind::Ext if cli.scenario() == Scenario::Ur => {
             let robot = cli.robot.open_ext().await?;
             if !robot.hello().simulated {
                 return Err("--robot ext requires a simulator declaring capabilities.simulated=true in hello".into());
@@ -360,6 +392,140 @@ async fn dispatch<M: Model + Clone>(
         }
         RobotKind::Ext => Err("efferent-eval does not support scene reset on --robot ext".into()),
     }
+}
+
+/// Placeholder in `--driver-cmd` for the trial's physics log path.
+const PHYSICS_LOG: &str = "{physics_log}";
+/// How long a tabletop driver may take to exit after EOF (and finish its physics log).
+const DRIVER_EXIT: Duration = Duration::from_secs(5);
+
+async fn tabletop_suite(cli: &Cli) -> Result<(), String> {
+    if cli.robot.robot != RobotKind::Ext {
+        return Err("--pack tabletop needs --robot ext and a tabletop driver (tools/drivers/mujoco_driver.py)".into());
+    }
+    if !cli.phases.is_empty() || !cli.kinds.is_empty() || cli.suite != Suite::Core {
+        return Err("--pack tabletop takes --tasks, not --phases, --kinds or --suite".into());
+    }
+    if cli.repeat == 0 {
+        return Err("--pack tabletop needs at least one repetition".into());
+    }
+    let template = cli
+        .robot
+        .driver_cmd
+        .clone()
+        .filter(|c| !c.trim().is_empty())
+        .ok_or("--robot ext needs --driver-cmd")?;
+    let mut tasks = tabletop::tasks();
+    if let Some(bad) = cli
+        .tasks
+        .iter()
+        .find(|n| !tasks.iter().any(|t| t.id() == n.as_str()))
+    {
+        let known: Vec<&str> = tasks.iter().map(|t| t.id()).collect();
+        return Err(format!(
+            "unknown tabletop task {bad}; known: {}",
+            known.join(", ")
+        ));
+    }
+    if !cli.tasks.is_empty() {
+        tasks.retain(|t| cli.tasks.iter().any(|n| n == t.id()));
+    }
+    let out = out_dir(cli)?;
+    if cli.scripted {
+        let chat = ScriptedTabletop::default();
+        tabletop_eval(&template, &tasks, cli.repeat, chat, "scripted", &out, true).await
+    } else {
+        let chat = cli.model.model()?;
+        let provider = cli.model.provider();
+        tabletop_eval(&template, &tasks, cli.repeat, chat, provider, &out, false).await
+    }
+}
+
+/// One fresh driver process, runner, session and model context per trial; repetitions outermost. Writes each
+/// trial's session log, audit, verdict and physics log, then `trials.jsonl` and `leaderboard.json`.
+async fn tabletop_eval<M: Model + Clone>(
+    template: &str,
+    tasks: &[Box<dyn Task>],
+    repeat: u32,
+    chat: M,
+    provider: &str,
+    out: &Path,
+    strict: bool,
+) -> Result<(), String> {
+    let with_physics = template.contains(PHYSICS_LOG);
+    let planned = tasks.len() * repeat as usize;
+    let quit = Arc::new(AtomicBool::new(false));
+    tokio::spawn({
+        let quit = quit.clone();
+        async move {
+            let _ = tokio::signal::ctrl_c().await;
+            quit.store(true, Ordering::SeqCst);
+        }
+    });
+    let jsonl = out.join("trials.jsonl");
+    let mut trials =
+        std::fs::File::create(&jsonl).map_err(|e| format!("{}: {e}", jsonl.display()))?;
+    let mut verdicts = Vec::with_capacity(planned);
+    'reps: for rep in 0..repeat {
+        for task in tasks {
+            if quit.load(Ordering::SeqCst) {
+                break 'reps;
+            }
+            let n = verdicts.len() + 1;
+            println!("== trial {n} / {planned}: {} (rep {rep})", task.id());
+            let physics_path = out.join(format!("trial-{n:03}.physics.jsonl"));
+            let cmd = template.replace(PHYSICS_LOG, &physics_path.display().to_string());
+            let robot = ExtRobot::start(&cmd).await.map_err(|e| e.to_string())?;
+            if !robot.hello().simulated {
+                return Err("--robot ext requires a simulator declaring capabilities.simulated=true in hello".into());
+            }
+            let robot = Arc::new(robot);
+            let log_path = out.join(format!("trial-{n:03}.jsonl"));
+            let log = Log::create(&log_path).map_err(|e| format!("{}: {e}", log_path.display()))?;
+            let trial = tabletop::run(robot.clone(), chat.clone(), &task.script(), log).await;
+            let closed = match Arc::into_inner(robot) {
+                Some(robot) => robot.close(DRIVER_EXIT).await.map_err(|e| e.to_string()),
+                None => Err("the driver is still in use".into()),
+            };
+            let trial = trial?;
+            let physics = match (with_physics, closed) {
+                (false, _) => Err(format!("no physics log: put {PHYSICS_LOG} in --driver-cmd")),
+                (true, Err(e)) => Err(format!("the driver did not exit cleanly: {e}")),
+                (true, Ok(())) => std::fs::read_to_string(&physics_path)
+                    .map_err(|e| format!("{}: {e}", physics_path.display())),
+            };
+            let verdict = tabletop::judge(
+                n,
+                rep,
+                task.as_ref(),
+                &trial,
+                physics.as_deref().map_err(String::as_str),
+            );
+            tabletop::write_trial(out, &trial, &verdict).map_err(|e| e.to_string())?;
+            println!("== {:?} {}", verdict.status, verdict.why);
+            let line = serde_json::to_string(&verdict).map_err(|e| e.to_string())?;
+            writeln!(trials, "{line}").map_err(|e| e.to_string())?;
+            verdicts.push(verdict);
+        }
+    }
+    let run_id = out
+        .file_name()
+        .map_or("run".into(), |n| n.to_string_lossy().into_owned());
+    let entry = Entry::new(&run_id, chat.name(), provider, planned, &verdicts);
+    let board = Leaderboard::new("v1.0-dev", vec![entry]);
+    let json = serde_json::to_string_pretty(&board).map_err(|e| e.to_string())?;
+    let path = out.join("leaderboard.json");
+    std::fs::write(&path, json).map_err(|e| format!("{}: {e}", path.display()))?;
+    println!("results: {}", out.display());
+    let bad = verdicts.iter().filter(|v| v.status != Status::Pass).count();
+    if strict && (bad > 0 || verdicts.len() < planned) {
+        return Err(format!(
+            "{bad} of {} scripted tabletop trial(s) did not pass; see the verdicts in {}",
+            verdicts.len(),
+            out.display()
+        ));
+    }
+    Ok(())
 }
 
 fn simulation(pack: Scenario) -> (Arc<SimRobot>, Resetter) {
@@ -564,6 +730,42 @@ fn check_strict(records: &[eval::Record], strict: bool) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn tabletop_needs_an_external_driver_and_known_tasks() {
+        let run_with = |args: &[&str]| {
+            let mut argv = vec!["efferent-eval", "--pack", "tabletop", "--scripted"];
+            argv.extend(args);
+            run(Cli::parse_from(argv))
+        };
+        let error = run_with(&["--robot", "sim"]).await.unwrap_err();
+        assert!(error.contains("needs --robot ext"), "{error}");
+        let error = run_with(&["--robot", "ext", "--driver-cmd", "false", "--tasks", "a9"])
+            .await
+            .unwrap_err();
+        assert!(error.contains("unknown tabletop task a9"), "{error}");
+        let error = run_with(&[
+            "--robot",
+            "ext",
+            "--driver-cmd",
+            "false",
+            "--phases",
+            "lift",
+        ])
+        .await
+        .unwrap_err();
+        assert!(error.contains("takes --tasks"), "{error}");
+        let error = run(Cli::parse_from([
+            "efferent-eval",
+            "--robot",
+            "sim",
+            "--tasks",
+            "smoke_pick_carry",
+        ]))
+        .await
+        .unwrap_err();
+        assert!(error.contains("--tasks needs --pack tabletop"), "{error}");
+    }
 
     #[tokio::test(flavor = "current_thread")]
     async fn ext_eval_rejects_an_undeclared_simulator_before_any_request() {
