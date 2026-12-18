@@ -98,6 +98,7 @@ struct Harness<M: Model = Scripted> {
     said: mpsc::Sender<Heard>,
     session: JoinHandle<()>,
     log: PathBuf,
+    voices: Mutex<mpsc::UnboundedReceiver<Voice>>,
 }
 
 impl Harness {
@@ -127,13 +128,17 @@ impl<M: Model> Harness<M> {
             std::process::id(),
             RUN.fetch_add(1, Ordering::SeqCst)
         ));
-        let ctx = Arc::new(Ctx::new(
-            robot.clone(),
-            runner,
-            model,
-            Approver::Off,
-            Log::create(&log).unwrap(),
-        ));
+        let (mouth, voices) = mpsc::unbounded_channel();
+        let ctx = Arc::new(
+            Ctx::new(
+                robot.clone(),
+                runner,
+                model,
+                Approver::Off,
+                Log::create(&log).unwrap(),
+            )
+            .with_mouth(mouth),
+        );
         let (said, said_rx) = mpsc::channel(16);
         let session = tokio::spawn(Session::new(ctx.clone()).run(said_rx, events_rx));
         Harness {
@@ -142,7 +147,14 @@ impl<M: Model> Harness<M> {
             said,
             session,
             log,
+            voices: Mutex::new(voices),
         }
+    }
+
+    /// Everything sent to the mouth so far.
+    fn voices(&self) -> Vec<Voice> {
+        let mut voices = self.voices.lock().unwrap();
+        std::iter::from_fn(|| voices.try_recv().ok()).collect()
     }
 
     async fn say(&self, text: &str) {
@@ -1000,5 +1012,192 @@ async fn resume_works_with_hold_on_onset() {
     assert!(
         done.contains("job 2 done"),
         "expected resume to complete the interrupted pick under --hold-on-onset, got: {done}"
+    );
+}
+
+/// Lets every task that could still run do so.
+async fn settle() {
+    for _ in 0..50 {
+        tokio::task::yield_now().await;
+    }
+}
+
+fn words(text: &str) -> Heard {
+    Heard::typed(text)
+}
+
+fn voice_onset() -> Heard {
+    Heard::Onset {
+        detected: Instant::now(),
+    }
+}
+
+/// A turn waits on a `find` held at its gate; `interrupt` arrives. The find
+/// is dropped, and once the gate opens nothing of it reaches the conversation.
+async fn a_slow_find_is_dropped(interrupt: Vec<Heard>) {
+    let fake = Fake {
+        find_gate: Some(tokio::sync::Semaphore::new(0)),
+        ..fruit()
+    };
+    let h = Harness::start(
+        fake,
+        vec![
+            (0, calls(&[("c1", "find", json!({"query": "apple"}))])),
+            (0, text("ok, never mind")),
+        ],
+    );
+    h.say("where is the apple?").await;
+    h.until("find apple").await;
+    for heard in interrupt {
+        let onset = matches!(heard, Heard::Onset { .. });
+        h.said.send(heard).await.unwrap();
+        if onset {
+            // The onset alone drops the find, before any words.
+            h.until("find apple dropped").await;
+            assert!(h.at("model 2 asked").is_none(), "{:?}", h.timeline());
+        }
+    }
+    h.until("find apple dropped").await;
+    h.until("model 2 asked").await;
+    h.robot.find_gate.as_ref().unwrap().add_permits(10);
+    settle().await;
+
+    let timeline = h.timeline();
+    assert!(
+        !timeline.iter().any(|l| l == "find apple returned"),
+        "{timeline:?}"
+    );
+    assert!(
+        !timeline.iter().any(|l| l == "model 3 asked"),
+        "{timeline:?}"
+    );
+    let seen = h.asked(2);
+    assert!(
+        content(seen.last().unwrap()).contains("never mind"),
+        "{seen:?}"
+    );
+    let messages = h.ctx.messages.lock().unwrap();
+    let answers: Vec<&str> = messages
+        .iter()
+        .filter(|m| m["tool_call_id"] == "c1")
+        .map(content)
+        .collect();
+    assert_eq!(answers.len(), 1, "{answers:?}");
+    assert!(answers[0].starts_with("abandoned"), "{answers:?}");
+    assert!(
+        messages
+            .iter()
+            .all(|m| !m.to_string().contains("apple_b01_00")),
+        "no stale observation in the conversation: {messages:?}"
+    );
+    assert_eq!(messages.last().map(content), Some("ok, never mind"));
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn an_onset_then_words_drop_a_slow_observation() {
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        a_slow_find_is_dropped(vec![voice_onset(), words("never mind")]),
+    )
+    .await
+    .expect("the session moved on");
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn new_words_drop_a_slow_observation() {
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        a_slow_find_is_dropped(vec![words("never mind")]),
+    )
+    .await
+    .expect("the session moved on");
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn nothing_an_abandoned_turn_says_reaches_the_mouth_after_the_hush() {
+    let fake = Fake {
+        find_gate: Some(tokio::sync::Semaphore::new(0)),
+        ..fruit()
+    };
+    let h = Harness::start(
+        fake,
+        vec![
+            (
+                0,
+                calls(&[
+                    ("c1", "say", json!({"text": "on it"})),
+                    ("c2", "find", json!({"query": "apple"})),
+                    ("c3", "say", json!({"text": "found it"})),
+                ]),
+            ),
+            (0, calls(&[("c4", "say", json!({"text": "stopping"}))])),
+            (0, text("stopped")),
+        ],
+    );
+    let run = async {
+        h.say("bring me the apple").await;
+        h.until("find apple").await;
+        let mut voices = h.voices();
+        assert_eq!(voices, [Voice::Hush, Voice::Say("on it".into())]);
+
+        h.said.send(voice_onset()).await.unwrap();
+        h.until("find apple dropped").await;
+        voices.extend(h.voices());
+        assert_eq!(voices.last(), Some(&Voice::Hush), "hushed at the onset");
+
+        h.say("stop").await;
+        h.until("model 3 asked").await;
+        h.robot.find_gate.as_ref().unwrap().add_permits(10);
+        settle().await;
+        voices.extend(h.voices());
+        voices
+    };
+    let voices = tokio::time::timeout(Duration::from_secs(5), run)
+        .await
+        .expect("the session moved on");
+    assert_eq!(
+        voices,
+        [
+            Voice::Hush,
+            Voice::Say("on it".into()),
+            Voice::Hush,
+            Voice::Hush,
+            Voice::Say("stopping".into()),
+        ]
+    );
+    assert!(h.at("find apple returned").is_none(), "{:?}", h.timeline());
+    let says = h.kinds().iter().filter(|k| *k == "say").count();
+    assert_eq!(says, 2, "\"found it\" was never said: {:?}", h.kinds());
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn words_during_a_slow_model_reply_hush_and_drop_what_it_would_say() {
+    let h = Harness::start(
+        fruit(),
+        vec![
+            (0, calls(&[("c1", "say", json!({"text": "let me think"}))])),
+            (60_000, calls(&[("c2", "say", json!({"text": "stale"}))])),
+            (0, text("ok")),
+        ],
+    );
+    let run = async {
+        h.say("hello").await;
+        h.until("model 2 asked").await;
+        h.say("stop").await;
+        h.until("model 2 dropped").await;
+        h.until("model 3 asked").await;
+        settle().await;
+    };
+    tokio::time::timeout(Duration::from_secs(5), run)
+        .await
+        .expect("the session moved on");
+    assert_eq!(
+        h.voices(),
+        [Voice::Hush, Voice::Say("let me think".into()), Voice::Hush]
+    );
+    let messages = h.ctx.messages.lock().unwrap();
+    assert!(
+        messages.iter().all(|m| !m.to_string().contains("stale")),
+        "{messages:?}"
     );
 }

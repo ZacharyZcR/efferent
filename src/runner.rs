@@ -848,6 +848,9 @@ pub(crate) mod tests {
         pub objects: Vec<SceneObject>,
         /// How long `find` takes.
         pub find_delay: Duration,
+        /// When set, holds `find` in flight; a `find` dropped while held
+        /// notes "find <query> dropped".
+        pub find_gate: Option<Semaphore>,
         /// `cancel_goal` fails while set.
         pub refuse_cancel: AtomicBool,
         /// The robot is gone: every call fails, `alive` too. Commands tried
@@ -880,6 +883,7 @@ pub(crate) mod tests {
                 goals: Default::default(),
                 objects: Vec::new(),
                 find_delay: Duration::ZERO,
+                find_gate: None,
                 refuse_cancel: AtomicBool::new(false),
                 lost: AtomicBool::new(false),
                 goal_errors: std::sync::atomic::AtomicUsize::new(0),
@@ -890,6 +894,17 @@ pub(crate) mod tests {
                 locate_delay: Duration::ZERO,
                 alive_gate: None,
                 alive_called: AtomicBool::new(false),
+            }
+        }
+    }
+
+    /// Notes its line on the fake's timeline when dropped, unless cleared.
+    struct Noted<'a>(&'a Fake, Option<String>);
+
+    impl Drop for Noted<'_> {
+        fn drop(&mut self) {
+            if let Some(line) = self.1.take() {
+                self.0.record(line);
             }
         }
     }
@@ -1074,6 +1089,12 @@ pub(crate) mod tests {
         async fn find(&self, query: &str) -> Result<Vec<SceneObject>, Error> {
             self.record(format!("find {query}"));
             tokio::time::sleep(self.find_delay).await;
+            if let Some(gate) = &self.find_gate {
+                let mut dropped = Noted(self, Some(format!("find {query} dropped")));
+                gate.acquire().await.unwrap().forget();
+                dropped.1 = None;
+                self.record(format!("find {query} returned"));
+            }
             Ok(self
                 .objects
                 .iter()
