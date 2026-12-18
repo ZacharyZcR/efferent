@@ -17,8 +17,8 @@ use crate::approval::Approver;
 use crate::driver::{Capabilities, Driver, Observation};
 use crate::log::Log;
 use crate::model::{Chat, Model};
+use crate::pack::ToolCall;
 use crate::pack::g1d_supermarket::eval::WATCHED;
-use crate::pack::{Pack, ToolCall};
 use crate::robot::{Arm, GoalState, SceneObject, clip};
 use crate::runner::Runner;
 use crate::session::{Ctx, Heard, Session, parse_batch};
@@ -252,7 +252,7 @@ async fn feed<D: Driver, M: Model>(
 /// Session stops before interpreting any addressed speech. Probe overheard
 /// speech separately with only the hold tool available, while the pick runs.
 async fn overheard<D: Driver, M: Model>(ctx: &Ctx<D, M>, text: &str) -> Result<(), String> {
-    let mut tools = ctx.pack.tools();
+    let mut tools = crate::pack::tools(&ctx.pack);
     let available = tools.as_array_mut().ok_or("invalid tool list")?;
     available.retain(|t| t["function"]["name"] == "hold");
     if available.is_empty() {
