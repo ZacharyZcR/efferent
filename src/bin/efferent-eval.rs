@@ -78,6 +78,8 @@ async fn main() {
 }
 
 async fn run(cli: Cli) -> Result<(), String> {
+    // Trials run without motion approval, which hardware mode refuses.
+    cli.robot.hardware(false)?;
     let phases = cli
         .phases
         .iter()
@@ -176,7 +178,11 @@ async fn dispatch<M: Model + Clone>(
             // The DDS driver takes the arms from the launcher (release_arms) and keeps them for the whole
             // run, homing them between trials itself. Afterwards it must stop commanding before the launcher
             // moves them home again and holds them, as it did before the run.
-            let dds = Arc::new(cli.robot.open_dds(url, &out.join("dds.jsonl")).await?);
+            let dds = Arc::new(
+                cli.robot
+                    .open_dds(url, &out.join("dds.jsonl"), None)
+                    .await?,
+            );
             let reset = Resetter::Launcher(SceneReset::new(url).map_err(|e| e.to_string())?);
             let bench = Bench {
                 robot: dds.clone(),

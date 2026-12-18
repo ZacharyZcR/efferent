@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use efferent::dds::{CameraCalib, open_simulator};
+use efferent::dds::{CameraCalib, open};
 use efferent::driver::{Driver, Observation};
 use efferent::log::Log;
 use efferent::pack::g1d_supermarket::skills::{self as skill, Plan};
@@ -56,12 +56,13 @@ async fn main() -> Result<(), String> {
         Log::create(&PathBuf::from("runs/dds_pick-trace.jsonl")).map_err(|e| e.to_string())?,
     );
     let teleimager = flag("--teleimager");
-    let robot = open_simulator(
+    let robot = open(
         &launcher,
         teleimager.as_deref(),
         calib,
         1,
         "lo",
+        None,
         &urdf,
         trace,
     )

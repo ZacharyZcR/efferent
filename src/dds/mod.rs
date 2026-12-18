@@ -8,15 +8,15 @@ pub mod msg;
 pub mod rig;
 
 #[cfg(feature = "dds")]
-pub use open::{CameraCalib, open_simulator};
+pub use connect::{CameraCalib, open};
 
 #[cfg(feature = "dds")]
-mod open {
+mod connect {
     use std::path::Path;
     use std::sync::Arc;
 
     use super::cyclone::CycloneBus;
-    use super::driver::{Config, DdsRobot, check_simulator};
+    use super::driver::{DdsRobot, HardwareGuardrails, configure};
     use super::g1d::Body;
     use crate::Error;
     use crate::log::Log;
@@ -55,19 +55,21 @@ mod open {
         Rig::new(body, &own, borrowed).map(Some)
     }
 
-    /// The DDS driver on the simulator: the launcher (at `launcher`) releases the arms and stays the source of
-    /// objects, and of camera frames unless `teleimager` names the image server's host; the arms are then
-    /// driven over DDS.
-    pub async fn open_simulator(
+    /// The DDS driver: the launcher (at `launcher`) releases the arms and stays the source of objects, and of
+    /// camera frames unless `teleimager` names the image server's host; the arms are then driven over DDS. Only
+    /// the simulator (domain 1 on lo), unless `hardware` gives hardware mode's limits.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn open(
         launcher: &str,
         teleimager: Option<&str>,
         calib: CameraCalib<'_>,
         domain: u32,
         iface: &str,
+        hardware: Option<&HardwareGuardrails>,
         urdf: &Path,
         trace: Arc<Log>,
     ) -> Result<DdsRobot, Error> {
-        check_simulator(domain, iface)?;
+        let config = configure(domain, iface, hardware)?;
         let body = Body::g1d(&read(urdf)?, TCP_OFFSET)?;
         let rig = rig(&body, &calib)?;
         let camera = match teleimager {
@@ -77,13 +79,7 @@ mod open {
         let perception = IsaacLauncher::perception(launcher)?;
         perception.release().await?;
         let bus = CycloneBus::new(domain, iface)?;
-        DdsRobot::start(
-            Box::new(bus),
-            body,
-            Config::default(),
-            Some(perception),
-            Some(trace),
-        )
-        .map(|robot| robot.with_camera(camera).with_rig(rig))
+        DdsRobot::start(Box::new(bus), body, config, Some(perception), Some(trace))
+            .map(|robot| robot.with_camera(camera).with_rig(rig))
     }
 }

@@ -8,6 +8,7 @@ use efferent::cli::{ModelArgs, RobotArgs, RobotKind};
 use tokio::sync::mpsc;
 
 use efferent::approval::Approver;
+use efferent::conformance;
 use efferent::driver::Driver;
 use efferent::log::Log;
 use efferent::model::{Api, Model};
@@ -214,6 +215,7 @@ async fn run(
         }
         None => None,
     };
+    let hardware = robot.hardware(!no_approval)?;
     let approver = if no_approval {
         Approver::Off
     } else {
@@ -227,6 +229,7 @@ async fn run(
         "session",
         serde_json::json!({
             "launcher": launcher, "model": chat.name(), "approval": !no_approval,
+            "hardware": hardware.is_some(),
             "script": script.as_ref().map(|p| p.display().to_string()),
             "robot": robot.name(),
             "pack": match pack { PackKind::G1d => "g1d", PackKind::Ur => "ur" },
@@ -258,6 +261,7 @@ async fn run(
                 Some((d, ex)) => {
                     drive(
                         Arc::new(Seeing::new($r, d, ex)),
+                        hardware.is_some(),
                         pack,
                         chat,
                         approver,
@@ -271,6 +275,7 @@ async fn run(
                 None => {
                     drive(
                         Arc::new($r),
+                        hardware.is_some(),
                         pack,
                         chat,
                         approver,
@@ -292,7 +297,9 @@ async fn run(
         #[cfg(feature = "dds")]
         RobotKind::Dds => {
             let trace_path = PathBuf::from("runs").join(format!("{stamp}-dds.jsonl"));
-            let r = robot.open_dds(launcher, &trace_path).await?;
+            let r = robot
+                .open_dds(launcher, &trace_path, hardware.as_ref())
+                .await?;
             println!("dds trace: {}", trace_path.display());
             go!(r)
         }
@@ -308,6 +315,13 @@ async fn run(
         }
         RobotKind::Ext => {
             let r = robot.open_ext().await?;
+            if hardware.is_some() {
+                let check = r
+                    .check_heartbeat()
+                    .await
+                    .map_err(|e| format!("pre-flight deadman_heartbeat failed: {e}"))?;
+                println!("pre-flight: {check:?}");
+            }
             go!(r)
         }
     };
@@ -318,6 +332,7 @@ async fn run(
 #[allow(clippy::too_many_arguments)]
 async fn drive<D: Driver>(
     robot: Arc<D>,
+    preflight: bool,
     pack: PackKind,
     chat: Api,
     approver: Approver,
@@ -330,6 +345,7 @@ async fn drive<D: Driver>(
         PackKind::G1d => {
             drive_pack(
                 robot,
+                preflight,
                 G1dSupermarket,
                 chat,
                 approver,
@@ -342,7 +358,10 @@ async fn drive<D: Driver>(
         }
         PackKind::Ur => {
             let pack = UrArm::for_driver(robot.capabilities());
-            drive_pack(robot, pack, chat, approver, log, steps, speech, stamp).await
+            drive_pack(
+                robot, preflight, pack, chat, approver, log, steps, speech, stamp,
+            )
+            .await
         }
     }
 }
@@ -350,6 +369,7 @@ async fn drive<D: Driver>(
 #[allow(clippy::too_many_arguments)]
 async fn drive_pack<D: Driver, P: Pack>(
     robot: Arc<D>,
+    preflight: bool,
     pack: P,
     chat: Api,
     approver: Approver,
@@ -360,6 +380,9 @@ async fn drive_pack<D: Driver, P: Pack>(
 ) -> Result<(), String> {
     pack.check_driver(robot.capabilities())
         .map_err(|e| e.to_string())?;
+    if preflight {
+        run_preflight(&robot, &approver, &log).await?;
+    }
     let (events_tx, events_rx) = mpsc::unbounded_channel();
     let runner = Arc::new(Runner::new(robot.clone(), events_tx));
     let ctx = Ctx::with_pack(robot, runner.clone(), chat, pack, approver, log);
@@ -381,6 +404,32 @@ async fn drive_pack<D: Driver, P: Pack>(
     if let Some(feeder) = feeder {
         feeder.abort();
     }
+    Ok(())
+}
+
+/// Hardware mode: no model turn before every pre-flight check passed. Its probe motion is approved on the
+/// terminal like any other motion.
+async fn run_preflight<D: Driver>(
+    robot: &Arc<D>,
+    approver: &Approver,
+    log: &Log,
+) -> Result<(), String> {
+    let probe = robot
+        .capabilities()
+        .probe
+        .as_ref()
+        .map_or("none declared".into(), |p| {
+            format!("{} {}", p.start.command, p.start.args)
+        });
+    let what = format!("pre-flight: start the probe ({probe}), cancel it after 0.4 s, hold 1 s\n");
+    if !approver.approve(&what).await {
+        return Err("pre-flight refused on the terminal: the session does not start".into());
+    }
+    let report = conformance::run_preflight_wall(robot.clone())
+        .await
+        .map_err(|e| e.to_string())?;
+    println!("pre-flight: passed {:?}", report.passed());
+    log.event("preflight", serde_json::json!({"passed": report.passed()}));
     Ok(())
 }
 

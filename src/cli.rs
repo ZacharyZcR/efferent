@@ -6,6 +6,7 @@ use std::sync::Arc;
 
 use clap::{Args, ValueEnum};
 
+use crate::dds::driver::HardwareGuardrails;
 use crate::model::{Api, Chat, Endpoint, Key, Messages};
 
 #[derive(Args)]
@@ -42,6 +43,15 @@ pub struct RobotArgs {
     pub wrist_calib: Option<PathBuf>,
     #[arg(long, requires = "wrist_calib")]
     pub wrist_calib_urdf: Option<PathBuf>,
+    /// Hardware mode: lifts the DDS simulator lock (domain 1 on lo) under speed, acceleration and workspace
+    /// limits, runs the pre-flight checks before the first model turn, and refuses --no-approval
+    /// (docs/dds.md#hardware-mode). Nothing has run on a real robot yet.
+    #[arg(long)]
+    pub hardware_ack: bool,
+    /// JSON file with the hardware-mode limits of `--robot dds`, each at most the built-in ceiling; default: the
+    /// conservative limits.
+    #[arg(long, requires = "hardware_ack")]
+    pub hardware_limits: Option<PathBuf>,
 }
 
 #[derive(Clone)]
@@ -87,6 +97,35 @@ impl RobotArgs {
         }
     }
 
+    /// Hardware mode's limits: `None` without --hardware-ack, else those of --hardware-limits or the
+    /// conservative ones, checked against the ceiling. Hardware mode needs motion approval on the terminal.
+    pub fn hardware(&self, approval: bool) -> Result<Option<HardwareGuardrails>, String> {
+        if !self.hardware_ack {
+            return Ok(None);
+        }
+        if !approval {
+            return Err(
+                "--hardware-ack needs motion approval on the terminal: no --no-approval".into(),
+            );
+        }
+        let limits = match &self.hardware_limits {
+            None => HardwareGuardrails::CONSERVATIVE,
+            Some(_) if self.robot != RobotKind::Dds => {
+                return Err(
+                    "--hardware-limits applies to --robot dds; other drivers keep their own limits"
+                        .into(),
+                );
+            }
+            Some(path) => {
+                let text = std::fs::read_to_string(path)
+                    .map_err(|e| format!("{}: {e}", path.display()))?;
+                serde_json::from_str(&text).map_err(|e| format!("{}: {e}", path.display()))?
+            }
+        };
+        limits.check().map_err(|e| e.to_string())?;
+        Ok(Some(limits))
+    }
+
     /// Launch the external stdio JSONL driver configured by `--driver-cmd`.
     pub async fn open_ext(&self) -> Result<crate::ext::ExtRobot, String> {
         let cmd = self
@@ -99,12 +138,14 @@ impl RobotArgs {
             .map_err(|e| e.to_string())
     }
 
-    /// The DDS driver on the simulator, its trace written to `trace`. The launcher releases the arms.
+    /// The DDS driver, its trace written to `trace`: on the simulator, or under `hardware`'s limits. The launcher
+    /// releases the arms.
     #[cfg(feature = "dds")]
     pub async fn open_dds(
         &self,
         launcher: &str,
         trace: &std::path::Path,
+        hardware: Option<&HardwareGuardrails>,
     ) -> Result<crate::dds::driver::DdsRobot, String> {
         let urdf = self.urdf.as_ref().ok_or("--robot dds needs --urdf")?;
         let log =
@@ -120,12 +161,13 @@ impl RobotArgs {
                 .as_deref()
                 .zip(self.wrist_calib_urdf.as_deref()),
         };
-        crate::dds::open_simulator(
+        crate::dds::open(
             launcher,
             teleimager.as_deref(),
             calib,
             self.dds_domain,
             &self.dds_iface,
+            hardware,
             urdf,
             Arc::new(log),
         )
@@ -319,6 +361,89 @@ mod tests {
             plain.model().is_err(),
             "a key header over plain remote http"
         );
+    }
+
+    #[derive(Parser)]
+    struct RobotCli {
+        #[command(flatten)]
+        robot: RobotArgs,
+    }
+
+    fn robot(args: &[&str]) -> RobotArgs {
+        RobotCli::parse_from(std::iter::once("run").chain(args.iter().copied())).robot
+    }
+
+    fn limits_file(tag: &str, json: &str) -> PathBuf {
+        let path = std::env::temp_dir().join(format!(
+            "efferent-hw-limits-{tag}-{}.json",
+            std::process::id()
+        ));
+        std::fs::write(&path, json).unwrap();
+        path
+    }
+
+    #[test]
+    fn hardware_mode_is_explicit_and_refuses_no_approval() {
+        for kind in ["dds", "sim", "ext", "launcher"] {
+            assert_eq!(robot(&["--robot", kind]).hardware(false), Ok(None));
+            assert_eq!(robot(&["--robot", kind]).hardware(true), Ok(None));
+            let ack = robot(&["--robot", kind, "--hardware-ack"]);
+            let e = ack.hardware(false).unwrap_err();
+            assert!(e.contains("--no-approval"), "{e}");
+            assert_eq!(
+                ack.hardware(true),
+                Ok(Some(HardwareGuardrails::CONSERVATIVE))
+            );
+        }
+        assert!(
+            RobotCli::try_parse_from(["run", "--hardware-limits", "x.json"]).is_err(),
+            "--hardware-limits needs --hardware-ack"
+        );
+    }
+
+    #[test]
+    fn hardware_limits_above_the_ceiling_are_refused() {
+        let ok = limits_file(
+            "ok",
+            r#"{"max_speed":0.2,"max_accel":0.4,"lin_speed":0.04,"lin_accel":0.1,"ang_speed":0.2,
+                "workspace":[[0.3,0.6],[-0.3,0.3],[0.7,1.0]]}"#,
+        );
+        let fast = limits_file(
+            "fast",
+            r#"{"max_speed":0.2,"max_accel":0.4,"lin_speed":0.25,"lin_accel":0.1,"ang_speed":0.2,
+                "workspace":[[0.3,0.6],[-0.3,0.3],[0.7,1.0]]}"#,
+        );
+        let wide = limits_file(
+            "wide",
+            r#"{"max_speed":0.2,"max_accel":0.4,"lin_speed":0.04,"lin_accel":0.1,"ang_speed":0.2,
+                "workspace":[[0.0,0.6],[-0.3,0.3],[0.7,1.0]]}"#,
+        );
+        let unknown = limits_file(
+            "unknown",
+            r#"{"max_speed":0.2,"max_accel":0.4,"lin_speed":0.04,"lin_accel":0.1,"ang_speed":0.2,
+                "workspace":[[0.3,0.6],[-0.3,0.3],[0.7,1.0]],"follow":9}"#,
+        );
+        let partial = limits_file("partial", r#"{"max_speed":0.2}"#);
+        let with = |path: &PathBuf, kind: &str| {
+            let path = path.to_str().unwrap();
+            robot(&["--robot", kind, "--hardware-ack", "--hardware-limits", path]).hardware(true)
+        };
+        let limits = with(&ok, "dds").unwrap().unwrap();
+        assert_eq!((limits.max_speed, limits.lin_speed), (0.2, 0.04));
+        for (path, why) in [
+            (&fast, "lin_speed"),
+            (&wide, "workspace"),
+            (&unknown, "unknown field"),
+            (&partial, "missing field"),
+        ] {
+            let e = with(path, "dds").unwrap_err();
+            assert!(e.contains(why), "{e}");
+        }
+        let e = with(&ok, "ext").unwrap_err();
+        assert!(e.contains("applies to --robot dds"), "{e}");
+        for path in [ok, fast, wide, unknown, partial] {
+            let _ = std::fs::remove_file(path);
+        }
     }
 
     #[test]

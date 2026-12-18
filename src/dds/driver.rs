@@ -33,6 +33,7 @@ use crate::base::{self, Cmd, Leg, Odom, Stall};
 use crate::driver::{Capabilities, Observation, parse_field};
 use crate::kin::Pose;
 use crate::log::Log;
+use crate::pack::g1d_supermarket::skills::WORKSPACE;
 use crate::robot::{Arm, Camera, GoalState, IsaacLauncher, SceneObject, g1d_capabilities};
 use crate::teleimager::Teleimager;
 use crate::vision::Snapshot;
@@ -66,15 +67,109 @@ pub trait Bus: Send + 'static {
     fn foreign_base(&mut self) -> u32;
 }
 
-/// Only the simulator in this version: domain 1 on the loopback interface, as unitree_sim_isaaclab runs it. A
-/// real robot (domain 0, its network interface) needs gain ramps and an operator confirmation first.
+/// Without hardware mode, only the simulator: domain 1 on the loopback interface, as unitree_sim_isaaclab runs it.
 pub fn check_simulator(domain: u32, iface: &str) -> Result<(), Error> {
     if domain == 1 && iface == "lo" {
         Ok(())
     } else {
         Err(Error::new(
-            "the DDS driver only drives the simulator (domain 1 on lo) in this version, not a real robot",
+            "the DDS driver only drives the simulator (domain 1 on lo) unless hardware mode is acknowledged (--hardware-ack)",
         ))
+    }
+}
+
+/// The driver's configuration for DDS `domain` on `iface`: the simulator lock with the default configuration, or,
+/// only in hardware mode, any domain and interface under `hardware`'s limits.
+pub fn configure(
+    domain: u32,
+    iface: &str,
+    hardware: Option<&HardwareGuardrails>,
+) -> Result<Config, Error> {
+    match hardware {
+        None => check_simulator(domain, iface).map(|()| Config::default()),
+        Some(limits) => limits.apply(Config::default()),
+    }
+}
+
+/// Hardware mode (`--hardware-ack`): the limits the driver runs under. Every speed and acceleration must be
+/// positive and at most [`HardwareGuardrails::CEILING`]'s, the workspace inside the ceiling's; anything else is
+/// refused, never clamped.
+#[derive(Clone, Debug, PartialEq, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HardwareGuardrails {
+    /// Peak joint speed [rad/s] and acceleration [rad/s²].
+    pub max_speed: f64,
+    pub max_accel: f64,
+    /// Peak TCP speed [m/s] and acceleration [m/s²], and TCP rotation rate [rad/s] along a line.
+    pub lin_speed: f64,
+    pub lin_accel: f64,
+    pub ang_speed: f64,
+    /// Every `move_ee` target must lie in this box, base frame [m]: `[[x_min, x_max], [y_min, y_max], [z_min, z_max]]`.
+    pub workspace: [(f64, f64); 3],
+}
+
+impl HardwareGuardrails {
+    /// The most hardware mode allows; the workspace is the G1-D skills' box.
+    pub const CEILING: Self = Self {
+        max_speed: 0.5,
+        max_accel: 1.0,
+        lin_speed: 0.1,
+        lin_accel: 0.25,
+        ang_speed: 0.5,
+        workspace: WORKSPACE,
+    };
+
+    /// The default in hardware mode.
+    pub const CONSERVATIVE: Self = Self {
+        max_speed: 0.3,
+        max_accel: 0.5,
+        lin_speed: 0.05,
+        lin_accel: 0.1,
+        ang_speed: 0.3,
+        workspace: WORKSPACE,
+    };
+
+    /// Every limit positive and within the ceiling; every workspace range non-empty and inside the ceiling's.
+    pub fn check(&self) -> Result<(), Error> {
+        let c = Self::CEILING;
+        for (name, v, max) in [
+            ("max_speed", self.max_speed, c.max_speed),
+            ("max_accel", self.max_accel, c.max_accel),
+            ("lin_speed", self.lin_speed, c.lin_speed),
+            ("lin_accel", self.lin_accel, c.lin_accel),
+            ("ang_speed", self.ang_speed, c.ang_speed),
+        ] {
+            if !(v > 0.0 && v <= max) {
+                return Err(Error::new(format!(
+                    "hardware limit {name}={v} is outside (0, {max}]"
+                )));
+            }
+        }
+        for (axis, ((lo, hi), (min, max))) in
+            self.workspace.into_iter().zip(c.workspace).enumerate()
+        {
+            if !(min <= lo && lo < hi && hi <= max) {
+                return Err(Error::new(format!(
+                    "hardware workspace {}=[{lo}, {hi}] is not a range inside [{min}, {max}]",
+                    ["x", "y", "z"][axis]
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// `cfg` under these limits: no speed or acceleration above them, every target inside the workspace.
+    pub fn apply(&self, cfg: Config) -> Result<Config, Error> {
+        self.check()?;
+        Ok(Config {
+            max_speed: cfg.max_speed.min(self.max_speed),
+            max_accel: cfg.max_accel.min(self.max_accel),
+            lin_speed: cfg.lin_speed.min(self.lin_speed),
+            lin_accel: cfg.lin_accel.min(self.lin_accel),
+            ang_speed: cfg.ang_speed.min(self.ang_speed),
+            workspace: Some(self.workspace),
+            ..cfg
+        })
     }
 }
 
@@ -84,9 +179,15 @@ pub struct Config {
     pub stale: Duration,
     /// Peak joint speed of a trajectory [rad/s].
     pub max_speed: f64,
+    /// Peak joint acceleration of a trajectory [rad/s²] (the simulator: unbounded).
+    pub max_accel: f64,
     /// Peak TCP speed [m/s] and rotation rate [rad/s] along a line.
     pub lin_speed: f64,
     pub ang_speed: f64,
+    /// Peak TCP acceleration along a line [m/s²] (the simulator: unbounded).
+    pub lin_accel: f64,
+    /// Every `move_ee` target must lie in this box, base frame [m] (the simulator: no box).
+    pub workspace: Option<[(f64, f64); 3]>,
     /// IK keeps every joint this far inside its limits [rad].
     pub limit_margin: f64,
     pub tol_mm: f64,
@@ -110,8 +211,11 @@ impl Default for Config {
         Self {
             stale: Duration::from_secs(3),
             max_speed: 0.6,
+            max_accel: f64::INFINITY,
             lin_speed: 0.1,
             ang_speed: 0.6,
+            lin_accel: f64::INFINITY,
+            workspace: None,
             limit_margin: 0.05,
             tol_mm: 5.0,
             tol_deg: 2.0,
@@ -756,6 +860,7 @@ impl Core {
     }
 
     fn move_to(&mut self, arm: Arm, target: Pose) -> Result<String, Error> {
+        inside(self.cfg.workspace, target.p)?;
         self.ready()?;
         self.base_idle("move_ee")?;
         let a = side(arm);
@@ -808,8 +913,7 @@ impl Core {
         }
         let total = time[time.len() - 1];
         time.iter_mut().for_each(|t| *t /= total);
-        // the quintic's peak rate is 1.875 x its mean rate
-        let duration_ms = (1.875 * total).max(300.0);
+        let duration_ms = profile_ms(total, cfg);
         let q1 = path[path.len() - 1];
         let id = self.next_goal;
         self.next_goal += 1;
@@ -1358,6 +1462,35 @@ impl IsaacLauncher {
     }
 }
 
+/// A `move_ee` target outside the workspace box (if any) is refused before anything moves.
+fn inside(workspace: Option<[(f64, f64); 3]>, p: [f64; 3]) -> Result<(), Error> {
+    for (axis, (v, (lo, hi))) in p
+        .into_iter()
+        .zip(workspace.into_iter().flatten())
+        .enumerate()
+    {
+        if !(lo..=hi).contains(&v) {
+            return Err(Error::new(format!(
+                "move_ee: {}={v} is outside the hardware workspace [{lo}, {hi}]: nothing moved",
+                ["x", "y", "z"][axis]
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Peak acceleration of the minimum-jerk profile x(s) = 10s³ - 15s⁴ + 6s⁵ over its duration T: 10/√3 / T².
+const QUINTIC_ACCEL: f64 = 5.773_502_691_896_258;
+
+/// The duration [ms] of a motion that takes `total` ms at the speed limits' rates. On the minimum-jerk profile
+/// the peak rate is 1.875 x the mean rate; the peak acceleration of a path stretch that runs at a speed limit v
+/// at the mean rate is v * total * 10/√3 / T², kept within the matching acceleration limit.
+fn profile_ms(total: f64, cfg: &Config) -> f64 {
+    let ratio = (cfg.max_speed / cfg.max_accel).max(cfg.lin_speed / cfg.lin_accel);
+    let accel_ms = 1e3 * (QUINTIC_ACCEL * ratio * total / 1e3).sqrt();
+    (1.875 * total).max(accel_ms).max(300.0)
+}
+
 fn joint_step(a: &[f64; 7], b: &[f64; 7]) -> f64 {
     a.iter()
         .zip(b)
@@ -1541,6 +1674,141 @@ mod tests {
         for (d, i) in [(0, "lo"), (0, "eth0"), (1, "eth0"), (2, "lo")] {
             assert!(check_simulator(d, i).is_err(), "{d} {i}");
         }
+    }
+
+    #[test]
+    fn hardware_mode_lifts_the_simulator_lock_only_within_the_ceiling() {
+        let sim = configure(1, "lo", None).unwrap();
+        assert_eq!(sim.max_speed, Config::default().max_speed);
+        assert_eq!(sim.workspace, None);
+        let hw = HardwareGuardrails::CONSERVATIVE;
+        for (d, i) in [(0, "lo"), (0, "eth0"), (1, "eth0"), (2, "lo")] {
+            assert!(configure(d, i, None).is_err(), "{d} {i}");
+            let cfg = configure(d, i, Some(&hw)).unwrap();
+            assert_eq!(
+                [
+                    cfg.max_speed,
+                    cfg.max_accel,
+                    cfg.lin_speed,
+                    cfg.lin_accel,
+                    cfg.ang_speed
+                ],
+                [0.3, 0.5, 0.05, 0.1, 0.3]
+            );
+            assert_eq!(cfg.workspace, Some(WORKSPACE));
+        }
+        let narrow = HardwareGuardrails {
+            max_speed: 0.1,
+            workspace: [(0.3, 0.5), (0.0, 0.3), (0.7, 0.9)],
+            ..hw.clone()
+        };
+        assert_eq!(configure(0, "eth0", Some(&narrow)).unwrap().max_speed, 0.1);
+        assert!(HardwareGuardrails::CEILING.check().is_ok());
+
+        let refused: [fn(&mut HardwareGuardrails); 14] = [
+            |g| g.max_speed = 0.51,
+            |g| g.max_accel = 1.5,
+            |g| g.lin_speed = 0.2,
+            |g| g.lin_accel = 0.3,
+            |g| g.ang_speed = 0.6,
+            |g| g.max_speed = 0.0,
+            |g| g.lin_speed = -0.05,
+            |g| g.max_accel = f64::NAN,
+            |g| g.lin_accel = f64::INFINITY,
+            |g| g.workspace[0] = (0.1, 0.5),
+            |g| g.workspace[2] = (0.7, 1.2),
+            |g| g.workspace[1] = (0.2, 0.2),
+            |g| g.workspace[1] = (0.3, -0.3),
+            |g| g.workspace[0] = (f64::NAN, 0.5),
+        ];
+        for (n, f) in refused.into_iter().enumerate() {
+            let mut g = hw.clone();
+            f(&mut g);
+            assert!(g.check().is_err(), "{n}: {g:?}");
+            assert!(configure(0, "eth0", Some(&g)).is_err(), "{n}");
+            assert!(configure(1, "lo", Some(&g)).is_err(), "{n}");
+        }
+    }
+
+    #[test]
+    fn hardware_profiles_stay_within_the_speed_and_acceleration_limits() {
+        let x = |s: f64| s * s * s * (10.0 - 15.0 * s + 6.0 * s * s);
+        for cfg in [
+            HardwareGuardrails::CONSERVATIVE
+                .apply(Config::default())
+                .unwrap(),
+            HardwareGuardrails::CEILING
+                .apply(Config::default())
+                .unwrap(),
+        ] {
+            for total in [10.0, 100.0, 1000.0, 5000.0] {
+                let t = profile_ms(total, &cfg) / 1e3;
+                let n = 20_000;
+                let (ds, dt) = (1.0 / n as f64, t / n as f64);
+                let (mut rate, mut accel) = (0.0f64, 0.0f64);
+                for i in 1..n {
+                    let s = i as f64 * ds;
+                    rate = rate.max((x(s + ds) - x(s - ds)) / (2.0 * dt));
+                    accel = accel.max((x(s + ds) - 2.0 * x(s) + x(s - ds)).abs() / (dt * dt));
+                }
+                // a stretch at a speed limit v covers v * total of its measure per unit of x
+                for (v, a) in [
+                    (cfg.max_speed, cfg.max_accel),
+                    (cfg.lin_speed, cfg.lin_accel),
+                ] {
+                    let slope = v * total / 1e3;
+                    assert!(slope * rate <= v * 1.0001, "{total}: speed");
+                    assert!(
+                        slope * accel <= a * 1.001,
+                        "{total}: {} > {a}",
+                        slope * accel
+                    );
+                }
+            }
+        }
+        // the simulator's profile is unchanged
+        assert_eq!(profile_ms(1000.0, &Config::default()), 1875.0);
+        assert_eq!(profile_ms(10.0, &Config::default()), 300.0);
+    }
+
+    #[tokio::test]
+    async fn hardware_mode_refuses_targets_outside_the_workspace_and_passes_preflight() {
+        let bus = FakeBus::new();
+        let cfg = HardwareGuardrails::CONSERVATIVE.apply(cfg()).unwrap();
+        let mut robot =
+            DdsRobot::start(Box::new(bus.clone()), test_body(), cfg, None, None).unwrap();
+        let quat = [0.0, 0.5736, 0.0, 0.8192];
+        for pos in [
+            [0.1, 0.15, 0.8],
+            [0.4, 0.5, 0.8],
+            [0.4, 0.15, 1.2],
+            [0.4, 0.15, 0.6],
+        ] {
+            let e = robot.move_ee(Arm::Left, pos, quat).await.unwrap_err();
+            assert!(
+                e.to_string().contains("outside the hardware workspace"),
+                "{e}"
+            );
+        }
+        assert!(robot.core().goals.is_empty(), "nothing started");
+
+        // The G1-D probe pose is out of the test arm's reach: the pre-flight fails and nothing moves.
+        let e = crate::conformance::run_preflight(&robot, std::thread::sleep)
+            .await
+            .unwrap_err();
+        assert!(e.to_string().contains("cancel_confirms_hold failed"), "{e}");
+        assert!(robot.core().goals.is_empty(), "nothing started");
+
+        // A reachable probe inside the workspace passes, and the arm keeps working afterwards.
+        let (p, q) = ([0.30, 0.15, 0.78], quat);
+        let probe = &mut robot.caps.probe.as_mut().unwrap().start;
+        probe.args = json!({"arm": "left", "pos": p, "quat_xyzw": q});
+        let report = crate::conformance::run_preflight(&robot, std::thread::sleep)
+            .await
+            .unwrap();
+        assert_eq!(report.passed().len(), 7, "{report:?}");
+        let id = robot.move_ee(Arm::Left, p, q).await.unwrap();
+        assert_eq!(wait_final(&robot, &id).await.status, "succeeded");
     }
 
     #[tokio::test]

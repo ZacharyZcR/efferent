@@ -12,7 +12,8 @@ use std::time::Duration;
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
 
-use crate::driver::{Driver, ProbeCall};
+use crate::Error;
+use crate::driver::{Driver, Observation, ProbeCall};
 use crate::runner::{Event, Outcome, Runner};
 use crate::skill::{Action, Plan, Step};
 
@@ -102,82 +103,108 @@ pub async fn cancel_confirms_hold<D: Driver>(
     hold_pos: Option<&str>,
     advance: impl Fn(Duration),
 ) -> CheckOutcome {
+    try_cancel_confirms_hold(&*driver, probe, hold_pos, &advance)
+        .await
+        .unwrap_or_else(|e| panic!("{e}"))
+}
+
+async fn try_cancel_confirms_hold<D: Driver>(
+    driver: &D,
+    probe: &ProbeCall,
+    hold_pos: Option<&str>,
+    advance: &impl Fn(Duration),
+) -> Result<CheckOutcome, String> {
     let id = driver
         .start(&probe.command, probe.args.clone())
         .await
-        .expect("start probe command");
+        .map_err(|e| format!("start probe command: {e}"))?;
     advance(Duration::from_millis(400));
 
-    let status = driver.cancel_goal(&id).await.expect("cancel must confirm");
-    assert_eq!(status, "canceled", "expected canceled status, got {status}");
-
+    let status = driver
+        .cancel_goal(&id)
+        .await
+        .map_err(|e| format!("cancel must confirm: {e}"))?;
+    if status != "canceled" {
+        return Err(format!("expected canceled status, got {status}"));
+    }
     let after = driver
         .goal(&id, Duration::ZERO)
         .await
-        .expect("goal state after cancel");
-    assert!(
-        after.is_final(),
-        "cancel_goal returned before goal became final: {after:?}"
-    );
+        .map_err(|e| format!("goal state after cancel: {e}"))?;
+    if !after.is_final() {
+        return Err(format!(
+            "cancel_goal returned before goal became final: {after:?}"
+        ));
+    }
 
     let Some(ptr) = hold_pos else {
-        return CheckOutcome::Skipped {
+        return Ok(CheckOutcome::Skipped {
             check: "cancel_hold_drift",
             reason: "driver declared no probe.hold_pos JSON pointer",
-        };
+        });
     };
-
-    let st0 = driver
-        .observe("state", json!({}))
-        .await
-        .expect("observe state after cancel (probe.hold_pos declared)")
-        .into_json()
-        .expect("state observation must be JSON");
-    let p0 = read_hold_pos(&st0, ptr).expect("read TCP pos at probe.hold_pos after cancel");
+    let p0 = held_pos(driver, ptr).await?;
     advance(Duration::from_secs(1));
-    let st1 = driver
+    let p1 = held_pos(driver, ptr).await?;
+    let drift = dist_mm(p0, p1);
+    if drift >= 2.0 {
+        return Err(format!(
+            "cancelled motion moved {drift:.2} mm after cancel_goal returned"
+        ));
+    }
+    Ok(CheckOutcome::Passed("cancel_hold_drift"))
+}
+
+async fn held_pos<D: Driver>(driver: &D, ptr: &str) -> Result<[f64; 3], String> {
+    let state = driver
         .observe("state", json!({}))
         .await
-        .expect("observe state after hold window")
-        .into_json()
-        .expect("state observation must be JSON");
-    let p1 = read_hold_pos(&st1, ptr).expect("read TCP pos at probe.hold_pos after hold window");
-    let drift = dist_mm(p0, p1);
-    assert!(
-        drift < 2.0,
-        "cancelled motion moved {drift:.2} mm after cancel_goal returned"
-    );
-    CheckOutcome::Passed("cancel_hold_drift")
+        .and_then(Observation::into_json)
+        .map_err(|e| format!("observe state after cancel (probe.hold_pos declared): {e}"))?;
+    read_hold_pos(&state, ptr)
 }
 
 /// Unknown or unreadable goal IDs must fail closed (`Err`), never report a
 /// fabricated final status.
 pub async fn unknown_goal_fails_closed<D: Driver>(driver: Arc<D>) {
-    assert!(
-        driver
-            .goal("nonexistent-conformance-goal", Duration::ZERO)
-            .await
-            .is_err(),
-        "goal() on unknown ID must fail closed"
-    );
-    assert!(
-        driver
-            .cancel_goal("nonexistent-conformance-goal")
-            .await
-            .is_err(),
-        "cancel_goal() on unknown ID must fail closed"
-    );
+    try_unknown_goal_fails_closed(&*driver)
+        .await
+        .unwrap_or_else(|e| panic!("{e}"));
+}
+
+async fn try_unknown_goal_fails_closed<D: Driver>(driver: &D) -> Result<(), String> {
+    if driver
+        .goal("nonexistent-conformance-goal", Duration::ZERO)
+        .await
+        .is_ok()
+    {
+        return Err("goal() on unknown ID must fail closed".into());
+    }
+    if driver
+        .cancel_goal("nonexistent-conformance-goal")
+        .await
+        .is_ok()
+    {
+        return Err("cancel_goal() on unknown ID must fail closed".into());
+    }
+    Ok(())
 }
 
 /// Commands not declared in `capabilities` must fail closed (`Err`).
 pub async fn unsupported_command_fails_closed<D: Driver>(driver: Arc<D>) {
-    assert!(
-        driver
-            .start("__efferent_unsupported_command__", json!({}))
-            .await
-            .is_err(),
-        "undeclared command must fail closed"
-    );
+    try_unsupported_command_fails_closed(&*driver)
+        .await
+        .unwrap_or_else(|e| panic!("{e}"));
+}
+
+async fn try_unsupported_command_fails_closed<D: Driver>(driver: &D) -> Result<(), String> {
+    match driver
+        .start("__efferent_unsupported_command__", json!({}))
+        .await
+    {
+        Ok(_) => Err("undeclared command must fail closed".into()),
+        Err(_) => Ok(()),
+    }
 }
 
 /// Conflicting motions must be refused while the conflicting resource is busy
@@ -362,6 +389,78 @@ pub async fn run_driver_suite<D: Driver>(
     report
 }
 
+/// The pre-flight gate before a hardware session: every check must pass, or the
+/// session does not start. The driver must answer `alive()`, declare a probe
+/// with `hold_pos`, refuse unknown goals and undeclared commands, confirm the
+/// cancel of its probe motion with the probe holding still (< 2 mm over 1 s)
+/// afterwards, and answer `alive()` again. It never trips an external driver's
+/// deadman (a tripped driver must be restarted); `efferent conformance` does.
+pub async fn run_preflight<D: Driver>(
+    driver: &D,
+    advance: impl Fn(Duration),
+) -> Result<ConformanceReport, Error> {
+    let failed = |check: &str, why: String| Error::new(format!("pre-flight {check} failed: {why}"));
+    let mut report = ConformanceReport::default();
+    driver
+        .alive()
+        .await
+        .map_err(|e| failed("alive", e.to_string()))?;
+    report.outcomes.push(CheckOutcome::Passed("alive"));
+
+    let probe = driver.capabilities().probe.clone();
+    let (probe, hold_pos) = probe
+        .as_ref()
+        .and_then(|p| Some((&p.start, p.hold_pos.as_deref()?)))
+        .ok_or_else(|| {
+            failed(
+                "probe_declared",
+                "the driver declared no probe with probe.hold_pos; nothing may run on hardware without one".into(),
+            )
+        })?;
+    report.outcomes.push(CheckOutcome::Passed("probe_declared"));
+
+    try_unknown_goal_fails_closed(driver)
+        .await
+        .map_err(|e| failed("unknown_goal_fails_closed", e))?;
+    report
+        .outcomes
+        .push(CheckOutcome::Passed("unknown_goal_fails_closed"));
+    try_unsupported_command_fails_closed(driver)
+        .await
+        .map_err(|e| failed("unsupported_command_fails_closed", e))?;
+    report
+        .outcomes
+        .push(CheckOutcome::Passed("unsupported_command_fails_closed"));
+
+    let drift = try_cancel_confirms_hold(driver, probe, Some(hold_pos), &advance)
+        .await
+        .map_err(|e| failed("cancel_confirms_hold", e))?;
+    report
+        .outcomes
+        .push(CheckOutcome::Passed("cancel_confirms_hold"));
+    report.outcomes.push(drift);
+
+    driver
+        .alive()
+        .await
+        .map_err(|e| failed("alive_after_probe", e.to_string()))?;
+    report
+        .outcomes
+        .push(CheckOutcome::Passed("alive_after_probe"));
+    Ok(report)
+}
+
+/// [`run_preflight`] against a driver on the wall clock. It runs on a blocking
+/// thread, so its waits never stall the runtime's other tasks (an external
+/// driver's heartbeat).
+pub async fn run_preflight_wall<D: Driver>(driver: Arc<D>) -> Result<ConformanceReport, Error> {
+    tokio::task::spawn_blocking(move || {
+        tokio::runtime::Handle::current().block_on(run_preflight(&*driver, std::thread::sleep))
+    })
+    .await
+    .map_err(|e| Error::new(format!("pre-flight did not finish: {e}")))?
+}
+
 /// Fault check A: when `cancel_goal` fails, `Runner::stop()` reports
 /// `confirmed == false` and locks out all subsequent motions until recovery.
 pub async fn unconfirmed_cancel_locks_out_runner<D: Driver>(
@@ -507,7 +606,7 @@ mod tests {
     use crate::driver::{Capabilities, CommandSpec, Observation, ProbeSpec};
     use crate::robot::GoalState;
     use crate::runner::tests::Fake;
-    use crate::sim::{Clock, Faults, SimRobot, supermarket_objects};
+    use crate::sim::{Clock, Faults, SimRobot, SimScene, supermarket_objects};
     use crate::vision::Snapshot;
 
     /// Test helper: forwards every [`Driver`] call to `inner` while exposing custom `caps`.
@@ -555,6 +654,169 @@ mod tests {
 
     fn manual_sim() -> Arc<SimRobot> {
         Arc::new(SimRobot::with_clock(Clock::manual(), supermarket_objects()))
+    }
+
+    /// Test helper: a G1-D simulator whose left TCP reads `step_m` further along x at every state read.
+    struct Drifting {
+        inner: Arc<SimRobot>,
+        reads: std::sync::atomic::AtomicU32,
+        step_m: f64,
+    }
+
+    impl Driver for Drifting {
+        fn capabilities(&self) -> &Capabilities {
+            self.inner.capabilities()
+        }
+
+        async fn start(&self, command: &str, args: Value) -> Result<String, Error> {
+            self.inner.start(command, args).await
+        }
+
+        async fn goal(&self, id: &str, wait: Duration) -> Result<GoalState, Error> {
+            self.inner.goal(id, wait).await
+        }
+
+        async fn cancel_goal(&self, id: &str) -> Result<String, Error> {
+            self.inner.cancel_goal(id).await
+        }
+
+        async fn observe(&self, what: &str, args: Value) -> Result<Observation, Error> {
+            let mut state = self.inner.observe(what, args).await?.into_json()?;
+            let n = self.reads.fetch_add(1, Ordering::SeqCst);
+            let x = state.pointer_mut("/left/pos/0").unwrap();
+            *x = json!(x.as_f64().unwrap() + self.step_m * f64::from(n));
+            Ok(Observation::Json(state))
+        }
+
+        async fn alive(&self) -> Result<(), Error> {
+            self.inner.alive().await
+        }
+    }
+
+    const PREFLIGHT: [&str; 7] = [
+        "alive",
+        "probe_declared",
+        "unknown_goal_fails_closed",
+        "unsupported_command_fails_closed",
+        "cancel_confirms_hold",
+        "cancel_hold_drift",
+        "alive_after_probe",
+    ];
+
+    #[tokio::test]
+    async fn healthy_simulators_pass_preflight_and_keep_moving() {
+        for sim in [
+            manual_sim(),
+            Arc::new(SimRobot::with_scene(Clock::manual(), SimScene::ur5e())),
+        ] {
+            let s = sim.clone();
+            let report = run_preflight(&*sim, move |dt| s.advance(dt)).await.unwrap();
+            assert_eq!(report.passed(), PREFLIGHT);
+            assert!(report.skipped().is_empty(), "{report:?}");
+            let probe = sim.capabilities().probe.clone().unwrap().start;
+            let id = sim.start(&probe.command, probe.args).await.unwrap();
+            sim.advance(Duration::from_millis(100));
+            assert_eq!(
+                sim.goal(&id, Duration::ZERO).await.unwrap().status,
+                "executing"
+            );
+            assert_eq!(sim.cancel_goal(&id).await.unwrap(), "canceled");
+        }
+    }
+
+    async fn preflight_error<D: Driver>(driver: &D, sim: &Arc<SimRobot>) -> String {
+        let s = sim.clone();
+        run_preflight(driver, move |dt| s.advance(dt))
+            .await
+            .unwrap_err()
+            .to_string()
+    }
+
+    #[tokio::test]
+    async fn preflight_fails_closed_without_a_probe_or_its_hold_pos() {
+        for strip in [
+            |c: &mut Capabilities| c.probe = None,
+            |c: &mut Capabilities| c.probe.as_mut().unwrap().hold_pos = None,
+        ] {
+            let sim = manual_sim();
+            let mut caps = sim.capabilities().clone();
+            strip(&mut caps);
+            let drv = OverrideCaps {
+                inner: sim.clone(),
+                caps,
+            };
+            let e = preflight_error(&drv, &sim).await;
+            assert!(e.contains("pre-flight probe_declared failed"), "{e}");
+            assert!(
+                sim.commands().is_empty(),
+                "nothing moved: {:?}",
+                sim.commands()
+            );
+        }
+        // the runner tests' fake declares no hold_pos either
+        let e = run_preflight(&Fake::default(), |_| {}).await.unwrap_err();
+        assert!(e.to_string().contains("probe_declared"), "{e}");
+    }
+
+    #[tokio::test]
+    async fn preflight_fails_closed_on_an_unconfirmed_cancel_or_drift_after_it() {
+        let sim = manual_sim();
+        sim.set_faults(Faults {
+            refuse_cancel: true,
+            ..Default::default()
+        });
+        let e = preflight_error(&*sim, &sim).await;
+        assert!(
+            e.contains("pre-flight cancel_confirms_hold failed: cancel must confirm"),
+            "{e}"
+        );
+
+        let sim = manual_sim();
+        let drifting = Drifting {
+            inner: sim.clone(),
+            reads: Default::default(),
+            step_m: 0.003,
+        };
+        let e = preflight_error(&drifting, &sim).await;
+        assert!(
+            e.contains("cancel_confirms_hold failed: cancelled motion moved 3.00 mm"),
+            "{e}"
+        );
+        // 1 mm is within the 2 mm the check allows
+        let drifting = Drifting {
+            inner: manual_sim(),
+            reads: Default::default(),
+            step_m: 0.001,
+        };
+        let s = drifting.inner.clone();
+        assert!(
+            run_preflight(&drifting, move |dt| s.advance(dt))
+                .await
+                .is_ok()
+        );
+    }
+
+    #[tokio::test]
+    async fn preflight_fails_closed_on_an_unhealthy_driver() {
+        for faults in [
+            Faults {
+                lost: true,
+                ..Default::default()
+            },
+            Faults {
+                protective_stop: true,
+                ..Default::default()
+            },
+            Faults {
+                estop: true,
+                ..Default::default()
+            },
+        ] {
+            let sim = manual_sim();
+            sim.set_faults(faults);
+            let e = preflight_error(&*sim, &sim).await;
+            assert!(e.contains("pre-flight alive failed"), "{e}");
+        }
     }
 
     #[tokio::test]

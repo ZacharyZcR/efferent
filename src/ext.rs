@@ -6,6 +6,7 @@
 //! driver's `fault` class; a driver that died or broke the protocol is a fatal
 //! fault.
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -21,6 +22,8 @@ use crate::stdio::JsonlProcess;
 pub const PROTOCOL_VERSION: u64 = 1;
 const MIN_DEADMAN_MS: u64 = 100;
 const MAX_DEADMAN_MS: u64 = 10_000;
+/// The longest `deadman_ms` a hardware session accepts: the device stops within it once the runtime is gone.
+pub const HARDWARE_MAX_DEADMAN_MS: u64 = 1_000;
 const MIN_HEARTBEAT_MS: u64 = 20;
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(15);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
@@ -120,6 +123,8 @@ pub struct ExtRobot {
     proc: Arc<JsonlProcess>,
     hello: Hello,
     heartbeat: Mutex<Option<JoinHandle<()>>>,
+    /// Heartbeats the driver answered.
+    beats: Arc<AtomicU64>,
     commands: Mutex<Vec<String>>,
 }
 
@@ -140,6 +145,8 @@ impl ExtRobot {
         let proc = Arc::new(proc);
         let period = Duration::from_millis((hello.deadman_ms / 2).max(MIN_HEARTBEAT_MS));
         let weak = Arc::downgrade(&proc);
+        let beats = Arc::new(AtomicU64::new(0));
+        let answered = beats.clone();
         // Runs on the runtime's own executor: if the runtime stalls, deadlocks,
         // or dies, heartbeats stop and the driver's deadman switch trips.
         let heartbeat = tokio::spawn(async move {
@@ -154,12 +161,14 @@ impl ExtRobot {
                 if proc.ask(json!({"op": "alive"})).await.is_err() {
                     break;
                 }
+                answered.fetch_add(1, Ordering::SeqCst);
             }
         });
         Ok(Self {
             proc,
             hello,
             heartbeat: Mutex::new(Some(heartbeat)),
+            beats,
             commands: Mutex::new(Vec::new()),
         })
     }
@@ -208,6 +217,30 @@ impl ExtRobot {
     #[cfg(test)]
     fn commands(&self) -> Vec<String> {
         self.commands.lock().unwrap().clone()
+    }
+
+    /// Pre-flight check before a hardware session, short of tripping the
+    /// deadman (a tripped driver must be restarted; `efferent conformance`
+    /// trips it): `deadman_ms` is at most [`HARDWARE_MAX_DEADMAN_MS`] and the
+    /// driver answers a heartbeat within one `deadman_ms`.
+    pub async fn check_heartbeat(&self) -> Result<CheckOutcome, Error> {
+        let deadman = self.hello.deadman_ms;
+        if deadman > HARDWARE_MAX_DEADMAN_MS {
+            return Err(Error::new(format!(
+                "driver: deadman_ms {deadman} is above the hardware limit {HARDWARE_MAX_DEADMAN_MS}"
+            )));
+        }
+        let seen = self.beats.load(Ordering::SeqCst);
+        let end = Instant::now() + Duration::from_millis(deadman);
+        while self.beats.load(Ordering::SeqCst) == seen {
+            if Instant::now() >= end {
+                return Err(Error::new(format!(
+                    "driver: no heartbeat answered within deadman_ms {deadman}"
+                )));
+            }
+            tokio::time::sleep(POLL_STEP).await;
+        }
+        Ok(CheckOutcome::Passed("deadman_heartbeat"))
     }
 
     /// Final external conformance check. Trip the watchdog intentionally, then
@@ -724,6 +757,39 @@ time.sleep(30)
         .expect("job never ended");
         runner.finish(job);
         (runner, outcome)
+    }
+
+    #[tokio::test]
+    async fn a_healthy_external_driver_passes_preflight_and_keeps_moving() {
+        let robot = ext("--deadman-ms 500").await;
+        assert_eq!(
+            robot.check_heartbeat().await.unwrap(),
+            CheckOutcome::Passed("deadman_heartbeat")
+        );
+        // over 1.4 s of blocking waits on a 500 ms deadman: the heartbeat must keep running
+        let report = conformance::run_preflight_wall(robot.clone())
+            .await
+            .unwrap();
+        assert_eq!(report.passed().len(), 7, "{report:?}");
+        assert!(report.skipped().is_empty(), "{report:?}");
+        let (_, outcome) = reach_until_end(robot.clone()).await;
+        assert!(matches!(outcome, Outcome::Done { .. }), "{outcome:?}");
+        robot.alive().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn preflight_refuses_a_long_deadman_or_a_stopped_heartbeat() {
+        let slow = ext("--deadman-ms 1500").await;
+        let e = slow.check_heartbeat().await.unwrap_err();
+        assert!(
+            e.to_string().contains("above the hardware limit 1000"),
+            "{e}"
+        );
+
+        let quiet = ext("--deadman-ms 500").await;
+        quiet.stop_heartbeat();
+        let e = quiet.check_heartbeat().await.unwrap_err();
+        assert!(e.to_string().contains("no heartbeat answered"), "{e}");
     }
 
     #[tokio::test]
