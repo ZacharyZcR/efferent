@@ -10,6 +10,8 @@
 //! - [`Driver::observe`] handles read-only queries (`state`, `find`, `image`,
 //!   `snap`); [`Driver::locate`] handles vision triangulation over snapshots
 //!   without pushing images through JSON.
+//! - An error from [`Driver::alive`] may carry a [`FaultKind`];
+//!   [`Driver::recover`] clears a recoverable fault after a person approved it.
 
 use std::future::Future;
 use std::time::Duration;
@@ -50,6 +52,20 @@ impl Observation {
             _ => Err(Error::new("observe: expected camera snapshot")),
         }
     }
+}
+
+/// How a fault reported by the robot may be cleared. `Runner` locks out every
+/// motion on either kind; an unclassified `alive()` error keeps the v0.3 meaning
+/// (robot lost until it answers again).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum FaultKind {
+    /// The controller stopped the robot and holds it (for example a UR
+    /// protective stop); a person may clear it through [`Driver::recover`].
+    Recoverable,
+    /// Emergency stop, controller fault, lost link, deadman trip or driver
+    /// exit: nothing in this session may clear it.
+    Fatal,
 }
 
 /// One motion command supported by a [`Driver`].
@@ -151,8 +167,21 @@ pub trait Driver: Send + Sync + 'static {
         args: Value,
     ) -> impl Future<Output = Result<Observation, Error>> + Send;
 
-    /// Whether the robot or simulator is still responsive.
+    /// Whether the robot or simulator is still responsive and ready to move.
+    /// A robot that answers but is stopped by a fault returns an error with
+    /// [`Error::fault`] set.
     fn alive(&self) -> impl Future<Output = Result<(), Error>> + Send;
+
+    /// Clear a recoverable fault (for example unlock a UR protective stop).
+    /// `Runner` calls it only after a person approved the recovery, and checks
+    /// `alive()` afterwards. Default: unsupported, so the fault stays locked.
+    fn recover(&self) -> impl Future<Output = Result<(), Error>> + Send {
+        async {
+            Err(Error::new(
+                "unsupported: this driver cannot clear faults; restart after checking the robot",
+            ))
+        }
+    }
 
     /// Locate `object` from previously captured camera snapshots (overridden
     /// by vision wrappers such as `Seeing`, which also declare `"locate"` in

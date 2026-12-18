@@ -7,6 +7,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use super::*;
+use crate::driver::FaultKind;
 use crate::pack::g1d_supermarket::skills;
 use crate::robot::SceneObject;
 use crate::runner::tests::Fake;
@@ -1200,4 +1201,184 @@ async fn words_during_a_slow_model_reply_hush_and_drop_what_it_would_say() {
         messages.iter().all(|m| !m.to_string().contains("stale")),
         "{messages:?}"
     );
+}
+
+#[test]
+fn recover_counts_as_a_motion_in_a_reply() {
+    let call = |id: &str, name: &str, args: &str| json!({"id": id, "type": "function", "function": {"name": name, "arguments": args}});
+    let pack = G1dSupermarket;
+    assert!(parse_batch(&pack, &[call("1", "recover", "{}")]).is_ok());
+    let with_pick = [
+        call("1", "recover", "{}"),
+        call("2", "pick", r#"{"object":"apple"}"#),
+    ];
+    assert!(parse_batch(&pack, &with_pick).is_err());
+    let with_hold = [call("1", "hold", "{}"), call("2", "recover", "{}")];
+    assert!(parse_batch(&pack, &with_hold).is_err());
+}
+
+/// Pick, then the robot faults during the motion and the model asks to recover.
+async fn fault_during_pick(fault: FaultKind) -> Harness {
+    let h = Harness::start(
+        fruit(),
+        vec![
+            (0, calls(&[("c1", "pick", json!({"object": "apple"}))])),
+            (0, calls(&[("c2", "recover", json!({}))])),
+            (0, calls(&[("c3", "pick", json!({"object": "tangerine"}))])),
+            (0, text("The robot stays stopped.")),
+        ],
+    );
+    h.say("bring me an apple").await;
+    h.until("move_ee g1 returned").await;
+    *h.robot.fault.lock().unwrap() = Some(fault);
+    h.robot.goal_errors.store(1, Ordering::SeqCst);
+    h.until("model 4 asked").await;
+    h
+}
+
+fn reply_to<'a>(seen: &'a [Value], id: &str) -> &'a str {
+    content(seen.iter().find(|m| m["tool_call_id"] == id).unwrap())
+}
+
+#[tokio::test]
+async fn a_recoverable_fault_is_reported_and_no_approval_never_clears_it() {
+    let h = fault_during_pick(FaultKind::Recoverable).await;
+    let told = h.asked(2);
+    let note = content(told.last().unwrap());
+    assert!(
+        note.contains("job 1 aborted by a recoverable robot fault")
+            && note.contains("Do not retry"),
+        "{note}"
+    );
+    // --no-approval waives motion approval but never a recovery.
+    let refused = reply_to(&h.asked(3), "c2").to_string();
+    assert!(refused.contains("refused by the person"), "{refused}");
+    let rejected = reply_to(&h.asked(4), "c3").to_string();
+    assert!(
+        rejected.contains("rejected, nothing moved") && rejected.contains("recoverable fault"),
+        "{rejected}"
+    );
+    assert!(h.ctx.runner.blocked().is_some());
+    let timeline = h.timeline();
+    assert!(!timeline.iter().any(|l| l == "recover"), "{timeline:?}");
+    assert_eq!(
+        timeline
+            .iter()
+            .filter(|l| l.starts_with("move_ee g"))
+            .count(),
+        2,
+        "only g1 was sent: {timeline:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_fatal_fault_is_reported_and_recover_is_refused_without_asking() {
+    let h = fault_during_pick(FaultKind::Fatal).await;
+    let told = h.asked(2);
+    let note = content(told.last().unwrap());
+    assert!(
+        note.contains("job 1 aborted by a fatal robot fault")
+            && note.contains("cannot be recovered"),
+        "{note}"
+    );
+    let refused = reply_to(&h.asked(3), "c2").to_string();
+    assert!(
+        refused.contains("a fatal fault cannot be recovered"),
+        "{refused}"
+    );
+    assert!(reply_to(&h.asked(4), "c3").contains("rejected, nothing moved"));
+    assert!(
+        !h.kinds().iter().any(|k| k == "recover"),
+        "the person was never asked"
+    );
+    let timeline = h.timeline();
+    assert!(
+        !timeline
+            .iter()
+            .any(|l| l == "recover" || l.starts_with("cancel_goal")),
+        "{timeline:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_refused_recovery_on_the_terminal_keeps_the_lock() {
+    let (events_tx, mut events_rx) = mpsc::unbounded_channel();
+    let robot = Arc::new(fruit());
+    *robot.fault.lock().unwrap() = Some(FaultKind::Recoverable);
+    let runner = Arc::new(Runner::new(robot.clone(), events_tx));
+    // The fault is found when a motion fails.
+    let plan = skills::reach(
+        crate::robot::Arm::Left,
+        [0.40, 0.15, 0.78],
+        [0.0, 0.5736, 0.0, 0.8192],
+    )
+    .unwrap();
+    robot.goal_errors.store(1, Ordering::SeqCst);
+    let job = runner.start(runner.epoch(), plan).unwrap();
+    let ended = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let Some(Event::Ended { job: j, outcome }) = events_rx.recv().await
+                && j == job
+            {
+                return outcome;
+            }
+        }
+    })
+    .await
+    .expect("the job never ended");
+    assert!(
+        matches!(
+            ended,
+            Outcome::Aborted {
+                fault: Some(FaultKind::Recoverable),
+                ..
+            }
+        ),
+        "{ended:?}"
+    );
+    assert!(runner.finish(job));
+    assert!(runner.recoverable().is_ok());
+
+    let model = Scripted {
+        robot: robot.clone(),
+        replies: Mutex::new(
+            vec![
+                (0, calls(&[("c1", "recover", json!({}))])),
+                (0, text("Still stopped.")),
+            ]
+            .into(),
+        ),
+        asked: Mutex::default(),
+    };
+    let log = std::env::temp_dir().join(format!(
+        "efferent-recover-refused-{}.jsonl",
+        std::process::id()
+    ));
+    let approver = Approver::Terminal {
+        path: "/dev/null".into(), // not a terminal -> always refuses
+        code: || "1234".into(),
+    };
+    let ctx = Arc::new(Ctx::new(
+        robot.clone(),
+        runner.clone(),
+        model,
+        approver,
+        Log::create(&log).unwrap(),
+    ));
+    let (said, said_rx) = mpsc::channel(16);
+    let session = tokio::spawn(Session::new(ctx.clone()).run(said_rx, events_rx));
+    said.send(Heard::typed("clear the stop")).await.unwrap();
+    for _ in 0..400 {
+        if ctx.model.asked.lock().unwrap().len() >= 2 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let seen = ctx.model.asked.lock().unwrap()[1].clone();
+    assert!(reply_to(&seen, "c1").contains("refused by the person"));
+    assert!(runner.blocked().is_some());
+    assert!(!robot.commands().iter().any(|l| l == "recover"));
+    drop(said);
+    let _ = session.await;
+    let _ = std::fs::remove_file(log);
 }

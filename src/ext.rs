@@ -2,7 +2,9 @@
 //!
 //! Speaks the stdio JSONL v1 protocol specified in `docs/driver-protocol.md`
 //! over [`JsonlProcess`] and maintains a background `alive` heartbeat task at
-//! half the driver's declared `deadman_ms`.
+//! half the driver's declared `deadman_ms`. An `alive` error keeps the
+//! driver's `fault` class; a driver that died or broke the protocol is a fatal
+//! fault.
 
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -12,8 +14,8 @@ use tokio::task::JoinHandle;
 
 use crate::Error;
 use crate::conformance::CheckOutcome;
-use crate::driver::{Capabilities, CommandSpec, Driver, Observation, ProbeSpec};
-use crate::robot::GoalState;
+use crate::driver::{Capabilities, CommandSpec, Driver, FaultKind, Observation, ProbeSpec};
+use crate::robot::{GoalState, clip};
 use crate::stdio::JsonlProcess;
 
 pub const PROTOCOL_VERSION: u64 = 1;
@@ -31,6 +33,8 @@ pub struct Hello {
     pub robot: Option<String>,
     pub deadman_ms: u64,
     pub capabilities: Capabilities,
+    /// The driver declared the `recover` op (`capabilities.recover`).
+    pub recover: bool,
 }
 
 #[derive(serde::Deserialize)]
@@ -44,6 +48,8 @@ struct HelloCaps {
     observations: Vec<String>,
     #[serde(default)]
     probe: Option<ProbeSpec>,
+    #[serde(default)]
+    recover: bool,
 }
 
 fn parse_hello(v: &Value) -> Result<Hello, Error> {
@@ -88,11 +94,13 @@ fn parse_hello(v: &Value) -> Result<Hello, Error> {
         observations: parsed_caps.observations,
         probe: parsed_caps.probe,
     };
+    let recover = parsed_caps.recover;
     Ok(Hello {
         driver,
         robot,
         deadman_ms,
         capabilities,
+        recover,
     })
 }
 
@@ -170,6 +178,31 @@ impl ExtRobot {
         }
         self.commands.lock().unwrap().push(op.to_string());
         Ok(())
+    }
+
+    /// `ask`, keeping the fault class of an error reply (`fault`:
+    /// `"recoverable"` or `"fatal"`; any other value counts as fatal). A
+    /// driver that died, hung or broke the protocol is a fatal fault: it
+    /// cannot come back in this session.
+    async fn ask_classified(&self, request: Value) -> Result<Value, Error> {
+        let ans = self
+            .proc
+            .ask_reply(request)
+            .await
+            .map_err(|e| Error::with_fault(FaultKind::Fatal, e.to_string()))?;
+        let Some(e) = ans["error"].as_str() else {
+            return Ok(ans);
+        };
+        let message = format!("driver: {}", clip(e, 200));
+        let fault = match ans.get("fault") {
+            None | Some(Value::Null) => None,
+            Some(f) if f == "recoverable" => Some(FaultKind::Recoverable),
+            Some(_) => Some(FaultKind::Fatal),
+        };
+        Err(match fault {
+            Some(fault) => Error::with_fault(fault, message),
+            None => Error::new(message),
+        })
     }
 
     #[cfg(test)]
@@ -352,11 +385,28 @@ impl Driver for ExtRobot {
     }
 
     async fn alive(&self) -> Result<(), Error> {
-        let ans = self.proc.ask(json!({"op": "alive"})).await?;
+        let ans = self.ask_classified(json!({"op": "alive"})).await?;
         if ans["ok"].as_bool() == Some(true) {
             Ok(())
         } else {
             Err(Error::new("driver: alive did not return ok=true"))
+        }
+    }
+
+    /// Sent only to a driver that declared `capabilities.recover`.
+    async fn recover(&self) -> Result<(), Error> {
+        if !self.hello.recover {
+            return Err(Error::new(format!(
+                "unsupported: driver `{}` did not declare recover",
+                self.hello.driver
+            )));
+        }
+        self.note_command("recover")?;
+        let ans = self.ask_classified(json!({"op": "recover"})).await?;
+        if ans["ok"].as_bool() == Some(true) {
+            Ok(())
+        } else {
+            Err(Error::new("driver: recover did not return ok=true"))
         }
     }
 }
@@ -370,7 +420,7 @@ mod tests {
     use crate::conformance;
     use crate::pack::g1d_supermarket::skills;
     use crate::robot::Arm;
-    use crate::runner::Runner;
+    use crate::runner::{Event, Outcome, Runner};
     use tokio::io::AsyncBufReadExt;
     use tokio::sync::mpsc;
 
@@ -640,5 +690,125 @@ time.sleep(30)
         };
         assert_eq!(stopped["moving"], false);
         let _ = std::fs::remove_file(&state_b);
+    }
+
+    async fn ext(extra: &str) -> Arc<ExtRobot> {
+        Arc::new(
+            ExtRobot::start_with_timeouts(
+                &fake_arm_cmd(extra),
+                Duration::from_secs(5),
+                Duration::from_secs(5),
+            )
+            .await
+            .unwrap(),
+        )
+    }
+
+    /// Run one reach on `robot` until it ends; returns the runner and outcome.
+    async fn reach_until_end(robot: Arc<ExtRobot>) -> (Runner<ExtRobot>, Outcome) {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let runner = Runner::new(robot, tx).cancel_timeout(Duration::from_secs(1));
+        let plan =
+            skills::reach(Arm::Left, [0.30, 0.25, 0.72], [0.0, 0.5736, 0.0, 0.8192]).unwrap();
+        let job = runner.start(runner.epoch(), plan).unwrap();
+        let outcome = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if let Some(Event::Ended { job: j, outcome }) = rx.recv().await
+                    && j == job
+                {
+                    return outcome;
+                }
+            }
+        })
+        .await
+        .expect("job never ended");
+        runner.finish(job);
+        (runner, outcome)
+    }
+
+    #[tokio::test]
+    async fn a_protective_stop_from_an_external_driver_is_recovered_only_through_recover() {
+        let robot = ext("--protective-stop-after 3 --recover").await;
+        assert!(robot.hello().recover);
+        let (runner, outcome) = reach_until_end(robot.clone()).await;
+        assert!(
+            matches!(&outcome, Outcome::Aborted { error, fault: Some(FaultKind::Recoverable) } if error.contains("protective stop")),
+            "{outcome:?}"
+        );
+        let e = robot.alive().await.unwrap_err();
+        assert_eq!(e.fault(), Some(FaultKind::Recoverable), "{e}");
+        assert!(runner.confirm().await.is_err());
+        assert_eq!(robot.commands(), ["move_ee"], "nothing was retried");
+
+        runner.recover().await.unwrap();
+        assert!(runner.blocked().is_none());
+        assert_eq!(robot.commands(), ["move_ee", "recover"]);
+        robot.alive().await.unwrap();
+        let plan =
+            skills::reach(Arm::Left, [0.40, 0.15, 0.78], [0.0, 0.5736, 0.0, 0.8192]).unwrap();
+        runner.start(runner.epoch(), plan).unwrap();
+        assert!(runner.stop().await.unwrap().confirmed);
+    }
+
+    #[tokio::test]
+    async fn a_driver_that_did_not_declare_recover_stays_locked() {
+        let robot = ext("--protective-stop-after 3").await;
+        assert!(!robot.hello().recover);
+        let (runner, outcome) = reach_until_end(robot.clone()).await;
+        assert!(
+            matches!(
+                outcome,
+                Outcome::Aborted {
+                    fault: Some(FaultKind::Recoverable),
+                    ..
+                }
+            ),
+            "{outcome:?}"
+        );
+        let e = runner.recover().await.unwrap_err();
+        assert!(e.to_string().contains("did not declare recover"), "{e}");
+        assert!(runner.blocked().is_some());
+        assert_eq!(robot.commands(), ["move_ee"], "recover was never sent");
+    }
+
+    #[tokio::test]
+    async fn an_external_emergency_stop_or_a_dead_driver_is_fatal() {
+        let robot = ext("--estop-after 3 --recover").await;
+        let (runner, outcome) = reach_until_end(robot.clone()).await;
+        assert!(
+            matches!(&outcome, Outcome::Aborted { error, fault: Some(FaultKind::Fatal) } if error.contains("emergency stop")),
+            "{outcome:?}"
+        );
+        assert!(runner.recover().await.is_err());
+        assert!(runner.confirm().await.is_err());
+        assert_eq!(robot.commands(), ["move_ee"], "nothing more was sent");
+        // Even if asked directly, the driver refuses to clear it.
+        let e = robot.recover().await.unwrap_err();
+        assert_eq!(e.fault(), Some(FaultKind::Fatal), "{e}");
+
+        let dead = ext("").await;
+        dead.kill_driver();
+        let e = dead.alive().await.unwrap_err();
+        assert_eq!(e.fault(), Some(FaultKind::Fatal), "{e}");
+    }
+
+    #[test]
+    fn ur_driver_classifies_protective_stops_apart_from_fatal_faults() {
+        let out = std::process::Command::new("python3")
+            .args([
+                "-B",
+                "-m",
+                "unittest",
+                "-q",
+                "tools.drivers.test_ur_rtde_driver",
+            ])
+            .current_dir(env!("CARGO_MANIFEST_DIR"))
+            .output()
+            .expect("python3");
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
     }
 }

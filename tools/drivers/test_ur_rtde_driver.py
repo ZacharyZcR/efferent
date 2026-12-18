@@ -11,20 +11,24 @@ from unittest.mock import Mock, patch
 control = Mock(FLAG_UPLOAD_SCRIPT=1)
 receive = Mock()
 tool = Mock()
+dashboard = Mock()
 modules = {
     "rtde_control": Mock(RTDEControlInterface=control),
     "rtde_receive": Mock(RTDEReceiveInterface=receive),
     "rtde_io": Mock(RTDEIOInterface=tool),
+    "dashboard_client": Mock(DashboardClient=dashboard),
 }
 with patch.dict(sys.modules, modules):
     from tools.drivers import ur_rtde_driver as ur
 
 
 def reset_rtde():
-    for interface in (control, receive, tool):
+    for interface in (control, receive, tool, dashboard):
         interface.reset_mock(return_value=True, side_effect=True)
     arm, rx, output = control.return_value, receive.return_value, tool.return_value
     arm.getAsyncOperationProgress.return_value = 1
+    arm.isProgramRunning.return_value = True
+    arm.reuploadScript.return_value = True
     rx.getRobotMode.return_value = 7
     rx.getSafetyMode.return_value = 1
     rx.getActualTCPPose.return_value = [-0.4, -0.2, 0.3, 0, 0, 0]
@@ -206,6 +210,113 @@ class GripperTest(unittest.TestCase):
             self.assertIn("deadman", self.request("alive")["error"])
             self.assertIn("deadman", self.grip()["error"])
         self.output.setToolDigitalOut.assert_not_called()
+
+
+class ClassifyFaultTest(unittest.TestCase):
+    def test_ready_controller_has_no_fault(self):
+        self.assertIsNone(ur.classify_fault(True, 7, 1))
+        self.assertIsNone(ur.classify_fault(True, 7, 2))
+
+    def test_only_a_protective_stop_is_recoverable(self):
+        self.assertEqual(ur.classify_fault(True, 7, 3)[0], "recoverable")
+        for safety in (4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 99):
+            fault = ur.classify_fault(True, 7, safety)
+            self.assertEqual(fault[0], "fatal", safety)
+            self.assertIn(f"safety_mode={safety}", fault[1])
+
+    def test_emergency_stop_and_fault_are_fatal(self):
+        self.assertIn("emergency stop", ur.classify_fault(True, 7, 6)[1])
+        self.assertIn("emergency stop", ur.classify_fault(True, 3, 7)[1])
+        self.assertIn("safety fault", ur.classify_fault(True, 7, 9)[1])
+
+    def test_power_off_and_lost_link_are_fatal(self):
+        self.assertEqual(ur.classify_fault(True, 3, 1), ("fatal", "robot not running (robot_mode=3)"))
+        self.assertEqual(ur.classify_fault(False, 7, 3), ("fatal", "RTDE disconnected"))
+
+
+class FaultTest(unittest.TestCase):
+    def setUp(self):
+        self.arm, self.rx, _ = reset_rtde()
+        sdk = patch.dict(sys.modules, modules)
+        sdk.start()
+        self.addCleanup(sdk.stop)
+        self.dashboard = dashboard.return_value
+        self.driver = ur.UrRtdeDriver("mock", 1000, .15, .5, 2., .3, .8, 3., False, None)
+
+        def unlock():
+            self.rx.getSafetyMode.return_value = 1
+            self.arm.isProgramRunning.return_value = False
+
+        self.dashboard.unlockProtectiveStop.side_effect = unlock
+
+    def request(self, op, **args):
+        return self.driver.handle({"id": 1, "op": op, **args})
+
+    def test_alive_tags_each_fault_class(self):
+        self.assertEqual(self.request("alive"), {"id": 1, "ok": True})
+        self.rx.getSafetyMode.return_value = 3
+        self.assertEqual(self.request("alive")["fault"], "recoverable")
+        self.rx.getSafetyMode.return_value = 7
+        self.assertEqual(self.request("alive")["fault"], "fatal")
+        self.rx.getSafetyMode.return_value = 1
+        self.rx.isConnected.return_value = False
+        self.assertEqual(self.request("alive")["fault"], "fatal")
+
+    def test_a_tripped_deadman_or_gripper_fault_is_fatal(self):
+        for latch in ("deadman", "gripper"):
+            if latch == "deadman":
+                self.driver.deadman_tripped = True
+            else:
+                self.driver.gripper_fault = "grip: tool output not confirmed. Restart driver"
+            for op in ("alive", "recover", "start"):
+                reply = self.request(op, command="move_j", args={"q": [0] * 6})
+                self.assertEqual(reply["fault"], "fatal", (latch, op))
+                self.assertIn("deadman" if latch == "deadman" else "Restart driver", reply["error"])
+            self.driver.deadman_tripped = False
+        self.dashboard.unlockProtectiveStop.assert_not_called()
+        self.arm.moveJ.assert_not_called()
+
+    def test_start_is_refused_while_stopped(self):
+        self.rx.getSafetyMode.return_value = 3
+        reply = self.request("start", command="move_ee", args={"pos": [0.1, 0.2, 0.3], "quat_xyzw": [0, 1, 0, 0]})
+        self.assertEqual(reply["fault"], "recoverable")
+        self.assertTrue(reply["error"].startswith("move_ee: protective stop"))
+        self.arm.moveL.assert_not_called()
+
+    def test_recover_unlocks_a_protective_stop_and_restarts_the_script(self):
+        self.rx.getSafetyMode.return_value = 3
+        self.assertEqual(self.request("recover"), {"id": 1, "ok": True})
+        self.dashboard.unlockProtectiveStop.assert_called_once()
+        self.arm.reuploadScript.assert_called_once()
+        self.assertEqual(self.request("alive"), {"id": 1, "ok": True})
+
+    def test_recover_never_unlocks_a_fatal_fault(self):
+        for safety in (5, 6, 7, 9):
+            self.rx.getSafetyMode.return_value = safety
+            reply = self.request("recover")
+            self.assertEqual(reply["fault"], "fatal", safety)
+            self.assertTrue(reply["error"].startswith("cannot recover remotely"))
+        self.rx.getSafetyMode.return_value = 1
+        self.rx.getRobotMode.return_value = 3
+        self.assertEqual(self.request("recover")["fault"], "fatal")
+        self.dashboard.unlockProtectiveStop.assert_not_called()
+
+    def test_an_unreachable_dashboard_or_refused_unlock_keeps_the_fault(self):
+        self.rx.getSafetyMode.return_value = 3
+        self.dashboard.connect.side_effect = RuntimeError("connection refused")
+        reply = self.request("recover")
+        self.assertEqual(reply["fault"], "recoverable")
+        self.assertIn("connection refused", reply["error"])
+        self.dashboard.connect.side_effect = None
+        self.dashboard.unlockProtectiveStop.side_effect = RuntimeError("wait 5 seconds")
+        reply = self.request("recover")
+        self.assertEqual(reply["fault"], "recoverable")
+        self.assertIn("wait 5 seconds", reply["error"])
+        self.assertEqual(self.request("alive")["fault"], "recoverable")
+
+    def test_recover_with_nothing_to_clear_sends_nothing(self):
+        self.assertEqual(self.request("recover"), {"id": 1, "ok": True})
+        self.dashboard.unlockProtectiveStop.assert_not_called()
 
 
 if __name__ == "__main__":

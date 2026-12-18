@@ -1,6 +1,6 @@
 //! Robot and task packs. Core (`session`, `runner`, `skill`) talks to a pack only through [`Pack`]:
 //! the tool schema, system prompt, and turning parsed tool calls into reads or validated [`Plan`]s.
-//! Core owns the control tools `resume`, `hold` and `say`; a pack declares only its reads and motions.
+//! Core owns the control tools `resume`, `hold`, `say` and `recover`; a pack declares only its reads and motions.
 
 use std::future::Future;
 
@@ -23,6 +23,8 @@ pub enum ToolCall<C> {
     Resume,
     /// Speak a short sentence to the person.
     Say(String),
+    /// Ask the person to clear a recoverable robot fault.
+    Recover,
     /// Read-only robot query handled immediately by the pack.
     Read(C),
     /// Motion request turned into a validated [`Plan`] by the pack.
@@ -42,7 +44,7 @@ pub trait Pack: Send + Sync + 'static {
     fn resume_description(&self) -> &'static str;
     /// What `hold` does on this robot, for its core-owned schema.
     fn hold_description(&self) -> &'static str;
-    /// Parse one of the pack's own tool calls (never `resume`, `hold` or `say`).
+    /// Parse one of the pack's own tool calls (never `resume`, `hold`, `say` or `recover`).
     fn parse_call(&self, name: &str, args: Value) -> Result<ToolCall<Self::Call>, String>;
     fn read<D: Driver>(
         &self,
@@ -63,7 +65,7 @@ pub fn tool(name: &str, description: &str, properties: Value, required: Value) -
         "parameters": {"type": "object", "properties": properties, "required": required}}})
 }
 
-/// The whole tool table the model sees: the pack's tools, then `resume`, `hold` and `say`.
+/// The whole tool table the model sees: the pack's tools, then `resume`, `hold`, `say` and `recover`.
 pub fn tools<P: Pack>(pack: &P) -> Value {
     let mut all = pack.tools();
     let list = all.as_array_mut().expect("Pack::tools returns an array");
@@ -80,8 +82,12 @@ pub fn tools<P: Pack>(pack: &P) -> Value {
         json!({"text": {"type": "string"}}),
         json!(["text"]),
     ));
+    list.push(tool("recover", RECOVER, json!({}), json!([])));
     all
 }
+
+/// What `recover` does, for its core-owned schema.
+pub const RECOVER: &str = "Only after the runtime reported a recoverable robot fault (such as a protective stop) and the person asked to clear it: the person must approve clearing the fault at the terminal. Nothing moves; afterwards new motions are allowed again. A fatal fault or an unconfirmed stop cannot be recovered.";
 
 #[derive(Deserialize)]
 #[serde(
@@ -94,11 +100,12 @@ enum Control {
     Resume {},
     Hold {},
     Say { text: String },
+    Recover {},
 }
 
 /// Parse a call to a core control tool. `None` if `name` is not one, so the pack parses it.
 pub fn parse_control<C>(name: &str, args: &Value) -> Option<Result<ToolCall<C>, String>> {
-    if !matches!(name, "resume" | "hold" | "say") {
+    if !matches!(name, "resume" | "hold" | "say" | "recover") {
         return None;
     }
     let control = serde_json::from_value(json!({"name": name, "args": args}))
@@ -107,6 +114,7 @@ pub fn parse_control<C>(name: &str, args: &Value) -> Option<Result<ToolCall<C>, 
         Control::Resume {} => ToolCall::Resume,
         Control::Hold {} => ToolCall::Hold,
         Control::Say { text } => ToolCall::Say(text),
+        Control::Recover {} => ToolCall::Recover,
     }))
 }
 
@@ -127,6 +135,14 @@ mod tests {
         );
         assert!(matches!(parse("hold", json!({"now": true})), Some(Err(_))));
         assert!(matches!(parse("say", json!({})), Some(Err(_))));
+        assert!(matches!(
+            parse("recover", json!({})),
+            Some(Ok(ToolCall::Recover))
+        ));
+        assert!(matches!(
+            parse("recover", json!({"force": true})),
+            Some(Err(_))
+        ));
         assert!(parse("home", json!({})).is_none());
     }
 }

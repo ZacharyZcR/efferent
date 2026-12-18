@@ -126,6 +126,13 @@ impl Arm {
         self.speed = [0.0; 6];
     }
 
+    /// Stop at once (a controller stop); returns the goal that was running.
+    pub fn halt(&mut self) -> Option<u64> {
+        let goal = self.motion.as_ref().map(|m| m.goal);
+        self.hold();
+        goal
+    }
+
     pub fn cancel(&mut self, id: u64) -> bool {
         if self.motion.as_ref().is_some_and(|m| m.goal == id) {
             self.hold();

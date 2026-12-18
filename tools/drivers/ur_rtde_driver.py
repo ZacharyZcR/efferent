@@ -25,6 +25,7 @@ import time
 from concurrent.futures import Future
 from typing import Any
 
+import dashboard_client
 import rtde_control
 import rtde_receive
 
@@ -43,6 +44,45 @@ WATCHDOG_POLL_S = 0.02
 # UR RTDE robot_mode / safety_mode constants
 ROBOT_MODE_RUNNING = 7
 SAFETY_MODES_OK = (1, 2)  # NORMAL, REDUCED
+SAFETY_MODE_PROTECTIVE_STOP = 3
+SAFETY_MODE_NAMES = {
+    3: "protective stop",
+    4: "recovery mode",
+    5: "safeguard stop",
+    6: "system emergency stop",
+    7: "robot emergency stop",
+    8: "safety violation",
+    9: "safety fault",
+    10: "validate joint id",
+    11: "undefined safety mode",
+    12: "automatic mode safeguard stop",
+    13: "three-position enabling stop",
+}
+RECOVER_SETTLE_S = 3.0
+
+
+def classify_fault(connected: bool, robot_mode: int, safety_mode: int) -> tuple[str, str] | None:
+    """None when the controller can take motions; else (fault class, message).
+
+    Only a protective stop is recoverable: the dashboard can unlock it once a
+    person approved it. Everything else (emergency stop, safeguard stop,
+    violation, fault, recovery mode, power off, lost RTDE link) needs a person
+    at the robot and is fatal for this session.
+    """
+    if not connected:
+        return "fatal", "RTDE disconnected"
+    if safety_mode == SAFETY_MODE_PROTECTIVE_STOP:
+        return "recoverable", "protective stop (safety_mode=3)"
+    if safety_mode not in SAFETY_MODES_OK:
+        name = SAFETY_MODE_NAMES.get(safety_mode, "unknown safety mode")
+        return "fatal", f"{name} (safety_mode={safety_mode})"
+    if robot_mode != ROBOT_MODE_RUNNING:
+        return "fatal", f"robot not running (robot_mode={robot_mode})"
+    return None
+
+
+def fault_reply(req_id: int, fault: tuple[str, str], prefix: str = "") -> dict[str, Any]:
+    return {"id": req_id, "error": f"{prefix}{fault[1]}", "fault": fault[0]}
 
 
 def quat_xyzw_to_rotvec(q: list[float]) -> list[float]:
@@ -288,9 +328,10 @@ class UrRtdeDriver:
             tol, missed = REACHED_TOL_M, f"{err * 1000.0:.1f} mm"
             g["pos_err_mm"] = round(err * 1000.0, 2)
 
-        if safety not in SAFETY_MODES_OK or robot_mode != ROBOT_MODE_RUNNING:
+        fault = classify_fault(True, robot_mode, safety)
+        if fault is not None:
             g["status"] = "aborted"
-            g["message"] = f"controller fault (robot_mode={robot_mode}, safety_mode={safety})"
+            g["message"] = f"controller stopped the arm: {fault[1]}"
             self.active = None
             return
 
@@ -308,20 +349,47 @@ class UrRtdeDriver:
                 self.active = None
                 self._write_state_file_locked()
 
-    def _check_controller_locked(self) -> str | None:
+    def _check_controller_locked(self) -> tuple[str, str] | None:
+        """None when ready; else (fault class, message) as in classify_fault."""
         if self.deadman_tripped:
-            return "deadman tripped: restart driver"
+            return "fatal", "deadman tripped: restart driver"
         if self.gripper_fault:
-            return self.gripper_fault
+            return "fatal", self.gripper_fault
         if not self.rtde_r.isConnected() or not self.rtde_c.isConnected():
-            return "RTDE disconnected"
-        robot_mode = int(self.rtde_r.getRobotMode())
-        safety = int(self.rtde_r.getSafetyMode())
-        if robot_mode != ROBOT_MODE_RUNNING:
-            return f"robot not running (robot_mode={robot_mode})"
-        if safety not in SAFETY_MODES_OK:
-            return f"safety stop active (safety_mode={safety})"
-        return None
+            return classify_fault(False, 0, 0)
+        return classify_fault(True, int(self.rtde_r.getRobotMode()), int(self.rtde_r.getSafetyMode()))
+
+    def _recover_locked(self, req_id: int) -> dict[str, Any]:
+        """Unlock a protective stop through the dashboard (port 29999), then
+        wait until the controller is ready again. Anything else stays locked."""
+        fault = self._check_controller_locked()
+        if fault is None:
+            return {"id": req_id, "ok": True}
+        if fault[0] != "recoverable":
+            return fault_reply(req_id, fault, "cannot recover remotely: ")
+        try:
+            dashboard = dashboard_client.DashboardClient(self.host)
+            dashboard.connect()
+            try:
+                dashboard.unlockProtectiveStop()
+            finally:
+                dashboard.disconnect()
+        except Exception as exc:
+            return fault_reply(req_id, fault, f"unlockProtectiveStop failed ({exc}): ")
+        deadline = time.monotonic() + RECOVER_SETTLE_S
+        while (fault := self._check_controller_locked()) is not None:
+            if fault[0] != "recoverable" or time.monotonic() >= deadline:
+                return fault_reply(req_id, fault, "still stopped after unlock: ")
+            time.sleep(0.05)
+        try:
+            # a protective stop ends the RTDE control script; it must run again before moveL/moveJ
+            if not self.rtde_c.isProgramRunning() and not self.rtde_c.reuploadScript():
+                return {"id": req_id, "error": "unlocked, but the RTDE control script did not restart", "fault": "recoverable"}
+        except Exception as exc:
+            return {"id": req_id, "error": f"unlocked, but the RTDE control script did not restart ({exc})", "fault": "recoverable"}
+        self.stop_reason = "recovered from protective stop"
+        self._write_state_file_locked()
+        return {"id": req_id, "ok": True}
 
     def run_watchdog(self) -> None:
         while not self.stop_event.is_set():
@@ -468,20 +536,23 @@ class UrRtdeDriver:
             self.last_rx = time.monotonic()
 
             if op == "alive":
-                err = self._check_controller_locked()
-                if err:
-                    return {"id": req_id, "error": err}
+                fault = self._check_controller_locked()
+                if fault:
+                    return fault_reply(req_id, fault)
                 return {"id": req_id, "ok": True}
 
             if self.deadman_tripped:
-                return {"id": req_id, "error": "deadman tripped: restart driver"}
+                return {"id": req_id, "error": "deadman tripped: restart driver", "fault": "fatal"}
+
+            if op == "recover":
+                return self._recover_locked(req_id)
 
             if op == "observe":
                 what = req.get("what")
                 if what == "state":
-                    err = self._check_controller_locked()
-                    if err:
-                        return {"id": req_id, "error": err}
+                    fault = self._check_controller_locked()
+                    if fault:
+                        return fault_reply(req_id, fault)
                     pose = list(self.rtde_r.getActualTCPPose())
                     spd = list(self.rtde_r.getActualTCPSpeed())
                     q = list(self.rtde_r.getActualQ())
@@ -513,9 +584,9 @@ class UrRtdeDriver:
                     return {"id": req_id, "error": f"unsupported command: {command}"}
                 if not isinstance(cargs, dict):
                     return {"id": req_id, "error": f"{command}: args must be an object"}
-                err = self._check_controller_locked()
-                if err:
-                    return {"id": req_id, "error": err}
+                fault = self._check_controller_locked()
+                if fault:
+                    return fault_reply(req_id, fault, f"{command}: ")
                 if command == "grip":
                     if set(cargs) != {"action"} or cargs["action"] not in ("open", "close"):
                         return {"id": req_id, "error": "grip: expected only action (open or close)"}
@@ -549,7 +620,7 @@ class UrRtdeDriver:
                 self._refresh_active_locked()
                 g = self.goals[gid]
                 if self.gripper_fault:
-                    return {"id": req_id, "error": self.gripper_fault}
+                    return {"id": req_id, "error": self.gripper_fault, "fault": "fatal"}
                 if self.active is not None and self.active["goal"] == gid:
                     if self.active["command"] == "grip":
                         if not self.active["write"].cancel():
@@ -641,6 +712,7 @@ def main() -> int:
             "capabilities": {
                 "commands": commands,
                 "observations": ["state"],
+                "recover": True,
                 "probe": driver.compute_probe(),
             },
         }

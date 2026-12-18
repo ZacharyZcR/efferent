@@ -96,7 +96,7 @@ pub async fn plan<D: Driver>(driver: &D, call: Call) -> Result<Plan, Error> {
     }
 }
 
-/// The pack's own tools; core appends `resume`, `hold` and `say` (see [`crate::pack::tools`]).
+/// The pack's own tools; core appends `resume`, `hold`, `say` and `recover` (see [`crate::pack::tools`]).
 pub fn tools(gripper: bool) -> Value {
     let vec = |n: usize| json!({"type": "array", "items": {"type": "number"}, "minItems": n, "maxItems": n});
     let mut tools = vec![
@@ -205,7 +205,8 @@ mod tests {
         assert_eq!(
             names,
             [
-                "state", "move_ee", "move_rel", "move_j", "home", "resume", "hold", "say"
+                "state", "move_ee", "move_rel", "move_j", "home", "resume", "hold", "say",
+                "recover"
             ]
         );
         let g1d = crate::pack::tools(&crate::pack::g1d_supermarket::G1dSupermarket);

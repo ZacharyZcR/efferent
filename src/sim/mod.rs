@@ -15,7 +15,7 @@ use tokio::sync::Notify;
 
 use crate::Error;
 use crate::base::{self, Cmd, Leg, Odom, Stall};
-use crate::driver::{Capabilities, Observation, parse_field};
+use crate::driver::{Capabilities, FaultKind, Observation, parse_field};
 use crate::kin::Pose;
 use crate::pack::g1d_supermarket::skills;
 use crate::robot::{Arm, GoalState, SceneObject};
@@ -106,6 +106,27 @@ pub struct Faults {
     pub lost: bool,
     /// `goal()` fails as if the goal's status is missing or unreadable.
     pub missing_goal: bool,
+    /// A protective stop: running goals end `aborted`, new motions are refused
+    /// and `alive()` reports a recoverable fault until `recover` clears it.
+    pub protective_stop: bool,
+    /// An emergency stop: like `protective_stop`, but the fault is fatal and
+    /// `recover` cannot clear it.
+    pub estop: bool,
+    /// `recover` fails and leaves the protective stop in place.
+    pub refuse_recover: bool,
+}
+
+impl Faults {
+    /// The fault that stops the robot, if any, and its message.
+    fn stop(&self) -> Option<(FaultKind, &'static str)> {
+        if self.estop {
+            Some((FaultKind::Fatal, "sim: emergency stop"))
+        } else if self.protective_stop {
+            Some((FaultKind::Recoverable, "sim: protective stop"))
+        } else {
+            None
+        }
+    }
 }
 
 /// One simulated movable object (axis-aligned box represented by its bottom origin).
@@ -550,6 +571,36 @@ impl World {
         Ok(())
     }
 
+    /// Refuse new motions while a protective or emergency stop holds the robot.
+    fn check_not_stopped(&mut self, what: &str) -> Result<(), Error> {
+        if let Some((kind, why)) = self.faults.stop() {
+            self.commands.push(format!("{what} while stopped"));
+            return Err(Error::with_fault(kind, format!("{what}: {why}")));
+        }
+        Ok(())
+    }
+
+    /// The controller stops every motion at once: goals end `aborted`.
+    fn halt(&mut self, why: &str) {
+        let mut goals: Vec<u64> = Vec::new();
+        for idx in 0..2 {
+            goals.extend(self.arm_motion[idx].take().map(|m| m.goal));
+            goals.extend(self.grip_motion[idx].take().map(|m| m.goal));
+        }
+        if let Robot::Ur(arm) = &mut self.robot {
+            goals.extend(arm.halt());
+        }
+        for goal in goals {
+            if let Some(g) = self.goals.get_mut(&goal) {
+                g.status = "aborted".into();
+                g.message = why.into();
+            }
+        }
+        if let Some(d) = self.drive.take() {
+            self.finish_drive(d, "aborted", why.into());
+        }
+    }
+
     fn idle_g1d_base(&self, what: &str) -> Result<&G1d, Error> {
         if self.drive.is_some() || self.brake_left_s > 0.0 {
             return Err(Error::new(format!(
@@ -648,8 +699,13 @@ impl SimRobot {
         self.world.lock().unwrap().sync_to(t);
     }
 
+    /// Inject faults. A protective or emergency stop halts every motion now.
     pub fn set_faults(&self, faults: Faults) {
-        self.world.lock().unwrap().faults = faults;
+        let mut w = self.synced();
+        if let Some((_, why)) = faults.stop() {
+            w.halt(why);
+        }
+        w.faults = faults;
     }
 
     pub fn faults(&self) -> Faults {
@@ -697,6 +753,7 @@ impl SimRobot {
     async fn move_ee(&self, arm: Arm, pos: [f64; 3], quat_xyzw: [f64; 4]) -> Result<String, Error> {
         let mut w = self.synced();
         w.check_reachable(Some("move_ee"))?;
+        w.check_not_stopped("move_ee")?;
         let g = w.idle_g1d_base("move_ee")?;
         let (linear, angular) = (g.linear_mps, g.angular_rad_s);
         let idx = arm_idx(arm);
@@ -808,6 +865,7 @@ impl SimRobot {
     async fn grip(&self, arm: Arm, close: bool) -> Result<String, Error> {
         let mut w = self.synced();
         w.check_reachable(Some("grip"))?;
+        w.check_not_stopped("grip")?;
         let duration_s = w.idle_g1d_base("grip")?.grip_duration_s;
         let idx = arm_idx(arm);
         if let Some(old) = w.grip_motion[idx].take()
@@ -840,6 +898,7 @@ impl SimRobot {
         base::check(forward_m, turn_rad).map_err(|why| Error::new(format!("drive: {why}")))?;
         let mut w = self.synced();
         w.check_reachable(Some("drive"))?;
+        w.check_not_stopped("drive")?;
         w.arms_idle()?;
         if w.brake_left_s > 0.0 {
             return Err(Error::new(
@@ -918,7 +977,31 @@ impl SimRobot {
 
     async fn alive(&self) -> Result<(), Error> {
         let mut w = self.synced();
-        w.check_reachable(None)
+        w.check_reachable(None)?;
+        match w.faults.stop() {
+            Some((kind, why)) => Err(Error::with_fault(kind, why)),
+            None => Ok(()),
+        }
+    }
+
+    /// Clear a protective stop. An emergency stop or a lost robot stays.
+    async fn recover(&self) -> Result<(), Error> {
+        let mut w = self.synced();
+        w.check_reachable(Some("recover"))?;
+        if w.faults.estop {
+            w.commands.push("recover refused".into());
+            return Err(Error::with_fault(
+                FaultKind::Fatal,
+                "sim: an emergency stop cannot be cleared remotely",
+            ));
+        }
+        if w.faults.refuse_recover {
+            w.commands.push("recover refused".into());
+            return Err(Error::new("sim: recover refused"));
+        }
+        w.faults.protective_stop = false;
+        w.commands.push("recover".into());
+        Ok(())
     }
 }
 
@@ -934,6 +1017,7 @@ impl crate::driver::Driver for SimRobot {
         if self.caps.supports_command("move_j") {
             let mut w = self.synced();
             w.check_reachable(Some(command))?;
+            w.check_not_stopped(command)?;
             let next = w.next_goal;
             let Robot::Ur(arm) = &mut w.robot else {
                 return Err(Error::new("sim: expected a UR scene"));
@@ -988,6 +1072,10 @@ impl crate::driver::Driver for SimRobot {
 
     async fn alive(&self) -> Result<(), Error> {
         self.alive().await
+    }
+
+    async fn recover(&self) -> Result<(), Error> {
+        self.recover().await
     }
 }
 
@@ -1187,5 +1275,283 @@ mod tests {
         );
         let dropped_z = sim.find("apple").await.unwrap()[0].pos_base[2];
         assert!((dropped_z - apple_z0).abs() < 1e-4);
+    }
+
+    fn reach_left() -> crate::skill::Plan {
+        skills::reach(Arm::Left, [0.40, 0.15, 0.78], [0.0, 0.5736, 0.0, 0.8192]).unwrap()
+    }
+
+    /// Step the manual clock until `job` ends.
+    async fn until_end(
+        sim: &SimRobot,
+        rx: &mut mpsc::UnboundedReceiver<Event>,
+        job: u64,
+    ) -> Outcome {
+        loop {
+            while let Ok(event) = rx.try_recv() {
+                if let Event::Ended { job: j, outcome } = event
+                    && j == job
+                {
+                    return outcome;
+                }
+            }
+            sim.advance(Duration::from_millis(20));
+            tokio::task::yield_now().await;
+        }
+    }
+
+    /// Step the manual clock until `job` has started its first goal.
+    async fn until_moving(sim: &SimRobot) {
+        while !sim.commands().iter().any(|c| c.starts_with("move_ee sim-")) {
+            sim.advance(Duration::from_millis(20));
+            tokio::task::yield_now().await;
+        }
+    }
+
+    fn sent(sim: &SimRobot, prefix: &str) -> usize {
+        sim.commands()
+            .iter()
+            .filter(|c| c.starts_with(prefix))
+            .count()
+    }
+
+    fn within_10s<F: std::future::Future>(f: F) -> tokio::time::Timeout<F> {
+        tokio::time::timeout(Duration::from_secs(10), f)
+    }
+
+    #[tokio::test]
+    async fn a_protective_stop_locks_motion_and_confirm_or_a_failed_recover_keep_it() {
+        within_10s(async {
+            let sim = manual_sim();
+            let (tx, mut rx) = mpsc::unbounded_channel();
+            let runner = Runner::new(sim.clone(), tx);
+            let job = runner.start(runner.epoch(), reach_left()).unwrap();
+            until_moving(&sim).await;
+            sim.set_faults(Faults {
+                protective_stop: true,
+                ..Default::default()
+            });
+            let outcome = until_end(&sim, &mut rx, job).await;
+            assert!(
+                matches!(&outcome, Outcome::Aborted { error, fault: Some(FaultKind::Recoverable) } if error.contains("protective stop")),
+                "{outcome:?}"
+            );
+            assert!(runner.finish(job));
+
+            // Locked at once; confirm never clears a fault, even once the robot is fine again.
+            assert!(runner.blocked().unwrap().contains("recoverable fault"));
+            assert!(runner.start(runner.epoch(), reach_left()).is_err());
+            assert!(runner.confirm().await.is_err());
+            sim.set_faults(Faults::default());
+            assert!(runner.confirm().await.is_err());
+            assert!(runner.recoverable().unwrap().contains("protective stop"));
+
+            // A recover the driver refuses keeps the lock.
+            sim.set_faults(Faults {
+                protective_stop: true,
+                refuse_recover: true,
+                ..Default::default()
+            });
+            assert!(runner.recover().await.is_err());
+            assert!(runner.blocked().is_some());
+            assert!(runner.start(runner.epoch(), reach_left()).is_err());
+            // An emergency stop meanwhile makes the lock fatal for good.
+            sim.set_faults(Faults {
+                estop: true,
+                ..Default::default()
+            });
+            assert!(runner.recover().await.is_err());
+            assert!(runner.blocked().unwrap().contains("fatal"), "escalated");
+            sim.set_faults(Faults::default());
+            assert!(runner.recover().await.is_err(), "fatal stays");
+            assert_eq!(sent(&sim, "move_ee"), 1, "nothing was retried: {:?}", sim.commands());
+        })
+        .await
+        .expect("timed out");
+    }
+
+    #[tokio::test]
+    async fn an_approved_recover_unlocks_and_the_next_motion_runs() {
+        within_10s(async {
+            let sim = manual_sim();
+            let (tx, mut rx) = mpsc::unbounded_channel();
+            let runner = Runner::new(sim.clone(), tx);
+            // A protective stop while idle is found when the next motion is refused.
+            sim.set_faults(Faults {
+                protective_stop: true,
+                ..Default::default()
+            });
+            let job = runner.start(runner.epoch(), reach_left()).unwrap();
+            let outcome = until_end(&sim, &mut rx, job).await;
+            assert!(
+                matches!(
+                    outcome,
+                    Outcome::Aborted {
+                        fault: Some(FaultKind::Recoverable),
+                        ..
+                    }
+                ),
+                "{outcome:?}"
+            );
+            runner.finish(job);
+            assert_eq!(sent(&sim, "move_ee while stopped"), 1);
+            assert_eq!(sent(&sim, "move_ee sim-"), 0, "nothing moved");
+
+            runner.recover().await.unwrap();
+            assert_eq!(sent(&sim, "recover"), 1);
+            assert!(runner.blocked().is_none());
+            assert!(runner.recoverable().is_err(), "nothing left to recover");
+            let job = runner.start(runner.epoch(), reach_left()).unwrap();
+            let outcome = until_end(&sim, &mut rx, job).await;
+            assert!(matches!(outcome, Outcome::Done { .. }), "{outcome:?}");
+        })
+        .await
+        .expect("timed out");
+    }
+
+    #[tokio::test]
+    async fn an_emergency_stop_locks_motion_for_the_rest_of_the_session() {
+        within_10s(async {
+            let sim = manual_sim();
+            let (tx, mut rx) = mpsc::unbounded_channel();
+            let runner = Runner::new(sim.clone(), tx);
+            let job = runner.start(runner.epoch(), reach_left()).unwrap();
+            until_moving(&sim).await;
+            sim.set_faults(Faults {
+                estop: true,
+                ..Default::default()
+            });
+            let outcome = until_end(&sim, &mut rx, job).await;
+            assert!(
+                matches!(&outcome, Outcome::Aborted { error, fault: Some(FaultKind::Fatal) } if error.contains("emergency stop")),
+                "{outcome:?}"
+            );
+            runner.finish(job);
+            assert!(runner.recoverable().unwrap_err().to_string().contains("fatal"));
+
+            // Released at the robot: still nothing clears it, and the driver is never asked.
+            sim.set_faults(Faults::default());
+            assert!(runner.recover().await.is_err());
+            assert!(runner.confirm().await.is_err());
+            assert!(runner.start(runner.epoch(), reach_left()).is_err());
+            assert_eq!(sent(&sim, "recover"), 0);
+            assert_eq!(sent(&sim, "cancel_goal"), 0, "nothing more was sent");
+            assert_eq!(sent(&sim, "move_ee"), 1);
+        })
+        .await
+        .expect("timed out");
+    }
+
+    #[tokio::test]
+    async fn recover_never_clears_an_unconfirmed_stop() {
+        within_10s(async {
+            let sim = manual_sim();
+            let (tx, _rx) = mpsc::unbounded_channel();
+            let runner = Runner::new(sim.clone(), tx);
+            runner.start(runner.epoch(), reach_left()).unwrap();
+            until_moving(&sim).await;
+            sim.set_faults(Faults {
+                refuse_cancel: true,
+                ..Default::default()
+            });
+            let stopped = runner.stop().await.unwrap();
+            assert!(!stopped.confirmed);
+            assert!(runner.recover().await.is_err(), "not a fault");
+
+            // The controller then protective-stops: the lock becomes a fault, and keeps the goal.
+            sim.set_faults(Faults {
+                refuse_cancel: true,
+                protective_stop: true,
+                ..Default::default()
+            });
+            assert!(runner.confirm().await.is_err());
+            let why = runner.recoverable().unwrap_err().to_string();
+            assert!(why.contains("never confirmed stopped"), "{why}");
+
+            sim.set_faults(Faults::default());
+            assert!(runner.recover().await.is_err());
+            assert!(runner.confirm().await.is_err());
+            assert!(runner.start(runner.epoch(), reach_left()).is_err());
+            assert_eq!(sent(&sim, "recover"), 0);
+        })
+        .await
+        .expect("timed out");
+    }
+
+    #[tokio::test]
+    async fn faults_stop_the_ur_scene_too_and_only_a_protective_stop_recovers() {
+        within_10s(async {
+            let sim = Arc::new(SimRobot::with_scene(Clock::manual(), SimScene::ur5e()));
+            let down = || {
+                crate::pack::ur_arm::skills::move_ee(
+                    "move_ee",
+                    [-0.4, -0.2, 0.25],
+                    [0.0, 1.0, 0.0, 0.0],
+                )
+                .unwrap()
+            };
+            let (tx, mut rx) = mpsc::unbounded_channel();
+            let runner = Runner::new(sim.clone(), tx);
+
+            let job = runner.start(runner.epoch(), down()).unwrap();
+            while sent(&sim, "move_ee sim-") == 0 {
+                sim.advance(Duration::from_millis(20));
+                tokio::task::yield_now().await;
+            }
+            sim.set_faults(Faults {
+                protective_stop: true,
+                ..Default::default()
+            });
+            let outcome = until_end(&sim, &mut rx, job).await;
+            assert!(
+                matches!(
+                    outcome,
+                    Outcome::Aborted {
+                        fault: Some(FaultKind::Recoverable),
+                        ..
+                    }
+                ),
+                "{outcome:?}"
+            );
+            runner.finish(job);
+            let held = sim.state().await.unwrap()["tcp"]["pos"].clone();
+            sim.advance(Duration::from_secs(1));
+            assert_eq!(
+                sim.state().await.unwrap()["tcp"]["pos"],
+                held,
+                "the arm holds"
+            );
+            assert!(runner.start(runner.epoch(), down()).is_err());
+            runner.recover().await.unwrap();
+            let job = runner.start(runner.epoch(), down()).unwrap();
+            assert!(matches!(
+                until_end(&sim, &mut rx, job).await,
+                Outcome::Done { .. }
+            ));
+            runner.finish(job);
+
+            sim.set_faults(Faults {
+                estop: true,
+                ..Default::default()
+            });
+            let job = runner.start(runner.epoch(), down()).unwrap();
+            let outcome = until_end(&sim, &mut rx, job).await;
+            assert!(
+                matches!(
+                    outcome,
+                    Outcome::Aborted {
+                        fault: Some(FaultKind::Fatal),
+                        ..
+                    }
+                ),
+                "{outcome:?}"
+            );
+            sim.set_faults(Faults::default());
+            assert!(runner.recover().await.is_err());
+            assert_eq!(sent(&sim, "move_ee while stopped"), 1);
+            assert_eq!(sent(&sim, "move_ee sim-"), 2, "nothing was retried");
+        })
+        .await
+        .expect("timed out");
     }
 }

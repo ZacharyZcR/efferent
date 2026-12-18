@@ -149,12 +149,31 @@ impl JsonlProcess {
         self.ask_with_timeout(request, self.timeout).await
     }
 
+    /// Like `ask`, but an application error comes back as the reply object
+    /// (with its `error` field) instead of an `Err`. Transport failures still
+    /// fail and mark the process dead.
+    pub async fn ask_reply(&self, request: Value) -> Result<Value, Error> {
+        self.round_trip(request, self.timeout).await
+    }
+
     /// Send one request with an assigned monotonic `id` and explicit timeout.
     pub async fn ask_with_timeout(
         &self,
-        mut request: Value,
+        request: Value,
         timeout: Duration,
     ) -> Result<Value, Error> {
+        let answer = self.round_trip(request, timeout).await?;
+        if let Some(e) = answer["error"].as_str() {
+            return Err(Error::new(format!(
+                "{}: {}",
+                self.label,
+                crate::robot::clip(e, 200)
+            )));
+        }
+        Ok(answer)
+    }
+
+    async fn round_trip(&self, mut request: Value, timeout: Duration) -> Result<Value, Error> {
         let mut io = self.io.lock().await;
         if self.dead.load(Ordering::SeqCst) {
             *io = None;
@@ -185,13 +204,6 @@ impl JsonlProcess {
                     )));
                 }
             };
-        if let Some(e) = answer["error"].as_str() {
-            return Err(Error::new(format!(
-                "{}: {}",
-                self.label,
-                crate::robot::clip(e, 200)
-            )));
-        }
         Ok(answer)
     }
 

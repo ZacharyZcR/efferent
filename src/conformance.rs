@@ -544,6 +544,10 @@ mod tests {
             self.inner.alive().await
         }
 
+        async fn recover(&self) -> Result<(), Error> {
+            self.inner.recover().await
+        }
+
         async fn locate(&self, object: &str, snaps: &[Snapshot]) -> Result<[f64; 3], Error> {
             self.inner.locate(object, snaps).await
         }

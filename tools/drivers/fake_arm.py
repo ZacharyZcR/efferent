@@ -4,6 +4,8 @@
 Implements a minimal simulated dual-arm + gripper + mobile-base robot speaking
 docs/driver-protocol.md. Used to verify ExtRobot, the generic driver conformance
 suite, and the deadman switch without external hardware or pip dependencies.
+Optional flags inject a protective stop (recoverable) or an emergency stop
+(fatal) after a number of goal polls, and declare the `recover` op.
 """
 
 from __future__ import annotations
@@ -42,6 +44,7 @@ class FakeArmDriver:
         state_file: str | None,
         refuse_cancel: bool,
         missing_goal_after: int | None,
+        fault_after: tuple[int, str, str] | None = None,
     ) -> None:
         self.deadman_ms = deadman_ms
         self.brake_s = brake_ms / 1000.0
@@ -49,6 +52,10 @@ class FakeArmDriver:
         self.refuse_cancel = refuse_cancel
         self.missing_goal_after = missing_goal_after
         self.goal_polls = 0
+        # (goal polls, fault class, message) of a stop to inject once
+        self.fault_after = fault_after
+        # (fault class, message) of the stop holding the robot, if any
+        self.fault: tuple[str, str] | None = None
 
         self.lock = threading.Lock()
         self.stop_event = threading.Event()
@@ -220,9 +227,17 @@ class FakeArmDriver:
         with self.lock:
             self.last_rx = time.monotonic()
             if self.deadman_tripped:
-                return {"id": req_id, "error": "deadman tripped: restart driver"}
+                return {"id": req_id, "error": "deadman tripped: restart driver", "fault": "fatal"}
 
             if op == "alive":
+                if self.fault is not None:
+                    return {"id": req_id, "error": self.fault[1], "fault": self.fault[0]}
+                return {"id": req_id, "ok": True}
+
+            if op == "recover":
+                if self.fault is not None and self.fault[0] == "fatal":
+                    return {"id": req_id, "error": f"{self.fault[1]}: cannot be cleared remotely", "fault": "fatal"}
+                self.fault = None
                 return {"id": req_id, "ok": True}
 
             if op == "start":
@@ -230,6 +245,8 @@ class FakeArmDriver:
                 cargs = req.get("args")
                 if not isinstance(cargs, dict):
                     return {"id": req_id, "error": f"start({command}): args must be an object"}
+                if self.fault is not None:
+                    return {"id": req_id, "error": f"{command}: {self.fault[1]}", "fault": self.fault[0]}
 
                 if command == "move_ee":
                     arm = cargs.get("arm")
@@ -327,6 +344,10 @@ class FakeArmDriver:
             if op == "goal":
                 gid = req.get("goal_id")
                 self.goal_polls += 1
+                if self.fault_after is not None and self.goal_polls > self.fault_after[0]:
+                    self.fault = self.fault_after[1:]
+                    self.fault_after = None
+                    self._halt_all_locked(self.fault[1])
                 if (
                     (
                         self.missing_goal_after is not None
@@ -424,7 +445,16 @@ def main() -> int:
     parser.add_argument("--state-file", type=str, default=None)
     parser.add_argument("--refuse-cancel", action="store_true")
     parser.add_argument("--missing-goal-after", type=int, default=None)
+    parser.add_argument("--protective-stop-after", type=int, default=None)
+    parser.add_argument("--estop-after", type=int, default=None)
+    parser.add_argument("--recover", action="store_true", help="declare the recover op in hello")
     args = parser.parse_args()
+
+    fault_after = None
+    if args.protective_stop_after is not None:
+        fault_after = (args.protective_stop_after, "recoverable", "protective stop")
+    elif args.estop_after is not None:
+        fault_after = (args.estop_after, "fatal", "emergency stop")
 
     driver = FakeArmDriver(
         deadman_ms=args.deadman_ms,
@@ -432,6 +462,7 @@ def main() -> int:
         state_file=args.state_file,
         refuse_cancel=args.refuse_cancel,
         missing_goal_after=args.missing_goal_after,
+        fault_after=fault_after,
     )
     worker = threading.Thread(target=driver.run_loop, daemon=True)
     worker.start()
@@ -450,6 +481,7 @@ def main() -> int:
                     {"name": "drive", "resumable": False, "result_key": "base"},
                 ],
                 "observations": ["state", "find"],
+                **({"recover": True} if args.recover else {}),
                 "probe": {
                     "start": {
                         "command": "move_ee",

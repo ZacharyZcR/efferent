@@ -225,5 +225,17 @@
       }
     },
     "type": "function"
+  },
+  {
+    "function": {
+      "description": "Only after the runtime reported a recoverable robot fault (such as a protective stop) and the person asked to clear it: the person must approve clearing the fault at the terminal. Nothing moves; afterwards new motions are allowed again. A fatal fault or an unconfirmed stop cannot be recovered.",
+      "name": "recover",
+      "parameters": {
+        "properties": {},
+        "required": [],
+        "type": "object"
+      }
+    },
+    "type": "function"
   }
 ]

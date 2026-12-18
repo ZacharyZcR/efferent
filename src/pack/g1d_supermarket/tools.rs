@@ -51,6 +51,7 @@ pub enum Call {
     Say {
         text: String,
     },
+    Recover {},
 }
 
 #[derive(Debug, Deserialize, Clone, Copy)]
@@ -67,6 +68,7 @@ pub fn parse_call(name: &str, args: Value) -> Result<ToolCall<Call>, String> {
         Call::Hold {} => ToolCall::Hold,
         Call::Resume {} => ToolCall::Resume,
         Call::Say { text } => ToolCall::Say(text),
+        Call::Recover {} => ToolCall::Recover,
         call @ (Call::Look { .. } | Call::Find { .. } | Call::State {}) => ToolCall::Read(call),
         call @ (Call::Pick { .. }
         | Call::Reach { .. }
@@ -86,6 +88,7 @@ pub fn parse_batch(calls: &[Value]) -> Result<Vec<(String, Call)>, String> {
                 ToolCall::Hold => Call::Hold {},
                 ToolCall::Resume => Call::Resume {},
                 ToolCall::Say(text) => Call::Say { text },
+                ToolCall::Recover => Call::Recover {},
                 ToolCall::Read(c) | ToolCall::Motion(c) => c,
             };
             (id, call)
@@ -150,7 +153,7 @@ pub const RESUME: &str = "START resuming the just-interrupted task from the step
 /// `hold` on the G1-D, for the core-owned schema.
 pub const HOLD: &str = "Stop the current motion; the arms hold where they are and the base stops.";
 
-/// The pack's own tools; core appends `resume`, `hold` and `say` (see [`crate::pack::tools`]).
+/// The pack's own tools; core appends `resume`, `hold`, `say` and `recover` (see [`crate::pack::tools`]).
 pub fn tools() -> Value {
     let arm = json!({"type": "string", "enum": ["left", "right"]});
     let vec = |n: usize| json!({"type": "array", "items": {"type": "number"}, "minItems": n, "maxItems": n});

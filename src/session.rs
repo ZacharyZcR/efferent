@@ -13,6 +13,7 @@ use tokio::task::JoinHandle;
 
 use crate::approval::Approver;
 use crate::driver::Driver;
+use crate::driver::FaultKind;
 use crate::log::Log;
 use crate::model::{self, Model};
 use crate::pack::g1d_supermarket::G1dSupermarket;
@@ -66,7 +67,8 @@ pub enum Voice {
 pub type Batch<C> = Vec<(String, ToolCall<C>)>;
 
 /// Parse a whole reply through `pack`. One bad call, more than one motion, or
-/// combining `hold` with a motion, and none of it runs.
+/// combining `hold` with a motion, and none of it runs. `recover` counts as a
+/// motion here: it changes what the robot may do next.
 pub fn parse_batch<P: Pack>(pack: &P, calls: &[Value]) -> Result<Batch<P::Call>, String> {
     let mut parsed = Vec::new();
     for c in calls {
@@ -86,7 +88,12 @@ pub fn parse_batch<P: Pack>(pack: &P, calls: &[Value]) -> Result<Batch<P::Call>,
     }
     let motions = parsed
         .iter()
-        .filter(|(_, c)| matches!(c, ToolCall::Motion(_) | ToolCall::Resume))
+        .filter(|(_, c)| {
+            matches!(
+                c,
+                ToolCall::Motion(_) | ToolCall::Resume | ToolCall::Recover
+            )
+        })
         .count();
     if motions > 1 {
         return Err("more than one motion in one reply".into());
@@ -231,6 +238,7 @@ async fn run_call<D: Driver, M: Model, P: Pack>(
             ctx.voice(Voice::Say(text));
             "said".into()
         }
+        ToolCall::Recover => recover_call(ctx).await,
         ToolCall::Resume => return motion_call(ctx, epoch, None).await,
         ToolCall::Motion(call) => return motion_call(ctx, epoch, Some(call)).await,
     };
@@ -284,6 +292,34 @@ async fn motion_call<D: Driver, M: Model, P: Pack>(
     match started {
         Ok(job) => (format!("started {kind} (job {job}): {info}"), true),
         Err(e) => (e.to_string(), false),
+    }
+}
+
+/// Clear a recoverable fault, only if the person approves it on the terminal.
+/// Nothing moves: a new motion still needs its own call and approval.
+async fn recover_call<D: Driver, M: Model, P: Pack>(ctx: &Ctx<D, M, P>) -> String {
+    if let Some(kind) = ctx.runner.busy() {
+        return format!("not recovered: a {kind} is still running");
+    }
+    let fault = match ctx.runner.recoverable() {
+        Ok(fault) => fault,
+        Err(e) => return format!("not recovered, motions stay locked: {e}"),
+    };
+    ctx.log.event("recover", json!({"fault": fault}));
+    let what = format!("clear this robot fault and allow motions again: {fault}\n");
+    if !ctx.approver.approve_recovery(&what).await {
+        ctx.log.event("refused", json!({"skill": "recover"}));
+        return "refused by the person; the fault stays and motions stay locked".into();
+    }
+    match ctx.runner.recover().await {
+        Ok(()) => {
+            ctx.log.event("recovered", json!({}));
+            "recovered: the robot answers and new motions are allowed again; nothing moved".into()
+        }
+        Err(e) => {
+            ctx.log.event("error", json!({"error": e.to_string()}));
+            format!("not recovered, motions stay locked: {e}")
+        }
     }
 }
 
@@ -511,8 +547,20 @@ impl<D: Driver, M: Model, P: Pack> Session<D, M, P> {
                 let text = match &outcome {
                     Outcome::Done { result } => format!("done: {result}"),
                     Outcome::Failed { error } => format!("failed: {error}"),
-                    Outcome::Aborted { error } => format!(
+                    Outcome::Aborted { error, fault: None } => format!(
                         "aborted: {error}. Nothing more was sent and the arm state is unknown; motions are refused until the robot answers again. Tell the person."
+                    ),
+                    Outcome::Aborted {
+                        error,
+                        fault: Some(FaultKind::Recoverable),
+                    } => format!(
+                        "aborted by a recoverable robot fault: {error}. The controller stopped the robot; nothing more was sent and every motion is refused. Tell the person. Do not retry; only if the person asks to clear the fault, call recover, which they must approve at the terminal."
+                    ),
+                    Outcome::Aborted {
+                        error,
+                        fault: Some(FaultKind::Fatal),
+                    } => format!(
+                        "aborted by a fatal robot fault: {error}. Nothing more was sent and every motion is refused for the rest of this session; it cannot be recovered here. Tell the person to check the robot and restart."
                     ),
                     Outcome::Cancelled => "cancelled".into(),
                 };

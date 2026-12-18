@@ -46,13 +46,33 @@ pub mod vision;
 use std::fmt;
 
 /// Errors carry a short human message, never a request or response body from
-/// the model API and never a credential.
+/// the model API and never a credential. A driver may also classify the error
+/// as a robot fault ([`driver::FaultKind`]); `Runner` reads it from `alive()`.
 #[derive(Debug, Clone, PartialEq)]
-pub struct Error(String);
+pub struct Error {
+    message: String,
+    fault: Option<driver::FaultKind>,
+}
 
 impl Error {
     pub fn new(message: impl Into<String>) -> Self {
-        Self(message.into())
+        Self {
+            message: message.into(),
+            fault: None,
+        }
+    }
+
+    /// A fault the robot reported, classified by what may clear it.
+    pub fn with_fault(fault: driver::FaultKind, message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            fault: Some(fault),
+        }
+    }
+
+    /// The robot fault this error reports, if the driver classified it.
+    pub fn fault(&self) -> Option<driver::FaultKind> {
+        self.fault
     }
 
     /// A transport error, reduced to its kind: no URL, headers or body.
@@ -64,13 +84,13 @@ impl Error {
         } else {
             "network error"
         };
-        Self(format!("{what}: {kind}"))
+        Self::new(format!("{what}: {kind}"))
     }
 }
 
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.0)
+        f.write_str(&self.message)
     }
 }
 

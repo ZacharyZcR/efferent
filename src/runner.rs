@@ -15,6 +15,11 @@
 //! - When a command fails and the robot does not answer `alive` either, the
 //!   job is aborted: nothing more is sent, and motions stay blocked until the
 //!   robot is back and its last goal is settled.
+//! - When `alive` reports a fault ([`FaultKind`]) the job is aborted and
+//!   motions are blocked without retrying anything. `confirm` never clears a
+//!   fault. A recoverable fault is cleared only by `recover` (after a person
+//!   approved it, and only if no stop is left unconfirmed); a fatal fault is
+//!   never cleared in this session.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -26,13 +31,15 @@ use tokio::sync::{Notify, mpsc, oneshot};
 use tokio::task::JoinHandle;
 
 use crate::Error;
-use crate::driver::Driver;
+use crate::driver::{Driver, FaultKind};
 use crate::robot::GoalState;
 use crate::skill::{Action, Plan, Step};
 
 const POLL: Duration = Duration::from_millis(300);
 /// How long a cancel may take before the stop counts as unconfirmed.
 const CANCEL_TIMEOUT: Duration = Duration::from_secs(3);
+/// How long the driver may take to clear a recoverable fault.
+const RECOVER_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Debug)]
 pub enum Event {
@@ -62,10 +69,14 @@ pub enum Outcome {
     Failed {
         error: String,
     },
-    /// The robot or simulator stopped answering. Nothing more was sent and
-    /// motions are refused until `confirm` succeeds.
+    /// The robot or simulator stopped answering or reported a fault. Nothing
+    /// more was sent and motions are refused: until `confirm` succeeds (no
+    /// fault), until a person approves `recover` (recoverable) or for the rest
+    /// of the session (fatal).
     Aborted {
         error: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        fault: Option<FaultKind>,
     },
     Cancelled,
 }
@@ -143,20 +154,55 @@ struct Inner {
     tail: Option<JoinHandle<()>>,
 }
 
-/// Why no motion may start: a stop the robot did not confirm, so `goal` may
-/// still be running.
-#[derive(Clone)]
+/// Why no motion may start: a stop the robot did not confirm (so `goal` may
+/// still be running), a lost robot, or a fault the robot reported.
+#[derive(Clone, Debug, PartialEq)]
 struct Blocked {
     goal: Option<String>,
     why: String,
+    fault: Option<FaultKind>,
 }
 
 type Block = Arc<Mutex<Option<Blocked>>>;
 
-fn block(blocked: &Block, goal: Option<String>, why: String) {
+/// Lock out motions. An unsettled goal is never forgotten, and a lock only
+/// gets harder to clear: no fault < recoverable < fatal.
+fn block(blocked: &Block, goal: Option<String>, fault: Option<FaultKind>, why: String) {
     let mut slot = blocked.lock().unwrap();
-    let goal = goal.or_else(|| slot.as_mut().and_then(|b| b.goal.take()));
-    *slot = Some(Blocked { goal, why });
+    let old = slot.take();
+    let goal = goal.or_else(|| old.as_ref().and_then(|b| b.goal.clone()));
+    let (fault, why) = match old {
+        Some(b) if b.fault > fault => (b.fault, b.why),
+        _ => (fault, why),
+    };
+    *slot = Some(Blocked { goal, why, fault });
+}
+
+/// Why motions are locked after `alive` failed with `e`.
+fn lock_why(e: &Error) -> String {
+    match e.fault() {
+        None => format!("the robot was lost during a motion ({e})"),
+        Some(FaultKind::Recoverable) => format!(
+            "the robot reported a recoverable fault ({e}); only a person can clear it through recover"
+        ),
+        Some(FaultKind::Fatal) => {
+            format!("the robot reported a fatal fault ({e}); nothing in this session can clear it")
+        }
+    }
+}
+
+/// The lock `recover` may clear: a recoverable fault and no unconfirmed stop.
+fn recoverable(blocked: Option<Blocked>) -> Result<Blocked, Error> {
+    let b = blocked.ok_or_else(|| Error::new("nothing to recover: motions are not locked"))?;
+    let refuse = |why: &str| Err(Error::new(format!("{}; {why}", b.why)));
+    match (b.fault, &b.goal) {
+        (None, _) => refuse("recover does not clear this lock"),
+        (Some(FaultKind::Fatal), _) => refuse("a fatal fault cannot be recovered"),
+        (Some(FaultKind::Recoverable), Some(goal)) => refuse(&format!(
+            "goal {goal} was never confirmed stopped, so recover cannot clear this lock"
+        )),
+        (Some(FaultKind::Recoverable), None) => Ok(b),
+    }
 }
 
 pub struct Runner<D> {
@@ -464,15 +510,22 @@ impl<D: Driver> Runner<D> {
         self
     }
 
-    /// After an unconfirmed stop: check that the goal has ended, or cancel it
-    /// again. Motions may start again only when this succeeds.
+    /// After an unconfirmed stop or a lost robot: check that the goal has
+    /// ended, or cancel it again. Motions may start again only when this
+    /// succeeds. Never clears a fault.
     pub async fn confirm(&self) -> Result<(), Error> {
         let Some(blocked) = self.blocked.lock().unwrap().clone() else {
             return Ok(());
         };
+        if blocked.fault.is_some() {
+            return Err(Error::new(blocked.why));
+        }
         let limit = self.cancel_timeout;
         let refuse = |e: Error| Error::new(format!("{}; still not confirmed: {e}", blocked.why));
-        within(limit, self.driver.alive()).await.map_err(refuse)?;
+        if let Err(e) = within(limit, self.driver.alive()).await {
+            self.note_fault(&e);
+            return Err(refuse(e));
+        }
         if let Some(goal) = &blocked.goal {
             let ended = within(limit, self.driver.goal(goal, Duration::ZERO))
                 .await
@@ -483,11 +536,46 @@ impl<D: Driver> Runner<D> {
                     .map_err(refuse)?;
             }
         }
+        self.unblock(&blocked);
+        Ok(())
+    }
+
+    /// The recoverable fault that `recover` may clear, or why it may not.
+    pub fn recoverable(&self) -> Result<String, Error> {
+        recoverable(self.blocked.lock().unwrap().clone()).map(|b| b.why)
+    }
+
+    /// Clear a recoverable fault. Call it only after a person approved the
+    /// recovery: the driver clears the fault, then the robot must answer
+    /// `alive`. On any failure motions stay locked; nothing is retried.
+    pub async fn recover(&self) -> Result<(), Error> {
+        let blocked = recoverable(self.blocked.lock().unwrap().clone())?;
+        let refuse = |e: Error| Error::new(format!("{}; not recovered: {e}", blocked.why));
+        if let Err(e) = within(RECOVER_TIMEOUT, self.driver.recover()).await {
+            self.note_fault(&e);
+            return Err(refuse(e));
+        }
+        if let Err(e) = within(self.cancel_timeout, self.driver.alive()).await {
+            self.note_fault(&e);
+            return Err(refuse(e));
+        }
+        self.unblock(&blocked);
+        Ok(())
+    }
+
+    /// Record a fault seen while checking the robot, so it locks like one.
+    fn note_fault(&self, e: &Error) {
+        if let Some(fault) = e.fault() {
+            block(&self.blocked, None, Some(fault), lock_why(e));
+        }
+    }
+
+    /// Lift the lock, unless something locked it again meanwhile.
+    fn unblock(&self, seen: &Blocked) {
         let mut current = self.blocked.lock().unwrap();
-        if current.as_ref().is_some_and(|b| b.why == blocked.why) {
+        if current.as_ref() == Some(seen) {
             *current = None;
         }
-        Ok(())
     }
 
     /// Wait until the last stopped or ended job has exited.
@@ -714,21 +802,26 @@ impl<D: Driver> Work<D> {
     /// A command failed. If the robot still answers, cancel the goal that may
     /// still run (an unconfirmed cancel blocks motions). If it is gone too,
     /// abort: send nothing more (not even a cancel) and block motions,
-    /// keeping the goal so that `confirm` can settle it later.
+    /// keeping the goal so that `confirm` can settle it later. A fault
+    /// reported by `alive` aborts and blocks the same way, except that a
+    /// recoverable fault (the controller holds the robot and still answers)
+    /// first settles the goal, so a stop it did not confirm keeps its lock.
     async fn failed(&self, e: Error) -> Outcome {
         let Err(lost) = within(self.cancel_timeout, self.driver.alive()).await else {
             return Outcome::Failed {
                 error: self.settle(e).await,
             };
         };
+        let fault = lost.fault();
+        let error = match fault {
+            Some(FaultKind::Recoverable) => self.settle(e).await,
+            _ => e.to_string(),
+        };
         let goal = self.status.lock().unwrap().goal.take();
-        block(
-            &self.blocked,
-            goal,
-            format!("the robot was lost during a motion ({lost})"),
-        );
+        block(&self.blocked, goal, fault, lock_why(&lost));
         Outcome::Aborted {
-            error: format!("{e}; {lost}"),
+            error: format!("{error}; {lost}"),
+            fault,
         }
     }
 
@@ -800,7 +893,7 @@ async fn cancel_confirmed<D: Driver>(
         Ok(status) => (format!("goal {goal} {status}; the arms hold"), true),
         Err(e) => {
             let why = format!("the stop of goal {goal} was not confirmed ({e})");
-            block(blocked, Some(goal.into()), why.clone());
+            block(blocked, Some(goal.into()), None, why.clone());
             (format!("{why}; the arm may still be moving"), false)
         }
     }
@@ -871,6 +964,8 @@ pub(crate) mod tests {
         /// When set, holds `alive` in flight and sets `alive_called`.
         pub alive_gate: Option<Semaphore>,
         pub alive_called: AtomicBool,
+        /// A fault `alive` reports while set; `recover` clears a recoverable one.
+        pub fault: Mutex<Option<FaultKind>>,
     }
 
     impl Default for Fake {
@@ -894,6 +989,7 @@ pub(crate) mod tests {
                 locate_delay: Duration::ZERO,
                 alive_gate: None,
                 alive_called: AtomicBool::new(false),
+                fault: Mutex::new(None),
             }
         }
     }
@@ -1134,7 +1230,11 @@ pub(crate) mod tests {
             if let Some(gate) = &self.alive_gate {
                 gate.acquire().await.unwrap().forget();
             }
-            self.reachable(None)
+            self.reachable(None)?;
+            match *self.fault.lock().unwrap() {
+                Some(fault) => Err(Error::with_fault(fault, "fake: robot stopped")),
+                None => Ok(()),
+            }
         }
 
         async fn snap(&self, camera: Camera) -> Result<crate::vision::Snapshot, Error> {
@@ -1221,6 +1321,18 @@ pub(crate) mod tests {
 
         async fn alive(&self) -> Result<(), Error> {
             self.alive().await
+        }
+
+        async fn recover(&self) -> Result<(), Error> {
+            self.record("recover".into());
+            let mut fault = self.fault.lock().unwrap();
+            match *fault {
+                Some(FaultKind::Fatal) => Err(Error::with_fault(FaultKind::Fatal, "fake: fatal")),
+                _ => {
+                    *fault = None;
+                    Ok(())
+                }
+            }
         }
 
         async fn locate(
@@ -2185,5 +2297,38 @@ pub(crate) mod tests {
         );
         assert_eq!(ended(&mut rx, job).await, Outcome::Cancelled);
         assert!(runner.resume_plan().is_err());
+    }
+
+    #[test]
+    fn a_lock_only_gets_harder_to_clear_and_keeps_its_goal() {
+        let slot = Block::default();
+        block(&slot, None, Some(FaultKind::Fatal), "estop".into());
+        block(&slot, Some("g1".into()), None, "stop of g1".into());
+        block(
+            &slot,
+            None,
+            Some(FaultKind::Recoverable),
+            "protective".into(),
+        );
+        let b = slot.lock().unwrap().clone().unwrap();
+        assert_eq!(b.fault, Some(FaultKind::Fatal));
+        assert_eq!(b.why, "estop");
+        assert_eq!(b.goal.as_deref(), Some("g1"));
+        assert!(recoverable(Some(b)).is_err());
+
+        let slot = Block::default();
+        block(&slot, Some("g2".into()), None, "stop of g2".into());
+        block(
+            &slot,
+            None,
+            Some(FaultKind::Recoverable),
+            "protective".into(),
+        );
+        let err = recoverable(slot.lock().unwrap().clone()).unwrap_err();
+        assert!(
+            err.to_string().contains("goal g2 was never confirmed"),
+            "{err}"
+        );
+        assert!(recoverable(None).is_err());
     }
 }

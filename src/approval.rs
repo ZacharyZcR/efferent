@@ -2,7 +2,8 @@
 //! (`/dev/tty`), never from stdin, a script or the model. Each prompt shows a
 //! new four-digit code, so nothing typed before the prompt can approve it.
 //! Without a terminal every motion is refused. Approval is off only when the
-//! caller says so explicitly (`--no-approval`).
+//! caller says so explicitly (`--no-approval`); even then, clearing a robot
+//! fault is refused unless a person approves it on the terminal.
 
 use std::fs::{File, OpenOptions};
 use std::io::{IsTerminal, Read, Write};
@@ -36,6 +37,15 @@ impl Approver {
         match self {
             Approver::Off => true,
             Approver::Terminal { path, code } => ask(path, &code(), what).await.unwrap_or(false),
+        }
+    }
+
+    /// Like `approve`, but `--no-approval` does not waive it: clearing a robot
+    /// fault always needs a person at the terminal.
+    pub async fn approve_recovery(&self, what: &str) -> bool {
+        match self {
+            Approver::Off => false,
+            Approver::Terminal { .. } => self.approve(what).await,
         }
     }
 }
