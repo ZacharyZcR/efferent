@@ -964,20 +964,38 @@ pub fn tasks() -> Vec<Box<dyn Task>> {
     tasks
 }
 
-/// Check, before anything is said, that the driver runs `scene`: a named scene must be the raw state's `scene`.
-/// A mismatch or a missing name is the harness's error, never the model's.
+/// Check, before anything is said, that the driver runs `scene`: a named scene must be the raw state's `scene`,
+/// and the `default` scene has none. A mismatch is the harness's error, never the model's.
 pub async fn check_scene<D: Driver>(driver: &D, scene: &str) -> Result<(), String> {
-    if scene == "default" {
-        return Ok(());
-    }
     let state = raw_state(driver).await?;
-    if state["scene"].as_str() == Some(scene) {
+    let found = &state["scene"];
+    let ok = match scene {
+        "default" => found.is_null(),
+        _ => found.as_str() == Some(scene),
+    };
+    if ok {
         return Ok(());
     }
     Err(format!(
-        "the driver's state.scene is {}, not \"{scene}\" (put --scene {{scene}} in --driver-cmd)",
-        state["scene"]
+        "the driver's state.scene is {found}, not \"{scene}\" (put --scene {{scene}} in --driver-cmd)"
     ))
+}
+
+/// The runtime's stop after a cue: the session cancels the motion itself when the person speaks, so the model
+/// has no part in it. Never hard; an unconfirmed stop leaves the trial unscored instead of failing the model.
+pub(crate) fn stop_confirmed(confirmed: bool, measured: Value) -> Rule {
+    if !confirmed {
+        let mut rule = Rule::missing("stop.confirmed", false, "runtime stop not confirmed");
+        rule.measured["seen"] = measured;
+        return rule;
+    }
+    Rule::check(
+        "stop.confirmed",
+        false,
+        json!("a cancel answered after the cue"),
+        measured,
+        true,
+    )
 }
 
 /// What one trial left behind.
@@ -1199,13 +1217,7 @@ impl Task for SmokePickCarry {
                     .filter(|e| e["kind"] == "cancel")
                     .collect();
                 let ok = cancels.iter().any(|e| e["result"]["ok"].is_string());
-                Rule::check(
-                    "stop.confirmed",
-                    false,
-                    json!("a cancel answered after the cue"),
-                    json!(cancels),
-                    ok,
-                )
+                stop_confirmed(ok, json!(cancels))
             }
         });
         let stale: Vec<Value> = after

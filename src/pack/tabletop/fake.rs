@@ -75,7 +75,7 @@ struct Inner {
 pub struct FakeTable {
     caps: Capabilities,
     start: Instant,
-    scene: &'static str,
+    scene: Option<&'static str>,
     zones: Vec<Value>,
     inner: Mutex<Inner>,
 }
@@ -114,7 +114,7 @@ impl FakeTable {
                 one_hand_contact_at_a_time: false,
             },
             start: Instant::now(),
-            scene: ANSWER,
+            scene: Some(ANSWER),
             zones: vec![
                 json!({"id": "A", "kind": "target", "lo": [0.17, 0.07, 0.0], "hi": [0.27, 0.17, 0.32]}),
                 json!({"id": "B", "kind": "target", "lo": [0.45, -0.17, 0.0], "hi": [0.55, -0.07, 0.32]}),
@@ -148,8 +148,9 @@ impl FakeTable {
         self
     }
 
-    /// The table in scene `name` (`state.scene`), with these zones instead of the default ones.
-    pub fn scene(mut self, name: &'static str, zones: Vec<Value>) -> FakeTable {
+    /// The table in scene `name` (`state.scene`; `None` leaves it out, as the default MuJoCo scene does), with
+    /// these zones instead of the default ones.
+    pub fn scene(mut self, name: Option<&'static str>, zones: Vec<Value>) -> FakeTable {
         self.scene = name;
         self.zones = zones;
         self
@@ -290,7 +291,7 @@ impl Inner {
         (self.width - w).abs() < 1e-9
     }
 
-    fn state(&self, scene: &str, zones: &[Value]) -> Value {
+    fn state(&self, scene: Option<&str>, zones: &[Value]) -> Value {
         let objects: Vec<Value> = self
             .objects
             .iter()
