@@ -348,6 +348,7 @@ dependencies = [
  "cc",
  "clap",
  "futures-util",
+ "libc",
  "reqwest",
  "roxmltree",
  "serde",

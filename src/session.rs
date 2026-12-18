@@ -2,6 +2,8 @@
 //! jobs. When the person speaks the order is fixed: abandon the model turn,
 //! stop the motion (the robot holds), then let the model plan again.
 
+mod control;
+use control::Control;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -113,6 +115,7 @@ pub struct Ctx<D, P = G1dSupermarket> {
     pub log: Arc<Log>,
     pub messages: Mutex<Vec<Value>>,
     mouth: Option<mpsc::UnboundedSender<Voice>>,
+    refused: std::sync::atomic::AtomicBool,
 }
 
 impl<D: Driver> Ctx<D, G1dSupermarket> {
@@ -140,6 +143,7 @@ impl<D: Driver, P: Pack> Ctx<D, P> {
             log: Arc::new(log),
             messages,
             mouth: None,
+            refused: Default::default(),
         }
     }
 
@@ -155,6 +159,15 @@ impl<D: Driver, P: Pack> Ctx<D, P> {
         }
     }
 
+    async fn approve(&self, epoch: u64, action: &'static str, what: &str) -> bool {
+        let allowed = self.approver.request(epoch, action, what).await;
+        if !allowed && self.log.wire.is_some() {
+            self.refused
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        allowed
+    }
+
     fn push(&self, message: Value) {
         self.messages.lock().unwrap().push(message);
     }
@@ -162,14 +175,24 @@ impl<D: Driver, P: Pack> Ctx<D, P> {
 
 /// One model turn: ask, run the tool calls, ask again, until the model stops
 /// calling tools or a motion has started. Can be aborted at any await.
-async fn turn<D: Driver, M: Model, P: Pack>(ctx: Arc<Ctx<D, P>>, model: Arc<M>, epoch: u64) {
+async fn turn<D: Driver, M: Model, P: Pack>(
+    ctx: Arc<Ctx<D, P>>,
+    model: Arc<M>,
+    epoch: u64,
+) -> &'static str {
     let tools = crate::pack::tools(&ctx.pack);
     for _ in 0..ROUNDS_PER_TURN {
+        if ctx.log.wire.as_ref().is_some_and(|w| w.lost()) {
+            return "interrupted";
+        }
         let messages = ctx.messages.lock().unwrap().clone();
         let asked = Instant::now();
         let reply = match model.complete(&messages, &tools).await {
             Ok(reply) => reply,
-            Err(e) => return ctx.log.event("error", json!({"error": e.to_string()})),
+            Err(e) => {
+                ctx.log.event("error", json!({"error": e.to_string()}));
+                return "failed";
+            }
         };
         let calls = reply["tool_calls"].as_array().cloned().unwrap_or_default();
         ctx.log.event("model", json!({
@@ -177,9 +200,14 @@ async fn turn<D: Driver, M: Model, P: Pack>(ctx: Arc<Ctx<D, P>>, model: Arc<M>, 
             "text": clip(reply["content"].as_str().unwrap_or(""), 200),
             "calls": calls.iter().map(|c| json!([c["function"]["name"], clip(c["function"]["arguments"].as_str().unwrap_or(""), 160)])).collect::<Vec<_>>(),
         }));
+        if ctx.log.wire.is_some()
+            && let Some(text) = reply["content"].as_str().filter(|s| !s.is_empty())
+        {
+            ctx.log.event("answer", json!({"text": text}));
+        }
         ctx.push(reply);
         if calls.is_empty() {
-            return;
+            return "done";
         }
         let batch = match parse_batch(&ctx.pack, &calls) {
             Ok(batch) => batch,
@@ -194,18 +222,25 @@ async fn turn<D: Driver, M: Model, P: Pack>(ctx: Arc<Ctx<D, P>>, model: Arc<M>, 
         let mut images = Vec::new();
         let mut started = false;
         for (id, call) in batch {
+            if ctx.log.wire.as_ref().is_some_and(|w| w.lost()) {
+                return "interrupted";
+            }
             let (out, motion) = run_call(&ctx, epoch, call, &mut images).await;
             started |= motion;
             ctx.log.event("tool", json!({"out": clip(&out, 200)}));
             ctx.push(json!({"role": "tool", "tool_call_id": id, "content": out}));
+            if ctx.refused.load(std::sync::atomic::Ordering::Relaxed) {
+                return "refused";
+            }
         }
         if !images.is_empty() {
             ctx.push(json!({"role": "user", "content": images}));
         }
         if started {
-            return; // wait for the job's event or the person
+            return "running"; // wait for the job's event or the person
         }
     }
+    "failed"
 }
 
 /// Run one call. Returns the text for the model and whether a motion started.
@@ -230,7 +265,10 @@ pub(crate) async fn run_call<D: Driver, P: Pack>(
             ctx.voice(Voice::Say(text));
             "said".into()
         }
-        ToolCall::Recover => recover_call(ctx).await,
+        ToolCall::Recover if ctx.log.wire.is_some() => {
+            "not recovered: the controller must request recovery for the current lock".into()
+        }
+        ToolCall::Recover => recover_call(ctx, epoch, None).await,
         ToolCall::Resume => return motion_call(ctx, epoch, None).await,
         ToolCall::Motion(call) => return motion_call(ctx, epoch, Some(call)).await,
     };
@@ -245,6 +283,12 @@ async fn motion_call<D: Driver, P: Pack>(
     if let Some(kind) = ctx.runner.busy() {
         return (
             format!("rejected: a {kind} is still running; call hold first"),
+            false,
+        );
+    }
+    if ctx.log.wire.is_some() && ctx.runner.blocked().is_some() {
+        return (
+            "rejected: controller must resolve the motion lock first".into(),
             false,
         );
     }
@@ -268,7 +312,12 @@ async fn motion_call<D: Driver, P: Pack>(
         Err(e) => return (format!("not started, nothing moved: {e}"), false),
     };
     ctx.log.event("plan", json!({"plan": plan}));
-    if !ctx.approver.approve(&plan.describe()).await {
+    let action = if resume_job.is_some() {
+        "resume"
+    } else {
+        "motion"
+    };
+    if !ctx.approve(epoch, action, &plan.describe()).await {
         if resume_job.is_some() {
             ctx.runner.clear_paused();
         }
@@ -287,23 +336,28 @@ async fn motion_call<D: Driver, P: Pack>(
     }
 }
 
-/// Clear a recoverable fault, only if the person approves it on the terminal.
+/// Clear a recoverable fault, only with a fresh approval for that fault.
 /// Nothing moves: a new motion still needs its own call and approval.
-async fn recover_call<D: Driver, P: Pack>(ctx: &Ctx<D, P>) -> String {
+async fn recover_call<D: Driver, P: Pack>(
+    ctx: &Ctx<D, P>,
+    epoch: u64,
+    expected: Option<u64>,
+) -> String {
     if let Some(kind) = ctx.runner.busy() {
         return format!("not recovered: a {kind} is still running");
     }
-    let fault = match ctx.runner.recoverable() {
-        Ok(fault) => fault,
+    let (id, fault) = match ctx.runner.recovery_target() {
+        Ok(target) if expected.is_none_or(|id| id == target.0) => target,
+        Ok(_) => return "not recovered: the fault changed".into(),
         Err(e) => return format!("not recovered, motions stay locked: {e}"),
     };
     ctx.log.event("recover", json!({"fault": fault}));
     let what = format!("clear this robot fault and allow motions again: {fault}\n");
-    if !ctx.approver.approve_recovery(&what).await {
+    if !ctx.approve(epoch, "recover", &what).await {
         ctx.log.event("refused", json!({"skill": "recover"}));
         return "refused by the person; the fault stays and motions stay locked".into();
     }
-    match ctx.runner.recover().await {
+    match ctx.runner.recover_if(epoch, id).await {
         Ok(()) => {
             ctx.log.event("recovered", json!({}));
             "recovered: the robot answers and new motions are allowed again; nothing moved".into()
@@ -318,7 +372,7 @@ async fn recover_call<D: Driver, P: Pack>(ctx: &Ctx<D, P>) -> String {
 pub struct Session<R, M, P = G1dSupermarket> {
     ctx: Arc<Ctx<R, P>>,
     model: Arc<M>,
-    turn: Option<JoinHandle<()>>,
+    turn: Option<JoinHandle<&'static str>>,
     spoke: Option<Instant>,
     last_progress: Option<(u64, &'static str, String)>,
     onset: Option<OnsetHold>,
@@ -355,11 +409,7 @@ impl<D: Driver, M: Model, P: Pack> Session<D, M, P> {
         self.quit.clone()
     }
 
-    pub async fn run(
-        mut self,
-        mut said: mpsc::Receiver<Heard>,
-        mut events: mpsc::UnboundedReceiver<Event>,
-    ) {
+    pub async fn run(self, said: mpsc::Receiver<Heard>, events: mpsc::UnboundedReceiver<Event>) {
         let ctrl_c = tokio::spawn({
             let quit = self.quit.clone();
             async move {
@@ -368,30 +418,61 @@ impl<D: Driver, M: Model, P: Pack> Session<D, M, P> {
                 }
             }
         });
-        let mut quit = self.quit.subscribe();
-        let mut listening = true;
+        let _ = self.drive(Some(said), events, None).await;
+        ctrl_c.abort();
+    }
+
+    async fn drive(
+        mut self,
+        mut said: Option<mpsc::Receiver<Heard>>,
+        mut events: mpsc::UnboundedReceiver<Event>,
+        mut control: Option<Control>,
+    ) -> Result<(), String> {
+        let mut quit = control
+            .as_ref()
+            .map_or_else(|| self.quit.subscribe(), |c| c.wire().loss());
         loop {
             tokio::select! {
-                heard = said.recv(), if listening => match heard {
+                biased;
+                () = quitting(&mut quit) => break,
+                Some(input) = control::next(&mut control) => {
+                    let c = control.as_mut().unwrap();
+                    if !self.handle(c, input, &mut events).await { break; }
+                },
+                heard = async { said.as_mut().unwrap().recv().await }, if said.is_some() => match heard {
                     Some(Heard::Said(utterance)) => self.person(utterance).await,
                     Some(Heard::Onset { detected }) => self.onset(detected).await,
-                    None => listening = false,
+                    None => said = None,
                 },
                 () = onset_deadline(&self.onset) => self.no_words("timeout"),
-                Some(event) = events.recv() => self.job_event(event),
-                () = turn_done(&mut self.turn) => self.turn = None,
-                () = quitting(&mut quit) => {
-                    self.ctx.log.event("interrupted", json!({"by": "ctrl-c"}));
-                    break;
-                }
+                Some(event) = events.recv(), if control.as_ref().is_none_or(|c| c.opened()) => {
+                    let fault = matches!(event, Event::Fault(_));
+                    let active = control.as_ref().is_none_or(|c| !fault && c.can_wake());
+                    self.job_event(event, active);
+                    if let Some(c) = &mut control {
+                        if fault && !self.controller_fault(c) { break; }
+                        self.snapshot(c, None);
+                    }
+                },
+                status = turn_done(&mut self.turn) => {
+                    self.turn = None;
+                    if let Some(c) = &mut control && !self.completed(c, status) { break; }
+                },
             }
-            if !listening
+            if control.is_none()
+                && said.is_none()
                 && self.turn.is_none()
                 && self.onset.is_none()
                 && self.ctx.runner.busy().is_none()
             {
                 break;
             }
+        }
+        if let Some(c) = control {
+            return self.shutdown(c, &mut events).await;
+        }
+        if *quit.borrow() {
+            self.ctx.log.event("interrupted", json!({"by":"ctrl-c"}));
         }
         self.abandon();
         if let Some(stopped) = self.ctx.runner.stop().await {
@@ -400,8 +481,8 @@ impl<D: Driver, M: Model, P: Pack> Session<D, M, P> {
                 .event("hold", json!({"by": "session end", "stopped": stopped}));
         }
         self.ctx.runner.drain().await;
-        ctrl_c.abort();
         self.ctx.log.event("end", json!({}));
+        Ok(())
     }
 
     /// Hold on voice onset, before the words are known. What was said, if
@@ -488,7 +569,6 @@ impl<D: Driver, M: Model, P: Pack> Session<D, M, P> {
         let Some(mut stopped) = self.stop_unless_quit().await else {
             return; // quitting: the stop still goes out, nothing new starts
         };
-        let mut note = format!("[person, t={}s] {text}", self.ctx.log.t());
         if let Some(stopped) = &stopped {
             self.ctx.log.event(
                 "hold",
@@ -499,7 +579,12 @@ impl<D: Driver, M: Model, P: Pack> Session<D, M, P> {
         } else {
             self.ctx.runner.note_speech();
         }
-        if let Some(stopped) = &stopped {
+        self.plan_words(&text, stopped.as_ref());
+    }
+
+    fn plan_words(&mut self, text: &str, stopped: Option<&Stopped>) {
+        let mut note = format!("[person, t={}s] {text}", self.ctx.log.t());
+        if let Some(stopped) = stopped {
             note += &format!(
                 "\n[runtime] {}",
                 stopped_note(stopped, "the moment the person spoke")
@@ -510,9 +595,16 @@ impl<D: Driver, M: Model, P: Pack> Session<D, M, P> {
         self.wake();
     }
 
-    fn job_event(&mut self, event: Event) {
+    fn job_event(&mut self, event: Event, active: bool) {
         let (runner, log) = (&self.ctx.runner, &self.ctx.log);
-        if let Some(note) = job_note(runner, log, &mut self.last_progress, self.spoke, event) {
+        if !active && let Event::Ended { job, outcome } = event {
+            runner.finish(job);
+            log.event("stale", json!({"job": job, "outcome": outcome}));
+            return;
+        }
+        if let Some(note) = job_note(runner, log, &mut self.last_progress, self.spoke, event)
+            && active
+        {
             self.ctx.push(json!({"role": "user", "content": note}));
             self.wake();
         }
@@ -545,8 +637,14 @@ impl<D: Driver, M: Model, P: Pack> Session<D, M, P> {
 
     fn wake(&mut self) {
         self.abandon();
+        if self.ctx.log.wire.as_ref().is_some_and(|w| w.lost()) {
+            return;
+        }
         model::repair(&mut self.ctx.messages.lock().unwrap());
         let epoch = self.ctx.runner.epoch();
+        self.ctx
+            .refused
+            .store(false, std::sync::atomic::Ordering::Relaxed);
         let model = self.model.clone();
         self.turn = Some(tokio::spawn(turn(self.ctx.clone(), model, epoch)));
     }
@@ -675,11 +773,9 @@ async fn onset_deadline(onset: &Option<OnsetHold>) {
     }
 }
 
-async fn turn_done(turn: &mut Option<JoinHandle<()>>) {
+async fn turn_done(turn: &mut Option<JoinHandle<&'static str>>) -> &'static str {
     match turn {
-        Some(handle) => {
-            let _ = handle.await;
-        }
+        Some(handle) => handle.await.unwrap_or("failed"),
         None => std::future::pending().await,
     }
 }

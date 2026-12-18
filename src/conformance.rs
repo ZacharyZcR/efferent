@@ -10,7 +10,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use serde_json::{Value, json};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 
 use crate::Error;
 use crate::driver::{Driver, Observation, ProbeCall};
@@ -103,22 +103,36 @@ pub async fn cancel_confirms_hold<D: Driver>(
     hold_pos: Option<&str>,
     advance: impl Fn(Duration),
 ) -> CheckOutcome {
-    try_cancel_confirms_hold(&*driver, probe, hold_pos, &advance)
-        .await
-        .unwrap_or_else(|e| panic!("{e}"))
+    try_cancel_confirms_hold(
+        &*driver,
+        probe,
+        hold_pos,
+        |d| {
+            advance(d);
+            std::future::ready(())
+        },
+        || false,
+    )
+    .await
+    .unwrap_or_else(|e| panic!("{e}"))
 }
 
-async fn try_cancel_confirms_hold<D: Driver>(
+async fn try_cancel_confirms_hold<D: Driver, F: Future<Output = ()>>(
     driver: &D,
     probe: &ProbeCall,
     hold_pos: Option<&str>,
-    advance: &impl Fn(Duration),
+    advance: impl Fn(Duration) -> F,
+    cancelled: impl Fn() -> bool,
 ) -> Result<CheckOutcome, String> {
+    if cancelled() {
+        return Err("probe interrupted before start".into());
+    }
+    // Keep ownership of an in-flight start until its ID can be cancelled.
     let id = driver
         .start(&probe.command, probe.args.clone())
         .await
         .map_err(|e| format!("start probe command: {e}"))?;
-    advance(Duration::from_millis(400));
+    advance(Duration::from_millis(400)).await;
 
     let status = driver
         .cancel_goal(&id)
@@ -137,6 +151,9 @@ async fn try_cancel_confirms_hold<D: Driver>(
         ));
     }
 
+    if cancelled() {
+        return Err("probe interrupted; cancellation confirmed".into());
+    }
     let Some(ptr) = hold_pos else {
         return Ok(CheckOutcome::Skipped {
             check: "cancel_hold_drift",
@@ -144,7 +161,10 @@ async fn try_cancel_confirms_hold<D: Driver>(
         });
     };
     let p0 = held_pos(driver, ptr).await?;
-    advance(Duration::from_secs(1));
+    advance(Duration::from_secs(1)).await;
+    if cancelled() {
+        return Err("hold check interrupted".into());
+    }
     let p1 = held_pos(driver, ptr).await?;
     let drift = dist_mm(p0, p1);
     if drift >= 2.0 {
@@ -192,19 +212,17 @@ async fn try_unknown_goal_fails_closed<D: Driver>(driver: &D) -> Result<(), Stri
 
 /// Commands not declared in `capabilities` must fail closed (`Err`).
 pub async fn unsupported_command_fails_closed<D: Driver>(driver: Arc<D>) {
-    try_unsupported_command_fails_closed(&*driver)
-        .await
-        .unwrap_or_else(|e| panic!("{e}"));
+    assert!(
+        unexpected_goal(&*driver).await.is_none(),
+        "undeclared command must fail closed"
+    );
 }
 
-async fn try_unsupported_command_fails_closed<D: Driver>(driver: &D) -> Result<(), String> {
-    match driver
+async fn unexpected_goal(driver: &impl Driver) -> Option<String> {
+    driver
         .start("__efferent_unsupported_command__", json!({}))
         .await
-    {
-        Ok(_) => Err("undeclared command must fail closed".into()),
-        Err(_) => Ok(()),
-    }
+        .ok()
 }
 
 /// Conflicting motions must be refused while the conflicting resource is busy
@@ -399,6 +417,25 @@ pub async fn run_preflight<D: Driver>(
     driver: &D,
     advance: impl Fn(Duration),
 ) -> Result<ConformanceReport, Error> {
+    preflight(
+        driver,
+        |d| {
+            advance(d);
+            std::future::ready(())
+        },
+        || false,
+    )
+    .await
+}
+
+async fn preflight<D: Driver, F: Future<Output = ()>>(
+    driver: &D,
+    advance: impl Fn(Duration) -> F,
+    cancelled: impl Fn() -> bool,
+) -> Result<ConformanceReport, Error> {
+    if cancelled() {
+        return Err(Error::new("pre-flight interrupted"));
+    }
     let failed = |check: &str, why: String| Error::new(format!("pre-flight {check} failed: {why}"));
     let mut report = ConformanceReport::default();
     driver
@@ -425,14 +462,22 @@ pub async fn run_preflight<D: Driver>(
     report
         .outcomes
         .push(CheckOutcome::Passed("unknown_goal_fails_closed"));
-    try_unsupported_command_fails_closed(driver)
-        .await
-        .map_err(|e| failed("unsupported_command_fails_closed", e))?;
+    if cancelled() {
+        return Err(Error::new("pre-flight interrupted"));
+    }
+    // Unlike the conformance harness, preflight owns its own cleanup.
+    if let Some(id) = unexpected_goal(driver).await {
+        let cancel = driver.cancel_goal(&id).await;
+        return Err(failed(
+            "unsupported_command_fails_closed",
+            format!("undeclared command must fail closed; cancel {id}: {cancel:?}"),
+        ));
+    }
     report
         .outcomes
         .push(CheckOutcome::Passed("unsupported_command_fails_closed"));
 
-    let drift = try_cancel_confirms_hold(driver, probe, Some(hold_pos), &advance)
+    let drift = try_cancel_confirms_hold(driver, probe, Some(hold_pos), advance, cancelled)
         .await
         .map_err(|e| failed("cancel_confirms_hold", e))?;
     report
@@ -450,15 +495,42 @@ pub async fn run_preflight<D: Driver>(
     Ok(report)
 }
 
-/// [`run_preflight`] against a driver on the wall clock. It runs on a blocking
-/// thread, so its waits never stall the runtime's other tasks (an external
-/// driver's heartbeat).
+/// Run the hardware gate without blocking driver heartbeats.
 pub async fn run_preflight_wall<D: Driver>(driver: Arc<D>) -> Result<ConformanceReport, Error> {
-    tokio::task::spawn_blocking(move || {
-        tokio::runtime::Handle::current().block_on(run_preflight(&*driver, std::thread::sleep))
-    })
-    .await
-    .map_err(|e| Error::new(format!("pre-flight did not finish: {e}")))?
+    preflight(&*driver, tokio::time::sleep, || false).await
+}
+
+/// Cancellation shortens the probe window, never the wait for its goal ID
+/// or the check that the cancel really brought the goal to a final state.
+pub(crate) async fn cancellable_preflight<D: Driver>(
+    driver: &D,
+    stop: watch::Receiver<bool>,
+) -> Result<ConformanceReport, Error> {
+    let wait = |duration| {
+        let mut signal = stop.clone();
+        async move {
+            tokio::select! {
+                _ = signal.wait_for(|v| *v) => (),
+                _ = tokio::time::sleep(duration) => (),
+            }
+        }
+    };
+    let report = preflight(driver, wait, || *stop.borrow()).await?;
+    if *stop.borrow() {
+        return Err(Error::new("pre-flight interrupted"));
+    }
+    Ok(report)
+}
+
+pub fn probe_description(driver: &impl Driver) -> String {
+    let probe = driver
+        .capabilities()
+        .probe
+        .as_ref()
+        .map_or("none declared".into(), |p| {
+            format!("{} {}", p.start.command, p.start.args)
+        });
+    format!("pre-flight: start the probe ({probe}), cancel it after 0.4 s, hold 1 s\n")
 }
 
 /// Fault check A: when `cancel_goal` fails, `Runner::stop()` reports

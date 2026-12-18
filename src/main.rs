@@ -20,6 +20,7 @@ use efferent::realtime;
 use efferent::robot::IsaacLauncher;
 use efferent::runner::Runner;
 use efferent::seeing::Seeing;
+use efferent::serve::Options;
 use efferent::session::{self, Ctx, Heard, ScriptStep, Session};
 use efferent::sim::{Clock, SimRobot, SimScene};
 use efferent::vision::{self, ProcessDetector};
@@ -48,28 +49,20 @@ enum Command {
         /// Start motions without asking. Only when you watch the robot.
         #[arg(long)]
         no_approval: bool,
-        /// The simulator launcher, on this machine (forward a remote one with ssh -L).
-        #[arg(long, default_value = "http://127.0.0.1:8090")]
-        launcher: String,
-        /// Robot and task pack: `g1d` (Unitree G1-D supermarket), `ur` (single UR e-Series arm, with
-        /// --robot sim or --robot ext and tools/drivers/ur_rtde_driver.py) or `tabletop` (a tabletop gantry with
-        /// one gripper, with --robot ext and tools/drivers/mujoco_driver.py; see docs/benchmark-v1.md).
-        #[arg(long, value_enum, default_value_t = PackKind::G1d)]
-        pack: PackKind,
-        /// JSON scene for --robot sim. Defaults to the selected pack's built-in scene.
-        #[arg(long, value_name = "PATH")]
-        sim_scene: Option<PathBuf>,
         #[command(flatten)]
-        robot: Box<RobotArgs>,
-        #[command(flatten)]
-        vision: VisionArgs,
-        #[command(flatten)]
-        model: Box<ModelArgs>,
+        common: Common,
         #[command(flatten)]
         audio: AudioArgs,
         #[cfg(feature = "speech")]
         #[command(flatten)]
         speech: speech_cli::Args,
+    },
+    /// Serve one duplex harness over stdio NDJSON or authenticated loopback WebSocket.
+    Serve {
+        #[command(flatten)]
+        common: Common,
+        #[command(flatten)]
+        options: Options,
     },
     /// Test a stdio JSONL driver. Runs its probe motions and trips its deadman.
     Conformance {
@@ -93,6 +86,27 @@ enum Command {
         #[command(flatten)]
         bench: speech_cli::BenchArgs,
     },
+}
+
+#[derive(Args)]
+struct Common {
+    /// The simulator launcher, on this machine (forward a remote one with ssh -L).
+    #[arg(long, default_value = "http://127.0.0.1:8090")]
+    launcher: String,
+    /// Robot and task pack: `g1d` (Unitree G1-D supermarket), `ur` (single UR e-Series arm, with
+    /// --robot sim or --robot ext and tools/drivers/ur_rtde_driver.py) or `tabletop` (a tabletop gantry with
+    /// one gripper, with --robot ext and tools/drivers/mujoco_driver.py; see docs/benchmark-v1.md).
+    #[arg(long, value_enum, default_value_t = PackKind::G1d)]
+    pack: PackKind,
+    /// JSON scene for --robot sim. Defaults to the selected pack's built-in scene.
+    #[arg(long, value_name = "PATH")]
+    sim_scene: Option<PathBuf>,
+    #[command(flatten)]
+    robot: Box<RobotArgs>,
+    #[command(flatten)]
+    vision: VisionArgs,
+    #[command(flatten)]
+    model: Box<ModelArgs>,
 }
 
 #[derive(Args)]
@@ -126,6 +140,12 @@ struct AudioArgs {
 /// The model side of a run: a chat model, or a realtime speech model with its audio.
 enum Brain {
     Chat(Api),
+    Serve {
+        options: Options,
+        chat: Api,
+        robot: &'static str,
+        pack: &'static str,
+    },
     Realtime {
         api: Realtime,
         endpoint: Endpoint,
@@ -164,7 +184,7 @@ impl Brain {
 
     fn name(&self) -> &str {
         match self {
-            Brain::Chat(chat) => chat.name(),
+            Brain::Chat(chat) | Brain::Serve { chat, .. } => chat.name(),
             Brain::Realtime { endpoint, .. } => &endpoint.model,
         }
     }
@@ -177,6 +197,16 @@ enum PackKind {
     Tabletop,
 }
 
+impl PackKind {
+    fn name(self) -> &'static str {
+        match self {
+            Self::G1d => "g1d",
+            Self::Ur => "ur",
+            Self::Tabletop => "tabletop",
+        }
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, ValueEnum)]
 enum Objects {
     Truth,
@@ -185,59 +215,71 @@ enum Objects {
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() {
-    let (script, no_approval, launcher, pack, sim_scene, robot, see, model, audio, speech) =
-        match Cli::parse().command {
-            Command::Run {
+    let (script, no_approval, common, brain, speech) = match Cli::parse().command {
+        Command::Run {
+            script,
+            no_approval,
+            common,
+            audio,
+            #[cfg(feature = "speech")]
+            speech,
+        } => {
+            let brain = Brain::new(&common.model, audio, script.is_some());
+            (
                 script,
                 no_approval,
-                launcher,
-                pack,
-                sim_scene,
-                robot,
-                vision,
-                model,
-                audio,
+                common,
+                brain,
                 #[cfg(feature = "speech")]
-                speech,
-            } => (
-                script,
-                no_approval,
-                launcher,
-                pack,
-                sim_scene,
-                robot,
-                vision,
-                model,
-                audio,
-                #[cfg(feature = "speech")]
-                speech,
+                Some(speech),
                 #[cfg(not(feature = "speech"))]
                 (),
-            ),
-            Command::Conformance { driver_cmd, json } => {
-                if !conformance_cli::run(&driver_cmd, json).await {
-                    std::process::exit(1);
-                }
-                return;
+            )
+        }
+        Command::Serve { common, options } => {
+            let brain = options
+                .validate(common.robot.hardware_ack)
+                .and_then(|()| common.model.model())
+                .map(|chat| Brain::Serve {
+                    options,
+                    chat,
+                    robot: common.robot.name(),
+                    pack: common.pack.name(),
+                });
+            (None, false, common, brain, Speech::default())
+        }
+        Command::Conformance { driver_cmd, json } => {
+            if !conformance_cli::run(&driver_cmd, json).await {
+                std::process::exit(1);
             }
-            #[cfg(feature = "speech")]
-            Command::Listen { speech } => {
-                if let Err(e) = speech_cli::listen(speech, &stamp()).await {
-                    eprintln!("efferent: {e}");
-                    std::process::exit(1);
-                }
-                return;
+            return;
+        }
+        #[cfg(feature = "speech")]
+        Command::Listen { speech } => {
+            if let Err(e) = speech_cli::listen(speech, &stamp()).await {
+                eprintln!("efferent: {e}");
+                std::process::exit(1);
             }
-            #[cfg(feature = "speech")]
-            Command::SpeechBench { bench } => {
-                if let Err(e) = speech_cli::bench(bench, &stamp()).await {
-                    eprintln!("efferent: {e}");
-                    std::process::exit(1);
-                }
-                return;
+            return;
+        }
+        #[cfg(feature = "speech")]
+        Command::SpeechBench { bench } => {
+            if let Err(e) = speech_cli::bench(bench, &stamp()).await {
+                eprintln!("efferent: {e}");
+                std::process::exit(1);
             }
-        };
-    let brain = match Brain::new(&model, audio, script.is_some()) {
+            return;
+        }
+    };
+    let Common {
+        launcher,
+        pack,
+        sim_scene,
+        robot,
+        vision: see,
+        ..
+    } = common;
+    let brain = match brain {
         Ok(brain) => brain,
         Err(e) => {
             eprintln!("efferent: {e}");
@@ -308,9 +350,19 @@ async fn run(
         Approver::terminal()
     };
 
+    let serving = matches!(brain, Brain::Serve { .. });
     let stamp = stamp();
     let log_path = PathBuf::from("runs").join(format!("{stamp}.jsonl"));
-    let log = Log::create(&log_path).map_err(|e| format!("{}: {e}", log_path.display()))?;
+    let mut writers = Vec::new();
+    let mut create_log = |path: &std::path::Path| -> Result<Log, String> {
+        if !serving {
+            return Log::create(path).map_err(|e| format!("{}: {e}", path.display()));
+        }
+        let (log, writer) = Log::streaming(path).map_err(|e| e.to_string())?;
+        writers.push(writer);
+        Ok(log)
+    };
+    let log = create_log(&log_path)?;
     log.event(
         "session",
         serde_json::json!({
@@ -318,7 +370,7 @@ async fn run(
             "hardware": hardware.is_some(),
             "script": script.as_ref().map(|p| p.display().to_string()),
             "robot": robot.name(),
-            "pack": match pack { PackKind::G1d => "g1d", PackKind::Ur => "ur", PackKind::Tabletop => "tabletop" },
+            "pack": pack.name(),
             "camera": teleimager.as_ref().map_or("launcher".into(), |h| format!("teleimager:{h}")),
             "objects": if see.objects == Objects::Vision { "vision" } else { "truth" },
             "unix_ms": SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis()),
@@ -332,7 +384,7 @@ async fn run(
                 .as_deref()
                 .ok_or("--objects vision needs --detector-cmd")?;
             let examples = vision::examples(&see.examples).map_err(|e| e.to_string())?;
-            println!("starting the object detector ...");
+            eprintln!("starting the object detector ...");
             let detector =
                 ProcessDetector::start(cmd, Duration::from_secs(300), Duration::from_secs(30))
                     .await
@@ -384,9 +436,9 @@ async fn run(
         RobotKind::Dds => {
             let trace_path = PathBuf::from("runs").join(format!("{stamp}-dds.jsonl"));
             let r = robot
-                .open_dds(launcher, &trace_path, hardware.as_ref())
+                .open_dds_logged(launcher, create_log(&trace_path)?, hardware.as_ref())
                 .await?;
-            println!("dds trace: {}", trace_path.display());
+            eprintln!("dds trace: {}", trace_path.display());
             go!(r)
         }
         #[cfg(not(feature = "dds"))]
@@ -401,17 +453,23 @@ async fn run(
         }
         RobotKind::Ext => {
             let r = robot.open_ext().await?;
+            if serving && !r.hello().simulated && hardware.is_none() {
+                return Err("external driver did not declare simulated=true; serve requires --hardware-ack and --approval tty".into());
+            }
             if hardware.is_some() {
                 let check = r
                     .check_heartbeat()
                     .await
                     .map_err(|e| format!("pre-flight deadman_heartbeat failed: {e}"))?;
-                println!("pre-flight: {check:?}");
+                eprintln!("pre-flight: {check:?}");
             }
             go!(r)
         }
     };
-    println!("log: {}", log_path.display());
+    for writer in writers {
+        let _ = tokio::task::spawn_blocking(move || writer.join()).await;
+    }
+    eprintln!("log: {}", log_path.display());
     done
 }
 
@@ -473,13 +531,24 @@ async fn drive_pack<D: Driver, P: Pack>(
 ) -> Result<(), String> {
     pack.check_driver(robot.capabilities())
         .map_err(|e| e.to_string())?;
-    if preflight {
+    if preflight && !matches!(brain, Brain::Serve { .. }) {
         run_preflight(&robot, &approver, &log).await?;
     }
     let (events_tx, events_rx) = mpsc::unbounded_channel();
     let runner = Arc::new(Runner::new(robot.clone(), events_tx));
     let chat = match brain {
         Brain::Chat(chat) => chat,
+        Brain::Serve {
+            options,
+            chat,
+            robot: name,
+            pack: kind,
+        } => {
+            let ctx = Ctx::with_pack(robot, runner, pack, approver, log);
+            return options
+                .run(ctx, Arc::new(chat), events_rx, name, kind, preflight)
+                .await;
+        }
         Brain::Realtime {
             api,
             endpoint,
@@ -509,7 +578,13 @@ async fn drive_pack<D: Driver, P: Pack>(
     let ctx = Ctx::with_pack(robot, runner.clone(), pack, approver, log);
     let (said_tx, said_rx) = mpsc::channel::<Heard>(16);
     #[cfg(feature = "speech")]
-    let (ctx, play, has_ear) = speech_cli::wire(&speech, ctx, stamp, steps.as_deref(), &said_tx)?;
+    let (ctx, play, has_ear) = speech_cli::wire(
+        speech.as_ref().expect("run speech arguments"),
+        ctx,
+        stamp,
+        steps.as_deref(),
+        &said_tx,
+    )?;
     #[cfg(not(feature = "speech"))]
     let (play, has_ear) = (None, false);
     let ctx = Arc::new(ctx);
@@ -537,14 +612,7 @@ async fn run_preflight<D: Driver>(
     approver: &Approver,
     log: &Log,
 ) -> Result<(), String> {
-    let probe = robot
-        .capabilities()
-        .probe
-        .as_ref()
-        .map_or("none declared".into(), |p| {
-            format!("{} {}", p.start.command, p.start.args)
-        });
-    let what = format!("pre-flight: start the probe ({probe}), cancel it after 0.4 s, hold 1 s\n");
+    let what = conformance::probe_description(&**robot);
     if !approver.approve(&what).await {
         return Err("pre-flight refused on the terminal: the session does not start".into());
     }
@@ -557,7 +625,7 @@ async fn run_preflight<D: Driver>(
 }
 
 #[cfg(feature = "speech")]
-type Speech = speech_cli::Args;
+type Speech = Option<speech_cli::Args>;
 #[cfg(not(feature = "speech"))]
 type Speech = ();
 

@@ -81,4 +81,6 @@ Voice activity detection (Silero VAD), speech recognition (Paraformer), and spee
 
 ### Motion approval (`src/approval.rs`)
 
-By default, every motion plan requires entering a fresh four-digit code on the controlling terminal (`/dev/tty`). Stdin, pipes, files, scripts, and model output cannot approve a motion, and without a terminal every motion is refused. Approval is disabled only when `--no-approval` is explicitly passed (or in `efferent-eval` in simulation), and never in hardware mode.
+By default, every motion plan and fault recovery (`recover`) requires a person to enter a fresh four-digit code on the controlling terminal (`/dev/tty`). In terminal mode, stdin, pipes, files, scripts and model output cannot approve a request. Without a terminal, requests are refused. The `run` flag `--no-approval` and simulation evaluation can waive motion approval. Neither authorizes fault recovery.
+
+**Simulators only.** With [`efferent serve --approval host`](docs/serve-protocol.md#approval-and-loss), the trusted host approves both motions and `recover` over the control channel. This delegates the terminal operator's authority to the host. Each recovery requires a separate approval bound to the current fault. Missing replies, disconnects and timeouts deny approval. Hardware mode requires `--approval tty` and rejects `--approval host` at startup.

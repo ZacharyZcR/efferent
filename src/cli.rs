@@ -147,9 +147,20 @@ impl RobotArgs {
         trace: &std::path::Path,
         hardware: Option<&HardwareGuardrails>,
     ) -> Result<crate::dds::driver::DdsRobot, String> {
-        let urdf = self.urdf.as_ref().ok_or("--robot dds needs --urdf")?;
         let log =
             crate::log::Log::create(trace).map_err(|e| format!("{}: {e}", trace.display()))?;
+        self.open_dds_logged(launcher, log, hardware).await
+    }
+
+    /// Let serve supply a nonblocking trace that never prints to stdout.
+    #[cfg(feature = "dds")]
+    pub async fn open_dds_logged(
+        &self,
+        launcher: &str,
+        log: crate::log::Log,
+        hardware: Option<&HardwareGuardrails>,
+    ) -> Result<crate::dds::driver::DdsRobot, String> {
+        let urdf = self.urdf.as_ref().ok_or("--robot dds needs --urdf")?;
         let teleimager = self.teleimager()?;
         if self.camera_calib.is_some() && teleimager.is_none() {
             return Err("--camera-calib needs --camera teleimager:<host>".into());

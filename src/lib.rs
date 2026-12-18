@@ -55,6 +55,7 @@ pub mod realtime;
 pub mod robot;
 pub mod runner;
 pub mod seeing;
+pub mod serve;
 pub mod session;
 pub mod sim;
 pub mod skill;

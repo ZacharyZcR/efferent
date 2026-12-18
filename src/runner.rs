@@ -22,9 +22,9 @@
 //!   never cleared in this session.
 //! - A fault the robot reports on its own ([`Driver::fault`]) locks motions
 //!   at once, even while idle. A running job reports it when it ends;
-//!   otherwise `Event::Fault` does, unless motions were already locked as hard.
+//!   otherwise `Event::Fault` does. Only serve needs repeated lock IDs.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -152,6 +152,8 @@ struct Paused {
 
 #[derive(Default)]
 struct Inner {
+    closed: bool,
+    report_replacements: bool,
     epoch: u64,
     next_id: u64,
     current: Option<Job>,
@@ -163,10 +165,11 @@ struct Inner {
 /// Why no motion may start: a stop the robot did not confirm (so `goal` may
 /// still be running), a lost robot, or a fault the robot reported.
 #[derive(Debug)]
-struct Blocked {
+pub(crate) struct Blocked {
+    pub id: u64,
     goal: Option<String>,
-    why: String,
-    fault: Option<FaultKind>,
+    pub why: String,
+    pub fault: Option<FaultKind>,
 }
 
 // Each report gets a distinct identity, even when the same fault recurs.
@@ -182,7 +185,14 @@ fn block(blocked: &Block, goal: Option<String>, fault: Option<FaultKind>, why: S
         Some(b) if b.fault > fault => (b.fault, b.why.clone()),
         _ => (fault, why),
     };
-    *slot = Some(Arc::new(Blocked { goal, why, fault }));
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    let id = NEXT.fetch_add(1, Ordering::Relaxed);
+    *slot = Some(Arc::new(Blocked {
+        id,
+        goal,
+        why,
+        fault,
+    }));
 }
 
 /// Why motions are locked after `alive` failed with `e`.
@@ -213,8 +223,8 @@ fn recoverable(blocked: Option<Arc<Blocked>>) -> Result<Arc<Blocked>, Error> {
 }
 
 /// Lock out motions as soon as the robot reports a fault, under the same
-/// lock a job starts with. Only a fault that makes the lock harder and comes
-/// while no job runs is an `Event::Fault`: a running job reports its own.
+/// lock a job starts with. A running job reports its own fault. While idle,
+/// notify on escalation and, for controllers using lock IDs, on replacement.
 async fn watch_faults<D: Driver>(
     driver: Arc<D>,
     inner: Arc<Mutex<Inner>>,
@@ -234,7 +244,9 @@ async fn watch_faults<D: Driver>(
             .current
             .as_ref()
             .is_none_or(|j| j.status.lock().unwrap().ended);
-        if idle && !known {
+        // A controller addresses a particular lock ID. Even a repeat of
+        // the same fault invalidates its snapshot and pending recovery.
+        if idle && (!known || inner.report_replacements) {
             let _ = events.send(Event::Fault(e));
         }
     }
@@ -280,6 +292,32 @@ impl<D: Driver> Runner<D> {
     /// Why motions are refused right now, if they are.
     pub fn blocked(&self) -> Option<String> {
         self.blocked.lock().unwrap().as_ref().map(|b| b.why.clone())
+    }
+
+    pub(crate) fn report_lock_replacements(&self) {
+        self.lock().report_replacements = true;
+    }
+
+    pub(crate) fn lockout(&self) -> Option<Arc<Blocked>> {
+        self.blocked.lock().unwrap().clone()
+    }
+
+    pub(crate) fn job(&self) -> Option<u64> {
+        self.lock().current.as_ref().map(|j| j.id)
+    }
+
+    // The transport closes the start gate synchronously, even if Session is
+    // still waiting for a cancellation report.
+    pub(crate) fn close(&self) {
+        let mut inner = self.lock();
+        if !inner.closed {
+            inner.closed = true;
+            if let Some(job) = &inner.current {
+                // Fence the next step even before Session polls stop().
+                job.cancel.store(true, Ordering::SeqCst);
+            }
+            inner.epoch += 1;
+        }
     }
 
     pub fn epoch(&self) -> u64 {
@@ -361,7 +399,7 @@ impl<D: Driver> Runner<D> {
         plan: Plan,
     ) -> Result<u64, Error> {
         let mut inner = self.lock();
-        if epoch != inner.epoch {
+        if inner.closed || epoch != inner.epoch {
             return Err(Error::new(
                 "not started: a newer event superseded this request",
             ));
@@ -473,7 +511,7 @@ impl<D: Driver> Runner<D> {
             let (goal, in_flight, step, phase, progress, results, replanned) = {
                 let job = inner.current.as_ref()?;
                 let mut s = job.status.lock().unwrap();
-                if s.ended {
+                if s.ended && !(inner.closed && s.hold.is_some()) {
                     return None;
                 }
                 job.cancel.store(true, Ordering::SeqCst);
@@ -594,14 +632,30 @@ impl<D: Driver> Runner<D> {
 
     /// The recoverable fault that `recover` may clear, or why it may not.
     pub fn recoverable(&self) -> Result<String, Error> {
-        recoverable(self.blocked.lock().unwrap().clone()).map(|b| b.why.clone())
+        self.recovery_target().map(|(_, why)| why)
+    }
+
+    pub(crate) fn recovery_target(&self) -> Result<(u64, String), Error> {
+        recoverable(self.lockout()).map(|b| (b.id, b.why.clone()))
     }
 
     /// Clear a recoverable fault. Call it only after a person approved the
     /// recovery: the driver clears the fault, then the robot must answer
     /// `alive`. On any failure motions stay locked; nothing is retried.
     pub async fn recover(&self) -> Result<(), Error> {
-        let blocked = recoverable(self.blocked.lock().unwrap().clone())?;
+        let blocked = recoverable(self.lockout())?;
+        self.recover_if(self.epoch(), blocked.id).await
+    }
+
+    pub(crate) async fn recover_if(&self, epoch: u64, id: u64) -> Result<(), Error> {
+        let blocked = {
+            let inner = self.lock();
+            let blocked = recoverable(self.lockout())?;
+            if inner.closed || epoch != inner.epoch || blocked.id != id {
+                return Err(Error::new("recovery superseded"));
+            }
+            blocked
+        };
         let refuse = |e: Error| Error::new(format!("{}; not recovered: {e}", blocked.why));
         if let Err(e) = within(RECOVER_TIMEOUT, self.driver.recover()).await {
             self.note_fault(&e);
@@ -610,6 +664,10 @@ impl<D: Driver> Runner<D> {
         if let Err(e) = within(self.cancel_timeout, self.driver.alive()).await {
             self.note_fault(&e);
             return Err(refuse(e));
+        }
+        let inner = self.lock();
+        if inner.closed || epoch != inner.epoch {
+            return Err(Error::new("recovery superseded"));
         }
         self.unblock(&blocked)
     }
@@ -784,7 +842,13 @@ impl<D: Driver> Work<D> {
 
     async fn run_goal(&self, step: &Step) -> Result<Value, Error> {
         let phase = step.phase;
-        self.status.lock().unwrap().in_flight = true;
+        {
+            let mut status = self.status.lock().unwrap();
+            if self.cancelled() {
+                return Err(Error::new("cancelled"));
+            }
+            status.in_flight = true;
+        }
         let sent = match step.command_call() {
             Some((cmd, args)) => self.driver.start(cmd, args).await,
             None => Err(Error::new(format!("{phase}: not a goal"))),

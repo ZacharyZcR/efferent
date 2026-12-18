@@ -1,9 +1,13 @@
-//! Approval for motions. The answer comes only from the controlling terminal
+//! By default, motion approval comes only from the controlling terminal
 //! (`/dev/tty`), never from stdin, a script or the model. Each prompt shows a
 //! new four-digit code, so nothing typed before the prompt can approve it.
-//! Without a terminal every motion is refused. Approval is off only when the
-//! caller says so explicitly (`--no-approval`); even then, clearing a robot
-//! fault is refused unless a person approves it on the terminal.
+//! Without a terminal, this mode refuses every request. The `run` flag
+//! `--no-approval` waives motion approval but never authorizes `recover`.
+//!
+//! Only simulators may use `serve --approval host`. The trusted host approves
+//! each motion and fault recovery over the control channel. [`Approver::Host`]
+//! denies by default, including on no reply, disconnect or timeout. Hardware
+//! mode always requires terminal approval.
 
 use std::fs::{File, OpenOptions};
 use std::io::{IsTerminal, Read, Write};
@@ -12,7 +16,24 @@ use std::path::PathBuf;
 
 use tokio::io::unix::AsyncFd;
 
+use tokio::sync::{mpsc, oneshot};
+use tokio::time::{Duration, Instant};
+
+pub(crate) const TTL: Duration = Duration::from_secs(15);
+
+pub struct Requests(mpsc::Sender<Proposal>);
+
+pub(crate) struct Proposal {
+    pub epoch: u64,
+    pub action: &'static str,
+    pub what: String,
+    pub by: Instant,
+    pub answer: oneshot::Sender<bool>,
+}
+
 pub enum Approver {
+    Host(Requests),
+    SupervisedTerminal(Requests),
     Off,
     Terminal { path: PathBuf, code: fn() -> String },
 }
@@ -30,22 +51,52 @@ impl Approver {
         }
     }
 
-    /// True only if the person typed this prompt's code on the terminal.
-    /// Dropping the future (the person spoke, the turn was abandoned)
-    /// withdraws the request.
-    pub async fn approve(&self, what: &str) -> bool {
-        match self {
-            Approver::Off => true,
-            Approver::Terminal { path, code } => ask(path, &code(), what).await.unwrap_or(false),
-        }
+    pub(crate) fn supervised(host: bool) -> (Self, mpsc::Receiver<Proposal>) {
+        let (tx, rx) = mpsc::channel(1);
+        let requests = Requests(tx);
+        (
+            if host {
+                Self::Host(requests)
+            } else {
+                Self::SupervisedTerminal(requests)
+            },
+            rx,
+        )
     }
 
-    /// Like `approve`, but `--no-approval` does not waive it: clearing a robot
-    /// fault always needs a person at the terminal.
+    /// Request approval for this motion. In terminal mode only the person
+    /// typing this prompt's code on the controlling terminal can approve it.
+    /// Dropping the future withdraws the request when the turn is abandoned.
+    pub async fn approve(&self, what: &str) -> bool {
+        self.request(0, "motion", what).await
+    }
+
+    /// Like [`Self::approve`], but `--no-approval` does not waive it.
+    /// Clearing a fault requires a person at the terminal by default or a
+    /// fresh decision from the trusted host in simulator-only host mode.
     pub async fn approve_recovery(&self, what: &str) -> bool {
+        self.request(0, "recover", what).await
+    }
+
+    pub(crate) async fn request(&self, epoch: u64, action: &'static str, what: &str) -> bool {
         match self {
-            Approver::Off => false,
-            Approver::Terminal { .. } => self.approve(what).await,
+            Self::Off => action != "recover",
+            Self::Terminal { path, code } => ask(path, &code(), what).await.unwrap_or(false),
+            Self::Host(requests) | Self::SupervisedTerminal(requests) => {
+                let (answer, reply) = oneshot::channel();
+                let by = Instant::now() + TTL;
+                let proposal = Proposal {
+                    epoch,
+                    action,
+                    what: what.into(),
+                    by,
+                    answer,
+                };
+                if requests.0.try_send(proposal).is_err() {
+                    return false;
+                }
+                matches!(tokio::time::timeout_at(by, reply).await, Ok(Ok(true)))
+            }
         }
     }
 }

@@ -35,6 +35,7 @@ Three loops let the robot keep listening during motion. The **model** calls skil
 - If a command fails and the robot no longer answers, the job aborts. The runtime informs the model and sends no further commands, including cancellation. Motion waits for a response and resolution of the last goal.
 - The runtime checks the whole plan before sending commands. An invalid call or multiple motions in a single reply reject the whole batch. After each wait the job checks for cancellation. It cancels an in-flight goal as soon as its ID arrives and never reissues the cancelled target—except when the person explicitly asks to continue after the stop and approves `resume`, which replans the remaining steps from the current pose.
 - Each motion requires a fresh four-digit code on `/dev/tty`. Stdin, scripts and the model cannot approve. Without a terminal all motion is refused unless approval is explicitly disabled with `--no-approval`.
+- [`efferent serve`](docs/serve-protocol.md) connects one trusted controller over stdio or loopback WebSocket. Only simulators can delegate approval with `--approval host`. Disconnecting stops the session.
 
 See the [runner](src/runner.rs), [session tests](src/session_tests.rs) and [approval gate](src/approval.rs).
 
