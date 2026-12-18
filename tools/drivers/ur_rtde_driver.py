@@ -9,7 +9,7 @@ Install ur_rtde in a virtualenv outside the repository, for example:
     ~/.local/share/efferent-ur/bin/pip install ur-rtde
 
 Then run via Efferent:
-    efferent run --robot ext \\
+    efferent run --pack ur --robot ext \\
       --driver-cmd "$HOME/.local/share/efferent-ur/bin/python tools/drivers/ur_rtde_driver.py --host 127.0.0.1"
 """
 
@@ -30,8 +30,11 @@ import rtde_receive
 PROTOCOL_VERSION = 1
 STILL_LIN_MPS = 0.002  # 2 mm/s
 STILL_ANG_RPS = 0.01  # 0.01 rad/s
+STILL_JOINT_RPS = 0.01  # 0.01 rad/s per joint
+MAX_JOINT_RAD = 2.0 * math.pi
 STOP_CONFIRM_TIMEOUT_S = 2.0
 REACHED_TOL_M = 0.005  # 5 mm
+REACHED_TOL_RAD = 0.005  # per joint, for move_j
 MIN_EXEC_GRACE_S = 0.08
 WATCHDOG_POLL_S = 0.02
 
@@ -84,6 +87,9 @@ class UrRtdeDriver:
         speed: float,
         accel: float,
         stop_decel: float,
+        joint_speed: float,
+        joint_accel: float,
+        stop_joint_decel: float,
         disable_remote_check: bool,
         state_file: str | None,
     ) -> None:
@@ -92,6 +98,9 @@ class UrRtdeDriver:
         self.speed = speed
         self.accel = accel
         self.stop_decel = stop_decel
+        self.joint_speed = joint_speed
+        self.joint_accel = joint_accel
+        self.stop_joint_decel = stop_joint_decel
         self.state_file = state_file
 
         self.rtde_r = rtde_receive.RTDEReceiveInterface(host)
@@ -139,27 +148,34 @@ class UrRtdeDriver:
         while True:
             spd = list(self.rtde_r.getActualTCPSpeed())
             lin, ang = tcp_speed_norms(spd)
-            if lin <= STILL_LIN_MPS and ang <= STILL_ANG_RPS:
+            qd = max(abs(v) for v in self.rtde_r.getActualQd())
+            if lin <= STILL_LIN_MPS and ang <= STILL_ANG_RPS and qd <= STILL_JOINT_RPS:
                 return True, lin, ang
             if time.monotonic() >= deadline:
                 return False, lin, ang
             time.sleep(0.01)
 
     def _stop_and_confirm_locked(self, reason: str) -> tuple[bool, str]:
+        # A joint-space move stops in joint space; anything else (or nothing active) with stopL.
+        joint = self.active is not None and self.active["command"] == "move_j"
+        name = "stopJ" if joint else "stopL"
         try:
-            ok = self.rtde_c.stopL(self.stop_decel)
+            if joint:
+                ok = self.rtde_c.stopJ(self.stop_joint_decel)
+            else:
+                ok = self.rtde_c.stopL(self.stop_decel)
         except Exception as exc:
-            return False, f"stopL failed: {exc}"
+            return False, f"{name} failed: {exc}"
         if ok is False:
-            return False, "stopL returned false"
+            return False, f"{name} returned false"
         still, lin, ang = self._wait_still_locked(STOP_CONFIRM_TIMEOUT_S)
         if not still:
             return (
                 False,
-                f"TCP still moving after stopL ({lin * 1000.0:.1f} mm/s, {ang:.3f} rad/s)",
+                f"arm still moving after {name} ({lin * 1000.0:.1f} mm/s, {ang:.3f} rad/s)",
             )
         self.stop_reason = reason
-        return True, f"{reason}: stopL confirmed still"
+        return True, f"{reason}: {name} confirmed still"
 
     def _refresh_active_locked(self) -> None:
         if self.active is None:
@@ -169,6 +185,7 @@ class UrRtdeDriver:
         g = self.goals[gid]
         try:
             pose = list(self.rtde_r.getActualTCPPose())
+            q = list(self.rtde_r.getActualQ())
             spd = list(self.rtde_r.getActualTCPSpeed())
             safety = int(self.rtde_r.getSafetyMode())
             robot_mode = int(self.rtde_r.getRobotMode())
@@ -179,8 +196,14 @@ class UrRtdeDriver:
             self.active = None
             return
 
-        err_m = dist3(pose[:3], target[:3])
-        g["pos_err_mm"] = round(err_m * 1000.0, 2)
+        # move_j targets joints (pos_err_mm stays null); move_ee targets the TCP position
+        if self.active["command"] == "move_j":
+            err = max(abs(a - b) for a, b in zip(q, target))
+            tol, missed = REACHED_TOL_RAD, f"{err:.4f} rad"
+        else:
+            err = dist3(pose[:3], target[:3])
+            tol, missed = REACHED_TOL_M, f"{err * 1000.0:.1f} mm"
+            g["pos_err_mm"] = round(err * 1000.0, 2)
 
         if safety not in SAFETY_MODES_OK or robot_mode != ROBOT_MODE_RUNNING:
             g["status"] = "aborted"
@@ -191,14 +214,14 @@ class UrRtdeDriver:
         elapsed = time.monotonic() - self.active["started_at"]
         lin, ang = tcp_speed_norms(spd)
         if prog < 0 and elapsed >= MIN_EXEC_GRACE_S:
-            if err_m <= REACHED_TOL_M and lin <= STILL_LIN_MPS * 2.5 and ang <= STILL_ANG_RPS * 2.5:
+            if err <= tol and lin <= STILL_LIN_MPS * 2.5 and ang <= STILL_ANG_RPS * 2.5:
                 g["status"] = "succeeded"
                 g["message"] = "reached: holding"
                 self.active = None
                 self._write_state_file_locked()
-            elif err_m > REACHED_TOL_M and lin <= STILL_LIN_MPS:
+            elif err > tol and lin <= STILL_LIN_MPS:
                 g["status"] = "aborted"
-                g["message"] = f"moveL ended {err_m * 1000.0:.1f} mm from target"
+                g["message"] = f"{self.active['command']} ended {missed} from target"
                 self.active = None
                 self._write_state_file_locked()
 
@@ -272,6 +295,74 @@ class UrRtdeDriver:
                     }
             return None
 
+    def _ee_target_locked(self, cargs: dict[str, Any]) -> tuple[list[float], str | None]:
+        """The checked TCP pose [x, y, z, rx, ry, rz] for move_ee, or an error."""
+        pos = cargs.get("pos")
+        quat = cargs.get("quat_xyzw")
+        if (
+            not isinstance(pos, list)
+            or len(pos) != 3
+            or not all(isinstance(v, (int, float)) and math.isfinite(v) for v in pos)
+        ):
+            return [], "invalid pos"
+        if not isinstance(quat, list) or len(quat) != 4:
+            return [], "invalid quat_xyzw"
+        try:
+            rotvec = quat_xyzw_to_rotvec(quat)
+        except ValueError as exc:
+            return [], str(exc)
+        target = [float(pos[0]), float(pos[1]), float(pos[2]), *rotvec]
+        if not self.rtde_c.isPoseWithinSafetyLimits(target):
+            return [], "target outside UR safety limits"
+        if not self.rtde_c.getInverseKinematicsHasSolution(target):
+            return [], "no IK solution for target pose"
+        return target, None
+
+    def _joint_target_locked(self, cargs: dict[str, Any]) -> tuple[list[float], str | None]:
+        """The checked joint target q for move_j, or an error."""
+        q = cargs.get("q")
+        if (
+            not isinstance(q, list)
+            or len(q) != 6
+            or not all(isinstance(v, (int, float)) and math.isfinite(v) and abs(v) <= MAX_JOINT_RAD for v in q)
+        ):
+            return [], "invalid q (six finite angles within one turn)"
+        q = [float(v) for v in q]
+        if not self.rtde_c.isJointsWithinSafetyLimits(q):
+            return [], "target outside UR joint safety limits"
+        return q, None
+
+    def _start_locked(self, req_id: int, command: str, target: list[float]) -> dict[str, Any]:
+        if self.active is not None:
+            old_id = self.active["goal"]
+            self.goals[old_id]["status"] = "preempted"
+            self.goals[old_id]["message"] = f"preempted by a newer {command} goal"
+            self.active = None
+
+        if command == "move_ee":
+            ok = self.rtde_c.moveL(target, self.speed, self.accel, True)
+        else:
+            ok = self.rtde_c.moveJ(target, self.joint_speed, self.joint_accel, True)
+        if not ok:
+            return {"id": req_id, "error": f"{command}: RTDE rejected the command"}
+
+        gid = f"ur-{self.next_goal}"
+        self.next_goal += 1
+        self.goals[gid] = {
+            "status": "executing",
+            "message": "",
+            "pos_err_mm": None,
+            "result": None,
+        }
+        self.active = {
+            "goal": gid,
+            "command": command,
+            "target": target,
+            "started_at": time.monotonic(),
+        }
+        self._write_state_file_locked()
+        return {"id": req_id, "goal_id": gid}
+
     def handle(self, req: dict[str, Any]) -> dict[str, Any]:
         req_id = req["id"]
         op = req.get("op")
@@ -317,61 +408,23 @@ class UrRtdeDriver:
             if op == "start":
                 command = req.get("command")
                 cargs = req.get("args")
-                if command != "move_ee":
+                if command not in ("move_ee", "move_j"):
                     return {
                         "id": req_id,
-                        "error": f"unsupported command: {command} (UR e-Series supports move_ee)",
+                        "error": f"unsupported command: {command} (UR e-Series supports move_ee, move_j)",
                     }
                 if not isinstance(cargs, dict):
-                    return {"id": req_id, "error": "move_ee: args must be an object"}
+                    return {"id": req_id, "error": f"{command}: args must be an object"}
                 err = self._check_controller_locked()
                 if err:
                     return {"id": req_id, "error": err}
-                pos = cargs.get("pos")
-                quat = cargs.get("quat_xyzw")
-                if (
-                    not isinstance(pos, list)
-                    or len(pos) != 3
-                    or not all(isinstance(v, (int, float)) and math.isfinite(v) for v in pos)
-                ):
-                    return {"id": req_id, "error": "move_ee: invalid pos"}
-                if not isinstance(quat, list) or len(quat) != 4:
-                    return {"id": req_id, "error": "move_ee: invalid quat_xyzw"}
-                try:
-                    rotvec = quat_xyzw_to_rotvec(quat)
-                except ValueError as exc:
-                    return {"id": req_id, "error": f"move_ee: {exc}"}
-                target = [float(pos[0]), float(pos[1]), float(pos[2]), *rotvec]
-                if not self.rtde_c.isPoseWithinSafetyLimits(target):
-                    return {"id": req_id, "error": "move_ee: target outside UR safety limits"}
-                if not self.rtde_c.getInverseKinematicsHasSolution(target):
-                    return {"id": req_id, "error": "move_ee: no IK solution for target pose"}
-
-                if self.active is not None:
-                    old_id = self.active["goal"]
-                    self.goals[old_id]["status"] = "preempted"
-                    self.goals[old_id]["message"] = "preempted by a newer moveL goal"
-                    self.active = None
-
-                ok = self.rtde_c.moveL(target, self.speed, self.accel, True)
-                if not ok:
-                    return {"id": req_id, "error": "move_ee: RTDE moveL rejected command"}
-
-                gid = f"ur-{self.next_goal}"
-                self.next_goal += 1
-                self.goals[gid] = {
-                    "status": "executing",
-                    "message": "",
-                    "pos_err_mm": None,
-                    "result": None,
-                }
-                self.active = {
-                    "goal": gid,
-                    "target": target,
-                    "started_at": time.monotonic(),
-                }
-                self._write_state_file_locked()
-                return {"id": req_id, "goal_id": gid}
+                if command == "move_ee":
+                    target, err = self._ee_target_locked(cargs)
+                else:
+                    target, err = self._joint_target_locked(cargs)
+                if err:
+                    return {"id": req_id, "error": f"{command}: {err}"}
+                return self._start_locked(req_id, command, target)
 
             if op == "goal":
                 gid = req.get("goal_id")
@@ -435,6 +488,9 @@ def main() -> int:
     parser.add_argument("--speed", type=float, default=0.15, help="moveL linear speed [m/s]")
     parser.add_argument("--accel", type=float, default=0.5, help="moveL linear accel [m/s^2]")
     parser.add_argument("--stop-decel", type=float, default=2.0, help="stopL decel [m/s^2]")
+    parser.add_argument("--joint-speed", type=float, default=0.3, help="moveJ joint speed [rad/s]")
+    parser.add_argument("--joint-accel", type=float, default=0.8, help="moveJ joint accel [rad/s^2]")
+    parser.add_argument("--stop-joint-decel", type=float, default=3.0, help="stopJ decel [rad/s^2]")
     parser.add_argument(
         "--disable-remote-check",
         action="store_true",
@@ -449,6 +505,9 @@ def main() -> int:
         speed=args.speed,
         accel=args.accel,
         stop_decel=args.stop_decel,
+        joint_speed=args.joint_speed,
+        joint_accel=args.joint_accel,
+        stop_joint_decel=args.stop_joint_decel,
         disable_remote_check=args.disable_remote_check,
         state_file=args.state_file,
     )
@@ -465,6 +524,7 @@ def main() -> int:
             "capabilities": {
                 "commands": [
                     {"name": "move_ee", "resumable": True},
+                    {"name": "move_j", "resumable": True},
                 ],
                 "observations": ["state"],
                 "probe": driver.compute_probe(),

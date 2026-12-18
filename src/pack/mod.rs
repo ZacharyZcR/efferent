@@ -13,6 +13,7 @@ use crate::robot::clip;
 use crate::skill::Plan;
 
 pub mod g1d_supermarket;
+pub mod ur_arm;
 
 /// What a parsed tool call means to the session.
 pub enum ToolCall<C> {

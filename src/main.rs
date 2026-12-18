@@ -13,6 +13,7 @@ use efferent::log::Log;
 use efferent::model::{Chat, Model};
 use efferent::pack::Pack;
 use efferent::pack::g1d_supermarket::G1dSupermarket;
+use efferent::pack::ur_arm::UrArm;
 use efferent::robot::IsaacLauncher;
 use efferent::runner::Runner;
 use efferent::seeing::Seeing;
@@ -46,6 +47,10 @@ enum Command {
         /// The simulator launcher, on this machine (forward a remote one with ssh -L).
         #[arg(long, default_value = "http://127.0.0.1:8090")]
         launcher: String,
+        /// Robot and task pack: `g1d` (Unitree G1-D supermarket) or `ur` (single UR e-Series arm, with
+        /// --robot ext and tools/drivers/ur_rtde_driver.py).
+        #[arg(long, value_enum, default_value_t = PackKind::G1d)]
+        pack: PackKind,
         #[command(flatten)]
         robot: Box<RobotArgs>,
         #[command(flatten)]
@@ -80,6 +85,12 @@ struct VisionArgs {
 }
 
 #[derive(Clone, Copy, PartialEq, ValueEnum)]
+enum PackKind {
+    G1d,
+    Ur,
+}
+
+#[derive(Clone, Copy, PartialEq, ValueEnum)]
 enum Objects {
     Truth,
     Vision,
@@ -87,37 +98,40 @@ enum Objects {
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() {
-    let (script, no_approval, launcher, robot, see, model, speech) = match Cli::parse().command {
-        Command::Run {
-            script,
-            no_approval,
-            launcher,
-            robot,
-            vision,
-            model,
+    let (script, no_approval, launcher, pack, robot, see, model, speech) =
+        match Cli::parse().command {
+            Command::Run {
+                script,
+                no_approval,
+                launcher,
+                pack,
+                robot,
+                vision,
+                model,
+                #[cfg(feature = "speech")]
+                speech,
+            } => (
+                script,
+                no_approval,
+                launcher,
+                pack,
+                robot,
+                vision,
+                model,
+                #[cfg(feature = "speech")]
+                speech,
+                #[cfg(not(feature = "speech"))]
+                (),
+            ),
             #[cfg(feature = "speech")]
-            speech,
-        } => (
-            script,
-            no_approval,
-            launcher,
-            robot,
-            vision,
-            model,
-            #[cfg(feature = "speech")]
-            speech,
-            #[cfg(not(feature = "speech"))]
-            (),
-        ),
-        #[cfg(feature = "speech")]
-        Command::Listen { speech } => {
-            if let Err(e) = speech_cli::listen(speech, &stamp()).await {
-                eprintln!("efferent: {e}");
-                std::process::exit(1);
+            Command::Listen { speech } => {
+                if let Err(e) = speech_cli::listen(speech, &stamp()).await {
+                    eprintln!("efferent: {e}");
+                    std::process::exit(1);
+                }
+                return;
             }
-            return;
-        }
-    };
+        };
     let chat = match model.chat() {
         Ok(chat) => chat,
         Err(e) => {
@@ -125,16 +139,29 @@ async fn main() {
             std::process::exit(2);
         }
     };
-    if let Err(e) = run(script, no_approval, &launcher, *robot, see, chat, speech).await {
+    if let Err(e) = run(
+        script,
+        no_approval,
+        &launcher,
+        pack,
+        *robot,
+        see,
+        chat,
+        speech,
+    )
+    .await
+    {
         eprintln!("efferent: {e}");
         std::process::exit(1);
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run(
     script: Option<PathBuf>,
     no_approval: bool,
     launcher: &str,
+    pack: PackKind,
     robot: RobotArgs,
     see: VisionArgs,
     chat: Chat,
@@ -176,6 +203,7 @@ async fn run(
             "launcher": launcher, "model": chat.name(), "approval": !no_approval,
             "script": script.as_ref().map(|p| p.display().to_string()),
             "robot": robot.name(),
+            "pack": match pack { PackKind::G1d => "g1d", PackKind::Ur => "ur" },
             "camera": teleimager.as_ref().map_or("launcher".into(), |h| format!("teleimager:{h}")),
             "objects": if see.objects == Objects::Vision { "vision" } else { "truth" },
             "unix_ms": SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis()),
@@ -204,6 +232,7 @@ async fn run(
                 Some((d, ex)) => {
                     drive(
                         Arc::new(Seeing::new($r, d, ex)),
+                        pack,
                         chat,
                         approver,
                         log,
@@ -213,7 +242,19 @@ async fn run(
                     )
                     .await
                 }
-                None => drive(Arc::new($r), chat, approver, log, steps, speech, &stamp).await,
+                None => {
+                    drive(
+                        Arc::new($r),
+                        pack,
+                        chat,
+                        approver,
+                        log,
+                        steps,
+                        speech,
+                        &stamp,
+                    )
+                    .await
+                }
             }
         };
     }
@@ -241,8 +282,39 @@ async fn run(
     done
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn drive<D: Driver>(
     robot: Arc<D>,
+    pack: PackKind,
+    chat: Chat,
+    approver: Approver,
+    log: Log,
+    steps: Option<Vec<ScriptStep>>,
+    speech: Speech,
+    stamp: &str,
+) -> Result<(), String> {
+    match pack {
+        PackKind::G1d => {
+            drive_pack(
+                robot,
+                G1dSupermarket,
+                chat,
+                approver,
+                log,
+                steps,
+                speech,
+                stamp,
+            )
+            .await
+        }
+        PackKind::Ur => drive_pack(robot, UrArm, chat, approver, log, steps, speech, stamp).await,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn drive_pack<D: Driver, P: Pack>(
+    robot: Arc<D>,
+    pack: P,
     chat: Chat,
     approver: Approver,
     log: Log,
@@ -250,12 +322,11 @@ async fn drive<D: Driver>(
     #[cfg_attr(not(feature = "speech"), allow(unused_variables))] speech: Speech,
     #[cfg_attr(not(feature = "speech"), allow(unused_variables))] stamp: &str,
 ) -> Result<(), String> {
-    G1dSupermarket
-        .check_driver(robot.capabilities())
+    pack.check_driver(robot.capabilities())
         .map_err(|e| e.to_string())?;
     let (events_tx, events_rx) = mpsc::unbounded_channel();
     let runner = Arc::new(Runner::new(robot.clone(), events_tx));
-    let ctx = Ctx::new(robot, runner.clone(), chat, approver, log);
+    let ctx = Ctx::with_pack(robot, runner.clone(), chat, pack, approver, log);
     let (said_tx, said_rx) = mpsc::channel::<Heard>(16);
     #[cfg(feature = "speech")]
     let (ctx, play, has_ear) = speech_cli::wire(&speech, ctx, stamp, steps.as_deref(), &said_tx)?;

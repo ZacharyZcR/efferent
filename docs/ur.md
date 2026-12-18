@@ -2,7 +2,7 @@
 
 `tools/drivers/ur_rtde_driver.py` connects Efferent to a Universal Robots e-Series arm or the official **URSim** offline simulator over the stdio JSONL v1 protocol ([driver-protocol.md](driver-protocol.md)) using [`ur_rtde`](https://sdurobotics.gitlab.io/ur_rtde/).
 
-> **Status:** Tested against URSim 5.15.2 (UR5) in local CPU-only Docker. **Not** run on a physical UR robot.
+> **Status:** Tested against URSim 5.15.2 (UR5) in local CPU-only Docker, both directly (conformance) and model-driven through the `ur_arm` pack (`--pack ur`). **Not** run on a physical UR robot.
 
 ## 1. Licensing and EULA boundary
 
@@ -52,10 +52,13 @@ python3 -m venv ~/.local/share/efferent-ur
 ### 2.3 Run Efferent or the live conformance test
 
 ```sh
-# Interactive / scripted runtime via --robot ext
-cargo run -- run --robot ext \
+# Interactive / scripted runtime with the UR pack
+cargo run -- run --pack ur --robot ext \
   --driver-cmd "$HOME/.local/share/efferent-ur/bin/python tools/drivers/ur_rtde_driver.py --host 127.0.0.1 --disable-remote-check" \
   --provider openai --base-url ... --model ...
+
+# Scripted stop / resume / redirect demo
+cargo run -- run --pack ur --robot ext --driver-cmd "..." --script examples/demo-ur.json --no-approval
 
 # Live conformance test (ignored in default `cargo test`)
 cargo test --test ur_conformance -- --ignored --nocapture
@@ -65,10 +68,11 @@ cargo test --test ur_conformance -- --ignored --nocapture
 
 | Protocol op | UR `ur_rtde` mapping | Notes |
 |---|---|---|
-| `hello` | Startup capability & probe declaration | Declares `commands: [{"name": "move_ee", "resumable": true}]`, `observations: ["state"]`, and a live `probe` whose `start` target is selected relative to `getActualTCPPose()` by checking `isPoseWithinSafetyLimits` and `getInverseKinematicsHasSolution` over candidate Cartesian offsets (`±0.15 m` X/Y, `±0.12 m` Z), with `hold_pos: "/tcp/pos"`, `conflict: null`, `independent: null`, `brakes: false`. |
+| `hello` | Startup capability & probe declaration | Declares `commands: [{"name": "move_ee", "resumable": true}, {"name": "move_j", "resumable": true}]`, `observations: ["state"]`, and a live `probe` whose `start` target is selected relative to `getActualTCPPose()` by checking `isPoseWithinSafetyLimits` and `getInverseKinematicsHasSolution` over candidate Cartesian offsets (`±0.15 m` X/Y, `±0.12 m` Z), with `hold_pos: "/tcp/pos"`, `conflict: null`, `independent: null`, `brakes: false`. |
 | `start` (`move_ee`) | `RTDEControlInterface.moveL(..., asynchronous=True)` | Accepts `args: {"pos": [x, y, z], "quat_xyzw": [x, y, z, w]}` (no arm selector). Checks `isPoseWithinSafetyLimits` and `getInverseKinematicsHasSolution` first; converts `quat_xyzw` to UR axis-angle rotation vector `[rx, ry, rz]`. Any other command (such as `grip`, `drive`) returns `{"error": "unsupported command: ..."}`. |
+| `start` (`move_j`) | `RTDEControlInterface.moveJ(q, joint_speed, joint_accel, asynchronous=True)` | Accepts `args: {"q": [6 joint angles, rad]}`, each finite and within ±2π; checks `isJointsWithinSafetyLimits` first. Arrival is judged in joint space (every joint within 0.005 rad, TCP still); `pos_err_mm` stays `null`. Defaults: `--joint-speed 0.3` rad/s, `--joint-accel 0.8` rad/s². |
 | `goal` | `getAsyncOperationProgress()` + `getActualTCPPose()` / `getActualTCPSpeed()` | Reports scalar `pos_err_mm` and detects safety/controller faults (`robot_mode != 7` or `safety_mode not in {1, 2}`). Unknown IDs fail closed. |
-| `cancel` | `RTDEControlInterface.stopL(stop_decel)` + speed verification | Waits for `stopL` **and** polls `getActualTCPSpeed()` until linear speed ≤ 2 mm/s and angular speed ≤ 0.01 rad/s before replying `{"status": "canceled"}`. Fails closed if stillness is not confirmed within 2 s. |
+| `cancel` | `stopL(stop_decel)` for `move_ee`, `stopJ(stop_joint_decel)` for `move_j`, + speed verification | Waits for the stop **and** polls `getActualTCPSpeed()` / `getActualQd()` until linear speed ≤ 2 mm/s, angular speed ≤ 0.01 rad/s and every joint ≤ 0.01 rad/s before replying `{"status": "canceled"}`. Fails closed if stillness is not confirmed within 2 s. The deadman and `stdin` EOF use the same stop. |
 | `alive` | `isConnected()` + `robot_mode == 7` + `safety_mode in {1, 2}` | Resets the driver's deadman watchdog timer. |
 | `observe` (`state`) | `getActualTCPPose()`, `getActualTCPSpeed()`, `getActualQ()`, modes | Returns `data: {"tcp": {"pos", "quat_xyzw", "rotvec"}, "tcp_speed", "q", "robot_mode", "safety_mode"}`. Any other observation (such as `find`) returns `{"error": "unsupported observation: ..."}`. |
 
@@ -109,11 +113,24 @@ Arm moving linearly (`moveL`) at 80–84 mm/s before `cancel` (`stopL`, 2.0 m/s�
 | Runtime killed (`SIGKILL`) mid-motion | 64.2 mm/s | **78.5 ms** (< 500 ms) | `stdin` EOF triggered `stopL` immediately; TCP held at `0.00 mm/s`. |
 | Runtime stalled (silent `stdin`, no EOF) | 49.6 mm/s | **670.3 ms** (`500 ms` timeout + ~170 ms `stopL` decel) | Driver latched `deadman tripped`; subsequent `alive` returned error. |
 
+### Model-driven `ur_arm` pack demo (`examples/demo-ur.json`)
+
+`efferent run --pack ur --robot ext` with `deepseek-flash`, `--no-approval`, driver defaults, arm starting at the pack's `home` pose. One run:
+
+| Step | Model call | Result |
+|---|---|---|
+| "move down 20 cm" | `state`, then `move_rel` `[0, 0, -0.2]` | `move_ee` to the computed absolute target |
+| "stop" during the move | (runtime hold) | `stopL` confirmed, hold 215 ms |
+| "continue" | `resume` | same target re-sent once by the explicit resume, reached |
+| "go home" | `home` | `move_j` to the home joints |
+| "don't, lift 5 cm instead" during `home` | (runtime hold), `state`, `move_rel` `[0, 0, 0.05]` | `stopJ` confirmed, hold 117 ms; new target reached; the cancelled home target was never sent again |
+
 ## 5. Known limits
 
 - **Simulation only:** Tested against URSim 5.15.2, not on physical hardware. Real arms have joint compliance, payload inertia and brake engagement delays that are not modelled by URSim.
-- **No UR task pack yet:** Efferent's current reference pack (`pack/g1d_supermarket`) defines G1-D dual-arm supermarket skills and workspace bounds; UR currently exercises the driver contract directly (`--robot ext` / `ur_conformance`).
-- **Linear moves only:** `move_ee` maps to `moveL` without collision avoidance or joint-space (`moveJ`) planning.
+- **`ur_arm` pack bounds are for a UR5e:** `src/pack/ur_arm` (`--pack ur`) refuses Cartesian targets beyond 0.80 m from the base origin, within 0.15 m of the base axis or below z = 0.05 m, relative moves longer than 0.3 m, and joint targets beyond ±2π. Other UR models need their own constants. `move_rel` reads the TCP once when planned and becomes an absolute `move_ee` target, so `resume` continues to that same target.
+- **Joint targets are not checked in Cartesian space:** for `move_j` (and `home`) the pack and driver check joint limits only; the TCP path is not a straight line and relies on the controller's own safety planes and tool limits. (`getForwardKinematics(q)` with an explicit `q` returned inconsistent poses on URSim 5.15.2 with `ur_rtde 1.6.6`, so the driver does not use it.)
+- **No collision avoidance:** `move_ee` maps to `moveL` and `move_j` to `moveJ`, without planning around obstacles.
 - **Safety confirmation on first URSim boot:** Fresh URSim containers require one manual click on **Confirm Safety Configuration** in PolyScope before `RTDEControlInterface` can sync.
 - **No built-in gripper or camera:** Tool/gripper control (e.g. Robotiq over RS-485/Modbus or Tool IO) and external vision cameras are not part of the base UR RTDE driver.
 

@@ -1,0 +1,7 @@
+[
+  {"say": "把机械臂向下移动 20 厘米。"},
+  {"when_phase": "move", "running": 0.5, "say": "停一下。"},
+  {"after": 3, "say": "好，继续刚才的动作。"},
+  {"after": 6, "say": "回到 home 位置。"},
+  {"when_phase": "move", "running": 1.0, "say": "等等，别回去了，改成从现在的位置向上抬 5 厘米。"}
+]
