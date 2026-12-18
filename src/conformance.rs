@@ -1,16 +1,18 @@
 //! Backend-independent driver conformance suite.
 //!
-//! Every [`Robot`] driver — built-in simulator, Isaac launcher, Unitree DDS,
-//! or future external/hardware drivers — must obey the same goal and hold
-//! invariants documented in `docs/architecture.md`. The async functions here
-//! take any `R: Robot` so the exact same checks run across backends.
+//! Every [`Driver`] — built-in simulator, Isaac launcher, Unitree DDS,
+//! external stdio driver or real hardware — must obey the same goal and hold
+//! invariants documented in `docs/architecture.md`. Checks auto-tailor to the
+//! driver's declared [`crate::driver::ProbeSpec`] and report every passed or
+//! skipped check in [`ConformanceReport`].
 
 use std::sync::Arc;
 use std::time::Duration;
 
-use serde_json::json;
+use serde_json::{Value, json};
 use tokio::sync::mpsc;
 
+use crate::driver::{Driver, ProbeCall};
 use crate::pack::g1d_supermarket::skills;
 use crate::robot::{Arm, Robot};
 use crate::runner::{Event, Outcome, Runner};
@@ -18,8 +20,46 @@ use crate::skill::{Action, Plan, Step};
 
 const LEFT_TARGET: [f64; 3] = [0.40, 0.15, 0.78];
 const LEFT_TARGET_2: [f64; 3] = [0.42, 0.15, 0.84];
-const RIGHT_TARGET: [f64; 3] = [0.40, -0.15, 0.78];
 const Q70: [f64; 4] = [0.0, 0.5736, 0.0, 0.8192];
+
+/// Outcome of one conformance check.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CheckOutcome {
+    Passed(&'static str),
+    Skipped {
+        check: &'static str,
+        reason: &'static str,
+    },
+}
+
+/// Summary returned by [`run_driver_suite`], recording every passed or skipped
+/// check together with the capability-derived skip reason.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ConformanceReport {
+    pub outcomes: Vec<CheckOutcome>,
+}
+
+impl ConformanceReport {
+    pub fn passed(&self) -> Vec<&'static str> {
+        self.outcomes
+            .iter()
+            .filter_map(|o| match o {
+                CheckOutcome::Passed(name) => Some(*name),
+                CheckOutcome::Skipped { .. } => None,
+            })
+            .collect()
+    }
+
+    pub fn skipped(&self) -> Vec<(&'static str, &'static str)> {
+        self.outcomes
+            .iter()
+            .filter_map(|o| match o {
+                CheckOutcome::Skipped { check, reason } => Some((*check, *reason)),
+                CheckOutcome::Passed(_) => None,
+            })
+            .collect()
+    }
+}
 
 fn two_step_arm_plan() -> Plan {
     Plan::in_workspace(
@@ -50,8 +90,10 @@ fn two_step_arm_plan() -> Plan {
     .expect("conformance plan is inside workspace")
 }
 
-fn tcp_pos(state: &serde_json::Value, arm: Arm) -> Option<[f64; 3]> {
-    serde_json::from_value(state[arm.name()]["pos"].clone()).ok()
+fn tcp_pos(state: &Value) -> Option<[f64; 3]> {
+    serde_json::from_value(state["tcp"]["pos"].clone())
+        .ok()
+        .or_else(|| serde_json::from_value(state["left"]["pos"].clone()).ok())
 }
 
 fn dist_mm(a: [f64; 3], b: [f64; 3]) -> f64 {
@@ -64,19 +106,23 @@ fn dist_mm(a: [f64; 3], b: [f64; 3]) -> f64 {
 }
 
 /// `cancel_goal` must not return `Ok` before the goal is confirmed final and
-/// holding. If `state()` exposes TCP coordinates, the cancelled arm must stay
-/// still (< 2 mm drift) afterwards.
-pub async fn cancel_confirms_hold<R: Robot>(robot: Arc<R>, advance: impl Fn(Duration)) {
-    let id = robot
-        .move_ee(Arm::Left, LEFT_TARGET, Q70)
+/// holding. If `observe("state")` exposes TCP coordinates, the cancelled arm
+/// must stay still (< 2 mm drift) afterwards.
+pub async fn cancel_confirms_hold<D: Driver>(
+    driver: Arc<D>,
+    probe: &ProbeCall,
+    advance: impl Fn(Duration),
+) {
+    let id = driver
+        .start(&probe.command, probe.args.clone())
         .await
-        .expect("start arm move");
+        .expect("start probe command");
     advance(Duration::from_millis(400));
 
-    let status = robot.cancel_goal(&id).await.expect("cancel must confirm");
+    let status = driver.cancel_goal(&id).await.expect("cancel must confirm");
     assert_eq!(status, "canceled", "expected canceled status, got {status}");
 
-    let after = robot
+    let after = driver
         .goal(&id, Duration::ZERO)
         .await
         .expect("goal state after cancel");
@@ -85,32 +131,39 @@ pub async fn cancel_confirms_hold<R: Robot>(robot: Arc<R>, advance: impl Fn(Dura
         "cancel_goal returned before goal became final: {after:?}"
     );
 
-    if let Ok(st0) = robot.state().await
-        && let Some(p0) = tcp_pos(&st0, Arm::Left)
+    if driver.capabilities().supports_observation("state")
+        && let Ok(obs0) = driver.observe("state", json!({})).await
+        && let Ok(st0) = obs0.into_json()
+        && let Some(p0) = tcp_pos(&st0)
     {
         advance(Duration::from_secs(1));
-        let st1 = robot.state().await.expect("state after hold");
-        let p1 = tcp_pos(&st1, Arm::Left).expect("left TCP pos after hold");
+        let st1 = driver
+            .observe("state", json!({}))
+            .await
+            .expect("state after hold")
+            .into_json()
+            .expect("state must be JSON");
+        let p1 = tcp_pos(&st1).expect("TCP pos after hold");
         let drift = dist_mm(p0, p1);
         assert!(
             drift < 2.0,
-            "cancelled arm moved {drift:.2} mm after cancel_goal returned"
+            "cancelled motion moved {drift:.2} mm after cancel_goal returned"
         );
     }
 }
 
 /// Unknown or unreadable goal IDs must fail closed (`Err`), never report a
 /// fabricated final status.
-pub async fn unknown_goal_fails_closed<R: Robot>(robot: Arc<R>) {
+pub async fn unknown_goal_fails_closed<D: Driver>(driver: Arc<D>) {
     assert!(
-        robot
+        driver
             .goal("nonexistent-conformance-goal", Duration::ZERO)
             .await
             .is_err(),
         "goal() on unknown ID must fail closed"
     );
     assert!(
-        robot
+        driver
             .cancel_goal("nonexistent-conformance-goal")
             .await
             .is_err(),
@@ -118,110 +171,189 @@ pub async fn unknown_goal_fails_closed<R: Robot>(robot: Arc<R>) {
     );
 }
 
-/// Conflicting motions must be refused while the base is driving or braking
-/// and while an arm is moving.
-pub async fn busy_or_braking_refuses_conflicts<R: Robot>(
-    robot: Arc<R>,
-    check_brake_window: bool,
+/// Commands not declared in `capabilities` must fail closed (`Err`).
+pub async fn unsupported_command_fails_closed<D: Driver>(driver: Arc<D>) {
+    assert!(
+        driver
+            .start("__efferent_unsupported_command__", json!({}))
+            .await
+            .is_err(),
+        "undeclared command must fail closed"
+    );
+}
+
+/// Conflicting motions must be refused while the conflicting resource is busy
+/// or (when `brakes` is true) still inside its post-stop braking window.
+pub async fn busy_or_braking_refuses_conflicts<D: Driver>(
+    driver: Arc<D>,
+    start: &ProbeCall,
+    conflict: &ProbeCall,
+    brakes: bool,
     advance: impl Fn(Duration),
 ) {
-    // Base drive is refused while an arm is moving.
-    let arm_id = robot
-        .move_ee(Arm::Left, LEFT_TARGET, Q70)
+    // Conflict is refused while start is running.
+    let start_id = driver
+        .start(&start.command, start.args.clone())
         .await
-        .expect("start arm move");
+        .expect("start primary probe");
     assert!(
-        robot.drive(-0.2, 0.0).await.is_err(),
-        "drive must be refused while an arm is moving"
+        driver
+            .start(&conflict.command, conflict.args.clone())
+            .await
+            .is_err(),
+        "conflicting command must be refused while primary motion runs"
     );
-    assert_eq!(robot.cancel_goal(&arm_id).await.unwrap(), "canceled");
+    assert_eq!(driver.cancel_goal(&start_id).await.unwrap(), "canceled");
 
-    // Arm and gripper commands are refused while the base is driving.
-    let drive_id = robot.drive(-0.2, 0.0).await.expect("start drive");
+    // Primary motion is refused while conflict is running.
+    let conflict_id = driver
+        .start(&conflict.command, conflict.args.clone())
+        .await
+        .expect("start conflicting probe");
     assert!(
-        robot.move_ee(Arm::Left, LEFT_TARGET, Q70).await.is_err(),
-        "move_ee must be refused while base is driving"
-    );
-    assert!(
-        robot.grip(Arm::Left, true).await.is_err(),
-        "grip must be refused while base is driving"
+        driver
+            .start(&start.command, start.args.clone())
+            .await
+            .is_err(),
+        "primary command must be refused while conflicting motion runs"
     );
 
     advance(Duration::from_millis(300));
-    assert_eq!(robot.cancel_goal(&drive_id).await.unwrap(), "canceled");
+    assert_eq!(driver.cancel_goal(&conflict_id).await.unwrap(), "canceled");
 
-    if check_brake_window {
-        // Braking window immediately after cancel still refuses conflicting starts.
+    if brakes {
         assert!(
-            robot.move_ee(Arm::Left, LEFT_TARGET, Q70).await.is_err(),
-            "move_ee must be refused during base brake window"
+            driver
+                .start(&start.command, start.args.clone())
+                .await
+                .is_err(),
+            "primary command must be refused during brake window"
         );
         assert!(
-            robot.grip(Arm::Left, true).await.is_err(),
-            "grip must be refused during base brake window"
-        );
-        assert!(
-            robot.drive(0.1, 0.0).await.is_err(),
-            "new drive must be refused during base brake window"
+            driver
+                .start(&conflict.command, conflict.args.clone())
+                .await
+                .is_err(),
+            "conflicting command must be refused during brake window"
         );
         advance(Duration::from_millis(600));
     }
 
-    let ok_id = robot
-        .move_ee(Arm::Left, LEFT_TARGET, Q70)
+    let ok_id = driver
+        .start(&start.command, start.args.clone())
         .await
-        .expect("arm move should succeed once base is idle");
-    assert_eq!(robot.cancel_goal(&ok_id).await.unwrap(), "canceled");
+        .expect("primary command should succeed once conflict is idle");
+    assert_eq!(driver.cancel_goal(&ok_id).await.unwrap(), "canceled");
 }
 
 /// Cancelling by goal ID must only cancel that goal and never disturb
-/// another running goal.
-pub async fn cancel_by_id_does_not_affect_other_goals<R: Robot>(
-    robot: Arc<R>,
+/// another concurrently running goal.
+pub async fn cancel_by_id_does_not_affect_other_goals<D: Driver>(
+    driver: Arc<D>,
+    start: &ProbeCall,
+    independent: &ProbeCall,
     advance: impl Fn(Duration),
 ) {
-    let left = robot
-        .move_ee(Arm::Left, LEFT_TARGET, Q70)
+    let first = driver
+        .start(&start.command, start.args.clone())
         .await
-        .expect("start left arm move");
-    let right = robot
-        .move_ee(Arm::Right, RIGHT_TARGET, Q70)
+        .expect("start primary probe");
+    let second = driver
+        .start(&independent.command, independent.args.clone())
         .await
-        .expect("start right arm move");
+        .expect("start independent probe");
     advance(Duration::from_millis(300));
 
-    assert_eq!(robot.cancel_goal(&left).await.unwrap(), "canceled");
+    assert_eq!(driver.cancel_goal(&first).await.unwrap(), "canceled");
     assert_eq!(
-        robot.goal(&left, Duration::ZERO).await.unwrap().status,
+        driver.goal(&first, Duration::ZERO).await.unwrap().status,
         "canceled"
     );
     assert_eq!(
-        robot.goal(&right, Duration::ZERO).await.unwrap().status,
+        driver.goal(&second, Duration::ZERO).await.unwrap().status,
         "executing",
-        "cancelling left arm goal must not disturb right arm goal"
+        "cancelling first goal must not disturb independent goal"
     );
 
     // Cancelling a nonexistent ID must also leave the active goal untouched.
-    let _ = robot.cancel_goal("nonexistent-conformance-goal").await;
+    let _ = driver.cancel_goal("nonexistent-conformance-goal").await;
     assert_eq!(
-        robot.goal(&right, Duration::ZERO).await.unwrap().status,
+        driver.goal(&second, Duration::ZERO).await.unwrap().status,
         "executing"
     );
 
-    assert_eq!(robot.cancel_goal(&right).await.unwrap(), "canceled");
+    assert_eq!(driver.cancel_goal(&second).await.unwrap(), "canceled");
 }
 
-/// Run the full non-fault conformance suite against any `R: Robot` (built-in
-/// simulator, fake, Isaac launcher, DDS or external driver).
-pub async fn run_driver_suite<R: Robot>(
-    robot: Arc<R>,
-    check_brake_window: bool,
+/// Run the full non-fault conformance suite against any `D: Driver`,
+/// automatically skipping checks whose probe commands are not declared.
+pub async fn run_driver_suite<D: Driver>(
+    driver: Arc<D>,
     advance: impl Fn(Duration),
-) {
-    cancel_confirms_hold(robot.clone(), &advance).await;
-    unknown_goal_fails_closed(robot.clone()).await;
-    busy_or_braking_refuses_conflicts(robot.clone(), check_brake_window, &advance).await;
-    cancel_by_id_does_not_affect_other_goals(robot, &advance).await;
+) -> ConformanceReport {
+    let mut report = ConformanceReport::default();
+
+    unknown_goal_fails_closed(driver.clone()).await;
+    report
+        .outcomes
+        .push(CheckOutcome::Passed("unknown_goal_fails_closed"));
+
+    unsupported_command_fails_closed(driver.clone()).await;
+    report
+        .outcomes
+        .push(CheckOutcome::Passed("unsupported_command_fails_closed"));
+
+    let Some(probe) = driver.capabilities().probe.clone() else {
+        for check in [
+            "cancel_confirms_hold",
+            "busy_or_braking_refuses_conflicts",
+            "cancel_by_id_does_not_affect_other_goals",
+        ] {
+            report.outcomes.push(CheckOutcome::Skipped {
+                check,
+                reason: "driver declared no conformance probe",
+            });
+        }
+        return report;
+    };
+
+    cancel_confirms_hold(driver.clone(), &probe.start, &advance).await;
+    report
+        .outcomes
+        .push(CheckOutcome::Passed("cancel_confirms_hold"));
+
+    if let Some(conflict) = &probe.conflict {
+        busy_or_braking_refuses_conflicts(
+            driver.clone(),
+            &probe.start,
+            conflict,
+            probe.brakes,
+            &advance,
+        )
+        .await;
+        report
+            .outcomes
+            .push(CheckOutcome::Passed("busy_or_braking_refuses_conflicts"));
+    } else {
+        report.outcomes.push(CheckOutcome::Skipped {
+            check: "busy_or_braking_refuses_conflicts",
+            reason: "driver declared no conflicting probe command",
+        });
+    }
+
+    if let Some(independent) = &probe.independent {
+        cancel_by_id_does_not_affect_other_goals(driver, &probe.start, independent, &advance).await;
+        report.outcomes.push(CheckOutcome::Passed(
+            "cancel_by_id_does_not_affect_other_goals",
+        ));
+    } else {
+        report.outcomes.push(CheckOutcome::Skipped {
+            check: "cancel_by_id_does_not_affect_other_goals",
+            reason: "driver declared no independent concurrent probe command",
+        });
+    }
+
+    report
 }
 
 /// Fault check A: when `cancel_goal` fails, `Runner::stop()` reports
@@ -237,7 +369,6 @@ pub async fn unconfirmed_cancel_locks_out_runner<R: Robot>(
     let job = runner
         .start(runner.epoch(), two_step_arm_plan())
         .expect("start job");
-    // Wait until step 1 is executing.
     wait_for_executing(&mut rx, job, &advance).await;
 
     inject_refuse_cancel();
@@ -365,6 +496,7 @@ mod tests {
     use std::sync::atomic::Ordering;
 
     use super::*;
+    use crate::driver::{Capabilities, CommandSpec, LegacyRobotAdapter, ProbeSpec};
     use crate::runner::tests::Fake;
     use crate::sim::{Clock, Faults, SimRobot, supermarket_objects};
 
@@ -376,7 +508,65 @@ mod tests {
     async fn sim_passes_driver_conformance_suite() {
         let sim = manual_sim();
         let s = sim.clone();
-        run_driver_suite(sim, true, move |dt| s.advance(dt)).await;
+        let drv = Arc::new(LegacyRobotAdapter::g1d(sim, "sim", true));
+        let report = run_driver_suite(drv, move |dt| s.advance(dt)).await;
+        assert_eq!(
+            report.passed(),
+            [
+                "unknown_goal_fails_closed",
+                "unsupported_command_fails_closed",
+                "cancel_confirms_hold",
+                "busy_or_braking_refuses_conflicts",
+                "cancel_by_id_does_not_affect_other_goals",
+            ]
+        );
+        assert!(report.skipped().is_empty(), "{report:?}");
+    }
+
+    #[tokio::test]
+    async fn single_arm_capabilities_auto_skip_conflict_and_independent_checks() {
+        let sim = manual_sim();
+        let s = sim.clone();
+        let single_arm_caps = Capabilities {
+            driver: "single-arm".into(),
+            robot: "ur-like".into(),
+            commands: vec![CommandSpec {
+                name: "move_ee".into(),
+                resumable: true,
+            }],
+            observations: vec!["state".into()],
+            probe: Some(ProbeSpec {
+                start: ProbeCall {
+                    command: "move_ee".into(),
+                    args: json!({
+                        "arm": "left",
+                        "pos": LEFT_TARGET,
+                        "quat_xyzw": Q70,
+                    }),
+                },
+                conflict: None,
+                independent: None,
+                brakes: false,
+            }),
+        };
+        let drv = Arc::new(LegacyRobotAdapter::new(sim, single_arm_caps));
+        let report = run_driver_suite(drv, move |dt| s.advance(dt)).await;
+        assert_eq!(
+            report.passed(),
+            [
+                "unknown_goal_fails_closed",
+                "unsupported_command_fails_closed",
+                "cancel_confirms_hold",
+            ]
+        );
+        let skipped: Vec<&str> = report.skipped().into_iter().map(|(c, _)| c).collect();
+        assert_eq!(
+            skipped,
+            [
+                "busy_or_braking_refuses_conflicts",
+                "cancel_by_id_does_not_affect_other_goals",
+            ]
+        );
     }
 
     #[tokio::test]
@@ -440,7 +630,10 @@ mod tests {
     #[tokio::test]
     async fn fake_passes_driver_conformance_suite() {
         let fake = Arc::new(Fake::default());
-        run_driver_suite(fake, false, |_| {}).await;
+        let drv = Arc::new(LegacyRobotAdapter::g1d(fake, "fake", false));
+        let report = run_driver_suite(drv, |_| {}).await;
+        assert_eq!(report.passed().len(), 5);
+        assert!(report.skipped().is_empty());
     }
 
     #[tokio::test]

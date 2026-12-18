@@ -397,15 +397,20 @@ mod tests {
         assert_eq!(ext.hello().deadman_ms, 1000);
         assert!(ext.find("apple").await.unwrap().len() == 1);
 
-        tokio::time::timeout(
+        let drv = Arc::new(crate::driver::LegacyRobotAdapter::g1d(
+            ext, "ext-fake", true,
+        ));
+        let report = tokio::time::timeout(
             Duration::from_secs(10),
-            conformance::run_driver_suite(ext, true, |dt| {
+            conformance::run_driver_suite(drv, |dt| {
                 // Real wall-clock driver: sleep briefly so motions/brakes progress.
                 std::thread::sleep(dt.min(Duration::from_millis(320)));
             }),
         )
         .await
         .expect("conformance suite timed out");
+        assert_eq!(report.passed().len(), 5);
+        assert!(report.skipped().is_empty());
     }
 
     #[tokio::test]

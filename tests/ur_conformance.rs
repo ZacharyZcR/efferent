@@ -10,8 +10,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use efferent::conformance;
+use efferent::driver::{Capabilities, CommandSpec, LegacyRobotAdapter, ProbeCall, ProbeSpec};
 use efferent::ext::ExtRobot;
 use efferent::robot::{Arm, Robot};
+use serde_json::json;
 
 fn ur_driver_cmd(deadman_ms: u64) -> String {
     let py = std::env::var("URSIM_PYTHON").unwrap_or_else(|_| {
@@ -55,14 +57,42 @@ async fn ursim_passes_applicable_driver_conformance_checks() {
         .to_string();
     assert!(right_err.contains("unsupported"), "{right_err}");
 
-    // 2. Unknown goal IDs fail closed.
-    conformance::unknown_goal_fails_closed(ext.clone()).await;
-
-    // 3. Cancel confirms hold on live URSim (stopL + measured TCP stillness < 2 mm).
-    // Note: busy_or_braking_refuses_conflicts (no mobile base) and
-    // cancel_by_id_does_not_affect_other_goals (single arm only) are inapplicable to UR.
-    conformance::cancel_confirms_hold(ext.clone(), |dt| {
+    // 2. Run capability-driven conformance suite (single-arm UR capabilities
+    // automatically skip conflict/independent checks and report the reasons).
+    let ur_caps = Capabilities {
+        driver: "ur-rtde".into(),
+        robot: "ur-e-series".into(),
+        commands: vec![CommandSpec {
+            name: "move_ee".into(),
+            resumable: true,
+        }],
+        observations: vec!["state".into()],
+        probe: Some(ProbeSpec {
+            start: ProbeCall {
+                command: "move_ee".into(),
+                args: json!({
+                    "arm": "left",
+                    "pos": [0.40, 0.15, 0.78],
+                    "quat_xyzw": [0.0, 0.5736, 0.0, 0.8192],
+                }),
+            },
+            conflict: None,
+            independent: None,
+            brakes: false,
+        }),
+    };
+    let drv = Arc::new(LegacyRobotAdapter::new(ext, ur_caps));
+    let report = conformance::run_driver_suite(drv, |dt| {
         std::thread::sleep(dt.min(Duration::from_millis(500)));
     })
     .await;
+    assert_eq!(
+        report.passed(),
+        [
+            "unknown_goal_fails_closed",
+            "unsupported_command_fails_closed",
+            "cancel_confirms_hold",
+        ]
+    );
+    assert_eq!(report.skipped().len(), 2);
 }
