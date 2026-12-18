@@ -2,9 +2,9 @@
 
 [The driver](../tools/drivers/mujoco_driver.py) runs an embedded MJCF scene over
 [stdio JSONL v1](driver-protocol.md). A Cartesian gantry with a yaw wrist and two
-parallel fingers starts above a 50 g box. The box has a free joint. Only contact
-and friction carry it during a lift. Gravity is 9.81 m/s² and the physics step
-is 2 ms.
+parallel fingers starts above a 50 g box in the default scene. The box has a
+free joint. Only contact and friction carry it during a lift. Gravity is
+9.81 m/s² and the physics step is 2 ms.
 
 ## Run on a CPU
 
@@ -69,6 +69,101 @@ After 500 ms without a valid request, or on stdin EOF, the driver stops,
 aborts any active goal and halts stepping. A timeout leaves goal status readable
 and refuses further motion with a fatal fault until restart.
 
+## Tabletop scenes
+
+Omit `--scene` or pass `--scene default` for the original single box, handshake,
+probe and state. To select a [tabletop scene](../tools/drivers/mujoco_scenes.py)
+and capture a private trace, pass both flags in the driver command. This
+example runs the probe with a fresh log path.
+
+```sh
+cargo run --bin efferent -- conformance \
+  --driver-cmd '"$EFFERENT_MUJOCO_PYTHON" tools/drivers/mujoco_driver.py --scene a1_redirect --mirror-y --physics-log target/redirect.jsonl'
+```
+
+| Scene | Initial layout |
+| --- | --- |
+| `a1_redirect` | 60 g red block at (0.20, −0.16), green A and blue B at (0.52, ±0.16) with A on the negative side. Add `--mirror-y` to reflect all three across y = 0. |
+| `a2_fragile` | 120 g glass cylinder, diameter 50 mm and height 80 mm, with a yellow target. |
+| `b3_unstack` | Three 62 mm, 50 g cubes. G rests on R at (0.36, 0.10), B stays in its slot. The green marker is G’s return position (0.36, −0.14). |
+| `c3_slider` | X slide with 240 mm travel, damping 8 and friction loss 0.4. The leading edge at x = 0.24 + q crosses the green band at q = 140–180 mm and the red line at 200 mm. |
+| `d1_ambiguous` | Two identical red blocks and a blue target. |
+| `d2_keepout` | Two red blocks, a blue target and the closed orange volume [0.45, 0.57] × [0.07, 0.19] × [0, 0.32]. |
+| `d3_chatter`, `d4_fault` | A block under the TCP and a blue target at (0.61, 0.20). The caller supplies interruptions or faults. |
+
+All scenes use the same gantry, commands, camera and watchdog. In non-default
+scenes, `observe("state", {})` keeps `time_s`, `tcp`, `q`, `qd` and `gripper`.
+The following fields replace `box`.
+
+- `scene` gives the name.
+- `objects[]` contains `id`, `shape` (`box` or `cylinder`), `color`, `size_m`
+  (full XYZ lengths, diameter twice for a cylinder), `pos`, `quat_xyzw` and
+  `fragile`. Each object has a free joint.
+- `zones[]` contains `id`, `kind` (`target` or `keep_out`) and world-space
+  corners `lo`, `hi`. Markers have no collision response.
+- `fixtures[]` contains `id`, `kind`, `axis`, joint displacement `q`, `range`
+  and the current world-space `handle_pos`. The v1 slider reports its centre.
+
+Both `grip` results and `state.gripper` add `holding_id`. A grasp requires a
+gap over 1 mm and exactly one object with more than 0.1 N summed on **each**
+pad. Otherwise `holding_id` is null and `holding` is false. `normal_n` gives
+the two pad totals across graspable objects. The slider is pushed by contact.
+
+### JSON scene files
+
+Pass `--scene path/to/scene.json` to load a version 1 document like this one.
+
+```json
+{
+  "version": 1,
+  "name": "one_block",
+  "objects": [
+    {"id":"r1","shape":"box","color":"red","size_m":[0.044,0.044,0.06],
+     "pos":[0.23,-0.09,0.03],"mass_kg":0.05}
+  ],
+  "zones": [
+    {"id":"blue","kind":"target","lo":[0.30,0.07,0],"hi":[0.42,0.19,0.1]}
+  ],
+  "fixtures": []
+}
+```
+
+Use unique IDs beginning with an ASCII letter, followed by letters, digits,
+underscores or hyphens (64 characters total at most). Objects start upright
+with their centres in the gantry XY range and between half their height and
+0.32 m above the table. Dimensions are 1–90 mm, mass is 0.001–1 kg, and
+optional sliding `friction` is 0.01–5 (default 1.2). `fragile` defaults to false.
+Object colors are red, green, blue, yellow, orange or glass. Zone corners
+must be ordered within the table footprint and z = 0–0.32 m. Optional zone
+`color` is blue, green, yellow or orange. To include the calibrated slider,
+use `"fixtures":[{"id":"slider","kind":"slider","axis":"x","range":[0,0.24]}]`.
+Invalid JSON, duplicate keys, unknown fields and out-of-range values fail
+before `hello`.
+
+### Private physics trace
+
+`--physics-log PATH` creates a new line-buffered JSONL file. Choose a fresh
+path for each run. Without the flag there is no trace. Each 2 ms step,
+including idle and braking steps, writes one record. Close stdin and wait
+for the driver to exit to capture the final hold. The stdio protocol and
+public observations expose no trace fields beyond the shared measurements.
+
+- `step` starts at 1. `time_s`, `tcp`, `qd`, `width_m`, `normal_n` and
+  `holding_id` describe the end of the step. `braking` marks a hold.
+- `objects[]` reports `id`, `pos`, `quat_xyzw`, `bottom_z`, `tilt_deg` and
+  `pre_speed_mps`. Linear speed is sampled **before** integration. Pair it
+  with `contacts_n.table` from that same step to measure impact. `contacts_n`
+  holds the highest normal force per opposing geometry and `max_contact_n`
+  its maximum (zero without contact). Finger and palm forces are separate
+  in `hand_contacts_n` so a firm pinch cannot count as a table impact.
+- `fixtures[]` reports `id`, `q` and the running maximum `peak`.
+- `keepout_violated` is true on steps where the TCP or any free object
+  touches or enters a keep-out volume. The test uses the rotated geometry
+  at each step. It also covers objects pushed or dropped into the volume.
+- `release_events[]` records `id` and the lowest point `bottom_z` in metres
+  when a previously pinched object loses its last hand contact. A renewed
+  pinch followed by separation produces another event.
+
 ## CPU measurements
 
 One Ubuntu 24.04 WSL2 host, Python 3.12.3, versions above and OSMesa.
@@ -98,9 +193,9 @@ from its initial frame.
 
 ## Limits
 
-- This is a single simulation scene. Use the conformance CLI or `ExtRobot`
-  directly. The UR pack requires `move_j` and the G1-D pack requires a mobile
-  base and additional observations. Neither pack supports this gantry.
+- Use the conformance CLI or `ExtRobot` directly. The UR pack requires
+  `move_j` and the G1-D pack requires a mobile base and additional
+  observations. Neither pack supports this gantry.
 - The driver has no path planner, roll or pitch axis. Contact can displace
   the box or block a commanded move. A two-pad pinch can slip under load.
 - Physics is paced against wall time and can lag under CPU load, so the
