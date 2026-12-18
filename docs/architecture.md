@@ -86,6 +86,7 @@ Everything in core (`Session`, `Runner`, `conformance`) talks to backends solely
 Capability metadata stays intentionally small:
 - `CommandSpec { name, resumable, result_key }`: core verifies that every command in a plan is declared in `capabilities.commands` (parameter validation stays in the `Pack`, and the driver must still fail closed on bad arguments). `resumable` tells `Runner::stop` whether an interrupted step may be resumed; `result_key` (e.g. `"gripper"`, `"base"`) tells `Runner` which key in `Outcome::Done.result` stores that command's completed output and carries it across `resume`.
 - `ProbeSpec { start, conflict, independent, brakes, hold_pos }`: safe workspace motions declared by the driver itself for `src/conformance.rs`. `hold_pos` is a JSON Pointer into `observe("state", {})` pointing to the `[x, y, z]` TCP position of the actuator moved by `start` (e.g. `"/left/pos"` on G1-D, `"/tcp/pos"` on UR).
+- `one_hand_contact_at_a_time` (default `false`, omitted from JSON when false): the backend's physics is not reliable when one gripper's contacts change while another holds an object, so packs order their plans to keep one gripper in contact at a time. Core ignores it; only packs read it. The Isaac backends declare it (DDS only without `--hardware-ack`); see [eval.md](eval.md#redirect-at-lift-in-isaac-sim) for why.
 - **Why core has no resource lock table:** `Runner` runs at most one job at a time, steps within a job execute serially, and a new job waits for the previous job's `tail` before starting. Core never holds two concurrent goals, so resource conflicts only arise when callers bypass `Runner` or during a driver's post-stop braking window — both of which belong in the driver and are verified by the conformance suite.
 - **Pack compatibility check (`Pack::check_driver`):** before a session runs, the active pack checks `driver.capabilities()` for its required commands and observations (for example `G1dSupermarket` requires `move_ee`, `grip`, `drive`, `state`, `find` and rejects a bare single-arm UR driver upfront).
 
@@ -121,7 +122,7 @@ A G1-D scene can replace the object list and override the left and right startin
 }
 ```
 
-Disabling `grippers` or `base` removes `grip` or `drive` respectively. The supermarket pack requires both. In Rust, use `SimRobot::with_scene(Clock::manual(), scene)` with `SimScene::supermarket()`, `SimScene::ur5e()` or `SimScene::load(path)?`. Reset restores the configured starting state. The pack defines the target of `home` independently.
+Disabling `grippers` or `base` removes `grip` or `drive` respectively. `"one_hand_contact_at_a_time": true` makes the simulator declare that capability as the Isaac backends do, to test a pack's ordering without Isaac. The supermarket pack requires both. In Rust, use `SimRobot::with_scene(Clock::manual(), scene)` with `SimScene::supermarket()`, `SimScene::ur5e()` or `SimScene::load(path)?`. Reset restores the configured starting state. The pack defines the target of `home` independently.
 
 #### Conformance
 
