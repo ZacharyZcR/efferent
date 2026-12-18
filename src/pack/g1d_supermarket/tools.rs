@@ -6,7 +6,7 @@ use serde_json::{Value, json};
 use super::skills;
 use crate::Error;
 use crate::driver::{Driver, Observation};
-use crate::pack::ToolCall;
+use crate::pack::{ToolCall, tool};
 use crate::robot::{Arm, Camera, clip};
 use crate::session::base64;
 use crate::skill::Plan;
@@ -145,13 +145,15 @@ pub async fn plan<D: Driver>(driver: &D, call: Call) -> Result<Plan, Error> {
     }
 }
 
+/// `resume` on the G1-D, for the core-owned schema.
+pub const RESUME: &str = "START resuming the just-interrupted task from the step where it was stopped (for example finishing a close or lift without dropping the object). Valid only when the person asks to continue and no other motion or unrelated speech happened since. A drive cannot be resumed: call drive again for what is left.";
+/// `hold` on the G1-D, for the core-owned schema.
+pub const HOLD: &str = "Stop the current motion; the arms hold where they are and the base stops.";
+
+/// The pack's own tools; core appends `resume`, `hold` and `say` (see [`crate::pack::tools`]).
 pub fn tools() -> Value {
     let arm = json!({"type": "string", "enum": ["left", "right"]});
     let vec = |n: usize| json!({"type": "array", "items": {"type": "number"}, "minItems": n, "maxItems": n});
-    let tool = |name: &str, description: &str, properties: Value, required: Value| {
-        json!({"type": "function", "function": {"name": name, "description": description,
-            "parameters": {"type": "object", "properties": properties, "required": required}}})
-    };
     json!([
         tool(
             "look",
@@ -200,24 +202,6 @@ pub fn tools() -> Value {
             "START moving the mobile base (simulation only, no obstacle detection): turn in place by turn_deg (positive: left), then drive forward_m straight (negative: backwards). At most 0.5 m and 90 deg per call, at 0.1 m/s. Not while an arm or gripper moves; the arms hold meanwhile. Returns at once; an event reports the result.",
             json!({"forward_m": {"type": "number"}, "turn_deg": {"type": "number"}}),
             json!(["forward_m", "turn_deg"])
-        ),
-        tool(
-            "resume",
-            "START resuming the just-interrupted task from the step where it was stopped (for example finishing a close or lift without dropping the object). Valid only when the person asks to continue and no other motion or unrelated speech happened since. A drive cannot be resumed: call drive again for what is left.",
-            json!({}),
-            json!([])
-        ),
-        tool(
-            "hold",
-            "Stop the current motion; the arms hold where they are and the base stops.",
-            json!({}),
-            json!([])
-        ),
-        tool(
-            "say",
-            "Say one short sentence to the person.",
-            json!({"text": {"type": "string"}}),
-            json!(["text"])
         ),
     ])
 }
@@ -272,6 +256,16 @@ mod tests {
         )];
         assert!(parse_batch(&short_pos).is_err());
         assert!(parse_batch(&[call("1", "hold", "")]).is_ok());
+    }
+
+    #[test]
+    fn the_model_sees_the_same_tools_as_before_core_owned_controls() {
+        let tools = crate::pack::tools(&super::super::G1dSupermarket);
+        let before: Value = serde_json::from_str(include_str!("testdata/tools.json")).unwrap();
+        assert_eq!(
+            serde_json::to_string(&tools).unwrap(),
+            serde_json::to_string(&before).unwrap()
+        );
     }
 
     #[test]

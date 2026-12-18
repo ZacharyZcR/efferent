@@ -1,0 +1,229 @@
+[
+  {
+    "function": {
+      "description": "Take a picture with a camera (head: stereo pair side by side; left_wrist; right_wrist). The image is attached to the next message.",
+      "name": "look",
+      "parameters": {
+        "properties": {
+          "camera": {
+            "enum": [
+              "head",
+              "left_wrist",
+              "right_wrist"
+            ],
+            "type": "string"
+          }
+        },
+        "required": [
+          "camera"
+        ],
+        "type": "object"
+      }
+    },
+    "type": "function"
+  },
+  {
+    "function": {
+      "description": "Ground-truth positions of scene objects matching a word (e.g. apple, tangerine, basket), in the robot base frame [m]. Simulator only.",
+      "name": "find",
+      "parameters": {
+        "properties": {
+          "query": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "query"
+        ],
+        "type": "object"
+      }
+    },
+    "type": "function"
+  },
+  {
+    "function": {
+      "description": "Current TCP poses of both arms, lift height and waist angles.",
+      "name": "state",
+      "parameters": {
+        "properties": {},
+        "required": [],
+        "type": "object"
+      }
+    },
+    "type": "function"
+  },
+  {
+    "function": {
+      "description": "START the pick skill for one object type (apple, tangerine, ...): open gripper, approach from above, grasp, lift 12 cm, using the arm on the object's side. Returns at once; an event reports the result (gripper.holding). Preemptible: if the person speaks, it stops and the arm holds.",
+      "name": "pick",
+      "parameters": {
+        "properties": {
+          "object": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "object"
+        ],
+        "type": "object"
+      }
+    },
+    "type": "function"
+  },
+  {
+    "function": {
+      "description": "START moving one arm's TCP to a pose (the other arm holds). Returns at once; an event reports the result.",
+      "name": "reach",
+      "parameters": {
+        "properties": {
+          "arm": {
+            "enum": [
+              "left",
+              "right"
+            ],
+            "type": "string"
+          },
+          "pos": {
+            "items": {
+              "type": "number"
+            },
+            "maxItems": 3,
+            "minItems": 3,
+            "type": "array"
+          },
+          "quat_xyzw": {
+            "items": {
+              "type": "number"
+            },
+            "maxItems": 4,
+            "minItems": 4,
+            "type": "array"
+          }
+        },
+        "required": [
+          "arm",
+          "pos",
+          "quat_xyzw"
+        ],
+        "type": "object"
+      }
+    },
+    "type": "function"
+  },
+  {
+    "function": {
+      "description": "START bringing one arm back to its rest pose. Keeps the gripper as it is (holds whatever it is carrying); call grip open first to release an object.",
+      "name": "home",
+      "parameters": {
+        "properties": {
+          "arm": {
+            "enum": [
+              "left",
+              "right"
+            ],
+            "type": "string"
+          }
+        },
+        "required": [
+          "arm"
+        ],
+        "type": "object"
+      }
+    },
+    "type": "function"
+  },
+  {
+    "function": {
+      "description": "START opening or closing a gripper. An event reports the measured opening and whether it holds something.",
+      "name": "grip",
+      "parameters": {
+        "properties": {
+          "action": {
+            "enum": [
+              "open",
+              "close"
+            ],
+            "type": "string"
+          },
+          "arm": {
+            "enum": [
+              "left",
+              "right"
+            ],
+            "type": "string"
+          }
+        },
+        "required": [
+          "arm",
+          "action"
+        ],
+        "type": "object"
+      }
+    },
+    "type": "function"
+  },
+  {
+    "function": {
+      "description": "START moving the mobile base (simulation only, no obstacle detection): turn in place by turn_deg (positive: left), then drive forward_m straight (negative: backwards). At most 0.5 m and 90 deg per call, at 0.1 m/s. Not while an arm or gripper moves; the arms hold meanwhile. Returns at once; an event reports the result.",
+      "name": "drive",
+      "parameters": {
+        "properties": {
+          "forward_m": {
+            "type": "number"
+          },
+          "turn_deg": {
+            "type": "number"
+          }
+        },
+        "required": [
+          "forward_m",
+          "turn_deg"
+        ],
+        "type": "object"
+      }
+    },
+    "type": "function"
+  },
+  {
+    "function": {
+      "description": "START resuming the just-interrupted task from the step where it was stopped (for example finishing a close or lift without dropping the object). Valid only when the person asks to continue and no other motion or unrelated speech happened since. A drive cannot be resumed: call drive again for what is left.",
+      "name": "resume",
+      "parameters": {
+        "properties": {},
+        "required": [],
+        "type": "object"
+      }
+    },
+    "type": "function"
+  },
+  {
+    "function": {
+      "description": "Stop the current motion; the arms hold where they are and the base stops.",
+      "name": "hold",
+      "parameters": {
+        "properties": {},
+        "required": [],
+        "type": "object"
+      }
+    },
+    "type": "function"
+  },
+  {
+    "function": {
+      "description": "Say one short sentence to the person.",
+      "name": "say",
+      "parameters": {
+        "properties": {
+          "text": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "text"
+        ],
+        "type": "object"
+      }
+    },
+    "type": "function"
+  }
+]

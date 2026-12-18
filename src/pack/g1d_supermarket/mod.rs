@@ -48,6 +48,14 @@ impl Pack for G1dSupermarket {
         tools::tools()
     }
 
+    fn resume_description(&self) -> &'static str {
+        tools::RESUME
+    }
+
+    fn hold_description(&self) -> &'static str {
+        tools::HOLD
+    }
+
     fn parse_call(&self, name: &str, args: Value) -> Result<ToolCall<Self::Call>, String> {
         tools::parse_call(name, args)
     }

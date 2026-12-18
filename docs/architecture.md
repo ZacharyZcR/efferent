@@ -130,6 +130,7 @@ First industrial integration (Implemented on URSim, `docs/ur.md`): **Universal R
 | Batch parsing, epoch isolation, cancel/hold/blocked/resume state machine | System prompt (`system.md`) and task instructions |
 | Model driver trait and OpenAI-compatible `Chat` driver | Multi-step skill recipes, workspace bounds (`WORKSPACE`), object geometry |
 | Generic evaluation harness and driver conformance suite | Task-specific eval scenarios, reset hooks and success predicates |
+| Control tool schemas and parsing (`resume`, `hold`, `say`; `pack::tools` appends them to every pack's table) | Robot-specific wording of what `resume` and `hold` do (`Pack::resume_description`, `Pack::hold_description`) |
 
 The pack is a crate-internal module, not a separate crate; its extraction changed no behaviour and no test assertion.
 

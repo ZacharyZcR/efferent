@@ -78,7 +78,10 @@ pub fn parse_batch<P: Pack>(pack: &P, calls: &[Value]) -> Result<Batch<P::Call>,
         } else {
             serde_json::from_str(raw).map_err(|_| format!("{name}: arguments are not JSON"))?
         };
-        let call = pack.parse_call(name, args)?;
+        let call = match crate::pack::parse_control(name, &args) {
+            Some(control) => control?,
+            None => pack.parse_call(name, args)?,
+        };
         parsed.push((id, call));
     }
     let motions = parsed
@@ -161,7 +164,7 @@ impl<D: Driver, M: Model, P: Pack> Ctx<D, M, P> {
 /// One model turn: ask, run the tool calls, ask again, until the model stops
 /// calling tools or a motion has started. Can be aborted at any await.
 async fn turn<D: Driver, M: Model, P: Pack>(ctx: Arc<Ctx<D, M, P>>, epoch: u64) {
-    let tools = ctx.pack.tools();
+    let tools = crate::pack::tools(&ctx.pack);
     for _ in 0..ROUNDS_PER_TURN {
         let messages = ctx.messages.lock().unwrap().clone();
         let asked = Instant::now();
