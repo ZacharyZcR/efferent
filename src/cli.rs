@@ -8,6 +8,34 @@ use clap::{Args, ValueEnum};
 
 use crate::dds::driver::HardwareGuardrails;
 use crate::model::{Api, Chat, Endpoint, Key, Messages};
+use crate::session::Listen;
+
+#[derive(Clone, Copy, ValueEnum)]
+enum ListenMode {
+    Stop,
+    Steer,
+}
+
+#[derive(Args)]
+pub struct ListenArgs {
+    /// Stop on every utterance, or keep moving while the model handles speech without stop words.
+    #[arg(long, value_enum, default_value_t = ListenMode::Stop)]
+    listen: ListenMode,
+    /// Maximum time to answer while moving in steer mode (100 to 10000 ms).
+    #[arg(long, value_name = "ms", default_value_t = 1500, value_parser = clap::value_parser!(u64).range(100..=10000))]
+    steer_due_ms: u64,
+}
+
+impl ListenArgs {
+    pub fn mode(&self) -> Listen {
+        match self.listen {
+            ListenMode::Stop => Listen::Stop,
+            ListenMode::Steer => Listen::Steer {
+                due: std::time::Duration::from_millis(self.steer_due_ms),
+            },
+        }
+    }
+}
 
 #[derive(Args)]
 pub struct RobotArgs {
@@ -344,6 +372,26 @@ mod tests {
     struct Cli {
         #[command(flatten)]
         model: ModelArgs,
+        #[command(flatten)]
+        listening: ListenArgs,
+    }
+
+    #[test]
+    fn steer_is_opt_in_and_bounded() {
+        let mode = |args: &[&str]| Cli::try_parse_from(args).map(|c| c.listening.mode());
+        assert_eq!(mode(&["run"]).unwrap(), Listen::Stop);
+        assert_eq!(
+            mode(&["run", "--listen", "steer"]).unwrap(),
+            Listen::Steer {
+                due: std::time::Duration::from_millis(1500)
+            }
+        );
+        for ms in ["99", "10001"] {
+            assert!(mode(&["run", "--steer-due-ms", ms]).is_err());
+        }
+        for ms in ["100", "10000"] {
+            assert!(mode(&["run", "--steer-due-ms", ms]).is_ok());
+        }
     }
 
     #[test]

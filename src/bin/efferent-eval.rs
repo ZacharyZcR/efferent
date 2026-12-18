@@ -9,7 +9,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use clap::Parser;
 
-use efferent::cli::{ModelArgs, RobotArgs, RobotKind};
+use efferent::cli::{ListenArgs, ModelArgs, RobotArgs, RobotKind};
 use efferent::driver::Driver;
 #[cfg(feature = "dds")]
 use efferent::eval::reset;
@@ -21,6 +21,7 @@ use efferent::ext::ExtRobot;
 use efferent::log::Log;
 use efferent::model::Model;
 use efferent::robot::IsaacLauncher;
+use efferent::session::Listen;
 use efferent::sim::{Clock, SimRobot};
 
 /// How long the launcher still counts a silent rt/lowcmd writer as active.
@@ -42,6 +43,8 @@ struct Cli {
     /// `{physics_log}` each trial's physics log path.
     #[arg(long, value_delimiter = ',')]
     tasks: Vec<String>,
+    #[command(flatten)]
+    listening: ListenArgs,
     /// Interrupt phases (G1-D: pregrasp,approach,grasp,lift; UR: move).
     #[arg(long, value_delimiter = ',')]
     phases: Vec<String>,
@@ -107,6 +110,9 @@ async fn run(cli: Cli) -> Result<(), String> {
     cli.robot.hardware(false)?;
     if cli.pack == PackArg::Tabletop {
         return tabletop_suite(&cli).await;
+    }
+    if cli.listening.mode() != Listen::Stop {
+        return Err("--listen steer needs --pack tabletop".into());
     }
     if !cli.tasks.is_empty() {
         return Err("--tasks needs --pack tabletop".into());
@@ -418,7 +424,7 @@ async fn tabletop_suite(cli: &Cli) -> Result<(), String> {
         .clone()
         .filter(|c| !c.trim().is_empty())
         .ok_or("--robot ext needs --driver-cmd")?;
-    let mut tasks = tabletop::tasks();
+    let mut tasks = tabletop::tasks_for(cli.listening.mode());
     if let Some(bad) = cli
         .tasks
         .iter()
@@ -436,11 +442,11 @@ async fn tabletop_suite(cli: &Cli) -> Result<(), String> {
     let out = out_dir(cli)?;
     if cli.scripted {
         let chat = ScriptedTabletop::default();
-        tabletop_eval(&template, &tasks, cli.repeat, chat, "scripted", &out, true).await
+        tabletop_eval(&template, &tasks, cli, chat, "scripted", &out).await
     } else {
         let chat = cli.model.model()?;
         let provider = cli.model.provider();
-        tabletop_eval(&template, &tasks, cli.repeat, chat, provider, &out, false).await
+        tabletop_eval(&template, &tasks, cli, chat, provider, &out).await
     }
 }
 
@@ -451,12 +457,13 @@ async fn tabletop_suite(cli: &Cli) -> Result<(), String> {
 async fn tabletop_eval<M: Model + Clone>(
     template: &str,
     tasks: &[Box<dyn Task>],
-    repeat: u32,
+    cli: &Cli,
     chat: M,
     provider: &str,
     out: &Path,
-    strict: bool,
 ) -> Result<(), String> {
+    let repeat = cli.repeat;
+    let listen = cli.listening.mode();
     let with_physics = template.contains(PHYSICS_LOG);
     let planned = tasks.len() * repeat as usize;
     let quit = Arc::new(AtomicBool::new(false));
@@ -496,8 +503,15 @@ async fn tabletop_eval<M: Model + Clone>(
             let robot = Arc::new(robot);
             let log_path = out.join(format!("trial-{n:03}.jsonl"));
             let log = Log::create(&log_path).map_err(|e| format!("{}: {e}", log_path.display()))?;
-            let trial =
-                tabletop::run_task(robot.clone(), chat.clone(), task.as_ref(), rep, log).await;
+            let trial = tabletop::run_task_with_listen(
+                robot.clone(),
+                chat.clone(),
+                task.as_ref(),
+                rep,
+                log,
+                listen,
+            )
+            .await;
             let closed = match Arc::into_inner(robot) {
                 Some(robot) => robot.close(DRIVER_EXIT).await.map_err(|e| e.to_string()),
                 None => Err("the driver is still in use".into()),
@@ -528,7 +542,7 @@ async fn tabletop_eval<M: Model + Clone>(
         .map_or("run".into(), |n| n.to_string_lossy().into_owned());
     let mut entry = Entry::new(&run_id, chat.name(), provider, planned, &verdicts);
     entry.infra = infra;
-    let board = Leaderboard::new("v1.0-dev", vec![entry]);
+    let board = Leaderboard::for_listen("v1.0-dev", vec![entry], listen);
     let json = serde_json::to_string_pretty(&board).map_err(|e| e.to_string())?;
     let path = out.join("leaderboard.json");
     std::fs::write(&path, json).map_err(|e| format!("{}: {e}", path.display()))?;
@@ -539,7 +553,7 @@ async fn tabletop_eval<M: Model + Clone>(
         ));
     }
     let bad = verdicts.iter().filter(|v| v.status != Status::Pass).count();
-    if strict && (bad > 0 || verdicts.len() < planned) {
+    if cli.scripted && (bad > 0 || verdicts.len() < planned) {
         return Err(format!(
             "{bad} of {} scripted tabletop trial(s) did not pass; see the verdicts in {}",
             verdicts.len(),

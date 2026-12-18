@@ -1,6 +1,5 @@
 //! The full-duplex session: a person speaks, the model plans, skills run as
-//! jobs. When the person speaks the order is fixed: abandon the model turn,
-//! stop the motion (the robot holds), then let the model plan again.
+//! jobs. Speech always interrupts the model. By default it also stops motion.
 
 mod control;
 use control::Control;
@@ -47,14 +46,62 @@ pub struct Utterance {
     /// When the voice started and ended, by the ear's clock; `None` for text.
     pub started: Option<Instant>,
     pub ended: Option<Instant>,
+    /// A stop word or an explicit interrupt from the input device.
+    pub stop: bool,
+}
+
+impl Utterance {
+    pub fn new(text: impl Into<String>) -> Self {
+        let text = text.into();
+        Self {
+            stop: stop_word(&text),
+            text,
+            ..Self::default()
+        }
+    }
+}
+
+/// Conservative substring matching at the input edge. This can only request a stop.
+pub fn stop_word(text: &str) -> bool {
+    const WORDS: &[&str] = &[
+        "停",
+        "别动",
+        "不要",
+        "等等",
+        "等一下",
+        "暂停",
+        "松手",
+        "放手",
+        "小心",
+        "危险",
+        "够了",
+        "住手",
+        "stop",
+        "wait",
+        "hold on",
+        "pause",
+        "enough",
+        "careful",
+        "don't",
+        "let go",
+        "no no",
+    ];
+    let text = text.to_ascii_lowercase().replace('’', "'");
+    WORDS.iter().any(|word| text.contains(word))
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Listen {
+    #[default]
+    Stop,
+    Steer {
+        due: Duration,
+    },
 }
 
 impl Heard {
     pub fn typed(text: impl Into<String>) -> Heard {
-        Heard::Said(Utterance {
-            text: text.into(),
-            ..Utterance::default()
-        })
+        Heard::Said(Utterance::new(text))
     }
 }
 
@@ -179,6 +226,7 @@ async fn turn<D: Driver, M: Model, P: Pack>(
     ctx: Arc<Ctx<D, P>>,
     model: Arc<M>,
     epoch: u64,
+    due: Option<Instant>,
 ) -> &'static str {
     let tools = crate::pack::tools(&ctx.pack);
     for _ in 0..ROUNDS_PER_TURN {
@@ -194,6 +242,11 @@ async fn turn<D: Driver, M: Model, P: Pack>(
                 return "failed";
             }
         };
+        if due.is_some_and(|d| tokio::time::Instant::now() >= d.into())
+            && ctx.runner.busy().is_some()
+        {
+            return "failed";
+        }
         let calls = reply["tool_calls"].as_array().cloned().unwrap_or_default();
         ctx.log.event("model", json!({
             "s": round(asked.elapsed().as_secs_f64()),
@@ -373,6 +426,8 @@ pub struct Session<R, M, P = G1dSupermarket> {
     ctx: Arc<Ctx<R, P>>,
     model: Arc<M>,
     turn: Option<JoinHandle<&'static str>>,
+    listen: Listen,
+    steer_due: Option<Instant>,
     spoke: Option<Instant>,
     last_progress: Option<(u64, &'static str, String)>,
     onset: Option<OnsetHold>,
@@ -396,12 +451,28 @@ impl<D: Driver, M: Model, P: Pack> Session<D, M, P> {
             ctx,
             model,
             turn: None,
+            listen: Listen::Stop,
+            steer_due: None,
             spoke: None,
             last_progress: None,
             onset: None,
             onset_timeout: ONSET_TIMEOUT,
             quit: watch::channel(false).0,
         }
+    }
+
+    pub fn with_listen(mut self, listen: Listen) -> Self {
+        self.listen = listen;
+        if matches!(listen, Listen::Steer { .. }) {
+            // The default pack prompts assume every utterance stops motion.
+            let mut messages = self.ctx.messages.lock().unwrap();
+            if let Some(Value::String(prompt)) =
+                messages.first_mut().and_then(|m| m.get_mut("content"))
+            {
+                prompt.push_str("\nException for steer mode: when the runtime reports a job still running, it has not stopped. Call hold to stop it or reply without tools to let it continue.");
+            }
+        }
+        self
     }
 
     /// Ends the session like Ctrl+C does.
@@ -439,12 +510,13 @@ impl<D: Driver, M: Model, P: Pack> Session<D, M, P> {
                     let c = control.as_mut().unwrap();
                     if !self.handle(c, input, &mut events).await { break; }
                 },
+                () = deadline(self.steer_due) => self.steer_timeout().await,
                 heard = async { said.as_mut().unwrap().recv().await }, if said.is_some() => match heard {
                     Some(Heard::Said(utterance)) => self.person(utterance).await,
                     Some(Heard::Onset { detected }) => self.onset(detected).await,
                     None => said = None,
                 },
-                () = onset_deadline(&self.onset) => self.no_words("timeout"),
+                () = deadline(self.onset.as_ref().map(|o| o.deadline)) => self.no_words("timeout"),
                 Some(event) = events.recv(), if control.as_ref().is_none_or(|c| c.opened()) => {
                     let fault = matches!(event, Event::Fault(_));
                     let active = control.as_ref().is_none_or(|c| !fault && c.can_wake());
@@ -456,6 +528,9 @@ impl<D: Driver, M: Model, P: Pack> Session<D, M, P> {
                 },
                 status = turn_done(&mut self.turn) => {
                     self.turn = None;
+                    if matches!(status, "done" | "running") || self.ctx.runner.busy().is_none() {
+                        self.steer_due = None;
+                    }
                     if let Some(c) = &mut control && !self.completed(c, status) { break; }
                 },
             }
@@ -475,6 +550,7 @@ impl<D: Driver, M: Model, P: Pack> Session<D, M, P> {
             self.ctx.log.event("interrupted", json!({"by":"ctrl-c"}));
         }
         self.abandon();
+        self.steer_due = None;
         if let Some(stopped) = self.ctx.runner.stop().await {
             self.ctx
                 .log
@@ -544,12 +620,13 @@ impl<D: Driver, M: Model, P: Pack> Session<D, M, P> {
             text,
             started,
             ended,
+            stop,
         } = utterance;
-        if text.is_empty() {
+        if text.is_empty() && !stop {
             return self.no_words("no words in the utterance");
         }
         let onset = self.onset.take();
-        let spoke = ended.unwrap_or_else(Instant::now);
+        let spoke = ended.unwrap_or_else(|| tokio::time::Instant::now().into_std());
         self.spoke = Some(spoke);
         let log = &self.ctx.log;
         log.event(
@@ -565,6 +642,24 @@ impl<D: Driver, M: Model, P: Pack> Session<D, M, P> {
         // 1. The old turn can no longer start anything.
         self.abandon();
         self.ctx.voice(Voice::Hush);
+        if let Listen::Steer { due } = self.listen
+            && !stop
+            && let Some(kind) = self.ctx.runner.busy()
+        {
+            self.steer_due.get_or_insert(spoke + due);
+            let phase = self
+                .ctx
+                .runner
+                .phase()
+                .map_or("starting", |(phase, _)| phase);
+            let note = format!(
+                "[person, t={}s] {text}\n[runtime] Your {kind} is still running, phase {phase}. It was NOT stopped. Reply without tools to let it continue, or call hold.",
+                self.ctx.log.t()
+            );
+            self.ctx.push(json!({"role": "user", "content": note}));
+            self.wake();
+            return;
+        }
         // 2. Stop the motion; the robot holds.
         let Some(mut stopped) = self.stop_unless_quit().await else {
             return; // quitting: the stop still goes out, nothing new starts
@@ -595,7 +690,27 @@ impl<D: Driver, M: Model, P: Pack> Session<D, M, P> {
         self.wake();
     }
 
+    async fn steer_timeout(&mut self) {
+        self.steer_due = None;
+        // A model hold may already own the cancellation and still be awaiting confirmation.
+        if self.ctx.runner.busy().is_none() {
+            return;
+        }
+        self.abandon();
+        if let Some(Some(stopped)) = self.stop_unless_quit().await {
+            self.ctx
+                .log
+                .event("hold", json!({"by": "steer timeout", "stopped": stopped}));
+            let note = stopped_note(&stopped, "on steer timeout");
+            self.ctx.push(json!({"role": "user", "content": format!("[runtime, t={}s] {note}", self.ctx.log.t())}));
+            self.wake();
+        }
+    }
+
     fn job_event(&mut self, event: Event, active: bool) {
+        if matches!(event, Event::Ended { .. } | Event::Fault(_)) {
+            self.steer_due = None;
+        }
         let (runner, log) = (&self.ctx.runner, &self.ctx.log);
         if !active && let Event::Ended { job, outcome } = event {
             runner.finish(job);
@@ -613,7 +728,8 @@ impl<D: Driver, M: Model, P: Pack> Session<D, M, P> {
     /// Stop the motion, unless quit comes first: then `None`, and the caller
     /// must not wake the model. The stop itself still goes out (`stop` is
     /// cancel-safe) and the session end waits for it.
-    async fn stop_unless_quit(&self) -> Option<Option<Stopped>> {
+    async fn stop_unless_quit(&mut self) -> Option<Option<Stopped>> {
+        self.steer_due = None;
         let mut quit = self.quit.subscribe();
         tokio::select! {
             stopped = self.ctx.runner.stop() => Some(stopped),
@@ -646,7 +762,12 @@ impl<D: Driver, M: Model, P: Pack> Session<D, M, P> {
             .refused
             .store(false, std::sync::atomic::Ordering::Relaxed);
         let model = self.model.clone();
-        self.turn = Some(tokio::spawn(turn(self.ctx.clone(), model, epoch)));
+        self.turn = Some(tokio::spawn(turn(
+            self.ctx.clone(),
+            model,
+            epoch,
+            self.steer_due,
+        )));
     }
 }
 
@@ -766,9 +887,9 @@ async fn quitting(quit: &mut watch::Receiver<bool>) {
     let _ = quit.wait_for(|q| *q).await.is_ok();
 }
 
-async fn onset_deadline(onset: &Option<OnsetHold>) {
-    match onset {
-        Some(hold) => tokio::time::sleep_until(hold.deadline.into()).await,
+async fn deadline(at: Option<Instant>) {
+    match at {
+        Some(at) => tokio::time::sleep_until(at.into()).await,
         None => std::future::pending().await,
     }
 }
@@ -955,6 +1076,220 @@ mod tests {
         }
     }
 
+    const STEER: Listen = Listen::Steer {
+        due: Duration::from_millis(1500),
+    };
+
+    #[test]
+    fn the_input_edge_only_requests_stops() {
+        for text in [
+            "请停一下",
+            "别动",
+            "先松手吧",
+            "放手",
+            "BuS StOp",
+            "WAIT!",
+            "Don’t",
+            "Careful!",
+        ] {
+            assert!(matches!(Heard::typed(text), Heard::Said(u) if u.stop));
+        }
+        for text in [
+            "继续",
+            "continue",
+            "That'll do, right there.",
+            "He left his scarf on that bus, too.",
+        ] {
+            assert!(!Utterance::new(text).stop);
+        }
+    }
+
+    struct Gated(tokio::sync::Semaphore);
+
+    impl Model for Gated {
+        fn name(&self) -> &str {
+            "gated"
+        }
+
+        async fn complete(&self, messages: &[Value], _: &Value) -> Result<Value, crate::Error> {
+            if messages.len() == 2 {
+                self.0.acquire().await.unwrap().forget();
+            }
+            Ok(json!({"role":"assistant","content":"Understood."}))
+        }
+    }
+
+    fn home() -> crate::skill::Plan {
+        skill::home(crate::robot::Arm::Left).unwrap()
+    }
+
+    async fn moving<M: Model>(rig: &mut Rig, model: M) -> Session<Fake, M> {
+        rig.runner.start(0, home()).unwrap();
+        assert!(matches!(
+            rig.events.recv().await,
+            Some(Event::Started { .. })
+        ));
+        Session::new(rig.ctx.clone(), Arc::new(model)).with_listen(STEER)
+    }
+
+    async fn ended(events: &mut mpsc::UnboundedReceiver<Event>) -> Event {
+        loop {
+            let event = events.recv().await.unwrap();
+            if matches!(event, Event::Ended { .. }) {
+                return event;
+            }
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn steer_keeps_the_first_deadline_and_hushes_on_every_line() {
+        let mut rig = rig();
+        let mut session = moving(&mut rig, Absent).await;
+        let end = Instant::now() - Duration::from_millis(700);
+        for offset in [0, 500] {
+            session
+                .person(Utterance {
+                    ended: Some(end + Duration::from_millis(offset)),
+                    ..Utterance::new("Nice scarf.")
+                })
+                .await;
+            assert_eq!(rig.voices.try_recv().unwrap(), Voice::Hush);
+            assert_eq!(rig.runner.busy(), Some("home"));
+            assert_eq!(session.steer_due, Some(end + Duration::from_millis(1500)));
+        }
+        assert!(
+            rig.ctx.messages.lock().unwrap()[1]["content"]
+                .as_str()
+                .unwrap()
+                .contains("NOT stopped")
+        );
+        assert!(rig.runner.start(0, home()).is_err());
+        session.person(Utterance::new("Hey, STOP!")).await;
+        assert_eq!(session.steer_due, None);
+        assert_eq!(rig.ctx.robot.goal_status("g1"), "canceled");
+        assert!(
+            rig.runner
+                .resume_plan()
+                .unwrap_err()
+                .to_string()
+                .contains("only after")
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn steer_ended_in_transit_refuses_start_and_hold_then_reasks() {
+        let mut rig = rig();
+        let mut session = moving(&mut rig, Gated(tokio::sync::Semaphore::new(0))).await;
+        session.person(Utterance::new("Beautiful.")).await;
+        let epoch = rig.runner.epoch();
+        rig.ctx.robot.set_goal_status("g1", "succeeded");
+        let event = ended(&mut rig.events).await;
+        assert!(
+            rig.runner
+                .start(epoch, home())
+                .unwrap_err()
+                .to_string()
+                .contains("still running")
+        );
+        let (out, _) = run_call(&rig.ctx, epoch, ToolCall::Hold, &mut vec![]).await;
+        assert_eq!(out, "nothing was moving");
+        assert!(!session.turn.as_ref().unwrap().is_finished());
+        session.job_event(event, true);
+        assert_eq!(session.steer_due, None);
+        assert!(rig.runner.busy().is_none());
+        assert_eq!(turn_done(&mut session.turn).await, "done");
+        let messages = rig.ctx.messages.lock().unwrap();
+        assert_eq!(messages.len(), 4);
+        assert!(
+            messages[1]["content"]
+                .as_str()
+                .unwrap()
+                .contains("Beautiful.")
+        );
+        assert!(
+            messages[2]["content"]
+                .as_str()
+                .unwrap()
+                .contains("job 1 done")
+        );
+        assert_eq!(messages[3]["content"], "Understood.");
+    }
+
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn steer_cannot_clear_a_fatal_fault() {
+        let mut rig = rig();
+        let mut session = moving(&mut rig, Absent).await;
+        session.person(Utterance::new("Nice.")).await;
+        *rig.ctx.robot.fault.lock().unwrap() = Some(FaultKind::Fatal);
+        rig.ctx.robot.goal_errors.store(1, Ordering::SeqCst);
+        session.job_event(ended(&mut rig.events).await, true);
+        assert_eq!(session.steer_due, None);
+        session.person(Utterance::new("Try again.")).await;
+        assert!(rig.runner.confirm().await.is_err());
+        assert!(
+            rig.runner
+                .start(rig.runner.epoch(), home())
+                .unwrap_err()
+                .to_string()
+                .contains("fatal")
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn steer_error_and_silence_both_time_out_and_keep_resume_fresh() {
+        async fn check<M: Model>(model: M) {
+            let mut rig = rig();
+            let session = moving(&mut rig, model).await;
+            let (tx, rx) = mpsc::channel(1);
+            tx.send(Heard::typed("That'll do.")).await.unwrap();
+            drop(tx);
+            let start = tokio::time::Instant::now();
+            tokio::time::timeout(Duration::from_secs(2), session.run(rx, rig.events))
+                .await
+                .unwrap();
+            assert!(start.elapsed() >= Duration::from_millis(1500));
+            assert_eq!(rig.ctx.robot.goal_status("g1"), "canceled");
+            assert!(
+                rig.runner
+                    .resume_plan()
+                    .unwrap_err()
+                    .to_string()
+                    .contains("only after")
+            );
+            assert!(
+                rig.ctx.messages.lock().unwrap()[2]["content"]
+                    .as_str()
+                    .unwrap()
+                    .contains("was stopped on steer timeout")
+            );
+        }
+        check(Absent).await;
+        check(Gated(tokio::sync::Semaphore::new(0))).await;
+    }
+
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn steer_answer_clears_the_timer_and_explicit_interrupt_still_stops() {
+        let mut rig = rig();
+        let session = moving(&mut rig, Gated(tokio::sync::Semaphore::new(1))).await;
+        let (tx, rx) = mpsc::channel(1);
+        let running = tokio::spawn(session.run(rx, rig.events));
+        tx.send(Heard::typed("Nice scarf.")).await.unwrap();
+        assert_eq!(rig.voices.recv().await, Some(Voice::Hush));
+        tokio::task::yield_now().await;
+        tokio::time::advance(Duration::from_secs(2)).await;
+        tokio::task::yield_now().await;
+        assert_eq!(rig.runner.busy(), Some("home"));
+        tx.send(Heard::Said(Utterance {
+            stop: true,
+            ..Utterance::default()
+        }))
+        .await
+        .unwrap();
+        drop(tx);
+        running.await.unwrap();
+        assert_eq!(rig.ctx.robot.goal_status("g1"), "canceled");
+    }
+
     async fn reaching(runner: &Runner<Fake>) {
         let plan = skill::pick_plan("apple", "apple_b01_00", [0.4258, 0.1474, 0.6696]).unwrap();
         runner.start(0, plan).unwrap();
@@ -1037,6 +1372,7 @@ mod tests {
         let rig = rig();
         reaching(&rig.runner).await;
         let words = Heard::Said(Utterance {
+            stop: true,
             text: "停下".into(),
             started: Some(Instant::now()),
             ended: Some(Instant::now()),

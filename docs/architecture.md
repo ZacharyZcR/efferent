@@ -53,6 +53,16 @@ These are hard runtime assertions, not guidelines. Tests and the conformance sui
 - **Human-only approval:** Every motion requires a fresh 4-digit code typed on the controlling terminal (`/dev/tty`), after draining pre-typed input. Pipes, stdin, scripts and the model cannot approve. Without a TTY every motion is refused unless `--no-approval` is explicitly passed. Hardware mode (`--hardware-ack`) refuses `--no-approval`.
 - **Credential boundaries:** API keys and credential headers (`Authorization`, `X-Api-Key`, `*-token`, etc.) are sent only over HTTPS or loopback HTTP, never logged, and loopback model endpoints bypass environment proxies.
 
+### Listening during motion
+
+`efferent run --listen stop` is the default. Every utterance abandons the model turn, silences speech output and stops the current job before asking the model again. Realtime speech always uses this policy at speech onset. Offline speech with `--hold-on-onset` also holds before recognition.
+
+With `--listen steer`, typed lines, scripts and offline ASR use the same case-insensitive substring matcher, `session::stop_word`. An explicit interrupt or a match sets `Utterance.stop` and takes the normal stop path. A match can only stop motion. An idle utterance follows the existing pause and resume rules. The offline ear supplies complete segments, so recognition latency still applies.
+
+During a job, other utterances immediately silence the voice and invalidate the previous model turn. The runtime tells the model which job is still running. A tool-free answer lets it continue. The model can call `hold` and plan again once the stop result arrives. The runner still refuses a second motion until the first ends or stops.
+
+`--steer-due-ms` defaults to 1500 and accepts 100 through 10000. The deadline starts at the recorded end of speech, or at receipt for text. More speech cannot extend it. A completed turn, a job end or a stop clears it. An error or abandoned reply leaves the deadline active while the job runs. On expiry the session requests a normal hold, logs `steer timeout`, reports the result to the model and requires another person utterance before `resume`. Driver braking takes additional time.
+
 ### Preemption, hold and failure lockout (Implemented)
 - **Cancel by goal ID, never "all":** Stopping cancels the job's specific goal ID; an in-flight start command is cancelled by its returned ID before returning. A cancelled job sends nothing further.
 - **Strict job serialisation:** A new job sends its first command only after the previous job and its stop task have fully exited (`tail`).

@@ -265,9 +265,9 @@ impl Ear {
             return None;
         }
         Some(Heard::Said(Utterance {
-            text,
             started: Some(started),
             ended: Some(ended),
+            ..Utterance::new(text)
         }))
     }
 

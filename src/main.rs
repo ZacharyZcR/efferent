@@ -4,7 +4,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
 
-use efferent::cli::{ModelArgs, Realtime, RobotArgs, RobotKind};
+use efferent::cli::{ListenArgs, ModelArgs, Realtime, RobotArgs, RobotKind};
 use tokio::sync::mpsc;
 
 use efferent::approval::Approver;
@@ -21,7 +21,7 @@ use efferent::robot::IsaacLauncher;
 use efferent::runner::Runner;
 use efferent::seeing::Seeing;
 use efferent::serve::Options;
-use efferent::session::{self, Ctx, Heard, ScriptStep, Session};
+use efferent::session::{self, Ctx, Heard, Listen, ScriptStep, Session};
 use efferent::sim::{Clock, SimRobot, SimScene};
 use efferent::vision::{self, ProcessDetector};
 
@@ -52,7 +52,7 @@ enum Command {
         #[command(flatten)]
         common: Common,
         #[command(flatten)]
-        audio: AudioArgs,
+        audio: Box<AudioArgs>,
         #[cfg(feature = "speech")]
         #[command(flatten)]
         speech: speech_cli::Args,
@@ -124,9 +124,11 @@ struct VisionArgs {
     examples: Vec<String>,
 }
 
-/// Audio of a realtime speech model (--provider openai-realtime or gemini-live).
+/// Listening mode and realtime audio endpoints.
 #[derive(Args)]
 struct AudioArgs {
+    #[command(flatten)]
+    listening: ListenArgs,
     /// The microphone for a realtime provider: a shell command writing 24 kHz mono s16le PCM to stdout,
     /// e.g. "arecord -q -f S16_LE -r 24000 -c 1 -t raw".
     #[arg(long)]
@@ -139,7 +141,7 @@ struct AudioArgs {
 
 /// The model side of a run: a chat model, or a realtime speech model with its audio.
 enum Brain {
-    Chat(Api),
+    Chat(Api, Listen),
     Serve {
         options: Options,
         chat: Api,
@@ -156,6 +158,7 @@ enum Brain {
 
 impl Brain {
     fn new(model: &ModelArgs, audio: AudioArgs, script: bool) -> Result<Brain, String> {
+        let listen = audio.listening.mode();
         let Some((api, endpoint)) = model.realtime()? else {
             if audio.mic_cmd.is_some() || audio.speaker_cmd.is_some() {
                 return Err(
@@ -163,9 +166,12 @@ impl Brain {
                         .into(),
                 );
             }
-            return model.model().map(Brain::Chat);
+            return model.model().map(|chat| Brain::Chat(chat, listen));
         };
         let provider = model.provider();
+        if listen != Listen::Stop {
+            return Err(format!("--provider {provider} requires --listen stop"));
+        }
         if script {
             return Err(format!(
                 "--provider {provider} hears --mic-cmd, not a --script"
@@ -184,7 +190,7 @@ impl Brain {
 
     fn name(&self) -> &str {
         match self {
-            Brain::Chat(chat) | Brain::Serve { chat, .. } => chat.name(),
+            Brain::Chat(chat, _) | Brain::Serve { chat, .. } => chat.name(),
             Brain::Realtime { endpoint, .. } => &endpoint.model,
         }
     }
@@ -224,7 +230,7 @@ async fn main() {
             #[cfg(feature = "speech")]
             speech,
         } => {
-            let brain = Brain::new(&common.model, audio, script.is_some());
+            let brain = Brain::new(&common.model, *audio, script.is_some());
             (
                 script,
                 no_approval,
@@ -536,8 +542,8 @@ async fn drive_pack<D: Driver, P: Pack>(
     }
     let (events_tx, events_rx) = mpsc::unbounded_channel();
     let runner = Arc::new(Runner::new(robot.clone(), events_tx));
-    let chat = match brain {
-        Brain::Chat(chat) => chat,
+    let (chat, listen) = match brain {
+        Brain::Chat(chat, listen) => (chat, listen),
         Brain::Serve {
             options,
             chat,
@@ -597,6 +603,7 @@ async fn drive_pack<D: Driver, P: Pack>(
         }
     };
     Session::new(ctx, Arc::new(chat))
+        .with_listen(listen)
         .run(said_rx, events_rx)
         .await;
     if let Some(feeder) = feeder {
