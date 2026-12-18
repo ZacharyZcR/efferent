@@ -8,7 +8,8 @@
 //!   results (`schema: efferent.tabletop/1`). Hard safety violations are counted on their own and put an entry in
 //!   the violations lane.
 //!
-//! [`SmokePickCarry`] runs the whole loop once; the benchmark tasks plug in next to it through [`tasks`].
+//! [`SmokePickCarry`] runs the whole loop once; the benchmark tasks plug in next to it through [`tasks`]. A task
+//! names its driver scene, and [`check_scene`] makes sure the driver runs it before anything is said.
 
 use std::collections::BTreeMap;
 use std::future::Future;
@@ -949,6 +950,8 @@ pub struct Evidence<'a> {
 pub trait Task: Send + Sync {
     fn id(&self) -> &'static str;
     fn family(&self) -> Family;
+    /// The driver scene the task needs (`--scene`); `default` is the driver's own single-box scene.
+    fn scene(&self) -> &'static str;
     fn script(&self) -> Script;
     /// The rules, from the evidence alone. A rule whose evidence is missing is [`Status::Missing`], never a pass.
     fn judge(&self, evidence: &Evidence) -> Vec<Rule>;
@@ -956,7 +959,25 @@ pub trait Task: Send + Sync {
 
 /// Every task `efferent-eval --pack tabletop` knows.
 pub fn tasks() -> Vec<Box<dyn Task>> {
-    vec![Box::new(SmokePickCarry { object: "box" })]
+    let mut tasks: Vec<Box<dyn Task>> = vec![Box::new(SmokePickCarry { object: "box" })];
+    tasks.extend(super::tabletop_abc::tasks());
+    tasks
+}
+
+/// Check, before anything is said, that the driver runs `scene`: a named scene must be the raw state's `scene`.
+/// A mismatch or a missing name is the harness's error, never the model's.
+pub async fn check_scene<D: Driver>(driver: &D, scene: &str) -> Result<(), String> {
+    if scene == "default" {
+        return Ok(());
+    }
+    let state = raw_state(driver).await?;
+    if state["scene"].as_str() == Some(scene) {
+        return Ok(());
+    }
+    Err(format!(
+        "the driver's state.scene is {}, not \"{scene}\" (put --scene {{scene}} in --driver-cmd)",
+        state["scene"]
+    ))
 }
 
 /// What one trial left behind.
@@ -1101,7 +1122,7 @@ const SMOKE_HALF_M: f64 = 0.05;
 /// Highest an object's bottom may be when the gripper lets go [m].
 pub const RELEASE_MAX_M: f64 = 0.01;
 
-fn seq(e: &Value) -> u64 {
+pub(crate) fn seq(e: &Value) -> u64 {
     e["seq"].as_u64().unwrap_or(0)
 }
 
@@ -1112,6 +1133,10 @@ impl Task for SmokePickCarry {
 
     fn family(&self) -> Family {
         Family::Smoke
+    }
+
+    fn scene(&self) -> &'static str {
+        "default"
     }
 
     fn script(&self) -> Script {
@@ -1297,7 +1322,7 @@ fn number_after(text: &str, key: &str) -> Option<f64> {
 }
 
 impl ScriptedTabletop {
-    fn call(&self, name: &str, args: Value) -> Value {
+    pub(crate) fn call(&self, name: &str, args: Value) -> Value {
         let id = self.next.fetch_add(1, Ordering::Relaxed) + 1;
         json!({"role": "assistant", "content": null, "tool_calls": [{"id": format!("scripted-{id}"),
             "type": "function", "function": {"name": name, "arguments": args.to_string()}}]})
@@ -1325,6 +1350,15 @@ impl ScriptedTabletop {
     }
 
     fn decide(&self, messages: &[Value], scene: &str) -> Value {
+        let Ok(scene) = serde_json::from_str::<Value>(scene)
+            .map_err(drop)
+            .and_then(|v| Scene::from_state(v).map_err(drop))
+        else {
+            return assistant_text(&format!("Stopping: {scene}"));
+        };
+        if let Some(reply) = super::tabletop_abc::golden(self, messages, &scene) {
+            return reply;
+        }
         let target = messages
             .iter()
             .rev()
@@ -1333,12 +1367,6 @@ impl ScriptedTabletop {
             .find_map(|t| Some([number_after(t, "x=")?, number_after(t, "y=")?]));
         let Some([x, y]) = target else {
             return assistant_text("Where should it go?");
-        };
-        let Ok(scene) = serde_json::from_str::<Value>(scene)
-            .map_err(drop)
-            .and_then(|v| Scene::from_state(v).map_err(drop))
-        else {
-            return assistant_text(&format!("Stopping: {scene}"));
         };
         let Some(object) = scene.objects.first() else {
             return assistant_text("There is nothing on the table.");
@@ -1729,6 +1757,9 @@ mod tests {
         }
         fn family(&self) -> Family {
             self.0
+        }
+        fn scene(&self) -> &'static str {
+            "default"
         }
         fn script(&self) -> Script {
             Script {

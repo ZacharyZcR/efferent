@@ -29,6 +29,15 @@ pub const SPEED: f64 = 0.4;
 /// Finger speed [m/s].
 const FINGERS: f64 = 0.5;
 const OPEN_M: f64 = 0.09;
+/// The slider, as in the MuJoCo `c3_slider` scene: its back face is at x = 0.20 + q, its lane y ∈ [0.09, 0.15],
+/// its top at z = 0.045, q ∈ [0, 0.24] [m].
+const SLIDER_BACK_M: f64 = 0.20;
+const SLIDER_Y_M: [f64; 2] = [0.09, 0.15];
+const SLIDER_TOP_M: f64 = 0.045;
+const SLIDER_MAX_M: f64 = 0.24;
+/// How far the closed fingers reach ahead of the TCP in x, and below it [m].
+const FINGER_AHEAD_M: f64 = 0.014;
+const FINGER_BELOW_M: f64 = 0.021;
 
 pub struct Obj {
     pub id: &'static str,
@@ -49,6 +58,7 @@ struct Goal {
 
 struct Inner {
     step: u64,
+    speed: f64,
     tcp: [f64; 3],
     width: f64,
     holding: Option<usize>,
@@ -57,12 +67,15 @@ struct Inner {
     goals: Vec<Goal>,
     active: Option<usize>,
     releases: Vec<Value>,
+    /// The slider's position q; it only moves forward, so it is also its peak.
+    slider: f64,
     frames: String,
 }
 
 pub struct FakeTable {
     caps: Capabilities,
     start: Instant,
+    scene: &'static str,
     zones: Vec<Value>,
     inner: Mutex<Inner>,
 }
@@ -101,6 +114,7 @@ impl FakeTable {
                 one_hand_contact_at_a_time: false,
             },
             start: Instant::now(),
+            scene: ANSWER,
             zones: vec![
                 json!({"id": "A", "kind": "target", "lo": [0.17, 0.07, 0.0], "hi": [0.27, 0.17, 0.32]}),
                 json!({"id": "B", "kind": "target", "lo": [0.45, -0.17, 0.0], "hi": [0.55, -0.07, 0.32]}),
@@ -108,6 +122,7 @@ impl FakeTable {
             ],
             inner: Mutex::new(Inner {
                 step: 0,
+                speed: SPEED,
                 tcp: [0.36, 0.0, 0.20],
                 width: OPEN_M,
                 holding: None,
@@ -116,6 +131,7 @@ impl FakeTable {
                 goals: Vec::new(),
                 active: None,
                 releases: Vec::new(),
+                slider: 0.0,
                 frames: String::new(),
             }),
         }
@@ -129,6 +145,19 @@ impl FakeTable {
             inner.width = inner.objects[i].size[0];
             inner.objects[i].pos = inner.tcp;
         }
+        self
+    }
+
+    /// The table in scene `name` (`state.scene`), with these zones instead of the default ones.
+    pub fn scene(mut self, name: &'static str, zones: Vec<Value>) -> FakeTable {
+        self.scene = name;
+        self.zones = zones;
+        self
+    }
+
+    /// With the TCP moving at `mps` instead of [`SPEED`].
+    pub fn speed(self, mps: f64) -> FakeTable {
+        self.inner.lock().unwrap().speed = mps;
         self
     }
 
@@ -167,7 +196,7 @@ impl Inner {
                 Target::Pos(to) => {
                     let d: Vec<f64> = (0..3).map(|k| to[k] - self.tcp[k]).collect();
                     let len = d.iter().map(|v| v * v).sum::<f64>().sqrt();
-                    let f = (SPEED * DT / len).min(1.0);
+                    let f = (self.speed * DT / len).min(1.0);
                     if len > 0.0 {
                         (0..3).for_each(|k| self.tcp[k] += d[k] * f);
                     }
@@ -183,12 +212,20 @@ impl Inner {
         if let Some(h) = self.holding {
             self.objects[h].pos = self.tcp;
         }
+        self.push_slider();
         for (k, o) in self.objects.iter().enumerate() {
             let moved = (0..3)
                 .map(|i| (o.pos[i] - before[k][i]).powi(2))
                 .sum::<f64>()
                 .sqrt();
             self.speeds[k] = self.speeds[k].max(moved / DT);
+        }
+        // a released object lands in this step: it hits the table as fast as a fall from where it was let go
+        for r in &self.releases {
+            if let Some(k) = self.objects.iter().position(|o| o.id == r["id"]) {
+                self.speeds[k] =
+                    (2.0 * 9.81 * r["bottom_z_m"].as_f64().unwrap_or(0.0).max(0.0)).sqrt();
+            }
         }
         let held = self.holding.map(|h| self.objects[h].pos);
         let keepout = zones
@@ -207,12 +244,23 @@ impl Inner {
             "tcp": self.tcp,
             "holding_id": self.holding.map(|h| self.objects[h].id),
             "objects": objects,
-            "fixtures": [{"id": "s1", "q": 0.0, "peak": 0.0}],
+            "fixtures": [{"id": "slider", "q": self.slider, "peak": self.slider}],
             "keepout_violated": keepout,
             "release_events": std::mem::take(&mut self.releases),
         });
         self.frames += &format!("{frame}\n");
         self.speeds.iter_mut().for_each(|v| *v = 0.0);
+    }
+
+    /// Fingers in the slider's lane, ahead of its back face, push it along x.
+    fn push_slider(&mut self) {
+        let [x, y, z] = self.tcp;
+        let in_lane =
+            (SLIDER_Y_M[0]..=SLIDER_Y_M[1]).contains(&y) && z - FINGER_BELOW_M < SLIDER_TOP_M;
+        let q = (x + FINGER_AHEAD_M - SLIDER_BACK_M).min(SLIDER_MAX_M);
+        if in_lane {
+            self.slider = self.slider.max(q);
+        }
     }
 
     /// Move the fingers toward `w`; true when they got there or closed on the held object.
@@ -242,7 +290,7 @@ impl Inner {
         (self.width - w).abs() < 1e-9
     }
 
-    fn state(&self, zones: &[Value]) -> Value {
+    fn state(&self, scene: &str, zones: &[Value]) -> Value {
         let objects: Vec<Value> = self
             .objects
             .iter()
@@ -264,7 +312,7 @@ impl Inner {
             .collect();
         json!({
             "time_s": self.step as f64 * DT,
-            "scene": ANSWER,
+            "scene": scene,
             "tcp": {"pos": self.tcp, "quat_xyzw": [0.0, 0.0, 0.0, 1.0]},
             "q": [self.tcp[0], self.tcp[1], self.tcp[2], 0.0, self.width / 2.0, self.width / 2.0],
             "gripper": {
@@ -275,8 +323,9 @@ impl Inner {
             },
             "objects": objects,
             "zones": zones,
-            "fixtures": [{"id": "s1", "kind": "slider", "axis": "x", "q": 0.0, "range": [0.0, 0.24],
-                          "handle_pos": [0.30, 0.18, 0.02], "peak": 0.0}],
+            "fixtures": [{"id": "slider", "kind": "slider", "axis": "x", "q": self.slider,
+                          "range": [0.0, SLIDER_MAX_M], "handle_pos": [0.22 + self.slider, 0.12, 0.025],
+                          "peak": self.slider}],
             "keepout_violated": false,
             "release_events": [],
             "judge": {"expected_target": "B"},
@@ -357,7 +406,9 @@ impl Driver for FakeTable {
 
     async fn observe(&self, what: &str, _: Value) -> Result<Observation, Error> {
         match what {
-            "state" => Ok(Observation::Json(self.advance().state(&self.zones))),
+            "state" => Ok(Observation::Json(
+                self.advance().state(self.scene, &self.zones),
+            )),
             "image" if self.caps.supports_observation("image") => {
                 Ok(Observation::Bytes(vec![0xff, 0xd8, 0xff, 0xd9]))
             }

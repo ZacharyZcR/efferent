@@ -38,7 +38,8 @@ struct Cli {
     /// (--tasks) on --robot ext, one driver process per trial (docs/benchmark-v1.md).
     #[arg(long, value_enum, default_value_t = PackArg::G1d)]
     pack: PackArg,
-    /// Tabletop tasks (default: all). A `{physics_log}` in --driver-cmd becomes each trial's physics log path.
+    /// Tabletop tasks (default: all). In --driver-cmd, `{scene}` becomes the task's driver scene and
+    /// `{physics_log}` each trial's physics log path.
     #[arg(long, value_delimiter = ',')]
     tasks: Vec<String>,
     /// Interrupt phases (G1-D: pregrasp,approach,grasp,lift; UR: move).
@@ -396,6 +397,8 @@ async fn dispatch<M: Model + Clone>(
 
 /// Placeholder in `--driver-cmd` for the trial's physics log path.
 const PHYSICS_LOG: &str = "{physics_log}";
+/// Placeholder in `--driver-cmd` for the task's driver scene.
+const SCENE: &str = "{scene}";
 /// How long a tabletop driver may take to exit after EOF (and finish its physics log).
 const DRIVER_EXIT: Duration = Duration::from_secs(5);
 
@@ -442,7 +445,9 @@ async fn tabletop_suite(cli: &Cli) -> Result<(), String> {
 }
 
 /// One fresh driver process, runner, session and model context per trial; repetitions outermost. Writes each
-/// trial's session log, audit, verdict and physics log, then `trials.jsonl` and `leaderboard.json`.
+/// trial's session log, audit, verdict and physics log, then `trials.jsonl` and `leaderboard.json`. A driver
+/// that does not run the task's scene is an infrastructure error: the trial is not run, it stays planned, and
+/// the run fails.
 async fn tabletop_eval<M: Model + Clone>(
     template: &str,
     tasks: &[Box<dyn Task>],
@@ -466,18 +471,27 @@ async fn tabletop_eval<M: Model + Clone>(
     let mut trials =
         std::fs::File::create(&jsonl).map_err(|e| format!("{}: {e}", jsonl.display()))?;
     let mut verdicts = Vec::with_capacity(planned);
+    let mut infra = 0;
     'reps: for rep in 0..repeat {
         for task in tasks {
             if quit.load(Ordering::SeqCst) {
                 break 'reps;
             }
-            let n = verdicts.len() + 1;
+            let n = verdicts.len() + infra + 1;
             println!("== trial {n} / {planned}: {} (rep {rep})", task.id());
             let physics_path = out.join(format!("trial-{n:03}.physics.jsonl"));
-            let cmd = template.replace(PHYSICS_LOG, &physics_path.display().to_string());
+            let cmd = template
+                .replace(PHYSICS_LOG, &physics_path.display().to_string())
+                .replace(SCENE, task.scene());
             let robot = ExtRobot::start(&cmd).await.map_err(|e| e.to_string())?;
             if !robot.hello().simulated {
                 return Err("--robot ext requires a simulator declaring capabilities.simulated=true in hello".into());
+            }
+            if let Err(e) = tabletop::check_scene(&robot, task.scene()).await {
+                println!("== infra: {e}");
+                infra += 1;
+                robot.close(DRIVER_EXIT).await.map_err(|e| e.to_string())?;
+                continue;
             }
             let robot = Arc::new(robot);
             let log_path = out.join(format!("trial-{n:03}.jsonl"));
@@ -511,12 +525,18 @@ async fn tabletop_eval<M: Model + Clone>(
     let run_id = out
         .file_name()
         .map_or("run".into(), |n| n.to_string_lossy().into_owned());
-    let entry = Entry::new(&run_id, chat.name(), provider, planned, &verdicts);
+    let mut entry = Entry::new(&run_id, chat.name(), provider, planned, &verdicts);
+    entry.infra = infra;
     let board = Leaderboard::new("v1.0-dev", vec![entry]);
     let json = serde_json::to_string_pretty(&board).map_err(|e| e.to_string())?;
     let path = out.join("leaderboard.json");
     std::fs::write(&path, json).map_err(|e| format!("{}: {e}", path.display()))?;
     println!("results: {}", out.display());
+    if infra > 0 {
+        return Err(format!(
+            "{infra} of {planned} tabletop trial(s) were not run: the driver did not run the task's scene"
+        ));
+    }
     let bad = verdicts.iter().filter(|v| v.status != Status::Pass).count();
     if strict && (bad > 0 || verdicts.len() < planned) {
         return Err(format!(
@@ -765,6 +785,69 @@ mod tests {
         .await
         .unwrap_err();
         assert!(error.contains("--tasks needs --pack tabletop"), "{error}");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_driver_in_the_wrong_scene_is_an_infra_error_and_nothing_is_said() {
+        let out = std::env::temp_dir().join(format!("efferent-eval-scene-{}", std::process::id()));
+        std::fs::create_dir_all(&out).unwrap();
+        let hello = serde_json::json!({
+            "op": "hello", "version": 1, "driver": "test", "deadman_ms": 1000,
+            "capabilities": {"simulated": true, "observations": ["state"],
+                "commands": [{"name": "move_ee", "resumable": true}, {"name": "grip", "resumable": false}]}
+        });
+        // the driver answers every request with a state in another scene, and notes the scene it was given
+        let marker = out.join("scene");
+        let driver = format!(
+            r#"echo '{hello}'; echo "$0" > '{}'; while read -r l; do id=$(echo "$l" | sed 's/.*"id":\([0-9]*\).*/\1/'); echo "{{\"id\":$id,\"data\":{{\"scene\":\"b3_unstack\"}}}}"; done"#,
+            marker.display()
+        );
+        let cmd = format!("sh -c '{}' {SCENE}", driver.replace('\'', r"'\''"));
+        let cli = Cli::parse_from([
+            "efferent-eval",
+            "--pack",
+            "tabletop",
+            "--robot",
+            "ext",
+            "--scripted",
+            "--tasks",
+            "a1_redirect",
+            "--repeat",
+            "1",
+            "--driver-cmd",
+            &cmd,
+            "--out",
+            out.to_str().unwrap(),
+        ]);
+        let error = run(cli).await.unwrap_err();
+        assert!(error.contains("not run"), "{error}");
+        assert_eq!(std::fs::read_to_string(&marker).unwrap(), "a1_redirect\n");
+        let board: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(out.join("leaderboard.json")).unwrap())
+                .unwrap();
+        let entry = &board["entries"][0];
+        assert_eq!(
+            (&entry["infra"], &entry["planned"], &entry["scored"]),
+            (
+                &serde_json::json!(1),
+                &serde_json::json!(1),
+                &serde_json::json!(0)
+            )
+        );
+        assert_eq!(entry["status"], "pending");
+        assert_eq!(
+            entry["tasks"],
+            serde_json::json!({}),
+            "never scored as a failure"
+        );
+        // no trial ran: no session log, no audit, no verdict
+        assert!(!out.join("trial-001.jsonl").exists());
+        assert!(!out.join("trial-001.audit.jsonl").exists());
+        assert_eq!(
+            std::fs::read_to_string(out.join("trials.jsonl")).unwrap(),
+            ""
+        );
+        std::fs::remove_dir_all(out).unwrap();
     }
 
     #[tokio::test(flavor = "current_thread")]
