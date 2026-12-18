@@ -1,8 +1,8 @@
 # Roadmap
 
-This roadmap tracks planned work after **v0.3.0** across five tracks: **Full-Duplex Runtime**, **Simulation**, **Benchmark**, **Sim2Real**, and **Hardware SDKs & Packs**.
+This roadmap tracks planned work after **v0.4.0** across five tracks: **Full-Duplex Runtime**, **Simulation**, **Benchmark**, **Sim2Real**, and **Hardware SDKs & Packs**.
 
-> **Baseline (`v0.3.0`):** Efferent has completed its core architecture foundation (reference pack extraction, built-in deterministic simulator + CI conformance/eval, stdio JSONL external driver + URSim verification, and the generic `Driver` contract in `src/driver.rs`). Today Efferent has only run in simulation (Unitree G1-D and URSim single-arm linear moves) and has not run on real hardware. See [architecture.md](architecture.md) for current invariants and non-goals.
+> **Baseline (`v0.4.0`):** All `v0.4` milestones across the five tracks have landed: core-owned `resume`/`hold`/`say`/`recover` control tools, Anthropic Messages model driver (`--provider anthropic`), interruptible speech/observation tests and `mouth` hush-priority fix, configurable `--robot sim` scenes (G1-D + UR presets), `src/pack/ur_arm` (`--pack g1d|ur`), `move_j` + optional tool-DO gripper in `ur_rtde_driver.py`, `efferent conformance` CLI + Python/Rust starter drivers, structured recoverable vs fatal fault lockout with terminal-approved `recover`, `--hardware-ack` DDS guardrails and `run_preflight` gate, pack-generic `efferent-eval` (bilingual paraphrase/negative-control suites and URSim 12/12 scripted benchmark), and opt-in Isaac Sim 6.2 conformance runs (`IsaacLauncher` 5 passed / 1 skipped; `DdsRobot` 6/6 passed). Today Efferent has only run in simulation and has not run on real hardware. See [architecture.md](architecture.md) for current invariants and non-goals.
 
 **Design rules for every item below:**
 - **Abstractions follow real users.** Do not add trait hooks for unbuilt models, protocols, or hardware ahead of a concrete integration.
@@ -13,20 +13,14 @@ This roadmap tracks planned work after **v0.3.0** across five tracks: **Full-Dup
 
 ## 1. Full-Duplex Runtime
 
-**Baseline (`v0.3.0`):** Hardware-independent `Session` + `Runner` with epoch isolation, cancel-by-ID, confirmed-hold lockout (`blocked`), strict `tail` serialisation, explicit `resume`, whole-batch validation, `/dev/tty` 4-digit approval, OpenAI-compatible `Chat` driver, and offline Chinese speech (`Silero VAD + Paraformer + MeloTTS`).
+**Baseline (`v0.4.0`):** Hardware-independent `Session` + `Runner` with epoch isolation, cancel-by-ID, confirmed-hold lockout (`blocked`), strict `tail` serialisation, explicit `resume`, whole-batch validation, `/dev/tty` 4-digit approval, core-owned `resume`/`hold`/`say`/`recover` control tools, OpenAI-compatible `Chat` + Anthropic `Messages` (`--provider anthropic`) drivers, interruptible slow observations and prioritised mouth `Hush`, and offline Chinese speech (`Silero VAD + Paraformer + MeloTTS`).
 
-### v0.4 (Next)
-- **Move core control tool schemas (`hold`, `resume`, `say`) into core.**
-  - *Scope:* Today each `Pack::tools()` supplies the JSON schemas for `hold`, `resume` and `say` even though `ToolCall` already owns them in core. Move those schemas into core when the second pack (`pack/ur_arm`) lands, so packs only declare robot-specific reads and motions.
-  - *Done when:* Both `g1d_supermarket` and `ur_arm` share core-provided `hold`/`resume`/`say` schemas without duplicating definitions, and existing G1-D tool schemas remain identical.
-- **Second model driver (non-OpenAI chat / native API).**
-  - *Scope:* Add a second `Model` implementation (e.g. Anthropic Messages or Gemini native API, or OpenAI Responses API) with the same drop-to-abandon cancellation contract and credential boundary rules (`HTTPS` or loopback only, no proxy on loopback).
-  - *Done when:* Unit tests verify drop-cancellation, credential guardrails, and batch parsing on the new driver; scripted demo runs on `--robot sim`.
-- **Interruptible speech output and long observations.**
-  - *Scope:* Ensure in-flight `say` playback and slow read-only observations (`look` / vision) abort promptly when a new utterance or voice onset increments the epoch.
-  - *Done when:* Deterministic `current_thread` session tests verify zero stale speech output or observation carry-over after onset.
+### v0.4 (Completed in v0.4.0)
+- **Done:** Core-owned control tool schemas (`hold`, `resume`, `say`, `recover`), shared across `g1d_supermarket` and `ur_arm`.
+- **Done:** Second model driver — native Anthropic Messages API (`--provider anthropic`) with shared HTTPS/loopback credential and proxy guardrails.
+- **Done:** Interruptible speech output and long observations locked down with deterministic `current_thread` gated tests and `mouth` hush-priority fix.
 
-### v0.5 (Mid-term)
+### v0.5 (Next)
 - **Realtime speech model driver.**
   - *Scope:* Integrate a bidirectional realtime audio model API (e.g. OpenAI Realtime or Gemini Live) behind `Model` (or a sibling audio-turn interface once requirements are concrete), replacing the 4-stage `VAD → ASR → LLM → TTS` pipeline with native barge-in and streaming audio + tool calls.
   - *Done when:* End-to-end barge-in audio replay test interrupts an active `--robot sim` motion and replans without text-only glue.
@@ -44,20 +38,14 @@ This roadmap tracks planned work after **v0.3.0** across five tracks: **Full-Dup
 
 ## 2. Simulation Layer
 
-**Baseline (`v0.3.0`):** Four backends on `Driver`: built-in deterministic `--robot sim` (no GPU, kinematic, fault injection), Isaac Sim launcher (`--robot launcher`), Isaac Unitree DDS (`--robot dds`), and URSim via `--robot ext` (`ur_rtde_driver.py`).
+**Baseline (`v0.4.0`):** Four backends on `Driver`: configurable built-in deterministic `--robot sim` (G1-D and UR presets, `--sim-scene` JSON overrides), Isaac Sim launcher (`--robot launcher`, 5 passed / 1 skipped on conformance), Isaac Unitree DDS (`--robot dds`, 6/6 on conformance), and URSim via `--robot ext` (`ur_rtde_driver.py` paired with `--pack ur`).
 
-### v0.4 (Next)
-- **Run driver conformance suite on Isaac launcher and Unitree DDS.**
-  - *Scope:* Add opt-in integration tests (`#[ignore]` by default, matching `tests/ur_conformance.rs`) running `conformance::run_driver_suite` against `IsaacLauncher` and `DdsRobot` in Isaac Sim.
-  - *Done when:* Both backends pass all 6 non-fault checks (`unknown_goal_fails_closed`, `unsupported_command_fails_closed`, `cancel_confirms_hold`, `cancel_hold_drift`, `busy_or_braking_refuses_conflicts`, `cancel_by_id_does_not_affect_other_goals`) with recorded measurements.
-- **URSim end-to-end interactive workspace.**
-  - *Scope:* Pair `ur_rtde_driver.py` with a UR task pack so a user can run `efferent run --robot ext` against a CPU-only URSim Docker container (proprietary software governed by UR's own license terms) and exercise full model-driven move / interrupt / redirect / resume loops.
-  - *Done when:* Scripted demo completes stop, redirect and resume on URSim with confirmed `stopL` and zero stale resends.
-- **Configurable built-in simulator scenes.**
-  - *Scope:* Allow `--robot sim` to load scene definitions and kinematic parameters (arm count, speeds, objects) from config rather than hardcoding the G1-D produce counter, so new packs can run fast deterministic CI tests without GPU.
-  - *Done when:* At least two packs (`g1d_supermarket` and `ur_arm`) run deterministic manual-clock tests on `SimRobot`.
+### v0.4 (Completed in v0.4.0)
+- **Done:** Opt-in Isaac Sim 6.2 conformance suite (`tests/isaac_conformance.rs`): `DdsRobot` passed 6/6; `IsaacLauncher` passed 5 and skipped `cancel_by_id` (single active arm-goal slot), uncovering and fixing four cancel/braking bugs.
+- **Done:** URSim end-to-end interactive workspace (`--pack ur`, `examples/demo-ur.json`) with confirmed `stopL`/`stopJ`, `resume`, `redirect` and zero stale resends.
+- **Done:** Configurable built-in simulator scenes (`--sim-scene`, G1-D and UR presets) tested with both packs.
 
-### v0.5 (Mid-term)
+### v0.5 (Next)
 - **MuJoCo backend.**
   - *Scope:* Add an open-source, cross-platform MuJoCo backend (Rust FFI or stdio JSONL driver) providing contact dynamics, joint limits and offscreen camera rendering without requiring a heavy GPU workstation.
   - *Done when:* Passes `conformance::run_driver_suite` and runs a pick-and-interrupt scenario with physics contact and camera frames on a CPU host.
@@ -73,17 +61,13 @@ This roadmap tracks planned work after **v0.3.0** across five tracks: **Full-Dup
 
 ## 3. Benchmark
 
-**Baseline (`v0.3.0`):** `efferent-eval` runs a 4-kind (`stop`, `cancel`, `redirect`, `resume`) × 4-phase interrupt matrix on G1-D supermarket with fixed Chinese text (Isaac recorded runs: DeepSeek V4.1 Flash 160 trials, Qwen4-35B-A3B 80 trials, DDS 12 trials; CI runs 8 scripted trials on `--robot sim`).
+**Baseline (`v0.4.0`):** Pack-generic `efferent-eval` (`--pack g1d|ur`, `--suite core|extended|negative`) runs G1-D and UR interrupt matrices with bilingual paraphrases, negative controls (`false_interrupt_rate`, `false_resume_rate`), post-stop TCP drift checks, and external-driver `simulated` gating (Isaac recorded runs: DeepSeek V4.1 Flash 160 trials, Qwen4-35B-A3B 80 trials, DDS 12 trials; URSim scripted runtime run: 12/12; CI runs 8 scripted trials on `--robot sim`).
 
-### v0.4 (Next)
-- **Pack-generic evaluation harness + URSim interrupt benchmark.**
-  - *Scope:* Decouple `efferent-eval` trial setup and verdict predicates from G1-D-only assumptions and add a URSim interrupt matrix measuring `hold_ms`, post-stop TCP drift, `stale_resends`, `replan_ms`, and task completion.
-  - *Done when:* `efferent-eval` runs reproducible interrupt matrices on both G1-D (`sim`/Isaac) and UR (`sim`/URSim) with matching JSONL/Markdown summaries.
-- **Paraphrase, multilingual, and negative-control utterance suite.**
-  - *Scope:* Expand beyond 4 fixed Chinese sentences to include Chinese + English paraphrases, hesitations, and non-interrupt background chatter (which must not trigger false `hold` or unintended `resume`).
-  - *Done when:* Evaluator reports false-interrupt rate and false-resume rate alongside existing metrics.
+### v0.4 (Completed in v0.4.0)
+- **Done:** Pack-generic evaluation harness (`--pack g1d|ur`) + URSim scripted 12/12 interrupt matrix (`hold_ms` p50/p90 215/216 ms, 0.00 mm drift, 0 stale resends) with `simulated` declaration lock.
+- **Done:** Bilingual paraphrase, hesitation, and negative-control utterance suites reporting `false_interrupt_rate` and `false_resume_rate`.
 
-### v0.5 (Mid-term)
+### v0.5 (Next)
 - **End-to-end speech interrupt benchmark.**
   - *Scope:* Replay recorded human and noisy WAV tracks (varying cadence, barge-in timing, speaker echo) and measure `speech_onset → hold_confirmed_ms` and recovery accuracy end-to-end.
   - *Done when:* Reproducible offline WAV benchmark runs unattended and produces latency percentiles (`p50`/`p90`) and false-barge-in counts.
@@ -99,17 +83,13 @@ This roadmap tracks planned work after **v0.3.0** across five tracks: **Full-Dup
 
 ## 4. Sim2Real
 
-**Baseline (`v0.3.0`):** Protocol-identical paths are built (Unitree DDS topics + teleimager ZMQ + camera vision; UR RTDE; external driver deadman switch), but **zero physical hardware runs** have been performed.
+**Baseline (`v0.4.0`):** Protocol-identical paths (Unitree DDS topics + teleimager ZMQ + camera vision; UR RTDE + Dashboard; external driver deadman switch), structured recoverable vs fatal fault lockout with terminal-approved `recover`, and explicit `--hardware-ack` / `--hardware-limits` DDS guardrails + `run_preflight` gate are built, but **zero physical hardware runs** have been performed.
 
-### v0.4 (Next — hardware pre-requisites)
-- **Structured fault and recovery semantics** (open item from [docs/ur.md](ur.md) §6).
-  - *Scope:* Distinguish recoverable controller faults (e.g. UR protective stop, joint torque stall) from fatal disconnects (e-stop, RTDE/DDS link loss) in `GoalState` / `alive()` error reporting, with an explicit operator-approved recovery path instead of silently retrying.
-  - *Done when:* Tested against simulated protective-stop / fault states in both `SimRobot` and URSim without weakening fail-closed lockout.
-- **Explicit hardware safety guardrails & pre-flight gate.**
-  - *Scope:* Before lifting the DDS simulator-only lock (`domain 1`, `lo`), require explicit hardware opt-in flags, enforced conservative velocity/acceleration ceilings, workspace soft-limits, and mandatory pre-flight `conformance` verification.
-  - *Done when:* Running without explicit hardware acknowledgement still fails closed; pre-flight checks verify deadman, cancel hold, and limits at low speed before enabling model turns.
+### v0.4 (Completed in v0.4.0)
+- **Done:** Structured recoverable vs fatal fault semantics (`FaultKind`, monotonic 3-level Runner lockout, terminal-approved `recover` never waived by `--no-approval`, UR `safety_mode 3` mapping).
+- **Done:** Explicit hardware mode (`--hardware-ack`, `--hardware-limits` hard ceilings, mandatory terminal approval, `run_preflight` gate and `ExtRobot::check_heartbeat`).
 
-### v0.5 (Mid-term — first physical robot)
+### v0.5 (Next — first physical robot)
 - **First real-hardware bring-up (UR e-Series or Unitree G1-D).**
   - *UR path:* Connect `ur_rtde_driver.py` to a physical UR arm in Remote Control mode (capped at `≤ 0.1 m/s`), run `tests/ur_conformance.rs`, measure real `stopL` latency and drift, then run an approved interactive session.
   - *Unitree G1-D path:* Validate `rt/lowcmd` / `rt/lowstate` and teleimager ZMQ on physical hardware, recalibrate real camera extrinsics, and run vision-guided pick with human interrupt.
@@ -126,20 +106,14 @@ This roadmap tracks planned work after **v0.3.0** across five tracks: **Full-Dup
 
 ## 5. Hardware SDKs & Packs
 
-**Baseline (`v0.3.0`):** Generic `Driver` trait (`src/driver.rs`) with two integration paths — native Rust FFI (Unitree CycloneDDS) and stdio JSONL v1 (`src/ext.rs`, `tools/drivers/fake_arm.py`, `tools/drivers/ur_rtde_driver.py`) — and one reference pack (`src/pack/g1d_supermarket`).
+**Baseline (`v0.4.0`):** Generic `Driver` trait (`src/driver.rs`) with two integration paths — native Rust FFI (Unitree CycloneDDS) and stdio JSONL v1 (`src/ext.rs`, `tools/drivers/fake_arm.py`, `tools/drivers/ur_rtde_driver.py`, plus Python/Rust starter templates and `efferent conformance` CLI) — and two official packs (`src/pack/g1d_supermarket`, `src/pack/ur_arm` with optional tool-DO gripper support).
 
-### v0.4 (Next)
-- **Second official pack: `src/pack/ur_arm` + `--pack` CLI selection.**
-  - *Scope:* Add `move_j` (joint-space motion), `home`, relative Cartesian offset moves, UR workspace/reach checks, tool schemas and system prompt for single-arm UR manipulation, plus `--pack g1d|ur` in `efferent run`.
-  - *Done when:* `efferent run --pack ur --robot ext --driver-cmd '...ur_rtde_driver.py...'` passes `Pack::check_driver` and executes multi-step interrupted tasks on URSim; `--pack g1d` continues to reject UR upfront.
-- **Optional UR gripper peripheral support.**
-  - *Scope:* Add optional gripper flags to `ur_rtde_driver.py` (e.g. Tool Digital IO or Robotiq 2F-85) that dynamically append `grip` to `hello.capabilities.commands` only when configured.
-  - *Done when:* Driver exposes `move_ee` alone by default and `move_ee` + `grip` when a gripper is enabled, verified by conformance and unit tests.
-- **`efferent conformance` CLI subcommand & driver starter templates.**
-  - *Scope:* Expose `src/conformance.rs` as `efferent conformance --driver-cmd '<cmd>'` so external SDK authors can self-test any stdio driver against the exact runtime invariants, accompanied by minimal Python and Rust starter templates under `tools/drivers/`.
-  - *Done when:* Running `efferent conformance --driver-cmd 'python3 tools/drivers/fake_arm.py'` exits 0 and prints a structured pass/skip report; a deliberately broken driver exits non-zero.
+### v0.4 (Completed in v0.4.0)
+- **Done:** Second official pack `src/pack/ur_arm` + `--pack g1d|ur` selector + `move_j`/`stopJ` in `ur_rtde_driver.py`.
+- **Done:** Opt-in UR tool digital output gripper (`--gripper tool-do`), dynamically exposed in `hello.capabilities.commands` and `ur_arm`.
+- **Done:** `efferent conformance --driver-cmd` CLI subcommand + standalone Python and Rust starter drivers.
 
-### v0.5 (Mid-term)
+### v0.5 (Next)
 - **Second industrial / research arm SDK.**
   - *Scope:* Integrate a second real arm family — e.g. Franka Research 3 / Panda (`libfranka` via native Rust FFI for 1 kHz real-time impedance/torque interrupts) or Kinova / xArm / Piper — chosen by whichever physical hardware is available for verification.
   - *Done when:* Passes `efferent conformance` (including real-time hold and fault checks) with measured latency numbers documented under `docs/`.
@@ -153,24 +127,23 @@ This roadmap tracks planned work after **v0.3.0** across five tracks: **Full-Dup
 
 ---
 
-## Recommended v0.4 Focus
+## Recommended v0.5 Focus
 
-To maximise leverage before opening v0.5:
-1. **`src/pack/ur_arm` + `--pack` selector + moving `hold`/`resume`/`say` schemas into core** — turns URSim from a driver conformance target into a full model-driven second robot family.
-2. **`efferent conformance` CLI + URSim interrupt benchmark** — gives external hardware authors a self-test command and establishes dual-robot evaluation.
-3. **Structured fault/recovery semantics + either Realtime Speech (with AEC) or MuJoCo / first real-hardware bring-up**, depending on hardware access.
+To maximise leverage before opening v0.6:
+1. **MuJoCo physics + offscreen camera driver & ROS 2 generic bridge** — adds open-source contact physics without GPU requirements and standard ROS 2 integration with zero core changes.
+2. **Fault-handling & offline WAV speech interrupt benchmarks** — scores 100% lockout enforcement, model response honesty, and end-to-end speech onset-to-hold latency reproducibly.
+3. **Realtime speech model + live-mic AEC, Isaac `redirect @ lift` wrist-jump root cause, and first real-hardware bring-up** (UR e-Series or Unitree G1-D with DDS gain ramp and launcher decoupling).
 
 ---
 
 ## For Contributors
 
 Good self-contained areas that do **not** require a GPU or physical robot (everything can be developed and tested on `--robot sim`, `fake_arm.py`, or CPU-only URSim Docker):
-- `efferent conformance` CLI subcommand + external driver starter templates (`src/main.rs`, `src/conformance.rs`, `tools/drivers/`).
-- `src/pack/ur_arm` + moving `hold`/`resume`/`say` tool schemas into core (`src/pack/`, `src/session.rs`).
-- Second `Model` driver (`src/model.rs`, `src/cli.rs`).
-- Paraphrase & negative-control utterances in `efferent-eval` (`src/eval/`).
-- Configurable scenes for `SimRobot` (`src/sim/`).
-- MuJoCo or ROS 2 stdio JSONL external driver (`tools/drivers/`).
+- MuJoCo or ROS 2 stdio JSONL external drivers (`tools/drivers/`).
+- Fault-handling model & runtime benchmark (`src/eval/`).
+- Offline WAV speech interrupt benchmark & acoustic echo cancellation (`src/speech/`).
+- Realtime speech model driver (`src/model.rs`, `src/speech/`).
+- DDS real-hardware bring-up helpers (gain ramp on takeover, launcher-free perception path in `src/dds/`).
 
 Before opening a pull request:
 1. Read [docs/architecture.md](architecture.md) and open an issue to align on scope before adding any new trait method or protocol field.

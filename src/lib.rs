@@ -1,23 +1,31 @@
 //! Efferent: a runtime between AI models and robots where every motion can be
 //! interrupted.
 //!
-//! v0.3 (simulation only; not run on real hardware):
+//! v0.4 (simulation only; not run on real hardware):
 //! - Capability-driven [`driver::Driver`] contract decoupled from robot-specific
-//!   types, with a backend-independent [`conformance`] suite and a pack
-//!   boundary ([`pack::Pack`], with the G1-D supermarket reference pack in
-//!   [`pack::g1d_supermarket`]).
-//! - One OpenAI-compatible chat driver ([`model::Chat`]); no realtime speech
-//!   model driver yet.
-//! - Four simulation driver backends: built-in deterministic simulator
-//!   ([`sim::SimRobot`]), `unitree_sim_isaaclab` launcher over loopback HTTP
-//!   ([`robot::IsaacLauncher`], default), Unitree DDS ([`dds`], optional
-//!   feature `dds`, domain 1 on `lo` only, no collision avoidance, with camera
+//!   types, with a backend-independent [`conformance`] suite (`efferent
+//!   conformance` CLI plus starter drivers), core-owned `resume`/`hold`/`say`/
+//!   `recover` control tools, and a pack boundary ([`pack::Pack`], with
+//!   [`pack::g1d_supermarket`] and [`pack::ur_arm`] selected via `--pack`).
+//! - Two model drivers: OpenAI-compatible chat completions ([`model::Chat`])
+//!   and the Anthropic Messages API ([`model::Messages`], tested against a
+//!   loopback mock); no realtime speech model driver yet.
+//! - Four simulation driver backends: configurable built-in deterministic
+//!   simulator ([`sim::SimRobot`], with G1-D and UR presets),
+//!   `unitree_sim_isaaclab` launcher over loopback HTTP
+//!   ([`robot::IsaacLauncher`], default; 5 passed, 1 skipped on conformance),
+//!   Unitree DDS ([`dds`], optional feature `dds`, 6/6 on conformance; domain 1
+//!   on `lo` unless `--hardware-ack` enables speed/acceleration/workspace
+//!   guardrails and the pre-flight gate, no collision avoidance, with camera
 //!   frames from the launcher or [`teleimager`]), and stdio JSONL external
-//!   drivers ([`ext::ExtRobot`], verified on URSim for single-arm linear moves).
+//!   drivers ([`ext::ExtRobot`], verified on URSim for `move_ee`, `move_j`,
+//!   deadman stops, optional tool-DO gripper, and a 12-trial interrupt matrix).
 //! - Preemptible [`skill`] plans with `resume` for commands declared resumable,
-//!   terminal [`approval`] codes, camera-based object localisation
+//!   structured recoverable vs fatal fault lockout with terminal [`approval`]
+//!   codes for `recover` and motions, camera-based object localisation
 //!   ([`seeing`], [`vision`]), optional offline Chinese `speech` (feature
-//!   `speech`), and the `efferent-eval` interruption harness ([`eval`]).
+//!   `speech`), and the pack-generic `efferent-eval` interruption harness
+//!   ([`eval`], with bilingual paraphrase and negative-control suites).
 
 pub mod approval;
 pub mod base;

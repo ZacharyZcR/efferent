@@ -4,7 +4,7 @@ Efferent aims to be a minimal agent runner for physical systems that is not tied
 
 Simulation is meant to be a **first-class backend** on the same contract as real hardware and industrial SDKs: the same session, runner, skills, approval checks and interruption evaluation (`efferent-eval`) should run against a simulator or a real backend by changing configuration. Today only simulators have run—Unitree G1-D (Isaac Sim, Unitree DDS, built-in simulator) and Universal Robots e-Series (URSim and a simplified single-arm model in the built-in simulator)—and Efferent has not run on real hardware.
 
-> **Design rule:** Abstractions follow the second real user, never imagined hardware. Every section below marks what is **Implemented** today (`v0.3`) versus **Planned**.
+> **Design rule:** Abstractions follow the second real user, never imagined hardware. Every section below marks what is **Implemented** today (`v0.4`) versus **Planned**.
 
 ---
 
@@ -190,9 +190,10 @@ The pack is a crate-internal module, not a separate crate; its extraction change
 1. **Done: extract reference pack (`src/pack/g1d_supermarket`)** — move G1-D supermarket skills, prompt and tool definitions behind a pack boundary inside the crate; all existing tests pass unchanged.
 2. **Done: built-in deterministic simulator + driver conformance suite** — conformance tests and a scripted `efferent-eval` run on every CI push in about a minute.
 3. **Done: stdio JSONL external driver protocol + URSim driver** — `src/stdio.rs`, `src/ext.rs`, `tools/drivers/fake_arm.py`, `tools/drivers/ur_rtde_driver.py` and `docs/ur.md` prove a second robot family and industrial protocol end-to-end on URSim (including deadman timeout and confirmed `stopL`).
-4. **Done: generalise the driver contract (`src/driver.rs`)** — replaced the G1-D-typed `Robot` trait with `Driver` (`capabilities`, `start`, `goal`, `cancel_goal`, `observe`, `alive`, default `locate`), upgraded stdio JSONL v1 in-place, added `Pack::check_driver` and driver-declared conformance `ProbeSpec` with `hold_pos` JSON Pointer, and removed all G1-D identifiers from core (`runner.rs`, `skill.rs`, `conformance.rs`, `driver.rs`).
+4. **Done (`v0.3.0`): generalise the driver contract (`src/driver.rs`)** — replaced the G1-D-typed `Robot` trait with `Driver` (`capabilities`, `start`, `goal`, `cancel_goal`, `observe`, `alive`, default `locate`), upgraded stdio JSONL v1 in-place, added `Pack::check_driver` and driver-declared conformance `ProbeSpec` with `hold_pos` JSON Pointer, and removed all G1-D identifiers from core (`runner.rs`, `skill.rs`, `conformance.rs`, `driver.rs`).
+5. **Done (`v0.4.0`): second pack, second model, hardware guardrails and full backend conformance** — moved `resume`/`hold`/`say`/`recover` control tools into core, added `src/pack/ur_arm` (`--pack g1d|ur`), `move_j` and optional tool-DO gripper in `ur_rtde_driver.py`, `efferent conformance` CLI + Python/Rust starter drivers, the Anthropic Messages API driver (`--provider anthropic`), configurable `--robot sim` scenes, structured recoverable vs fatal fault lockout with terminal-approved `recover`, `--hardware-ack` DDS speed/acceleration/workspace guardrails and `run_preflight`, pack-generic `efferent-eval` (bilingual/negative suites and URSim 12/12 scripted benchmark), and opt-in Isaac Sim 6.2 conformance runs for `IsaacLauncher` (5 passed, 1 skipped) and `DdsRobot` (6 passed).
 
-For planned work after `v0.3.0` across all five tracks (Full-Duplex Runtime, Simulation, Benchmark, Sim2Real, and Hardware SDKs & Packs) and contributor-ready tasks, see [roadmap.md](roadmap.md).
+For planned work after `v0.4.0` across all five tracks (Full-Duplex Runtime, Simulation, Benchmark, Sim2Real, and Hardware SDKs & Packs) and contributor-ready tasks, see [roadmap.md](roadmap.md).
 
 ---
 
