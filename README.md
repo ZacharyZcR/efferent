@@ -135,6 +135,18 @@ Use `--key auth:<entry>`, `--key env:<VAR>` or `--key none` (default for `openai
 </details>
 
 <details>
+<summary>Use the Anthropic Messages API</summary>
+
+```sh
+export ANTHROPIC_API_KEY=...
+./target/release/efferent run --launcher http://127.0.0.1:18090 --provider anthropic
+```
+
+The defaults are `--base-url https://api.anthropic.com` (`/v1/messages` is appended), `--model claude-opus-5-5` and `--key env:ANTHROPIC_API_KEY`; `--key` overrides the key source as for the other providers. The key goes in the `x-api-key` header. `--extra` may set fields such as `max_tokens` (default 16000) or `output_config`, but not `model`, `messages`, `tools`, `stream` or `system`. The driver sends `anthropic-version: 2026-10-21`, which rejects `temperature`, `top_p` and `top_k`.
+
+</details>
+
+<details>
 <summary>Replay offline Chinese speech</summary>
 
 ```sh
@@ -156,7 +168,7 @@ The download is about 420 MB and SHA-256 checked. This replay also disables appr
 | --- | --- |
 | Core & session | Rust v0.3, one crate. Jobs, cancellation, hold and progress over a generic `Driver` contract (`src/driver.rs`, capability-driven commands/observations, no G1-D types in core). G1-D supermarket tools, prompt, skills and eval scenarios sit behind a pack boundary (`src/pack/g1d_supermarket`, `--pack g1d`, default); a single-arm UR pack (`src/pack/ur_arm`, `--pack ur`) adds absolute, relative and joint-space moves with its own workspace checks. Core owns the `resume`/`hold`/`say` tools; `Pack::check_driver` verifies driver capabilities before a session starts. |
 | Skills | Preemptible pick, reach, home (keeps gripper state), grip, and drive (base, simulation only); `resume` continues interrupted tasks whose remaining commands declare `resumable: true`. |
-| AI driver | One OpenAI-compatible chat driver implements the Model trait. Tested in simulation with DeepSeek V4.1 Flash and self-hosted Qwen4-35B-A3B (vLLM) in scripted demos and the interrupt evaluation. Session tests use a scripted model. No realtime speech model driver yet. |
+| AI driver | Two drivers implement the Model trait: OpenAI-compatible chat completions and the Anthropic Messages API (`--provider anthropic`, tested against a loopback mock only). The chat driver is tested in simulation with DeepSeek V4.1 Flash and self-hosted Qwen4-35B-A3B (vLLM) in scripted demos and the interrupt evaluation. Session tests use a scripted model. No realtime speech model driver yet. |
 | Isaac launcher | Default `Driver` backend since v0.1. HTTP over loopback with an allowlist of tools. |
 | Built-in simulator (`--robot sim`) | Deterministic, pure Rust, no GPU. Kinematic arms with speed limits, grippers that carry an object grasped within range, and a base with command delay and braking from G1-D measurements. Fault injection for tests: refused cancel, lost robot, unreadable goal status. It does not model contact physics or joints, and has no cameras, so it cannot test vision or grasp dynamics. It checks runtime behaviour, not how well a skill works on a robot. |
 | Driver conformance | `src/conformance.rs` runs the same checks against any `Driver`, auto-trimmed from `capabilities.probe` (and `probe.hold_pos` JSON Pointer for post-cancel drift, explicitly reporting skipped checks when omitted): unknown goals and undeclared commands fail closed; cancel returns only after hold is confirmed and drift stays < 2 mm; a busy or braking robot refuses conflicting starts; cancel by ID leaves other goals alone; an unconfirmed cancel blocks all motion; a lost robot gets no further commands. Run in `cargo test` against the built-in simulator, the simulator with injected faults, a test fake, and the Python reference external driver; also ran directly against URSim (`tests/ur_conformance.rs`, ignored by default: 4 passed, 2 auto-skipped). Not yet run against the Isaac launcher or DDS. |

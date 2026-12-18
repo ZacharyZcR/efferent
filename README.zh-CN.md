@@ -135,6 +135,18 @@ cargo build --release
 </details>
 
 <details>
+<summary>使用 Anthropic Messages API</summary>
+
+```sh
+export ANTHROPIC_API_KEY=...
+./target/release/efferent run --launcher http://127.0.0.1:18090 --provider anthropic
+```
+
+默认 `--base-url https://api.anthropic.com`（后接 `/v1/messages`）、`--model claude-opus-5-5`、`--key env:ANTHROPIC_API_KEY`；和其他 provider 一样可用 `--key` 改密钥来源。密钥放在 `x-api-key` 请求头。`--extra` 可设置 `max_tokens`（默认 16000）、`output_config` 等字段，但不能设置 `model`、`messages`、`tools`、`stream`、`system`。驱动发送 `anthropic-version: 2026-10-21`，该版本不接受 `temperature`、`top_p`、`top_k`。
+
+</details>
+
+<details>
 <summary>重放离线中文语音</summary>
 
 ```sh
@@ -156,7 +168,7 @@ cargo build --release --features speech
 | --- | --- |
 | 核心与会话 | Rust v0.3，单个 crate，含任务、取消、保持和进度回报，基于通用 `Driver` 契约（`src/driver.rs`，按能力声明命令与观测，核心不含 G1-D 类型）。G1-D 超市场景的工具、提示词、技能和评测场景放在场景包边界之后（`src/pack/g1d_supermarket`），会话启动前由 `Pack::check_driver` 校验驱动能力。 |
 | 技能 | pick、reach、home（保持夹爪现状）、grip 与 drive（底盘，仅限仿真）均可抢占；剩余步骤对应命令声明了 `resumable: true` 时支持 `resume` 从断点继续。 |
-| AI 驱动 | Model trait 有一个兼容 OpenAI 的 chat 驱动，已在仿真剧本和打断评测中测过 DeepSeek V4.1 Flash 与自部署的 Qwen4-35B-A3B（vLLM）。会话测试用脚本化模型。尚无实时语音模型驱动。 |
+| AI 驱动 | Model trait 有两个驱动：兼容 OpenAI 的 chat completions 和 Anthropic Messages API（`--provider anthropic`，目前只对本机 mock 测过）。chat 驱动已在仿真剧本和打断评测中测过 DeepSeek V4.1 Flash 与自部署的 Qwen4-35B-A3B（vLLM）。会话测试用脚本化模型。尚无实时语音模型驱动。 |
 | Isaac launcher | v0.1 起的默认 `Driver` 后端。HTTP 只连本机，工具使用白名单。 |
 | 内置仿真（`--robot sim`） | 确定性，纯 Rust，不要 GPU。运动学手臂带速度上限；夹爪能带走抓取范围内的物体；底盘的命令延迟和刹车取自 G1-D 实测。测试可注入故障：拒绝取消、机器人失联、目标状态读不到。不模拟接触物理和关节，没有相机，所以测不了视觉和抓取动力学。它检验的是运行时行为，不是技能在机器人上的效果。 |
 | 驱动一致性测试 | `src/conformance.rs` 对任意 `Driver` 跑同一组检查，并按 `capabilities.probe` 自动裁剪（停后漂移按 `probe.hold_pos` JSON Pointer 读取，未声明则显式记为跳过）：未知目标、未声明命令或读不到状态均按失败处理；取消要等保持确认后才返回且 1 s 漂移 < 2 mm；机器人忙或在刹车时拒绝冲突的启动；按 ID 取消不影响别的目标；取消未确认时锁住所有动作；机器人失联后不再发任何命令。在 `cargo test` 里对内置仿真、注入故障的内置仿真、测试 fake 以及 Python 参考外部驱动跑过；也在 URSim 上直接跑过（`tests/ur_conformance.rs`，默认忽略：4 项通过、2 项自动跳过）；还没对 Isaac launcher 或 DDS 跑过。 |

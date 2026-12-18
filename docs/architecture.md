@@ -34,7 +34,7 @@ Person (text / offline speech)
 
 | Layer | Responsibility | Status |
 | --- | --- | --- |
-| **Model** (`src/model.rs`) | Turns conversation + tool schema into one assistant reply; dropping the future abandons the turn. Currently one OpenAI-compatible chat driver (`Chat`). Realtime speech and VLA drivers are future additions; no placeholder shape is reserved in the trait until one is actually built. | Implemented (chat) / Planned (realtime, VLA) |
+| **Model** (`src/model.rs`) | Turns conversation + tool schema into one assistant reply; dropping the future abandons the turn. Two drivers: OpenAI-compatible chat completions (`Chat`) and the Anthropic Messages API (`Messages`, which converts the conversation at the wire and keeps each reply's content blocks so thinking blocks go back unchanged); `--provider` picks one. Realtime speech and VLA drivers are future additions; no placeholder shape is reserved in the trait until one is actually built. | Implemented (chat) / Planned (realtime, VLA) |
 | **Session** (`src/session.rs`, `src/approval.rs`) | Full-duplex loop over person input, model turns and runner events; parses and validates an entire tool batch before running any call; gates every motion behind `/dev/tty` approval unless `--no-approval` is set. | Implemented |
 | **Pack** (`src/pack/`) | Robot- and task-specific tool schemas, system prompt, workspace bounds, skill recipes and eval scenarios. Two packs: the G1-D supermarket reference pack (`src/pack/g1d_supermarket`, `--pack g1d`, default) and a single-arm UR e-Series pack (`src/pack/ur_arm`, `--pack ur`); the core reaches them only through the `Pack` trait (including `Pack::check_driver` before a session starts). `src/skill.rs` holds only generic `Action::{Command, Snap, Locate}`, `Step` and `Plan`. | Implemented (two packs) |
 | **Runner** (`src/runner.rs`) | Runs at most one preemptible background job at a time. Owns epochs, cancel-by-id, tail serialisation, `blocked` lockout on unconfirmed stops or robot loss, `paused`/`resume` state (driven by `CommandSpec.resumable`), result collection (`CommandSpec.result_key`), and JSONL event reporting. | Implemented |
@@ -48,7 +48,7 @@ Person (text / offline speech)
 These are hard runtime assertions, not guidelines. Tests and the conformance suite verify them directly.
 
 ### Session, model and credentials (Implemented)
-- **Whole-batch validation:** If any tool call in a model reply is malformed, unknown, has unknown fields, includes more than one motion, or combines `hold` with a motion, **nothing in that reply runs**. Truncated (`finish_reason` other than `stop` / `tool_calls`) or errored replies are rejected as a whole.
+- **Whole-batch validation:** If any tool call in a model reply is malformed, unknown, has unknown fields, includes more than one motion, or combines `hold` with a motion, **nothing in that reply runs**. Truncated (`finish_reason` other than `stop` / `tool_calls`; Anthropic `stop_reason` other than `end_turn` / `tool_use` / `stop_sequence`) or errored replies are rejected as a whole.
 - **Epoch isolation:** Any new person utterance or voice onset increments the epoch and aborts the in-flight model turn. Nothing requested in an older epoch can start.
 - **Human-only approval:** Every motion requires a fresh 4-digit code typed on the controlling terminal (`/dev/tty`), after draining pre-typed input. Pipes, stdin, scripts and the model cannot approve. Without a TTY every motion is refused unless `--no-approval` is explicitly passed.
 - **Credential boundaries:** API keys and credential headers (`Authorization`, `X-Api-Key`, `*-token`, etc.) are sent only over HTTPS or loopback HTTP, never logged, and loopback model endpoints bypass environment proxies.
@@ -128,7 +128,7 @@ First industrial integration (Implemented on URSim, `docs/ur.md`): **Universal R
 | --- | --- |
 | Full-duplex `Session`, `Runner`, `Approver`, JSONL `Log` | Robot-specific tool schemas (`pick`, `reach`, `home`, `grip`, `drive`) |
 | Batch parsing, epoch isolation, cancel/hold/blocked/resume state machine | System prompt (`system.md`) and task instructions |
-| Model driver trait and OpenAI-compatible `Chat` driver | Multi-step skill recipes, workspace bounds (`WORKSPACE`), object geometry |
+| Model driver trait, OpenAI-compatible `Chat` and Anthropic `Messages` drivers | Multi-step skill recipes, workspace bounds (`WORKSPACE`), object geometry |
 | Generic evaluation harness and driver conformance suite | Task-specific eval scenarios, reset hooks and success predicates |
 | Control tool schemas and parsing (`resume`, `hold`, `say`; `pack::tools` appends them to every pack's table) | Robot-specific wording of what `resume` and `hold` do (`Pack::resume_description`, `Pack::hold_description`) |
 

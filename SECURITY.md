@@ -18,12 +18,12 @@ The descriptions below match the current implementation in `src/`.
 
 ### Model API (`src/model.rs`, `src/session.rs`)
 
-When running a session, Efferent sends HTTP `POST` requests to `<base_url>/chat/completions` (default: `https://api.deepseek.com/chat/completions`, or whatever `--base-url` is configured with `--provider openai`).
+When running a session, Efferent sends HTTP `POST` requests to `<base_url>/chat/completions` (default: `https://api.deepseek.com/chat/completions`, or whatever `--base-url` is configured with `--provider openai`), or with `--provider anthropic` to `<base_url>/v1/messages` (default: `https://api.anthropic.com/v1/messages`) with the key in `x-api-key`.
 
 Each request may include:
 
 - The system prompt (`src/system.md`) and tool definitions.
-- Conversation messages: typed text, script lines, or locally transcribed speech text; prior model replies (including configured kept fields such as `reasoning_content` for DeepSeek); and runtime job/interrupt status notes.
+- Conversation messages: typed text, script lines, or locally transcribed speech text; prior model replies (including configured kept fields such as `reasoning_content` for DeepSeek, and the reply's content blocks, thinking blocks included, for Anthropic); and runtime job/interrupt status notes.
 - Scene and robot data returned by tools: object names and base-frame positions from `find` (`scene_get_objects`), and end-effector/lift/waist state from `state` (`get_ee_pose` or DDS state).
 - Camera images: base64-encoded JPEG frames (`head`, `left_wrist`, or `right_wrist`) attached whenever the model calls `look`.
 
@@ -31,7 +31,8 @@ Transport safeguards:
 
 - HTTP redirects are disabled (`reqwest::redirect::Policy::none()`).
 - Requests carrying an API key are refused over plain `http://` unless the host is loopback (`localhost`, `127.0.0.1`, or `[::1]`). Remote endpoints with a key require `https://`.
-- Model replies that are truncated (`finish_reason` other than `stop` or `tool_calls`) or contain an error object are rejected as a whole so none of their tool calls run.
+- Requests to loopback model endpoints bypass environment proxies (`no_proxy()`).
+- Model replies that are truncated (`finish_reason` other than `stop` or `tool_calls`; for Anthropic, `stop_reason` other than `end_turn`, `tool_use` or `stop_sequence`), contain an error object, or carry a malformed `tool_use` block are rejected as a whole so none of their tool calls run.
 
 ### Simulator launcher (`src/robot.rs`, `src/eval/reset.rs`)
 
