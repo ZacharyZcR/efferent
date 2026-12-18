@@ -33,7 +33,7 @@ async fn presets_pass_their_pack_and_driver_checks() {
     for (scene, ur) in [(SimScene::supermarket(), false), (SimScene::ur5e(), true)] {
         let sim = Arc::new(SimRobot::with_scene(Clock::manual(), scene));
         let caps = sim.capabilities();
-        assert_eq!(UrArm.check_driver(caps).is_ok(), ur);
+        assert_eq!(UrArm::for_driver(caps).check_driver(caps).is_ok(), ur);
         assert_eq!(G1dSupermarket.check_driver(caps).is_ok(), !ur);
         if !ur {
             assert_eq!(caps, SimRobot::new().capabilities());
@@ -262,7 +262,9 @@ async fn ur_session_runs_demo_and_rejects_out_of_reach() {
 
 async fn run_session() {
     let sim = Arc::new(SimRobot::with_scene(Clock::manual(), SimScene::ur5e()));
-    UrArm.check_driver(sim.capabilities()).unwrap();
+    UrArm::for_driver(sim.capabilities())
+        .check_driver(sim.capabilities())
+        .unwrap();
     let home = state(&sim).await;
     let (events_tx, events_rx) = mpsc::unbounded_channel();
     let runner = Arc::new(Runner::new(sim.clone(), events_tx));
@@ -271,7 +273,7 @@ async fn run_session() {
         sim.clone(),
         runner.clone(),
         DemoModel,
-        UrArm,
+        UrArm::for_driver(sim.capabilities()),
         Approver::Off,
         log,
     ));
