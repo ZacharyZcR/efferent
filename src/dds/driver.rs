@@ -33,7 +33,7 @@ use crate::base::{self, Cmd, Leg, Odom, Stall};
 use crate::driver::{Capabilities, Observation, parse_field};
 use crate::kin::Pose;
 use crate::log::Log;
-use crate::robot::{Arm, Camera, GoalState, IsaacLauncher, Robot, SceneObject, g1d_capabilities};
+use crate::robot::{Arm, Camera, GoalState, IsaacLauncher, SceneObject, g1d_capabilities};
 use crate::teleimager::Teleimager;
 use crate::vision::Snapshot;
 
@@ -1200,7 +1200,7 @@ fn fast_loop(
 
 const POLL: Duration = Duration::from_millis(5);
 
-impl Robot for DdsRobot {
+impl DdsRobot {
     async fn move_ee(&self, arm: Arm, pos: [f64; 3], quat_xyzw: [f64; 4]) -> Result<String, Error> {
         self.wait_for_brake("move_ee").await?;
         // IK takes well under a millisecond for a reachable pose (G1-D URDF), so it runs under the lock.
@@ -1298,54 +1298,54 @@ impl crate::driver::Driver for DdsRobot {
                 let arm: Arm = parse_field(&args, command, "arm")?;
                 let pos: [f64; 3] = parse_field(&args, command, "pos")?;
                 let quat: [f64; 4] = parse_field(&args, command, "quat_xyzw")?;
-                Robot::move_ee(self, arm, pos, quat).await
+                self.move_ee(arm, pos, quat).await
             }
             "grip" => {
                 let arm: Arm = parse_field(&args, command, "arm")?;
                 let close: bool = parse_field(&args, command, "close")?;
-                Robot::grip(self, arm, close).await
+                self.grip(arm, close).await
             }
             "drive" => {
                 let forward_m: f64 = parse_field(&args, command, "forward_m")?;
                 let turn_rad: f64 = parse_field(&args, command, "turn_rad")?;
-                Robot::drive(self, forward_m, turn_rad).await
+                self.drive(forward_m, turn_rad).await
             }
             other => Err(Error::new(format!("unsupported command: {other}"))),
         }
     }
 
     async fn goal(&self, id: &str, wait: Duration) -> Result<GoalState, Error> {
-        Robot::goal(self, id, wait).await
+        self.goal(id, wait).await
     }
 
     async fn cancel_goal(&self, id: &str) -> Result<String, Error> {
-        Robot::cancel_goal(self, id).await
+        self.cancel_goal(id).await
     }
 
     async fn observe(&self, what: &str, args: Value) -> Result<Observation, Error> {
         match what {
-            "state" => Ok(Observation::Json(Robot::state(self).await?)),
+            "state" => Ok(Observation::Json(self.state().await?)),
             "find" => {
                 let query: String = parse_field(&args, "find", "query")?;
-                let objs = Robot::find(self, &query).await?;
+                let objs = self.find(&query).await?;
                 Ok(Observation::Json(serde_json::to_value(objs).map_err(
                     |e| Error::new(format!("find: serialize objects: {e}")),
                 )?))
             }
             "image" => {
                 let camera: Camera = parse_field(&args, "image", "camera")?;
-                Ok(Observation::Bytes(Robot::image(self, camera).await?))
+                Ok(Observation::Bytes(self.image(camera).await?))
             }
             "snap" => {
                 let camera: Camera = parse_field(&args, "snap", "camera")?;
-                Ok(Observation::Snapshot(Robot::snap(self, camera).await?))
+                Ok(Observation::Snapshot(self.snap(camera).await?))
             }
             other => Err(Error::new(format!("dds: unsupported observation: {other}"))),
         }
     }
 
     async fn alive(&self) -> Result<(), Error> {
-        Robot::alive(self).await
+        self.alive().await
     }
 }
 

@@ -12,14 +12,13 @@
 //!   without pushing images through JSON.
 
 use std::future::Future;
-use std::sync::Arc;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::Error;
-use crate::robot::{Arm, Camera, GoalState, Robot};
+use crate::robot::GoalState;
 use crate::vision::Snapshot;
 
 /// Read-only payload returned by [`Driver::observe`].
@@ -90,7 +89,7 @@ pub struct ProbeSpec {
     #[serde(default)]
     pub brakes: bool,
     /// JSON Pointer into the JSON returned by `observe("state", {})` pointing
-    /// to the `[x, y, z]` TCP position [m] of the actuator moved by `start`
+    /// to the `[x, y, z]` TCP position (metres) of the actuator moved by `start`
     /// (for example `"/left/pos"` or `"/tcp/pos"`). When present, conformance
     /// verifies post-cancel hold drift and fails if the pointer is missing;
     /// when absent, the drift check is recorded as `Skipped`.
@@ -172,36 +171,6 @@ pub trait Driver: Send + Sync + 'static {
     }
 }
 
-/// Thin transitional adapter exposing any legacy [`Robot`] as a [`Driver`].
-/// Removed once all backends implement [`Driver`] directly.
-pub struct LegacyRobotAdapter<R> {
-    robot: Arc<R>,
-    caps: Capabilities,
-}
-
-impl<R: Robot> LegacyRobotAdapter<R> {
-    pub fn new(robot: Arc<R>, caps: Capabilities) -> Self {
-        Self { robot, caps }
-    }
-
-    pub fn g1d(robot: Arc<R>, driver: impl Into<String>, brakes: bool) -> Self {
-        let mut observations = vec!["state".into(), "find".into()];
-        if robot.sees() {
-            observations.push("image".into());
-            observations.push("snap".into());
-            observations.push("locate".into());
-        }
-        Self {
-            robot,
-            caps: crate::robot::g1d_capabilities(driver, observations, brakes),
-        }
-    }
-
-    pub fn inner(&self) -> &Arc<R> {
-        &self.robot
-    }
-}
-
 pub(crate) fn parse_field<T: serde::de::DeserializeOwned>(
     args: &Value,
     cmd: &str,
@@ -214,77 +183,10 @@ pub(crate) fn parse_field<T: serde::de::DeserializeOwned>(
         .map_err(|_| Error::new(format!("{cmd}: invalid field `{field}`")))
 }
 
-impl<R: Robot> Driver for LegacyRobotAdapter<R> {
-    fn capabilities(&self) -> &Capabilities {
-        &self.caps
-    }
-
-    async fn start(&self, command: &str, args: Value) -> Result<String, Error> {
-        if !self.caps.supports_command(command) {
-            return Err(Error::new(format!("unsupported command: {command}")));
-        }
-        match command {
-            "move_ee" => {
-                let arm: Arm = parse_field(&args, command, "arm")?;
-                let pos: [f64; 3] = parse_field(&args, command, "pos")?;
-                let quat: [f64; 4] = parse_field(&args, command, "quat_xyzw")?;
-                self.robot.move_ee(arm, pos, quat).await
-            }
-            "grip" => {
-                let arm: Arm = parse_field(&args, command, "arm")?;
-                let close: bool = parse_field(&args, command, "close")?;
-                self.robot.grip(arm, close).await
-            }
-            "drive" => {
-                let forward_m: f64 = parse_field(&args, command, "forward_m")?;
-                let turn_rad: f64 = parse_field(&args, command, "turn_rad")?;
-                self.robot.drive(forward_m, turn_rad).await
-            }
-            other => Err(Error::new(format!("unsupported command: {other}"))),
-        }
-    }
-
-    async fn goal(&self, id: &str, wait: Duration) -> Result<GoalState, Error> {
-        self.robot.goal(id, wait).await
-    }
-
-    async fn cancel_goal(&self, id: &str) -> Result<String, Error> {
-        self.robot.cancel_goal(id).await
-    }
-
-    async fn observe(&self, what: &str, args: Value) -> Result<Observation, Error> {
-        match what {
-            "state" => Ok(Observation::Json(self.robot.state().await?)),
-            "find" => {
-                let query: String = parse_field(&args, "find", "query")?;
-                let objs = self.robot.find(&query).await?;
-                Ok(Observation::Json(serde_json::to_value(objs).map_err(
-                    |e| Error::new(format!("find: serialize objects: {e}")),
-                )?))
-            }
-            "image" => {
-                let camera: Camera = parse_field(&args, "image", "camera")?;
-                Ok(Observation::Bytes(self.robot.image(camera).await?))
-            }
-            "snap" => {
-                let camera: Camera = parse_field(&args, "snap", "camera")?;
-                Ok(Observation::Snapshot(self.robot.snap(camera).await?))
-            }
-            other => Err(Error::new(format!("unsupported observation: {other}"))),
-        }
-    }
-
-    async fn alive(&self) -> Result<(), Error> {
-        self.robot.alive().await
-    }
-
-    async fn locate(&self, object: &str, snaps: &[Snapshot]) -> Result<[f64; 3], Error> {
-        self.robot.locate(object, snaps).await
-    }
-}
-
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use super::*;
     use crate::sim::{Clock, Faults, SimRobot, supermarket_objects};
     use serde_json::json;
@@ -345,11 +247,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn legacy_adapter_dispatches_and_fails_closed_on_bad_calls() {
+    async fn sim_driver_dispatches_and_fails_closed_on_bad_calls() {
         let sim = Arc::new(SimRobot::with_clock(Clock::manual(), supermarket_objects()));
-        let drv = LegacyRobotAdapter::g1d(sim.clone(), "sim", true);
+        let drv: &SimRobot = &sim;
 
-        drv.alive().await.unwrap();
+        Driver::alive(drv).await.unwrap();
 
         // Observations: state & find succeed; unsupported fails closed.
         let st = drv
@@ -395,12 +297,12 @@ mod tests {
             .unwrap();
         sim.advance(Duration::from_millis(200));
         assert_eq!(
-            drv.goal(&id, Duration::ZERO).await.unwrap().status,
+            Driver::goal(drv, &id, Duration::ZERO).await.unwrap().status,
             "executing"
         );
-        assert_eq!(drv.cancel_goal(&id).await.unwrap(), "canceled");
+        assert_eq!(Driver::cancel_goal(drv, &id).await.unwrap(), "canceled");
         assert_eq!(
-            drv.goal(&id, Duration::ZERO).await.unwrap().status,
+            Driver::goal(drv, &id, Duration::ZERO).await.unwrap().status,
             "canceled"
         );
 
@@ -411,7 +313,10 @@ mod tests {
             .unwrap();
         sim.advance(Duration::from_secs(2));
         assert_eq!(
-            drv.goal(&gid, Duration::ZERO).await.unwrap().status,
+            Driver::goal(drv, &gid, Duration::ZERO)
+                .await
+                .unwrap()
+                .status,
             "succeeded"
         );
 
@@ -420,7 +325,7 @@ mod tests {
             .await
             .unwrap();
         sim.advance(Duration::from_millis(300));
-        assert_eq!(drv.cancel_goal(&did).await.unwrap(), "canceled");
+        assert_eq!(Driver::cancel_goal(drv, &did).await.unwrap(), "canceled");
         assert!(
             drv.start(
                 "move_ee",
@@ -439,6 +344,6 @@ mod tests {
             lost: true,
             ..Default::default()
         });
-        assert!(drv.alive().await.is_err());
+        assert!(Driver::alive(drv).await.is_err());
     }
 }

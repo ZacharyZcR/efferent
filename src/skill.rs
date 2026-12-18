@@ -9,27 +9,10 @@ use serde::Serialize;
 use serde_json::{Value, json};
 
 use crate::Error;
-use crate::base;
-use crate::robot::Arm;
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
 #[serde(tag = "do", rename_all = "snake_case")]
 pub enum Action {
-    /// Move one arm's TCP; the other arm holds.
-    Move {
-        arm: Arm,
-        pos: [f64; 3],
-        quat_xyzw: [f64; 4],
-    },
-    /// Open or close one gripper.
-    Grip { arm: Arm, close: bool },
-    /// Turn the base in place, then drive straight (negative: backwards). The arms hold.
-    Drive { forward_m: f64, turn_rad: f64 },
-    /// Take a frame with its camera geometry; kept for the next `Locate`.
-    Snap { camera: String },
-    /// Find `object` in the frames taken since the last `Locate`; the plan's remaining steps are then made
-    /// again from where it is, and checked as a whole before anything moves.
-    Locate { object: String },
     /// Generic driver command `(command, args)`.
     Command {
         command: String,
@@ -37,6 +20,11 @@ pub enum Action {
         #[serde(skip)]
         description: String,
     },
+    /// Take a frame with its camera geometry; kept for the next `Locate`.
+    Snap { camera: String },
+    /// Find `object` in the frames taken since the last `Locate`; the plan's remaining steps are then made
+    /// again from where it is, and checked as a whole before anything moves.
+    Locate { object: String },
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -59,9 +47,6 @@ impl Step {
     pub fn command_name(&self) -> Option<&str> {
         match &self.action {
             Action::Command { command, .. } => Some(command.as_str()),
-            Action::Move { .. } => Some("move_ee"),
-            Action::Grip { .. } => Some("grip"),
-            Action::Drive { .. } => Some("drive"),
             Action::Snap { .. } | Action::Locate { .. } => None,
         }
     }
@@ -70,50 +55,26 @@ impl Step {
     pub fn command_call(&self) -> Option<(&str, Value)> {
         match &self.action {
             Action::Command { command, args, .. } => Some((command.as_str(), args.clone())),
-            Action::Move {
-                arm,
-                pos,
-                quat_xyzw,
-            } => Some((
-                "move_ee",
-                json!({ "arm": arm, "pos": pos, "quat_xyzw": quat_xyzw }),
-            )),
-            Action::Grip { arm, close } => Some(("grip", json!({ "arm": arm, "close": close }))),
-            Action::Drive {
-                forward_m,
-                turn_rad,
-            } => Some((
-                "drive",
-                json!({ "forward_m": forward_m, "turn_rad": turn_rad }),
-            )),
             Action::Snap { .. } | Action::Locate { .. } => None,
         }
     }
 
     /// Key inside `GoalState::pos_err_mm` to inspect when `contact_ok_mm` is set.
     pub fn contact_error_key(&self) -> Option<&str> {
-        if let Some(key) = self.contact_err_key.as_deref() {
-            return Some(key);
-        }
-        match &self.action {
-            Action::Move { arm, .. } => Some(arm.name()),
-            _ => None,
-        }
+        self.contact_err_key.as_deref()
     }
 }
 
 type Replan = Arc<dyn Fn([f64; 3]) -> Result<Plan, Error> + Send + Sync>;
 
-/// A validated plan. The only way to get one is [`Plan::new`] or [`Plan::in_workspace`],
-/// so the runner never sees a plan that failed validation.
+/// A validated plan. The only way to get one is [`Plan::new`], so the runner
+/// never sees a plan that failed structural validation.
 #[derive(Clone, Serialize)]
 pub struct Plan {
     kind: &'static str,
     steps: Vec<Step>,
-    /// What the skill resolved (object, arm, ...), reported with the result.
+    /// What the skill resolved (object, target, ...), reported with the result.
     info: Value,
-    #[serde(skip)]
-    workspace: Option<[(f64, f64); 3]>,
     #[serde(skip)]
     next: Option<Replan>,
 }
@@ -124,7 +85,6 @@ impl fmt::Debug for Plan {
             .field("kind", &self.kind)
             .field("steps", &self.steps)
             .field("info", &self.info)
-            .field("workspace", &self.workspace)
             .field("has_next", &self.next.is_some())
             .finish()
     }
@@ -136,32 +96,13 @@ const MAX_CONTACT_OK_MM: f64 = 15.0;
 
 impl Plan {
     pub fn new(kind: &'static str, steps: Vec<Step>, info: Value) -> Result<Plan, Error> {
-        Self::checked(kind, steps, info, None)
-    }
-
-    pub fn in_workspace(
-        kind: &'static str,
-        steps: Vec<Step>,
-        info: Value,
-        workspace: [(f64, f64); 3],
-    ) -> Result<Plan, Error> {
-        Self::checked(kind, steps, info, Some(workspace))
-    }
-
-    fn checked(
-        kind: &'static str,
-        steps: Vec<Step>,
-        info: Value,
-        workspace: Option<[(f64, f64); 3]>,
-    ) -> Result<Plan, Error> {
         if steps.is_empty() || steps.len() > MAX_STEPS {
             return Err(Error::new(format!(
                 "{kind}: a plan has 1 to {MAX_STEPS} steps"
             )));
         }
         for step in &steps {
-            check(step, workspace)
-                .map_err(|why| Error::new(format!("{kind}, step {}: {why}", step.phase)))?;
+            check(step).map_err(|why| Error::new(format!("{kind}, step {}: {why}", step.phase)))?;
         }
         let locates = steps
             .iter()
@@ -179,7 +120,6 @@ impl Plan {
             kind,
             steps,
             info,
-            workspace,
             next: None,
         })
     }
@@ -214,7 +154,7 @@ impl Plan {
             obj.insert("resumed_from".into(), json!(job));
             obj.insert("from_phase".into(), json!(remaining[0].phase));
         }
-        let mut plan = Self::checked(self.kind, remaining, info, self.workspace)?;
+        let mut plan = Self::new(self.kind, remaining, info)?;
         plan.next = self.next.clone();
         Ok(plan)
     }
@@ -247,42 +187,6 @@ impl Plan {
         let mut out = format!("{} {}\n", self.kind, self.info);
         for s in &self.steps {
             let line = match &s.action {
-                Action::Move { arm, pos, .. } => {
-                    format!(
-                        "{:<9} move {} arm to [{:.3}, {:.3}, {:.3}]",
-                        s.phase,
-                        arm.name(),
-                        pos[0],
-                        pos[1],
-                        pos[2]
-                    )
-                }
-                Action::Grip { arm, close } => {
-                    format!(
-                        "{:<9} {} {} gripper",
-                        s.phase,
-                        if *close { "close" } else { "open" },
-                        arm.name()
-                    )
-                }
-                Action::Drive {
-                    forward_m,
-                    turn_rad,
-                } => format!(
-                    "{:<9} turn the base {:.1} deg, then drive {:.3} m",
-                    s.phase,
-                    turn_rad.to_degrees(),
-                    forward_m
-                ),
-                Action::Snap { camera } => {
-                    format!("{:<9} picture with the {camera} camera", s.phase)
-                }
-                Action::Locate { object } => {
-                    format!(
-                        "{:<9} find the {object} in them; the rest is planned from there",
-                        s.phase
-                    )
-                }
                 Action::Command {
                     command,
                     args,
@@ -294,6 +198,15 @@ impl Plan {
                         format!("{:<9} {description}", s.phase)
                     }
                 }
+                Action::Snap { camera } => {
+                    format!("{:<9} picture with the {camera} camera", s.phase)
+                }
+                Action::Locate { object } => {
+                    format!(
+                        "{:<9} find the {object} in them; the rest is planned from there",
+                        s.phase
+                    )
+                }
             };
             out += &format!("  {line}\n");
         }
@@ -301,69 +214,29 @@ impl Plan {
     }
 }
 
-fn check(step: &Step, workspace: Option<[(f64, f64); 3]>) -> Result<(), String> {
-    if let Action::Command { command, args, .. } = &step.action {
-        if command.trim().is_empty() {
-            return Err("command name is empty".into());
-        }
-        if !args.is_object() {
-            return Err("command args must be a JSON object".into());
-        }
-        if let Some(mm) = step.contact_ok_mm
-            && !(0.0..=MAX_CONTACT_OK_MM).contains(&mm)
-        {
-            return Err(format!(
-                "contact_ok_mm {mm} is outside [0, {MAX_CONTACT_OK_MM}]"
-            ));
-        }
-        if let Some(bounds) = workspace
-            && let Some(pos_val) = args.get("pos")
-            && let Ok(pos) = serde_json::from_value::<[f64; 3]>(pos_val.clone())
-        {
-            for (axis, (v, (lo, hi))) in pos.iter().zip(bounds).enumerate() {
-                if !(lo..=hi).contains(v) {
-                    return Err(format!(
-                        "{}={v} is outside [{lo}, {hi}]",
-                        ["x", "y", "z"][axis]
-                    ));
-                }
+fn check(step: &Step) -> Result<(), String> {
+    match &step.action {
+        Action::Command { command, args, .. } => {
+            if command.trim().is_empty() {
+                return Err("command name is empty".into());
             }
-        }
-        return Ok(());
-    }
-    let (pos, quat_xyzw) = match &step.action {
-        Action::Move { pos, quat_xyzw, .. } => (pos, quat_xyzw),
-        _ if step.contact_ok_mm.is_some() => {
-            return Err("only a motion can stop short on contact".into());
-        }
-        Action::Drive {
-            forward_m,
-            turn_rad,
-        } => return base::check(*forward_m, *turn_rad),
-        _ => return Ok(()),
-    };
-    if let Some(mm) = step.contact_ok_mm
-        && !(0.0..=MAX_CONTACT_OK_MM).contains(&mm)
-    {
-        return Err(format!(
-            "contact_ok_mm {mm} is outside [0, {MAX_CONTACT_OK_MM}]"
-        ));
-    }
-    if let Some(bounds) = workspace {
-        for (axis, (v, (lo, hi))) in pos.iter().zip(bounds).enumerate() {
-            if !(lo..=hi).contains(v) {
+            if !args.is_object() {
+                return Err("command args must be a JSON object".into());
+            }
+            if let Some(mm) = step.contact_ok_mm
+                && !(0.0..=MAX_CONTACT_OK_MM).contains(&mm)
+            {
                 return Err(format!(
-                    "{}={v} is outside [{lo}, {hi}]",
-                    ["x", "y", "z"][axis]
+                    "contact_ok_mm {mm} is outside [0, {MAX_CONTACT_OK_MM}]"
                 ));
             }
+            Ok(())
         }
-    } else if pos.iter().any(|v| !v.is_finite()) {
-        return Err("position is not finite".into());
+        Action::Snap { .. } | Action::Locate { .. } => {
+            if step.contact_ok_mm.is_some() {
+                return Err("only a motion can stop short on contact".into());
+            }
+            Ok(())
+        }
     }
-    let norm = quat_xyzw.iter().map(|q| q * q).sum::<f64>().sqrt();
-    if (norm - 1.0).abs() >= 0.02 || norm.is_nan() {
-        return Err(format!("quaternion norm {norm} is not 1"));
-    }
-    Ok(())
 }

@@ -824,7 +824,7 @@ pub(crate) mod tests {
     use super::*;
     use crate::driver::{Capabilities, CommandSpec, Observation, parse_field};
     use crate::pack::g1d_supermarket::skills as skill;
-    use crate::robot::{Arm, Camera, GoalState, Robot, SceneObject, g1d_capabilities};
+    use crate::robot::{Arm, Camera, GoalState, SceneObject, g1d_capabilities};
     use tokio::sync::Semaphore;
 
     fn fake_default_caps() -> Capabilities {
@@ -960,7 +960,7 @@ pub(crate) mod tests {
         }
     }
 
-    impl Robot for Fake {
+    impl Fake {
         async fn move_ee(&self, arm: Arm, pos: [f64; 3], _q: [f64; 4]) -> Result<String, Error> {
             self.reachable(Some("move_ee"))?;
             if self.drive_executing() {
@@ -1152,54 +1152,54 @@ pub(crate) mod tests {
                     let arm: Arm = parse_field(&args, command, "arm")?;
                     let pos: [f64; 3] = parse_field(&args, command, "pos")?;
                     let quat: [f64; 4] = parse_field(&args, command, "quat_xyzw")?;
-                    Robot::move_ee(self, arm, pos, quat).await
+                    self.move_ee(arm, pos, quat).await
                 }
                 "grip" => {
                     let arm: Arm = parse_field(&args, command, "arm")?;
                     let close: bool = parse_field(&args, command, "close")?;
-                    Robot::grip(self, arm, close).await
+                    self.grip(arm, close).await
                 }
                 "drive" => {
                     let forward_m: f64 = parse_field(&args, command, "forward_m")?;
                     let turn_rad: f64 = parse_field(&args, command, "turn_rad")?;
-                    Robot::drive(self, forward_m, turn_rad).await
+                    self.drive(forward_m, turn_rad).await
                 }
                 other => Err(Error::new(format!("unsupported command: {other}"))),
             }
         }
 
         async fn goal(&self, id: &str, wait: Duration) -> Result<GoalState, Error> {
-            Robot::goal(self, id, wait).await
+            self.goal(id, wait).await
         }
 
         async fn cancel_goal(&self, id: &str) -> Result<String, Error> {
-            Robot::cancel_goal(self, id).await
+            self.cancel_goal(id).await
         }
 
         async fn observe(&self, what: &str, args: Value) -> Result<Observation, Error> {
             match what {
-                "state" => Ok(Observation::Json(Robot::state(self).await?)),
+                "state" => Ok(Observation::Json(self.state().await?)),
                 "find" => {
                     let query: String = parse_field(&args, "find", "query")?;
-                    let objs = Robot::find(self, &query).await?;
+                    let objs = self.find(&query).await?;
                     Ok(Observation::Json(serde_json::to_value(objs).map_err(
                         |e| Error::new(format!("find: serialize objects: {e}")),
                     )?))
                 }
                 "image" => {
                     let camera: Camera = parse_field(&args, "image", "camera")?;
-                    Ok(Observation::Bytes(Robot::image(self, camera).await?))
+                    Ok(Observation::Bytes(self.image(camera).await?))
                 }
                 "snap" => {
                     let camera: Camera = parse_field(&args, "snap", "camera")?;
-                    Ok(Observation::Snapshot(Robot::snap(self, camera).await?))
+                    Ok(Observation::Snapshot(self.snap(camera).await?))
                 }
                 other => Err(Error::new(format!("unsupported observation: {other}"))),
             }
         }
 
         async fn alive(&self) -> Result<(), Error> {
-            Robot::alive(self).await
+            self.alive().await
         }
 
         async fn locate(
@@ -1207,7 +1207,7 @@ pub(crate) mod tests {
             object: &str,
             snaps: &[crate::vision::Snapshot],
         ) -> Result<[f64; 3], Error> {
-            Robot::locate(self, object, snaps).await
+            self.locate(object, snaps).await
         }
     }
 
@@ -1759,26 +1759,33 @@ pub(crate) mod tests {
 
     /// A grasp descent (marked contact_ok_mm 15) and a close.
     fn descent(contact_ok_mm: Option<f64>) -> Plan {
-        let mut grasp = skill::Step {
+        let grasp = skill::Step {
             phase: "grasp",
-            action: Action::Move {
-                arm: Arm::Left,
-                pos: [0.43, 0.13, 0.706],
-                quat_xyzw: [0.0, 0.5736, 0.0, 0.8192],
+            action: Action::Command {
+                command: "move_ee".into(),
+                args: json!({
+                    "arm": Arm::Left,
+                    "pos": [0.43, 0.13, 0.706],
+                    "quat_xyzw": [0.0, 0.5736, 0.0, 0.8192],
+                }),
+                description: "move left arm".into(),
             },
             contact_ok_mm,
-            contact_err_key: None,
+            contact_err_key: Some("left".into()),
         };
         let close = skill::Step {
             phase: "close",
-            action: Action::Grip {
-                arm: Arm::Left,
-                close: true,
+            action: Action::Command {
+                command: "grip".into(),
+                args: json!({
+                    "arm": Arm::Left,
+                    "close": true,
+                }),
+                description: "close left gripper".into(),
             },
             contact_ok_mm: None,
             contact_err_key: None,
         };
-        grasp.contact_ok_mm = contact_ok_mm;
         Plan::new("pick", vec![grasp, close], json!({})).unwrap()
     }
 

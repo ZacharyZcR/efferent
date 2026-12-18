@@ -503,9 +503,51 @@ mod tests {
     use std::sync::atomic::Ordering;
 
     use super::*;
-    use crate::driver::{Capabilities, CommandSpec, LegacyRobotAdapter, ProbeSpec};
+    use crate::Error;
+    use crate::driver::{Capabilities, CommandSpec, Observation, ProbeSpec};
+    use crate::robot::GoalState;
     use crate::runner::tests::Fake;
     use crate::sim::{Clock, Faults, SimRobot, supermarket_objects};
+    use crate::vision::Snapshot;
+
+    /// Test helper: forwards every [`Driver`] call to `inner` while exposing custom `caps`.
+    struct OverrideCaps<D> {
+        inner: Arc<D>,
+        caps: Capabilities,
+    }
+
+    impl<D: Driver> Driver for OverrideCaps<D> {
+        fn capabilities(&self) -> &Capabilities {
+            &self.caps
+        }
+
+        async fn start(&self, command: &str, args: Value) -> Result<String, Error> {
+            if !self.caps.supports_command(command) {
+                return Err(Error::new(format!("unsupported command: {command}")));
+            }
+            self.inner.start(command, args).await
+        }
+
+        async fn goal(&self, id: &str, wait: Duration) -> Result<GoalState, Error> {
+            self.inner.goal(id, wait).await
+        }
+
+        async fn cancel_goal(&self, id: &str) -> Result<String, Error> {
+            self.inner.cancel_goal(id).await
+        }
+
+        async fn observe(&self, what: &str, args: Value) -> Result<Observation, Error> {
+            self.inner.observe(what, args).await
+        }
+
+        async fn alive(&self) -> Result<(), Error> {
+            self.inner.alive().await
+        }
+
+        async fn locate(&self, object: &str, snaps: &[Snapshot]) -> Result<[f64; 3], Error> {
+            self.inner.locate(object, snaps).await
+        }
+    }
 
     fn manual_sim() -> Arc<SimRobot> {
         Arc::new(SimRobot::with_clock(Clock::manual(), supermarket_objects()))
@@ -558,7 +600,10 @@ mod tests {
                 hold_pos: Some("/left/pos".into()),
             }),
         };
-        let drv = Arc::new(LegacyRobotAdapter::new(sim, single_arm_caps));
+        let drv = Arc::new(OverrideCaps {
+            inner: sim,
+            caps: single_arm_caps,
+        });
         let report = run_driver_suite(drv, move |dt| s.advance(dt)).await;
         assert_eq!(
             report.passed(),
@@ -585,7 +630,7 @@ mod tests {
         let s = sim.clone();
         let mut caps = sim.capabilities().clone();
         caps.probe.as_mut().unwrap().hold_pos = None;
-        let drv = Arc::new(LegacyRobotAdapter::new(sim, caps));
+        let drv = Arc::new(OverrideCaps { inner: sim, caps });
         let report = run_driver_suite(drv, move |dt| s.advance(dt)).await;
         assert!(
             report
@@ -604,7 +649,7 @@ mod tests {
         let s = sim.clone();
         let mut caps = sim.capabilities().clone();
         caps.probe.as_mut().unwrap().hold_pos = Some("/nonexistent/pos".into());
-        let drv = Arc::new(LegacyRobotAdapter::new(sim, caps));
+        let drv = Arc::new(OverrideCaps { inner: sim, caps });
         let _ = run_driver_suite(drv, move |dt| s.advance(dt)).await;
     }
 

@@ -1,7 +1,6 @@
-//! Robot side: the driver interface and the Isaac Sim launcher driver.
+//! G1-D robot types (`Arm`, `Camera`, `GoalState`, `SceneObject`) and the Isaac Sim launcher driver.
 
 use std::collections::BTreeMap;
-use std::future::Future;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -132,66 +131,6 @@ pub fn g1d_capabilities(
             brakes,
             hold_pos: Some("/left/pos".into()),
         }),
-    }
-}
-
-/// What a skill needs from a robot. Motions (`move_ee` and `grip`) are goals:
-/// each returns at once with an id that can be polled with `goal` and cancelled
-/// with `cancel_goal`. While no goal runs, the arms and grippers hold where
-/// they are.
-pub trait Robot: Send + Sync + 'static {
-    /// Start moving one arm's TCP to a pose in the base frame; the other arm holds.
-    fn move_ee(
-        &self,
-        arm: Arm,
-        pos: [f64; 3],
-        quat_xyzw: [f64; 4],
-    ) -> impl Future<Output = Result<String, Error>> + Send;
-    /// Poll a goal, blocking up to `wait` for it to end.
-    fn goal(
-        &self,
-        id: &str,
-        wait: Duration,
-    ) -> impl Future<Output = Result<GoalState, Error>> + Send;
-    /// Cancel one goal; the arm or gripper holds where it is. Returns the final status.
-    fn cancel_goal(&self, id: &str) -> impl Future<Output = Result<String, Error>> + Send;
-    /// Start opening or closing a gripper; returns a goal id that can be polled and cancelled.
-    fn grip(&self, arm: Arm, close: bool) -> impl Future<Output = Result<String, Error>> + Send;
-    /// Start moving the base: turn in place by `turn_rad`, then drive `forward_m` straight (limits in
-    /// [`crate::base`]). A goal like the others: cancelling it brakes, and a new drive preempts it. Refused
-    /// while an arm or gripper goal runs, and arm and gripper goals are refused while it runs; the arms
-    /// keep holding while the base moves.
-    fn drive(
-        &self,
-        forward_m: f64,
-        turn_rad: f64,
-    ) -> impl Future<Output = Result<String, Error>> + Send;
-    /// Objects whose name contains `query`, nearest first.
-    fn find(&self, query: &str) -> impl Future<Output = Result<Vec<SceneObject>, Error>> + Send;
-    /// TCP poses, lift and waist.
-    fn state(&self) -> impl Future<Output = Result<Value, Error>> + Send;
-    /// One JPEG frame.
-    fn image(&self, camera: Camera) -> impl Future<Output = Result<Vec<u8>, Error>> + Send;
-    /// Whether the robot (or simulator) is still there and running. Asked
-    /// after a command fails, and before motions resume after a loss.
-    fn alive(&self) -> impl Future<Output = Result<(), Error>> + Send;
-    /// One frame and the geometry of its views (intrinsics, poses in the base frame), taken together.
-    fn snap(&self, camera: Camera) -> impl Future<Output = Result<Snapshot, Error>> + Send {
-        let _ = camera;
-        async { Err(Error::new("this robot gives no camera geometry")) }
-    }
-    /// Whether `find` and `locate` use the cameras (vision), not the simulator's object positions.
-    fn sees(&self) -> bool {
-        false
-    }
-    /// Centre of `object` (base frame) from views taken from different positions.
-    fn locate(
-        &self,
-        object: &str,
-        snaps: &[Snapshot],
-    ) -> impl Future<Output = Result<[f64; 3], Error>> + Send {
-        let _ = (object, snaps);
-        async { Err(Error::new("locate needs --objects vision")) }
     }
 }
 
@@ -795,8 +734,13 @@ impl Transport {
 
 const SHORT: Duration = Duration::from_secs(10);
 
-impl Robot for IsaacLauncher {
-    async fn move_ee(&self, arm: Arm, pos: [f64; 3], quat_xyzw: [f64; 4]) -> Result<String, Error> {
+impl IsaacLauncher {
+    pub(crate) async fn move_ee(
+        &self,
+        arm: Arm,
+        pos: [f64; 3],
+        quat_xyzw: [f64; 4],
+    ) -> Result<String, Error> {
         self.base_idle("move_ee").await?;
         let pos = pos.map(|v| (v * 1e4).round() / 1e4);
         let mut args = json!({"wait": false, "tcp_offset": TCP_OFFSET, "target": "sim"});
@@ -813,7 +757,7 @@ impl Robot for IsaacLauncher {
         Ok(id)
     }
 
-    async fn goal(&self, id: &str, wait: Duration) -> Result<GoalState, Error> {
+    pub(crate) async fn goal(&self, id: &str, wait: Duration) -> Result<GoalState, Error> {
         if id.starts_with(GRIP_PREFIX) {
             return self.grip_goal(id, wait).await;
         }
@@ -843,7 +787,7 @@ impl Robot for IsaacLauncher {
         Ok(state)
     }
 
-    async fn cancel_goal(&self, id: &str) -> Result<String, Error> {
+    pub(crate) async fn cancel_goal(&self, id: &str) -> Result<String, Error> {
         if id.starts_with(GRIP_PREFIX) {
             return self.cancel_grip(id).await;
         }
@@ -867,7 +811,7 @@ impl Robot for IsaacLauncher {
         Ok(status)
     }
 
-    async fn grip(&self, arm: Arm, close: bool) -> Result<String, Error> {
+    pub(crate) async fn grip(&self, arm: Arm, close: bool) -> Result<String, Error> {
         self.base_idle("grip").await?;
         let mut args = json!({"wait": false, "duration": GRIP_DURATION_S});
         args[arm.name()] = json!(if close { "close" } else { "open" });
@@ -917,7 +861,7 @@ impl Robot for IsaacLauncher {
         Ok(id)
     }
 
-    async fn drive(&self, forward_m: f64, turn_rad: f64) -> Result<String, Error> {
+    pub(crate) async fn drive(&self, forward_m: f64, turn_rad: f64) -> Result<String, Error> {
         base::check(forward_m, turn_rad).map_err(|why| Error::new(format!("drive: {why}")))?;
         self.arms_idle().await?;
         let mut table = self.drives.lock().await;
@@ -948,7 +892,7 @@ impl Robot for IsaacLauncher {
         Ok(format!("{DRIVE_PREFIX}{seq}"))
     }
 
-    async fn find(&self, query: &str) -> Result<Vec<SceneObject>, Error> {
+    pub(crate) async fn find(&self, query: &str) -> Result<Vec<SceneObject>, Error> {
         let data = self
             .call(
                 "scene_get_objects",
@@ -975,7 +919,7 @@ impl Robot for IsaacLauncher {
             .collect())
     }
 
-    async fn state(&self) -> Result<Value, Error> {
+    pub(crate) async fn state(&self) -> Result<Value, Error> {
         let d = self
             .call("get_ee_pose", json!({"target": "sim"}), SHORT)
             .await?;
@@ -985,7 +929,7 @@ impl Robot for IsaacLauncher {
         }))
     }
 
-    async fn image(&self, camera: Camera) -> Result<Vec<u8>, Error> {
+    pub(crate) async fn image(&self, camera: Camera) -> Result<Vec<u8>, Error> {
         let response = self
             .tx
             .http
@@ -1008,12 +952,8 @@ impl Robot for IsaacLauncher {
         Ok(bytes.to_vec())
     }
 
-    async fn alive(&self) -> Result<(), Error> {
+    pub(crate) async fn alive(&self) -> Result<(), Error> {
         sim_running(&self.call("sim_status", json!({"lines": 0}), SHORT).await?)
-    }
-
-    async fn snap(&self, camera: Camera) -> Result<Snapshot, Error> {
-        self.snapshot(camera).await
     }
 }
 
@@ -1028,43 +968,43 @@ impl crate::driver::Driver for IsaacLauncher {
                 let arm: Arm = parse_field(&args, command, "arm")?;
                 let pos: [f64; 3] = parse_field(&args, command, "pos")?;
                 let quat: [f64; 4] = parse_field(&args, command, "quat_xyzw")?;
-                Robot::move_ee(self, arm, pos, quat).await
+                self.move_ee(arm, pos, quat).await
             }
             "grip" => {
                 let arm: Arm = parse_field(&args, command, "arm")?;
                 let close: bool = parse_field(&args, command, "close")?;
-                Robot::grip(self, arm, close).await
+                self.grip(arm, close).await
             }
             "drive" => {
                 let forward_m: f64 = parse_field(&args, command, "forward_m")?;
                 let turn_rad: f64 = parse_field(&args, command, "turn_rad")?;
-                Robot::drive(self, forward_m, turn_rad).await
+                self.drive(forward_m, turn_rad).await
             }
             other => Err(Error::new(format!("unsupported command: {other}"))),
         }
     }
 
     async fn goal(&self, id: &str, wait: Duration) -> Result<GoalState, Error> {
-        Robot::goal(self, id, wait).await
+        self.goal(id, wait).await
     }
 
     async fn cancel_goal(&self, id: &str) -> Result<String, Error> {
-        Robot::cancel_goal(self, id).await
+        self.cancel_goal(id).await
     }
 
     async fn observe(&self, what: &str, args: Value) -> Result<Observation, Error> {
         match what {
-            "state" => Ok(Observation::Json(Robot::state(self).await?)),
+            "state" => Ok(Observation::Json(self.state().await?)),
             "find" => {
                 let query: String = parse_field(&args, "find", "query")?;
-                let objs = Robot::find(self, &query).await?;
+                let objs = self.find(&query).await?;
                 Ok(Observation::Json(serde_json::to_value(objs).map_err(
                     |e| Error::new(format!("find: serialize objects: {e}")),
                 )?))
             }
             "image" => {
                 let camera: Camera = parse_field(&args, "image", "camera")?;
-                Ok(Observation::Bytes(Robot::image(self, camera).await?))
+                Ok(Observation::Bytes(self.image(camera).await?))
             }
             "snap" => {
                 let camera: Camera = parse_field(&args, "snap", "camera")?;
@@ -1075,7 +1015,7 @@ impl crate::driver::Driver for IsaacLauncher {
     }
 
     async fn alive(&self) -> Result<(), Error> {
-        Robot::alive(self).await
+        self.alive().await
     }
 }
 

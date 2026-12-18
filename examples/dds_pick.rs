@@ -12,12 +12,14 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use efferent::dds::{CameraCalib, open_simulator};
+use efferent::driver::Driver;
 use efferent::log::Log;
 use efferent::pack::g1d_supermarket::skills::{self as skill, Plan};
-use efferent::robot::{Arm, Robot};
+use efferent::robot::{Arm, SceneObject};
 use efferent::runner::{Event, Runner};
 use efferent::seeing::Seeing;
 use efferent::vision::{self, ProcessDetector};
+use serde_json::json;
 use tokio::sync::mpsc;
 
 #[tokio::main(flavor = "current_thread")]
@@ -84,12 +86,17 @@ async fn main() -> Result<(), String> {
     }
 }
 
-async fn run<R: Robot + 'static>(
-    robot: Arc<R>,
+async fn run<D: Driver + 'static>(
+    robot: Arc<D>,
     object: Option<String>,
     cancel_after: Option<f64>,
 ) -> Result<(), String> {
-    println!("state: {}", robot.state().await.map_err(|e| e.to_string())?);
+    let state = robot
+        .observe("state", json!({}))
+        .await
+        .and_then(|o| o.into_json())
+        .map_err(|e| e.to_string())?;
+    println!("state: {state}");
     let (tx, mut rx) = mpsc::unbounded_channel();
     let runner = Runner::new(robot.clone(), tx);
 
@@ -129,8 +136,10 @@ async fn run<R: Robot + 'static>(
                     println!("[{:7.2}] {e:?}", t0.elapsed().as_secs_f64());
                     if let (Event::Progress { status, .. }, Some(object)) = (&e, &object)
                         && status == "started"
-                        && !robot.sees()
-                        && let Ok(found) = robot.find(object).await
+                        && !robot.capabilities().supports_observation("locate")
+                        && let Ok(obs) = robot.observe("find", json!({"query": object})).await
+                        && let Ok(val) = obs.into_json()
+                        && let Ok(found) = serde_json::from_value::<Vec<SceneObject>>(val)
                     {
                         let near: Vec<_> = found
                             .iter()
@@ -155,6 +164,11 @@ async fn run<R: Robot + 'static>(
             }
         }
     }
-    println!("state: {}", robot.state().await.map_err(|e| e.to_string())?);
+    let state = robot
+        .observe("state", json!({}))
+        .await
+        .and_then(|o| o.into_json())
+        .map_err(|e| e.to_string())?;
+    println!("state: {state}");
     Ok(())
 }

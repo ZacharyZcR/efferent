@@ -184,7 +184,7 @@ impl Model for ScriptedModel {
 /// `reset_sim`: nothing a model or a session does may rewind the world, and
 /// on a real robot there is no such thing. The evaluator needs the same start
 /// for every trial, so it gets its own client here, which can call exactly
-/// one launcher tool, `reset_sim`. It is not a `Robot` and is never handed to
+/// one launcher tool, `reset_sim`. It is not a `Driver` and is never handed to
 /// a session or a runner; only the `efferent-eval` binary builds one.
 pub mod reset {
     use std::sync::atomic::{AtomicU32, Ordering};
@@ -271,7 +271,6 @@ pub mod reset {
         plan.steps()
             .iter()
             .find_map(|s| match &s.action {
-                Action::Move { pos, .. } => Some(*pos),
                 Action::Command { command, args, .. } if command == "move_ee" => {
                     serde_json::from_value(args["pos"].clone()).ok()
                 }
@@ -331,7 +330,7 @@ pub mod reset {
         Ok(())
     }
 
-    /// TCP position of one arm from `Robot::state`.
+    /// TCP position of one arm from `Driver::observe("state", {})`.
     pub fn tcp(state: &Value, arm: Arm) -> Result<[f64; 3], Error> {
         serde_json::from_value(state[arm.name()]["pos"].clone())
             .map_err(|_| Error::new("state has no TCP position"))

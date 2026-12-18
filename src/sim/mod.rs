@@ -1,6 +1,6 @@
 //! Built-in deterministic simulator backend (`--robot sim`).
 //!
-//! Pure Rust, no GPU, no extra dependencies. Implements [`Robot`] with simple
+//! Pure Rust, no GPU, no extra dependencies. Implements [`crate::driver::Driver`] with simple
 //! kinematic arms, rate-limited grippers that carry objects grasped within range,
 //! a delayed/braking mobile base driven by [`crate::base`], an injectable clock
 //! (wall time for CLI runs, manual stepping for deterministic tests), and fault
@@ -18,7 +18,7 @@ use crate::base::{self, Cmd, Leg, Odom, Stall};
 use crate::driver::{Capabilities, Observation, parse_field};
 use crate::kin::Pose;
 use crate::pack::g1d_supermarket::skills;
-use crate::robot::{Arm, Camera, GoalState, Robot, SceneObject, g1d_capabilities};
+use crate::robot::{Arm, GoalState, SceneObject, g1d_capabilities};
 
 /// Fixed integration step [s] so stepping 1.0 s once or 100 × 10 ms yields the same trajectory.
 const DT: f64 = 0.01;
@@ -581,7 +581,7 @@ impl World {
     }
 }
 
-/// Deterministic in-process simulator implementing [`Driver`].
+/// Deterministic in-process simulator implementing [`crate::driver::Driver`].
 pub struct SimRobot {
     clock: Clock,
     caps: Capabilities,
@@ -659,7 +659,7 @@ pub fn supermarket_objects() -> Vec<SimObject> {
     ]
 }
 
-impl Robot for SimRobot {
+impl SimRobot {
     async fn move_ee(&self, arm: Arm, pos: [f64; 3], quat_xyzw: [f64; 4]) -> Result<String, Error> {
         let mut w = self.synced();
         w.check_reachable(Some("move_ee"))?;
@@ -865,10 +865,6 @@ impl Robot for SimRobot {
         }))
     }
 
-    async fn image(&self, _camera: Camera) -> Result<Vec<u8>, Error> {
-        Err(Error::new("sim: the built-in simulator has no cameras"))
-    }
-
     async fn alive(&self) -> Result<(), Error> {
         let mut w = self.synced();
         w.check_reachable(None)
@@ -886,36 +882,36 @@ impl crate::driver::Driver for SimRobot {
                 let arm: Arm = parse_field(&args, command, "arm")?;
                 let pos: [f64; 3] = parse_field(&args, command, "pos")?;
                 let quat: [f64; 4] = parse_field(&args, command, "quat_xyzw")?;
-                Robot::move_ee(self, arm, pos, quat).await
+                self.move_ee(arm, pos, quat).await
             }
             "grip" => {
                 let arm: Arm = parse_field(&args, command, "arm")?;
                 let close: bool = parse_field(&args, command, "close")?;
-                Robot::grip(self, arm, close).await
+                self.grip(arm, close).await
             }
             "drive" => {
                 let forward_m: f64 = parse_field(&args, command, "forward_m")?;
                 let turn_rad: f64 = parse_field(&args, command, "turn_rad")?;
-                Robot::drive(self, forward_m, turn_rad).await
+                self.drive(forward_m, turn_rad).await
             }
             other => Err(Error::new(format!("unsupported command: {other}"))),
         }
     }
 
     async fn goal(&self, id: &str, wait: Duration) -> Result<GoalState, Error> {
-        Robot::goal(self, id, wait).await
+        self.goal(id, wait).await
     }
 
     async fn cancel_goal(&self, id: &str) -> Result<String, Error> {
-        Robot::cancel_goal(self, id).await
+        self.cancel_goal(id).await
     }
 
     async fn observe(&self, what: &str, args: Value) -> Result<Observation, Error> {
         match what {
-            "state" => Ok(Observation::Json(Robot::state(self).await?)),
+            "state" => Ok(Observation::Json(self.state().await?)),
             "find" => {
                 let query: String = parse_field(&args, "find", "query")?;
-                let objs = Robot::find(self, &query).await?;
+                let objs = self.find(&query).await?;
                 Ok(Observation::Json(serde_json::to_value(objs).map_err(
                     |e| Error::new(format!("find: serialize objects: {e}")),
                 )?))
@@ -925,7 +921,7 @@ impl crate::driver::Driver for SimRobot {
     }
 
     async fn alive(&self) -> Result<(), Error> {
-        Robot::alive(self).await
+        self.alive().await
     }
 }
 
