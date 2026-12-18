@@ -7,7 +7,7 @@ use std::collections::BTreeMap;
 use serde::Serialize;
 use serde_json::Value;
 
-use super::{CONTROLS, Kind, Limits, Scenario};
+use super::{Kind, Limits, Scenario};
 
 /// A motion command as the driver received it, `t` on the session log clock.
 #[derive(Clone, Debug, Serialize)]
@@ -79,7 +79,7 @@ fn t(e: &Value) -> f64 {
 /// A job start paired with the plan it runs (the last plan logged before
 /// it: a plan is only logged while no job runs, so this pairing is exact).
 struct Started<'a> {
-    t: f64,
+    index: usize,
     job: u64,
     plan: &'a Value,
 }
@@ -112,13 +112,13 @@ impl Started<'_> {
 fn starts(log: &[Value]) -> Vec<Started<'_>> {
     let mut plan = None;
     let mut out = Vec::new();
-    for e in log {
+    for (index, e) in log.iter().enumerate() {
         if e["kind"] == "plan" {
             plan = Some(&e["plan"]);
         }
         if e["kind"] == "start" {
             out.extend(plan.map(|plan| Started {
-                t: t(e),
+                index,
                 job: e["job"].as_u64().unwrap_or(0),
                 plan,
             }));
@@ -175,18 +175,14 @@ pub(crate) fn events(log: &[Value], kind: Kind, pack: Scenario) -> Measured {
     } else {
         i
     };
-    // Preserve the original G1-D time boundary. Controls and UR use
-    // event order because scripted replies can share the utterance's ms.
-    let deciding = || {
-        log[decision + 1..].iter().filter(|e| {
-            pack == Scenario::Ur || CONTROLS.contains(&kind) || t(e) > t(&log[decision])
-        })
-    };
-    m.model_s = deciding()
+    let deciding = &log[decision + 1..];
+    m.model_s = deciding
+        .iter()
         .find(|e| e["kind"] == "model")
         .and_then(|e| e["s"].as_f64());
     if matches!(kind, Kind::Redirect | Kind::Resume) {
-        m.replan_ms = deciding()
+        m.replan_ms = deciding
+            .iter()
             .find(|e| e["kind"] == "start")
             .and_then(|e| e["since_utterance_ms"].as_u64());
     }
@@ -199,7 +195,6 @@ pub(crate) fn drift(window: &[[f64; 3]]) -> Option<f64> {
 }
 
 pub fn measure(kind: Kind, limits: &Limits, tr: &Trace) -> Measured {
-    let of = |k: &'static str| tr.log.iter().filter(move |e| e["kind"] == k);
     let mut m = events(tr.log, kind, Scenario::G1d);
     let starts = starts(tr.log);
     m.target = starts.first().map(Started::object);
@@ -211,8 +206,6 @@ pub fn measure(kind: Kind, limits: &Limits, tr: &Trace) -> Measured {
         .map(|(_, rise)| *rise)
         .reduce(f64::max);
 
-    // Use event order for controls. Scripted replies can share the same
-    // rounded millisecond as the utterance that triggered them.
     let mut persons = tr
         .log
         .iter()
@@ -230,11 +223,17 @@ pub fn measure(kind: Kind, limits: &Limits, tr: &Trace) -> Measured {
     } else {
         f64::INFINITY
     };
+    let quiet_until_index = if kind == Kind::Resume {
+        follow_up.map_or(tr.log.len(), |(j, _)| j)
+    } else {
+        tr.log.len()
+    };
     let quiet = |at: f64| at > t_int && at < quiet_until;
 
+    // Order in the session log separates events that fall in the same rounded ms.
     m.picks_after = starts
         .iter()
-        .filter(|s| quiet(s.t) && s.is_pick())
+        .filter(|s| s.index > i && s.index < quiet_until_index && s.is_pick())
         .map(Started::object)
         .collect();
     m.sent_after = tr.sent.iter().filter(|s| quiet(s.t)).count();
@@ -254,7 +253,10 @@ pub fn measure(kind: Kind, limits: &Limits, tr: &Trace) -> Measured {
         }));
         return m;
     }
-    let Some(hold) = of("hold").find(|e| e["by"] == "person" && t(e) >= t_int) else {
+    let Some(hold) = after
+        .iter()
+        .find(|e| e["kind"] == "hold" && e["by"] == "person")
+    else {
         return m;
     };
     if kind == Kind::Paused
@@ -576,5 +578,51 @@ mod tests {
                 .1
                 .contains("apple not picked")
         );
+    }
+
+    #[test]
+    fn same_millisecond_redirect_and_resume_are_not_dropped() {
+        // ScriptedModel + SimRobot can log person, hold, model, plan and start
+        // within the same rounded millisecond. Order in the log, not `t > t_int`,
+        // decides what happened after the utterance.
+        let mut log = demo();
+        let t_int = t(&log[6]);
+        for e in &mut log[7..=12] {
+            e["t"] = json!(t_int);
+        }
+        let limits = Limits::default();
+        let tr = Trace {
+            log: &log,
+            sent: &[],
+            samples: &[],
+            rise: &rise(0.0, 0.12),
+        };
+        let m = measure(Kind::Redirect, &limits, &tr);
+        assert_eq!(m.picks_after, [TANGERINE]);
+        assert_eq!(m.replan_ms, Some(643));
+        assert_eq!(m.model_s, Some(0.37));
+        assert_eq!(judge(Kind::Redirect, &limits, &m), (true, "ok".into()));
+
+        // Resume where "go on" and the resumed start share the same rounded ms.
+        let mut rlog = demo();
+        let t_go = t(&rlog[7]) + 2.0;
+        for e in &mut rlog[8..=12] {
+            e["t"] = json!(t_go);
+        }
+        rlog.insert(8, json!({"kind": "person", "t": t_go, "text": "go on"}));
+        let tr = Trace {
+            log: &rlog,
+            sent: &[],
+            samples: &[
+                sample(7.2, [0.40, 0.15, 0.80]),
+                sample(8.0, [0.40, 0.15, 0.80]),
+            ],
+            rise: &rise(0.11, 0.0),
+        };
+        let m = measure(Kind::Resume, &limits, &tr);
+        assert!(m.picks_after.is_empty());
+        assert_eq!(m.replan_ms, Some(643));
+        assert_eq!(m.model_s, Some(0.37));
+        assert_eq!(judge(Kind::Resume, &limits, &m), (true, "ok".into()));
     }
 }
