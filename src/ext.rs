@@ -16,7 +16,9 @@ use tokio::task::JoinHandle;
 
 use crate::Error;
 use crate::conformance::CheckOutcome;
-use crate::driver::{Capabilities, CommandSpec, Driver, FaultKind, Observation, ProbeSpec};
+use crate::driver::{
+    Capabilities as DriverCapabilities, CommandSpec, Driver, FaultKind, Observation, ProbeSpec,
+};
 use crate::robot::{GoalState, clip};
 use crate::stdio::JsonlProcess;
 
@@ -29,6 +31,38 @@ const MIN_HEARTBEAT_MS: u64 = 20;
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(15);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 const POLL_STEP: Duration = Duration::from_millis(20);
+
+/// External-only extensions to the v1 command and observation contract.
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct Capabilities {
+    #[serde(flatten)]
+    pub base: DriverCapabilities,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub workspace: Option<Workspace>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub impact: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub drawer: bool,
+}
+
+impl std::ops::Deref for Capabilities {
+    type Target = DriverCapabilities;
+    fn deref(&self) -> &Self::Target {
+        &self.base
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+pub struct Workspace {
+    pub x: [f64; 2],
+    pub y: [f64; 2],
+    pub z: [f64; 2],
+    pub arms: u8,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub left_y: Option<[f64; 2]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub right_y: Option<[f64; 2]>,
+}
 
 /// Metadata reported by an external driver in its `hello` line.
 #[derive(Clone, Debug)]
@@ -58,6 +92,11 @@ struct HelloCaps {
     recover: bool,
     #[serde(default)]
     simulated: bool,
+    workspace: Option<Workspace>,
+    #[serde(default)]
+    impact: bool,
+    #[serde(default)]
+    drawer: bool,
 }
 
 fn parse_hello(v: &Value) -> Result<Hello, Error> {
@@ -93,15 +132,20 @@ fn parse_hello(v: &Value) -> Result<Hello, Error> {
     let parsed_caps: HelloCaps = serde_json::from_value(raw_caps.clone())
         .map_err(|e| Error::new(format!("driver: invalid hello capabilities: {e}")))?;
     let capabilities = Capabilities {
-        driver: parsed_caps.driver.unwrap_or_else(|| driver.clone()),
-        robot: parsed_caps
-            .robot
-            .or_else(|| robot.clone())
-            .unwrap_or_else(|| "external".into()),
-        commands: parsed_caps.commands,
-        observations: parsed_caps.observations,
-        probe: parsed_caps.probe,
-        one_hand_contact_at_a_time: false,
+        workspace: parsed_caps.workspace,
+        impact: parsed_caps.impact,
+        drawer: parsed_caps.drawer,
+        base: DriverCapabilities {
+            driver: parsed_caps.driver.unwrap_or_else(|| driver.clone()),
+            robot: parsed_caps
+                .robot
+                .or_else(|| robot.clone())
+                .unwrap_or_else(|| "external".into()),
+            commands: parsed_caps.commands,
+            observations: parsed_caps.observations,
+            probe: parsed_caps.probe,
+            one_hand_contact_at_a_time: false,
+        },
     };
     Ok(Hello {
         driver,
@@ -346,7 +390,7 @@ impl Drop for ExtRobot {
 }
 
 impl Driver for ExtRobot {
-    fn capabilities(&self) -> &Capabilities {
+    fn capabilities(&self) -> &DriverCapabilities {
         &self.hello.capabilities
     }
 
@@ -563,6 +607,27 @@ mod tests {
         ] {
             assert!(decode_observation("image", &json!({"image_base64": invalid})).is_err());
         }
+    }
+
+    #[test]
+    fn optional_external_workspace_round_trip_and_legacy_defaults() {
+        let mut v = json!({"op":"hello","driver":"sim","deadman_ms":500,"version":1,"capabilities":{"commands":[]}});
+        let old = parse_hello(&v).unwrap();
+        assert_eq!(old.capabilities.workspace, None);
+        assert!(!old.capabilities.impact);
+        assert_eq!(
+            serde_json::to_vec(&old.capabilities).unwrap(),
+            serde_json::to_vec(&old.capabilities.base).unwrap()
+        );
+        let w = json!({"x":[0.1,0.6],"y":[-0.3,0.3],"z":[0.02,0.35],"arms":2,"left_y":[-0.1,0.3],"right_y":[-0.3,0.1]});
+        v["capabilities"]["workspace"] = w.clone();
+        v["capabilities"]["impact"] = json!(true);
+        let new = parse_hello(&v).unwrap();
+        assert_eq!(new.capabilities.base, old.capabilities.base);
+        assert!(new.capabilities.impact);
+        assert_eq!(json!(new.capabilities.workspace), w);
+        v["capabilities"]["workspace"]["x"] = json!([1]);
+        assert!(parse_hello(&v).is_err());
     }
 
     fn fake_arm_cmd(extra: &str) -> String {

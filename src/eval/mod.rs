@@ -12,6 +12,7 @@ pub mod tabletop_d;
 pub mod tabletop_e;
 pub mod tabletop_f;
 pub mod trial;
+pub mod universal;
 
 pub use crate::pack::g1d_supermarket::eval::{ASK, PHASES, phase, reset};
 

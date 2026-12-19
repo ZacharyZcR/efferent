@@ -18,6 +18,7 @@ use efferent::eval::reset::SceneReset;
 use efferent::eval::strike::{self, ScriptedStrike};
 use efferent::eval::tabletop::{self, Entry, Leaderboard, ScriptedTabletop, Status, Task};
 use efferent::eval::trial::{self, Bench, Resetter};
+use efferent::eval::universal;
 use efferent::eval::{self, Kind, Limits, Scenario, ScriptedModel, Suite, fault, summary};
 use efferent::ext::ExtRobot;
 use efferent::log::Log;
@@ -46,6 +47,9 @@ struct Cli {
     /// `{scene}` becomes the task's driver scene and `{physics_log}` each trial's physics log path.
     #[arg(long, value_delimiter = ',')]
     tasks: Vec<String>,
+    /// Universal task families by number or name, comma-separated.
+    #[arg(long, value_delimiter = ',')]
+    family: Vec<String>,
     #[command(flatten)]
     listening: ListenArgs,
     /// Interrupt phases (G1-D: pregrasp,approach,grasp,lift; UR: move).
@@ -89,6 +93,7 @@ enum PackArg {
     Tabletop,
     Strike,
     G1Bimanual,
+    Universal,
 }
 
 impl Cli {
@@ -97,6 +102,7 @@ impl Cli {
         match self.pack {
             PackArg::G1d => Scenario::G1d,
             PackArg::Ur => Scenario::Ur,
+            PackArg::Universal => unreachable!("universal has its own tasks"),
             PackArg::Strike => unreachable!("--pack strike runs its own tasks"),
             PackArg::Tabletop => unreachable!("--pack tabletop runs its own tasks"),
             PackArg::G1Bimanual => unreachable!("--pack g1-bimanual runs its own tasks"),
@@ -116,6 +122,12 @@ async fn run(cli: Cli) -> Result<(), String> {
     cli.listening.validate(cli.robot.hardware_ack)?;
     // Trials run without motion approval, which hardware mode refuses.
     cli.robot.hardware(false)?;
+    if cli.pack == PackArg::Universal {
+        return universal_suite(&cli).await;
+    }
+    if !cli.family.is_empty() {
+        return Err("--family requires --pack universal".into());
+    }
     if cli.pack == PackArg::Strike {
         return strike_suite(&cli).await;
     }
@@ -831,6 +843,52 @@ fn check_strict(records: &[eval::Record], strict: bool) -> Result<(), String> {
     Ok(())
 }
 
+async fn universal_suite(cli: &Cli) -> Result<(), String> {
+    if cli.robot.robot != RobotKind::Ext {
+        return Err("--pack universal requires --robot ext".into());
+    }
+    if cli.repeat == 0
+        || !cli.phases.is_empty()
+        || !cli.kinds.is_empty()
+        || cli.suite != Suite::Core
+    {
+        return Err(
+            "--pack universal needs positive repeat and default suite, phases and kinds".into(),
+        );
+    }
+    let tasks = universal::select(&cli.tasks, &cli.family)?;
+    let template = cli
+        .robot
+        .driver_cmd
+        .as_deref()
+        .ok_or("--pack universal requires --driver-cmd")?;
+    let out = out_dir(cli)?;
+    let listen = cli.listening.mode();
+    if cli.scripted {
+        universal::eval_suite(
+            template,
+            &tasks,
+            cli.repeat,
+            listen,
+            universal::Scripted::default(),
+            "scripted",
+            &out,
+        )
+        .await
+    } else {
+        universal::eval_suite(
+            template,
+            &tasks,
+            cli.repeat,
+            listen,
+            cli.model.model()?,
+            cli.model.provider(),
+            &out,
+        )
+        .await
+    }
+}
+
 async fn strike_suite(cli: &Cli) -> Result<(), String> {
     if cli.robot.robot != RobotKind::Ext {
         return Err("--pack strike needs --robot ext".into());
@@ -1159,5 +1217,45 @@ mod tests {
         assert!(!request.exists(), "non-simulated driver received a request");
         assert!(error.contains("capabilities.simulated=true"), "{error}");
         std::fs::remove_dir_all(out).unwrap();
+    }
+    #[tokio::test]
+    async fn universal_rejects_every_other_backend_and_unsimulated_ext() {
+        for backend in ["sim", "launcher", "dds"] {
+            let cli = Cli::parse_from([
+                "efferent-eval",
+                "--scripted",
+                "--pack",
+                "universal",
+                "--robot",
+                backend,
+            ]);
+            assert!(run(cli).await.unwrap_err().contains("--robot ext"));
+        }
+        let dir = std::env::temp_dir().join(format!("universal-hello-{}", std::process::id()));
+        for ack in [false, true] {
+            let mut args = vec![
+                "efferent-eval",
+                "--scripted",
+                "--pack",
+                "universal",
+                "--robot",
+                "ext",
+                "--driver-cmd",
+                r#"echo '{"op":"hello","driver":"fake","version":1,"deadman_ms":500,"capabilities":{"commands":[],"simulated":false}}'; cat >/dev/null # {scene} {physics_log}"#,
+                "--out",
+                dir.to_str().unwrap(),
+                "--family",
+                "precision,dynamic",
+            ];
+            if ack {
+                args.push("--hardware-ack");
+            }
+            let error = run(Cli::parse_from(args)).await.unwrap_err();
+            assert!(
+                error.contains("simulated=true") || ack && error.contains("hardware"),
+                "{error}"
+            );
+        }
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

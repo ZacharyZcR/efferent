@@ -17,6 +17,7 @@ pub mod g1d_drawer;
 pub mod g1d_supermarket;
 pub mod strike;
 pub mod tabletop;
+pub mod universal;
 pub mod ur_arm;
 
 /// What a parsed tool call means to the session.
@@ -45,7 +46,7 @@ pub trait Pack: Send + Sync + 'static {
     fn expects_holding(&self, _kind: &str, _phase: &str) -> bool {
         false
     }
-    fn system_prompt(&self) -> &'static str;
+    fn system_prompt(&self) -> &str;
     /// Schemas of the pack's own reads and motions; [`tools`] appends the core control tools.
     fn tools(&self) -> Value;
     /// What `resume` does on this robot, for its core-owned schema.

@@ -48,6 +48,23 @@ Immediately after startup, before reading `stdin`, the driver writes one `hello`
 | `deadman_ms` | integer | yes | Deadman timeout in milliseconds (`100..=10000`). The runtime sends `alive` heartbeats at `deadman_ms / 2`. |
 | `capabilities` | object | yes | Driver capability declaration: `commands` (`[{name, resumable, result_key?}]`), `observations` (array of observation names), optional `probe` (`{start, conflict?, independent?, brakes?, hold_pos?}`) for conformance testing, and optional `recover` (boolean, default `false`): whether the driver serves the `recover` op. |
 | `capabilities.simulated` | boolean | no | Set to `true` only for a simulator. Defaults to `false`. |
+| `capabilities.workspace` | object | no | Cartesian projection bounds in metres and arm count for the [universal pack](universal-bench.md). |
+| `capabilities.impact` | boolean | no | `move_ee` accepts `speed` (m/s) and `contact_ok`. Defaults to `false`. |
+| `capabilities.drawer` | boolean | no | The two-arm simulator supports hinged drawer fixtures. Defaults to `false`. |
+
+A workspace has `arms` equal to 1 or 2 and finite increasing pairs `x`, `y`, `z`. Optional `left_y` and `right_y` on a two-arm device are subintervals of `y`. Omitted per-arm bounds inherit `y`. For example, a simulator can report the following fields inside `capabilities`.
+
+```json
+{
+  "workspace": {
+    "x": [0.1, 0.5], "y": [-0.3, 0.3], "z": [0.02, 0.3], "arms": 2,
+    "left_y": [-0.1, 0.3], "right_y": [-0.3, 0.1]
+  },
+  "impact": true
+}
+```
+
+The profile describes layout projection and the model's workspace. The universal planner also rejects waypoints outside this region. A profile never grants motion authority or relaxes driver safety boxes, joint or torque limits, collision checks, approvals or runtime checks. Legacy drivers can omit these fields. The universal pack requires an explicit workspace and `simulated: true`.
 
 `efferent-eval --robot ext` requires an explicit `"simulated": true` in `hello.capabilities` before issuing commands, including homing. The evaluator relies on the driver's declaration. Omit the field or set it to `false` for hardware or an unknown target.
 

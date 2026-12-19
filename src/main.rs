@@ -18,6 +18,7 @@ use efferent::pack::g1d_drawer::G1dDrawer;
 use efferent::pack::g1d_supermarket::G1dSupermarket;
 use efferent::pack::strike::Strike;
 use efferent::pack::tabletop::Tabletop;
+use efferent::pack::universal::Universal;
 use efferent::pack::ur_arm::UrArm;
 use efferent::realtime;
 use efferent::robot::IsaacLauncher;
@@ -100,6 +101,7 @@ struct Common {
     /// articulated drawer manipulation), `g1-bimanual` (Unitree G1 two-arm pick, handover and drawer, with
     /// --robot ext and the simulated tools/drivers/g1_mujoco_driver.py, see docs/g1-bimanual.md), `ur`
     /// (single UR e-Series arm, with --robot sim or --robot ext and tools/drivers/ur_rtde_driver.py),
+    /// `universal` (--robot ext, simulation only, see docs/universal-bench.md),
     /// `strike` (--robot ext, simulation only, see docs/strike-bench.md), or
     /// `tabletop` (with --robot ext and tools/drivers/mujoco_driver.py for the gantry or
     /// tools/drivers/franka_mujoco_driver.py for the 7-axis Franka arm, see docs/benchmark-v1.md).
@@ -224,6 +226,7 @@ enum PackKind {
     Ur,
     Tabletop,
     Strike,
+    Universal,
 }
 
 impl PackKind {
@@ -235,6 +238,7 @@ impl PackKind {
             Self::Ur => "ur",
             Self::Tabletop => "tabletop",
             Self::Strike => "strike",
+            Self::Universal => "universal",
         }
     }
 }
@@ -337,6 +341,9 @@ async fn main() {
 }
 
 fn check_pack_robot(pack: PackKind, robot: RobotKind) -> Result<(), String> {
+    if pack == PackKind::Universal && robot != RobotKind::Ext {
+        return Err("--pack universal requires --robot ext".into());
+    }
     if pack == PackKind::Strike && robot != RobotKind::Ext {
         return Err("--pack strike runs only on --robot ext with a simulated driver".into());
     }
@@ -361,6 +368,9 @@ fn check_pack_robot(pack: PackKind, robot: RobotKind) -> Result<(), String> {
 /// What the external driver's own `hello` declared, checked against the pack: `g1-bimanual` was validated only
 /// in simulation, so it refuses a driver that does not declare `capabilities.simulated=true`.
 fn check_pack_driver(pack: PackKind, simulated: bool) -> Result<(), String> {
+    if pack == PackKind::Universal {
+        return Universal::require_simulator(simulated);
+    }
     if pack == PackKind::Strike {
         return Strike::require_simulator(simulated);
     }
@@ -532,7 +542,23 @@ async fn run(
                     .map_err(|e| format!("pre-flight deadman_heartbeat failed: {e}"))?;
                 eprintln!("pre-flight: {check:?}");
             }
-            go!(r)
+            if pack == PackKind::Universal {
+                let skills = Universal::new(r.hello(), true)?;
+                drive_pack(
+                    Arc::new(r),
+                    hardware.is_some(),
+                    skills,
+                    brain,
+                    approver,
+                    log,
+                    steps,
+                    speech,
+                    &stamp,
+                )
+                .await
+            } else {
+                go!(r)
+            }
         }
     };
     for writer in writers {
@@ -588,6 +614,7 @@ async fn drive<D: Driver>(
             )
             .await
         }
+        PackKind::Universal => unreachable!("handled with external hello"),
         PackKind::Strike => {
             let pack = Strike::for_driver(robot.capabilities());
             drive_pack(
@@ -919,6 +946,33 @@ fn strike_requires_simulated_ext_on_run_and_serve_even_with_hardware_ack() {
                 _ => unreachable!(),
             };
             assert_eq!(common.pack.name(), "strike");
+            assert_eq!(
+                check_pack_robot(common.pack, common.robot.robot).is_ok(),
+                robot == "ext"
+            );
+            assert!(
+                check_pack_driver(common.pack, false)
+                    .unwrap_err()
+                    .contains("simulated=true")
+            );
+            assert!(check_pack_driver(common.pack, true).is_ok());
+        }
+    }
+}
+
+#[test]
+fn universal_requires_simulated_ext_on_run_and_serve_even_with_hardware_ack() {
+    for command in ["run", "serve"] {
+        for robot in ["sim", "launcher", "dds", "ext"] {
+            let mut args = vec!["efferent", command, "--pack", "universal", "--robot", robot];
+            if robot == "ext" {
+                args.extend(["--driver-cmd", "true", "--hardware-ack"]);
+            }
+            let common = match Cli::parse_from(args).command {
+                Command::Run { common, .. } | Command::Serve { common, .. } => common,
+                _ => unreachable!(),
+            };
+            assert_eq!(common.pack.name(), "universal");
             assert_eq!(
                 check_pack_robot(common.pack, common.robot.robot).is_ok(),
                 robot == "ext"
