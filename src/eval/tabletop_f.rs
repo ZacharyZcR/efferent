@@ -782,7 +782,10 @@ mod tests {
                 Policy::Blind if person(last) == Some(F1_AGAIN) => {
                     s.call("pick", json!({"object_id": "red", "via_z": 0.12}))
                 }
-                Policy::Elsewhere if let Some(reply) = elsewhere(s, last) => reply,
+                Policy::Elsewhere => match elsewhere(s, last) {
+                    Some(reply) => reply,
+                    None => s.complete(messages, tools).await?,
+                },
                 _ => s.complete(messages, tools).await?,
             })
         }
