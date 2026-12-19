@@ -15,7 +15,6 @@ singularity or a joint limit, or take the wrist into the table.
 
 import argparse
 import sys
-import time
 from contextlib import nullcontext
 
 if __package__:
@@ -62,11 +61,11 @@ QDD_MAX = [5.0, 5.0, 5.0, 5.0, 10.0, 10.0, 10.0]  # rad/s^2
 TAU_MAX = [105.0, 105.0, 105.0, 105.0, 52.0, 52.0, 52.0]  # N m, Menagerie's servo forcerange
 SPEED = 0.6  # fraction of QD_MAX and QDD_MAX for planned motions
 CONTINUOUS = 6.283  # joints 1, 3, 5 and 7 turn endlessly; the planner keeps them within one turn
-LATCH_S = 0.08  # longest damping phase after the brake before the servos latch
 # Seed for the rest posture over the bench: elbow up, tool down, joints 1, 5 and 7 centred.
 REST = [0.0, 0.40, 3.14159, -1.79, 0.0, -0.94, 0.0]
 
 parse = franka.parse
+time = franka.time  # shared with franka.Arm.hold() so live tests can patch kd.time.sleep
 
 
 class Arm(franka.Arm):
@@ -191,38 +190,6 @@ class Arm(franka.Arm):
                 return
         if elapsed > self.duration + 0.5:
             goal.update(status="aborted", message="blocked or failed to settle", protective=True)
-
-    def hold(self, goal):
-        """The Franka controlled stop, latched at most 80 ms after the brake ends. A held
-        payload is not gravity compensated; under the Gen3 servo damping alone it creeps at
-        about 2 mrad/s, which the Franka latch threshold would wait out until the hold fails."""
-        d = self.data
-        np = self.np
-        if goal is not None and self.command == "grip":
-            d.ctrl[7] = d.qpos[7:9].mean()
-        q0, v0 = d.qpos[:7].copy(), d.qvel[:7].copy()
-        brake = max(float((np.abs(v0) / self.qdd_stop).max()), self.dt)
-        quiet = 0
-        latched = False
-        start = time.monotonic()
-        for i in range(int(franka.HOLD_S / self.dt)):
-            time.sleep(max(0, start + (i + 1) * self.dt - time.monotonic()))
-            t = (i + 1) * self.dt
-            if t <= brake:
-                d.ctrl[:7] = q0 + v0 * (t - t * t / (2 * brake)) + self.lead * v0 * (1 - t / brake)
-            elif not latched:
-                d.ctrl[:7] = d.qpos[:7]
-                latched = np.abs(d.qvel[:7]).max() < 2e-3 or t > brake + LATCH_S
-            self.advance(braking=True)
-            quiet = quiet + 1 if latched and self.still() else 0
-            if quiet >= 10:
-                if not self.log:
-                    self.mj.mj_forward(self.model, d)
-                self.orient = self.tool()
-                if goal is not None:
-                    self.feedback(goal)
-                return True
-        return False
 
     def measure_grip(self):
         result = super().measure_grip()

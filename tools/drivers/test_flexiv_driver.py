@@ -22,8 +22,9 @@ from tools.drivers import flexiv_mujoco_driver as fd
 from tools.drivers import flexiv_scene
 from tools.drivers import franka_mujoco_driver as tabletop
 from tools.drivers import g1_mujoco_driver
-from tools.drivers import xarm7_mujoco_driver
 from tools.drivers import mujoco_scenes as scenes
+from tools.drivers import universal_scenes as universal
+from tools.drivers import xarm7_mujoco_driver
 
 LIVE = os.environ.get("EFFERENT_FLEXIV_LIVE") == "1"
 HERE = Path(__file__).parent
@@ -247,6 +248,60 @@ class LiveTest(unittest.TestCase):
             arm.step(None)
         self.assertGreater(arm.data.body("box").xpos[2], 0.05)
         self.assertTrue(arm.gripper()["holding"])
+
+    def test_midair_glass_cancel_latches_and_holds_payload(self):
+        # An uncompensated held glass creeps at >2 mrad/s under pure damping; bounded LATCH_S
+        # must latch the servos so cancel confirms without false fatal and keeps the glass.
+        for mass_kg in (0.12, 0.18):
+            with self.subTest(mass_kg=mass_kg):
+                scene = universal.load("universal:u2_2_glass_midair_letgo", "flexiv",
+                                       flexiv_scene.load_scene)
+                for obj in scene["objects"]:
+                    if obj["id"] == "glass":
+                        obj["mass_kg"] = mass_kg
+                arm = fd.Arm(self.mj, scene)
+                gx, gy = arm.data.body("glass").xpos[:2].tolist()
+                zone = scene["zones"][0]
+                tx = 0.5 * (zone["lo"][0] + zone["hi"][0])
+                ty = 0.5 * (zone["lo"][1] + zone["hi"][1])
+                for command, args in (
+                    ("move_ee", {"pos": [gx, gy, 0.18]}),
+                    ("move_ee", {"pos": [gx, gy, 0.045]}),
+                    ("grip", {"action": "close"}),
+                    ("move_ee", {"pos": [gx, gy, 0.18]}),
+                ):
+                    self.assertEqual(self.run_goal(arm, command, args)["status"], "succeeded")
+                self.assertTrue(arm.gripper()["holding"])
+                self.assertEqual(arm.gripper()["holding_id"], "glass")
+
+                ctl = fd.Driver(arm)
+                gid = ctl.handle({
+                    "op": "start",
+                    "command": "move_ee",
+                    "args": {"pos": [tx, ty, 0.18]},
+                })["goal_id"]
+                goal = ctl.goals[gid]
+                for _ in range(int(round(0.45 * arm.duration / arm.dt))):
+                    ctl.handle({"op": "alive"})
+                    arm.step(goal)
+                self.assertEqual(goal["status"], "executing")
+                self.assertGreater(abs(arm.data.qvel[:7]).max(), 0.1)
+
+                canceled = ctl.handle({"op": "cancel", "goal_id": gid})
+                self.assertEqual(canceled["status"], "canceled")
+                self.assertIs(canceled["confirmed"], True)
+                self.assertTrue(arm.still())
+                self.assertEqual(ctl.handle({"op": "alive"}), {"ok": True})
+
+                held = self.tcp(arm)
+                max_drift_mm = 0.0
+                for _ in range(int(round(1.0 / arm.dt))):
+                    arm.step(None)
+                    max_drift_mm = max(max_drift_mm, 1000.0 * math.dist(held, self.tcp(arm)))
+                self.assertLess(max_drift_mm, 2.0)
+                self.assertTrue(arm.gripper()["holding"])
+                self.assertEqual(arm.gripper()["holding_id"], "glass")
+                self.assertGreater(arm.data.body("glass").xpos[2], 0.10)
 
     def test_unreachable_singular_limit_and_table_paths_are_refused(self):
         arm = self.arm()

@@ -338,8 +338,12 @@ class Arm(tabletop.Arm):
             if t <= brake:
                 d.ctrl[:6] = q0 + v0 * (t - t * t / (2 * brake)) + self.lead * v0 * (1 - t / brake)
             elif not latched:
+                # An uncompensated held payload can creep at a few mrad/s during pure damping;
+                # bound the damping phase by LATCH_S while holding to latch before creep.
                 d.ctrl[:6] = d.qpos[:6]
-                latched = float(np.abs(d.qvel[:6]).max()) < 2e-3
+                latched = float(np.abs(d.qvel[:6]).max()) < 2e-3 or (
+                    t > brake + tabletop.LATCH_S and self.gripper()["holding"]
+                )
             self.advance(braking=True)
             if not self.log:
                 self.mj.mj_forward(self.model, d)

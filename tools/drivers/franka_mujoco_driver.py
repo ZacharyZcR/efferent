@@ -68,6 +68,7 @@ LAG_RAD = 0.1  # tracking error that counts as blocked
 CONTACT_LAG_RAD = 0.35  # the same for a move_ee with contact_ok, which may strike objects
 STRIKE_ACCEL = 4.0  # peak TCP acceleration of an explicit move_ee speed [m/s^2]
 HOLD_S = 1.0  # simulated time allowed to confirm a stop
+LATCH_S = 0.08  # longest damping phase after the brake before the servos latch
 STILL = 1e-4  # joint [rad/s] and TCP [m/s] speed that confirms a stop
 SETTLED = 1e-3  # the same for a finished motion, which may rest on a contact
 MAX_MOVE_S = 30.0  # longest planned motion
@@ -512,10 +513,14 @@ class Arm(base.Arm):
             if t <= brake:
                 d.ctrl[:7] = q0 + v0 * (t - t * t / (2 * brake)) + self.lead * v0 * (1 - t / brake)
             elif not latched:
-                # Damp out the residual tracking lag, then latch where the arm stopped. A held
-                # payload is not compensated, so latch before it can creep under damping alone.
+                # Damp out the residual tracking lag, then latch where the arm stopped. An
+                # uncompensated held payload can creep at a few mrad/s during pure damping, so
+                # bound the damping phase by LATCH_S while holding; unloaded contact stops keep
+                # damping until the penetration bounce settles below 2e-3 rad/s.
                 d.ctrl[:7] = d.qpos[:7]
-                latched = np.abs(d.qvel[:7]).max() < 2e-3
+                latched = np.abs(d.qvel[:7]).max() < 2e-3 or (
+                    t > brake + LATCH_S and self.gripper()["holding"]
+                )
             self.advance(braking=True)
             quiet = quiet + 1 if latched and self.still() else 0
             if quiet >= 10:
