@@ -1,7 +1,7 @@
 //! Efferent: a runtime between AI models and robots where every motion can be
 //! interrupted.
 //!
-//! v0.9 (simulation only; not run on real hardware):
+//! v0.10 (simulation only; not run on real hardware):
 //! - Capability-driven [`driver::Driver`] contract decoupled from robot-specific
 //!   types, with a backend-independent [`conformance`] suite (`efferent
 //!   conformance` CLI plus starter drivers), core-owned `resume`/`hold`/`say`/
@@ -10,9 +10,11 @@
 //!   boundary ([`pack::Pack`], with [`pack::g1d_supermarket`],
 //!   [`pack::ur_arm`], the single-gripper gantry [`pack::tabletop`], the
 //!   G1-D drawer task [`pack::g1d_drawer`] (built-in simulator only), the
-//!   two-arm Unitree G1 [`pack::g1_bimanual`] and the single-arm impact tasks
-//!   [`pack::strike`] (both for simulated external drivers only) selected via
-//!   `--pack`).
+//!   two-arm Unitree G1 [`pack::g1_bimanual`], the single-arm impact tasks
+//!   [`pack::strike`] and the hardware-agnostic [`pack::universal`], which
+//!   adapts its prompt and tools to the driver's declared workspace, arms,
+//!   impact and drawer capabilities (all three for simulated external
+//!   drivers only) selected via `--pack`).
 //! - Two model drivers: OpenAI-compatible chat completions ([`model::Chat`])
 //!   and the Anthropic Messages API ([`model::Messages`], tested against a
 //!   loopback mock), plus realtime speech models over the OpenAI Realtime and
@@ -49,7 +51,11 @@
 //!   offscreen cameras and a per-step physics log (MuJoCo simulation only,
 //!   no vendor SDK, not tested on hardware; their `move_ee` takes an optional
 //!   `speed` that is refused rather than stretched when it exceeds the arm's
-//!   joint speed limits, and `contact_ok` for strike and demolition scenes);
+//!   joint speed limits, and `contact_ok` for strike and demolition scenes;
+//!   all nine compile the 50 built-in `universal:<task_id>` scenes through one
+//!   shared parser and may declare the optional [`ext::HelloCapabilities`]
+//!   `workspace`, `impact` and `drawer`, which only place tasks and never
+//!   relax a driver's own safety checks);
 //!   on a ROS 2 bridge checked only
 //!   against its local mock, never against ROS 2; and on an SO-101 mock and
 //!   a LeRobot bridge mock with no serial port code, never run on a physical
@@ -71,7 +77,10 @@
 //!   ([`eval::strike`]) and `bimanual-strike-v0-dev`
 //!   ([`eval::bimanual_strike`]), with one operator-approved recovery after a
 //!   reported protective stop (scripted runs only, no published model results
-//!   or leaderboard).
+//!   or leaderboard), and the MuJoCo-only `universal-v0-dev` suite
+//!   ([`eval::universal`]): 50 declarative tasks in eight families, with
+//!   unsupported tasks recorded apart from the scored denominator (scripted
+//!   runs only, no published model results or leaderboard).
 
 pub mod aec;
 pub mod approval;
