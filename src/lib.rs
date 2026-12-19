@@ -1,18 +1,28 @@
 //! Efferent: a runtime between AI models and robots where every motion can be
 //! interrupted.
 //!
-//! v0.5 (simulation only; not run on real hardware):
+//! v0.6 (simulation only; not run on real hardware):
 //! - Capability-driven [`driver::Driver`] contract decoupled from robot-specific
 //!   types, with a backend-independent [`conformance`] suite (`efferent
 //!   conformance` CLI plus starter drivers), core-owned `resume`/`hold`/`say`/
-//!   `recover` control tools, and a pack boundary ([`pack::Pack`], with
-//!   [`pack::g1d_supermarket`], [`pack::ur_arm`] and the single-gripper
-//!   gantry [`pack::tabletop`] selected via `--pack`).
+//!   `recover` control tools, faults the driver reports at any time
+//!   ([`driver::Driver::fault`], locking motion even while idle), and a pack
+//!   boundary ([`pack::Pack`], with [`pack::g1d_supermarket`],
+//!   [`pack::ur_arm`] and the single-gripper gantry [`pack::tabletop`]
+//!   selected via `--pack`).
 //! - Two model drivers: OpenAI-compatible chat completions ([`model::Chat`])
 //!   and the Anthropic Messages API ([`model::Messages`], tested against a
 //!   loopback mock), plus realtime speech models over the OpenAI Realtime and
 //!   Gemini Live WebSocket APIs ([`realtime`], one barge-in loop behind a
-//!   Sans-IO [`realtime::Wire`]; tested only against loopback mock servers).
+//!   Sans-IO [`realtime::Wire`]; tested only against loopback mock servers
+//!   and `--robot sim`, never against the real APIs or a live microphone).
+//! - `efferent serve` ([`serve`]): one trusted controller over stdio NDJSON or
+//!   an authenticated loopback WebSocket, with host approval
+//!   (`--approval host`) on simulators only; tested only with simulated
+//!   drivers. Simulator-only `--listen steer` ([`session::Listen`]) keeps
+//!   motion going while the model answers, with a shared stop-word lexicon
+//!   and a stop deadline; hardware mode requires `--listen stop` and
+//!   terminal approval.
 //! - Four simulation driver backends: configurable built-in deterministic
 //!   simulator ([`sim::SimRobot`], with G1-D and UR presets),
 //!   `unitree_sim_isaaclab` launcher over loopback HTTP
@@ -36,8 +46,9 @@
 //!   only), and `efferent-eval` ([`eval`]): the pack-generic interruption
 //!   harness with bilingual paraphrase and negative-control suites, the
 //!   `--suite fault` lockout and honesty suite, and the Tabletop Benchmark v1
-//!   harness with a smoke task and eight tasks (no model results or
-//!   leaderboard yet).
+//!   harness with a smoke task, eight tasks and a separate simulator-only
+//!   `text-state-steer` channel (no published model results or leaderboard
+//!   yet).
 
 pub mod approval;
 pub mod base;
