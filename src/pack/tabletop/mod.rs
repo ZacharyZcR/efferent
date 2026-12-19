@@ -58,6 +58,13 @@ impl Pack for Tabletop {
         Ok(())
     }
 
+    fn expects_holding(&self, kind: &str, phase: &str) -> bool {
+        matches!(
+            (kind, phase),
+            ("carry", "lift" | "traverse" | "descend") | ("pick", "raise")
+        )
+    }
+
     fn system_prompt(&self) -> &'static str {
         SYSTEM
     }

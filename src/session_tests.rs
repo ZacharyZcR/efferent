@@ -1417,3 +1417,107 @@ async fn a_refused_recovery_on_the_terminal_keeps_the_lock() {
     let _ = session.await;
     let _ = std::fs::remove_file(log);
 }
+
+fn reflex() -> Heard {
+    Heard::Reflex {
+        reason: "hand in workspace".into(),
+        detected: Instant::now(),
+    }
+}
+
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn reflex_waits_for_cancel_and_never_retries_or_clears_an_unconfirmed_stop() {
+    for confirmed in [true, false] {
+        let fake = Fake {
+            cancel_gate: Some(tokio::sync::Semaphore::new(0)),
+            refuse_cancel: (!confirmed).into(),
+            ..fruit()
+        };
+        let pick = || calls(&[("pick", "pick", json!({"object": "apple"}))]);
+        let h = Harness::start(
+            fake,
+            vec![
+                (0, pick()),
+                (0, calls(&[("resume", "resume", json!({}))])),
+                (0, pick()),
+                (0, calls(&[("recover", "recover", json!({}))])),
+            ],
+        );
+        h.say("pick the apple").await;
+        h.until("move_ee g1 returned").await;
+        h.said.send(reflex()).await.unwrap();
+        tokio::time::advance(Duration::from_millis(100)).await;
+        assert!(h.at("model 2 asked").is_none());
+        assert!(!h.kinds().contains(&"hold".into()));
+        h.robot.cancel_gate.as_ref().unwrap().add_permits(1);
+        h.until("model 5 asked").await;
+        let log: Vec<Value> = std::fs::read_to_string(&h.log)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        let hold = log.iter().find(|r| r["kind"] == "hold").unwrap();
+        assert_eq!(hold["by"], "reflex");
+        assert_eq!(hold["reason"], "hand in workspace");
+        assert!(hold["from_reflex_ms"].is_u64());
+        assert_eq!(hold["stopped"]["confirmed"], confirmed);
+        assert_eq!(h.ctx.runner.blocked().is_some(), !confirmed);
+        let seen = h.asked(5);
+        let note = content(h.asked(2).last().unwrap()).to_owned();
+        assert_eq!(note.contains("the arms hold"), confirmed);
+        assert_eq!(note.contains("may still be moving"), !confirmed);
+        assert_eq!(
+            seen.iter()
+                .filter(|m| content(m).contains("refused: wait for a new instruction"))
+                .count(),
+            3
+        );
+        assert_eq!(
+            h.timeline()
+                .iter()
+                .filter(|s| s.starts_with("cancel_goal"))
+                .count(),
+            1
+        );
+        assert!(h.at("move_ee g2").is_none());
+        assert!(h.at("recover").is_none());
+        let home = skills::home(crate::robot::Arm::Left).unwrap();
+        assert!(h.ctx.runner.start(h.ctx.runner.epoch(), home).is_err());
+    }
+}
+
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn idle_reflex_is_logged_and_only_new_person_input_releases_the_gate() {
+    let h = Harness::start(
+        fruit(),
+        vec![
+            (0, calls(&[("f", "reflex", json!({"reason":"test"}))])),
+            (0, calls(&[("d", "disable_reflex", json!({}))])),
+            (0, calls(&[("s", "say", json!({"text":"go on"}))])),
+        ],
+    );
+    h.said.send(reflex()).await.unwrap();
+    h.until("model 4 asked").await;
+    assert!(content(h.asked(1).last().unwrap()).contains("Reflex stop (hand in workspace)."));
+    let kinds = h.kinds();
+    assert_eq!(kinds.iter().filter(|k| *k == "reflex").count(), 1);
+    assert_eq!(kinds.iter().filter(|k| *k == "rejected").count(), 2);
+    assert!(!kinds.contains(&"hold".into()));
+    assert!(h.at("cancel_goal").is_none());
+    assert!(h.ctx.runner.reflex_at().is_some());
+    h.say("stop").await;
+    h.until("model 5 asked").await;
+    assert!(h.ctx.runner.reflex_at().is_some());
+    h.said
+        .send(Heard::Said(Utterance {
+            started: Some(Instant::now() - Duration::from_secs(1)),
+            ..Utterance::new("go on")
+        }))
+        .await
+        .unwrap();
+    h.until("model 6 asked").await;
+    assert!(h.ctx.runner.reflex_at().is_some());
+    h.say("go on").await;
+    h.until("model 7 asked").await;
+    assert!(h.ctx.runner.reflex_at().is_none());
+}

@@ -153,6 +153,7 @@ struct Paused {
 #[derive(Default)]
 struct Inner {
     closed: bool,
+    reflex_at: Option<Instant>,
     report_replacements: bool,
     epoch: u64,
     next_id: u64,
@@ -345,6 +346,31 @@ impl<D: Driver> Runner<D> {
         Some((status.phase, status.phase_since?.elapsed()))
     }
 
+    /// One snapshot, so a late observation cannot be attributed to a new job.
+    pub(crate) fn active_phase(&self) -> Option<(u64, &'static str, &'static str)> {
+        let inner = self.lock();
+        let job = inner.current.as_ref()?;
+        let status = job.status.lock().unwrap();
+        (!status.ended && status.phase_since.is_some()).then_some((
+            job.id,
+            job.plan.kind(),
+            status.phase,
+        ))
+    }
+
+    /// Even an idle reflex withdraws permission to resume a previous hold.
+    pub(crate) fn require_speech(&self) {
+        let mut inner = self.lock();
+        inner.reflex_at = Some(Instant::now());
+        if let Some(p) = &mut inner.paused {
+            p.fresh = true;
+        }
+    }
+
+    pub(crate) fn reflex_at(&self) -> Option<Instant> {
+        self.lock().reflex_at
+    }
+
     /// Discard any saved interrupted plan so a later `resume` is refused.
     pub fn clear_paused(&self) {
         self.lock().paused = None;
@@ -355,6 +381,7 @@ impl<D: Driver> Runner<D> {
     /// utterance without resuming invalidates it.
     pub fn note_speech(&self) {
         let mut inner = self.lock();
+        inner.reflex_at = None;
         if let Some(p) = &mut inner.paused {
             if p.fresh {
                 p.fresh = false;
@@ -401,7 +428,7 @@ impl<D: Driver> Runner<D> {
         plan: Plan,
     ) -> Result<u64, Error> {
         let mut inner = self.lock();
-        if inner.closed || epoch != inner.epoch {
+        if inner.closed || inner.reflex_at.is_some() || epoch != inner.epoch {
             return Err(Error::new(
                 "not started: a newer event superseded this request",
             ));

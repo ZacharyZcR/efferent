@@ -1,8 +1,9 @@
-//! A pure-Rust tabletop gantry for tests: kinematic, stepped every 2 ms of wall time, writing a physics log in the
+//! A pure-Rust tabletop gantry for tests: kinematic, stepped every 2 ms of Tokio time, writing a physics log in the
 //! `--physics-log` format. Its `state` also carries private judge fields, like a driver that leaks them would.
 
 use std::sync::Mutex;
-use std::time::{Duration, Instant};
+use std::time::Duration;
+use tokio::time::Instant;
 
 use serde_json::{Value, json};
 
@@ -146,6 +147,14 @@ impl FakeTable {
             inner.objects[i].pos = inner.tcp;
         }
         self
+    }
+
+    pub fn lose_grasp(&self) {
+        assert!(self.advance().holding.take().is_some());
+    }
+
+    pub fn goal_statuses(&self) -> Vec<&'static str> {
+        self.advance().goals.iter().map(|g| g.status).collect()
     }
 
     /// The table in scene `name` (`state.scene`; `None` leaves it out, as the default MuJoCo scene does), with

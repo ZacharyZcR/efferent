@@ -29,7 +29,7 @@ pub(crate) const ROUNDS_PER_TURN: usize = 8;
 /// utterance (possibly empty) well before this; it is a backstop.
 pub const ONSET_TIMEOUT: Duration = Duration::from_secs(15);
 
-/// What reaches the session from the person: typed lines, a script, or the ear.
+/// Session input from a person or a local sentinel.
 #[derive(Debug, Clone)]
 pub enum Heard {
     /// Voice activity began (only with hold-on-onset). The ear always follows
@@ -38,6 +38,11 @@ pub enum Heard {
         detected: Instant,
     },
     Said(Utterance),
+    /// A stop-only signal. Never interpreted as speech or a model tool.
+    Reflex {
+        reason: String,
+        detected: Instant,
+    },
 }
 
 #[derive(Debug, Clone, Default)]
@@ -215,6 +220,13 @@ impl<D: Driver, P: Pack> Ctx<D, P> {
         allowed
     }
 
+    fn grasp_job(&self) -> Option<u64> {
+        let (job, kind, phase) = self.runner.active_phase()?;
+        (self.pack.expects_holding(kind, phase)
+            && self.robot.capabilities().supports_observation("state"))
+        .then_some(job)
+    }
+
     fn push(&self, message: Value) {
         self.messages.lock().unwrap().push(message);
     }
@@ -304,6 +316,11 @@ pub(crate) async fn run_call<D: Driver, P: Pack>(
     images: &mut Vec<Value>,
 ) -> (String, bool) {
     let out = match call {
+        ToolCall::Motion(_) | ToolCall::Resume | ToolCall::Recover
+            if ctx.runner.reflex_at().is_some() =>
+        {
+            "refused: wait for a new instruction from the person after a reflex stop".into()
+        }
         ToolCall::Read(call) => ctx.pack.read(&*ctx.robot, call, images).await,
         ToolCall::Hold => match ctx.runner.stop().await {
             Some(stopped) => {
@@ -422,6 +439,52 @@ async fn recover_call<D: Driver, P: Pack>(
     }
 }
 
+#[derive(Default)]
+struct GraspWatch {
+    job: Option<u64>,
+    held: bool,
+    next: Option<tokio::time::Instant>,
+}
+
+impl GraspWatch {
+    // Keep the sample across select iterations, but drop any pending read
+    // before a stop so it cannot hold the driver's I/O lock during cancel.
+    async fn watch<D: Driver, P: Pack>(&mut self, ctx: &Ctx<D, P>) -> Heard {
+        loop {
+            let job = ctx.grasp_job();
+            if self.job != job {
+                *self = Self {
+                    job,
+                    ..Self::default()
+                };
+            }
+            if job.is_none() {
+                return std::future::pending().await;
+            }
+            if let Some(next) = self.next
+                && next > tokio::time::Instant::now()
+            {
+                tokio::time::sleep_until(next).await;
+                continue;
+            }
+            let state = ctx.robot.observe("state", json!({})).await;
+            self.next = Some(tokio::time::Instant::now() + Duration::from_millis(50));
+            if let Ok(state) = state.and_then(|o| o.into_json())
+                && let Some(holding) = state["gripper"]["holding"].as_bool()
+                && ctx.grasp_job() == job
+            {
+                if self.held && !holding {
+                    return Heard::Reflex {
+                        reason: "grasp lost".into(),
+                        detected: Instant::now(),
+                    };
+                }
+                self.held = holding;
+            }
+        }
+    }
+}
+
 pub struct Session<R, M, P = G1dSupermarket> {
     ctx: Arc<Ctx<R, P>>,
     model: Arc<M>,
@@ -502,6 +565,7 @@ impl<D: Driver, M: Model, P: Pack> Session<D, M, P> {
         let mut quit = control
             .as_ref()
             .map_or_else(|| self.quit.subscribe(), |c| c.wire().loss());
+        let mut grasp = GraspWatch::default();
         loop {
             tokio::select! {
                 biased;
@@ -512,10 +576,10 @@ impl<D: Driver, M: Model, P: Pack> Session<D, M, P> {
                 },
                 () = deadline(self.steer_due) => self.steer_timeout().await,
                 heard = async { said.as_mut().unwrap().recv().await }, if said.is_some() => match heard {
-                    Some(Heard::Said(utterance)) => self.person(utterance).await,
-                    Some(Heard::Onset { detected }) => self.onset(detected).await,
+                    Some(input) => self.heard(input).await,
                     None => said = None,
                 },
+                input = grasp.watch(&self.ctx), if control.is_none() => self.heard(input).await,
                 () = deadline(self.onset.as_ref().map(|o| o.deadline)) => self.no_words("timeout"),
                 Some(event) = events.recv(), if control.as_ref().is_none_or(|c| c.opened()) => {
                     let fault = matches!(event, Event::Fault(_));
@@ -565,6 +629,43 @@ impl<D: Driver, M: Model, P: Pack> Session<D, M, P> {
         self.ctx.runner.shutdown().await;
         self.ctx.log.event("end", json!({}));
         Ok(())
+    }
+
+    async fn heard(&mut self, input: Heard) {
+        match input {
+            Heard::Said(utterance) => self.person(utterance).await,
+            Heard::Onset { detected } => self.onset(detected).await,
+            Heard::Reflex { reason, detected } => self.reflex(reason, detected).await,
+        }
+    }
+
+    async fn reflex(&mut self, reason: String, detected: Instant) {
+        self.abandon();
+        self.ctx.voice(Voice::Hush);
+        self.ctx.runner.require_speech();
+        let Some(stopped) = self.stop_unless_quit().await else {
+            return;
+        };
+        if stopped.is_none() {
+            // An abandoned model hold may already own the cancel.
+            self.ctx.runner.drain().await;
+        }
+        let elapsed = ms(detected);
+        let log = &self.ctx.log;
+        log.event(
+            "reflex",
+            json!({"reason": reason, "detected": log.at(detected)}),
+        );
+        let mut note = format!("[runtime, t={}s] Reflex stop ({reason}).", log.t());
+        if let Some(stopped) = stopped {
+            log.event("hold", json!({"by": "reflex", "reason": reason, "from_reflex_ms": elapsed, "stopped": stopped}));
+            note += &format!(" {}", stopped_note(&stopped, "by reflex"));
+        } else if let Some(why) = self.ctx.runner.blocked() {
+            note += &format!(" Motions remain locked ({why}).");
+        }
+        note += " Tell the person and wait for a new instruction.";
+        self.ctx.push(json!({"role": "user", "content": note}));
+        self.wake();
     }
 
     /// Hold on voice onset, before the words are known. What was said, if
@@ -677,7 +778,10 @@ impl<D: Driver, M: Model, P: Pack> Session<D, M, P> {
             );
         } else if let Some(onset_stopped) = onset.and_then(|o| o.stopped) {
             stopped = Some(onset_stopped);
-        } else {
+        } else if self.ctx.runner.reflex_at().is_none_or(|at| {
+            // A delayed transcript may have started before the reflex.
+            !stop && !text.trim().is_empty() && started.or(ended).is_none_or(|t| t > at)
+        }) {
             self.ctx.runner.note_speech();
         }
         self.plan_words(&text, stopped.as_ref());
@@ -1063,8 +1167,7 @@ mod tests {
         voices: mpsc::UnboundedReceiver<Voice>,
     }
 
-    /// A session against a fake robot. Every model turn ends at once with an error.
-    fn rig() -> Rig {
+    fn test_log() -> Log {
         static N: AtomicUsize = AtomicUsize::new(0);
         let dir = std::env::temp_dir().join(format!(
             "efferent-session-{}-{}",
@@ -1072,10 +1175,15 @@ mod tests {
             N.fetch_add(1, Ordering::Relaxed)
         ));
         std::fs::create_dir_all(&dir).unwrap();
+        Log::create(&dir.join("log.jsonl")).unwrap()
+    }
+
+    /// A session against a fake robot. Every model turn ends at once with an error.
+    fn rig() -> Rig {
         let robot = Arc::new(Fake::default());
         let (tx, events) = mpsc::unbounded_channel();
         let runner = Arc::new(Runner::new(robot.clone(), tx));
-        let log = Log::create(&dir.join("log.jsonl")).unwrap();
+        let log = test_log();
         let (mouth, voices) = mpsc::unbounded_channel();
         let ctx = Ctx::new(robot, runner.clone(), Approver::Off, log).with_mouth(mouth);
         Rig {
@@ -1147,6 +1255,137 @@ mod tests {
             let event = events.recv().await.unwrap();
             if matches!(event, Event::Ended { .. }) {
                 return event;
+            }
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn reflex_skips_steering_and_keeps_resume_fresh() {
+        let mut rig = rig();
+        let mut session = moving(&mut rig, Gated(tokio::sync::Semaphore::new(0))).await;
+        session.person(Utterance::new("A little to the left")).await;
+        assert_eq!(rig.voices.recv().await, Some(Voice::Hush));
+        assert_eq!(rig.ctx.robot.goal_status("g1"), "executing");
+        assert!(rig.runner.reflex_at().is_none());
+        assert!(session.steer_due.is_some());
+
+        let (tx, rx) = mpsc::channel(1);
+        tx.send(Heard::Reflex {
+            reason: "hand in workspace".into(),
+            detected: Instant::now(),
+        })
+        .await
+        .unwrap();
+        drop(tx);
+        let now = tokio::time::Instant::now();
+        session.run(rx, rig.events).await;
+        assert_eq!(now.elapsed(), Duration::ZERO);
+        assert_eq!(rig.voices.try_recv().unwrap(), Voice::Hush);
+        assert_eq!(rig.ctx.robot.goal_status("g1"), "canceled");
+        assert!(
+            rig.runner
+                .resume_plan()
+                .unwrap_err()
+                .to_string()
+                .contains("only after")
+        );
+        let messages = rig.ctx.messages.lock().unwrap();
+        let note = messages[2]["content"].as_str().unwrap();
+        assert!(
+            note.starts_with("[runtime, t=") && note.contains("Reflex stop (hand in workspace).")
+        );
+        assert!(note.contains("the arms hold"));
+        assert_eq!(messages[3]["content"], "Understood.");
+    }
+
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn reflex_renews_a_pause_and_never_waives_terminal_approval() {
+        let mut rig = rig();
+        Arc::get_mut(&mut rig.ctx).unwrap().approver = Approver::Terminal {
+            path: "/dev/null".into(),
+            code: || "1234".into(),
+        };
+        let mut session = moving(&mut rig, Absent).await.with_listen(Listen::Stop);
+        session.reflex("grasp lost".into(), Instant::now()).await;
+        session.person(Utterance::new("continue")).await;
+        assert!(rig.runner.resume_plan().is_ok());
+
+        session.reflex("still unsafe".into(), Instant::now()).await;
+        assert!(rig.runner.resume_plan().is_err());
+        session.person(Utterance::new("continue")).await;
+        let (out, started) =
+            run_call(&rig.ctx, rig.runner.epoch(), ToolCall::Resume, &mut vec![]).await;
+        assert!(!started && out.contains("refused by the person"), "{out}");
+        assert_eq!(rig.ctx.robot.commands().last().unwrap(), "cancel_goal g1");
+    }
+
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn grasp_reflex_only_guards_carry_and_pick_raise() {
+        use crate::pack::tabletop::{
+            Tabletop,
+            fake::{FakeTable, block},
+            skills,
+        };
+
+        let tcp = [0.36, 0.0, 0.2];
+        let target = [0.5, 0.0, 0.1];
+        let pick = || skills::pick(tcp, true, false, "r1", block().pos, None).unwrap();
+        let carry = || skills::carry(tcp, target, Some(0.25), None).unwrap();
+        for (plan, holding, lose_in) in [
+            (carry(), true, Some("traverse")),
+            (pick(), false, Some("raise")),
+            (
+                skills::place(tcp, true, block().pos, None).unwrap(),
+                true,
+                None,
+            ),
+            (skills::grip(false).unwrap(), true, None),
+            (skills::move_to(target, None).unwrap(), false, None),
+            (carry(), false, None),
+            (pick(), false, None),
+        ] {
+            let fake = FakeTable::new(vec![block()]);
+            let robot = Arc::new(if holding { fake.holding(0) } else { fake });
+            let (tx, events) = mpsc::unbounded_channel();
+            let runner = Arc::new(Runner::new(robot.clone(), tx));
+            let ctx = Arc::new(Ctx::with_pack(
+                robot.clone(),
+                runner.clone(),
+                Tabletop::default(),
+                Approver::Off,
+                test_log(),
+            ));
+            let steps = plan.steps().len();
+            runner.start(0, plan).unwrap();
+            let session = Session::new(ctx.clone(), Arc::new(Absent));
+            let inject = async {
+                if let Some(phase) = lose_in {
+                    while runner.phase().is_none_or(|(p, _)| p != phase) {
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                    tokio::time::sleep(Duration::from_millis(60)).await;
+                    robot.lose_grasp();
+                }
+            };
+            let run = session.run(mpsc::channel(1).1, events);
+            tokio::time::timeout(Duration::from_secs(5), async { tokio::join!(run, inject) })
+                .await
+                .unwrap();
+            let statuses = robot.goal_statuses();
+            let messages = ctx.messages.lock().unwrap();
+            let note = messages[1]["content"].as_str().unwrap();
+            if let Some(phase) = lose_in {
+                assert!(
+                    note.contains("Reflex stop (grasp lost).") && note.contains(phase),
+                    "{note}"
+                );
+                assert_eq!(statuses.last(), Some(&"canceled"));
+                assert_eq!(statuses.len(), if phase == "traverse" { 2 } else { 5 });
+                assert!(runner.reflex_at().is_some());
+            } else {
+                assert!(note.contains("job 1 done"), "{note}");
+                assert_eq!(statuses, vec!["succeeded"; steps]);
+                assert!(runner.reflex_at().is_none());
             }
         }
     }

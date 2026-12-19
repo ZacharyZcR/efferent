@@ -88,7 +88,7 @@ fn texts(heard: &[(f64, Heard)]) -> Vec<String> {
         .iter()
         .filter_map(|(_, h)| match h {
             Heard::Said(u) => Some(u.text.clone()),
-            Heard::Onset { .. } => None,
+            Heard::Onset { .. } | Heard::Reflex { .. } => None,
         })
         .collect()
 }

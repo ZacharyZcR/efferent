@@ -178,6 +178,7 @@ pub async fn listen(args: Args, stamp: &str) -> Result<(), String> {
     while let Some(heard) = said.recv().await {
         match heard {
             Heard::Onset { detected } => log.event("onset", json!({"detected": log.at(detected)})),
+            Heard::Reflex { reason, detected } => log.event("reflex", json!({"reason": reason, "detected": log.at(detected)})),
             Heard::Said(u) => log.event(
                 "said",
                 json!({

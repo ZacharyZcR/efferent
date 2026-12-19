@@ -65,6 +65,23 @@ During a job, other utterances immediately silence the voice and invalidate the 
 
 `--steer-due-ms` defaults to 1500 and accepts 100 through 10000. The deadline starts at the recorded end of speech, or at receipt for text. More speech cannot extend it. A completed turn, a job end or a stop clears it. An error or abandoned reply leaves the deadline active while the job runs. On expiry the session requests a normal hold, logs `steer timeout`, reports the result to the model and requires another person utterance before `resume`. Driver braking takes additional time.
 
+### Local reflex stops
+
+A trusted sentinel can send `Heard::Reflex { reason, detected }` to `Session::run`.
+Both listen modes abandon the turn, hush speech and request a stop immediately.
+The session waits for driver confirmation and preserves the usual lockout on failure.
+It logs `reflex` and, for an active stop, `hold` with the reason and `from_reflex_ms`.
+Even when idle it tells the model. A reflex keeps a paused job fresh and blocks
+new motion, resume and recovery until new non-stop human input. Approvals still apply.
+There is no reflex tool, automatic regrasp or change to the serve v1 protocol.
+
+The tabletop pack watches only `carry` and the `raise` phase of `pick` in this loop.
+It samples the driver's `state.gripper.holding` at 50 ms intervals plus read time.
+Only an observed boolean `true` followed by `false` during the same guarded job
+triggers `grasp lost`. Missing readings, an empty approach and intentional releases
+do not trigger it. Sampling can miss brief losses. This is a software stop without
+tactile force feedback and has not been tested on physical hardware.
+
 ### Preemption, hold and failure lockout (Implemented)
 - **Cancel by goal ID, never "all":** Stopping cancels the job's specific goal ID; an in-flight start command is cancelled by its returned ID before returning. A cancelled job sends nothing further.
 - **Strict job serialisation:** A new job sends its first command only after the previous job and its stop task have fully exited (`tail`).

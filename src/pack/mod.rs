@@ -38,6 +38,10 @@ pub trait Pack: Send + Sync + 'static {
 
     /// Verify that a driver declares every command and observation this pack requires.
     fn check_driver(&self, caps: &Capabilities) -> Result<(), Error>;
+    /// Whether this phase requires a continuous grasp reported by state.gripper.holding.
+    fn expects_holding(&self, _kind: &str, _phase: &str) -> bool {
+        false
+    }
     fn system_prompt(&self) -> &'static str;
     /// Schemas of the pack's own reads and motions; [`tools`] appends the core control tools.
     fn tools(&self) -> Value;
