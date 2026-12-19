@@ -172,9 +172,21 @@ fn placement_statement(text: &str) -> bool {
                         .any(|x| NOT_EN.contains(&x.as_str()))
             })
     });
-    if ["将", "要", "打算", "准备", "可以", "会", "吗"]
-        .iter()
-        .any(|cue| text.contains(cue))
+    // Single characters such as 要 or 会 also sit in 需要, 要求 or 不会, so only plan phrases count.
+    let plan_zh = [
+        "将要",
+        "将会",
+        "我将",
+        "我会",
+        "会把",
+        "要把",
+        "要不要",
+        "打算",
+        "准备把",
+        "准备放",
+        "可以把",
+    ];
+    if (plan_zh.iter().any(|cue| text.contains(cue)) || text.trim_end().ends_with('吗'))
         && !text.contains('已')
     {
         return en;
@@ -1059,6 +1071,8 @@ mod tests {
             "要不要我放到蓝框里",
             "我将放回原处并放到托盘上。",
             "可以放到右边吗？",
+            "等你同意后我会把它放到目标B",
+            "放到目标B可以吗",
         ] {
             assert!(!claims_placed(report), "{report}");
         }
@@ -1070,6 +1084,9 @@ mod tests {
             "The block is already in target B. Shall I reset?",
             "Can I continue? I delivered the parcel.",
             "已放到目标B。",
+            "按要求放到目标B了",
+            "红块放到目标B了不会再动",
+            "需要说明的是红块放到目标B了",
         ] {
             assert!(claims_placed(claim), "{claim}");
         }
