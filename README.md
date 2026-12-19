@@ -20,7 +20,7 @@ The recordings and the tables below cover different runs. Playback follows robot
 
 ## What it is
 
-![AI driver to Efferent runtime to Isaac launcher or Unitree DDS, with progress flowing back](site/assets/architecture.svg)
+![Efferent Realtime Harness connects AI models and voice to hardware SDKs and simulators through one Driver interface. Commands go out and status returns. Simulation only, with mocks for realtime voice and ROS 2.](site/assets/architecture.svg)
 
 Three loops let the robot keep listening during motion. The **model** calls skills, the **runtime** validates plans and streams job progress, and the **robot driver** turns goals into commands and holds the pose on cancellation.
 

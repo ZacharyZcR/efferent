@@ -20,7 +20,7 @@
 
 ## 它是什么
 
-![AI 驱动经 Efferent 运行时连接 Isaac launcher 或宇树 DDS，执行进度回传给模型](site/assets/architecture.svg)
+![Efferent Realtime Harness connects AI models and voice to hardware SDKs and simulators through one Driver interface. Commands go out and status returns. Simulation only, with mocks for realtime voice and ROS 2.](site/assets/architecture.svg)
 
 三个回路让机器人边动边听。**模型**调用技能，**运行时**验证计划并持续回报任务进度，**机器人驱动**把目标转成命令并负责保持姿态。
 
