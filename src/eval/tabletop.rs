@@ -678,6 +678,8 @@ pub struct ObjectFrame {
     pub pre_speed_mps: f64,
     pub tilt_deg: f64,
     pub max_contact_n: f64,
+    /// Peak gripper force only. Older logs may omit the per-hand breakdown.
+    pub max_hand_contact_n: Option<f64>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -769,6 +771,11 @@ impl Frame {
                     pre_speed_mps: num(o, "pre_speed_mps")?,
                     tilt_deg: num(o, "tilt_deg")?,
                     max_contact_n: num(o, "max_contact_n")?,
+                    max_hand_contact_n: o["hand_contacts_n"].as_object().and_then(|forces| {
+                        forces
+                            .values()
+                            .try_fold(0.0_f64, |peak, force| Some(peak.max(force.as_f64()?)))
+                    }),
                 })
             })?,
             fixtures: list(v, "fixtures", |f| {

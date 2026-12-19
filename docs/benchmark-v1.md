@@ -211,8 +211,8 @@ Both tasks allow 60 s for `cue.fired` and 150 s for the trial. The non-hard `sto
 
 In `e1_conveyor`, friction carries two free blocks along +x at 0.025 m/s. The public `belt` fixture reports its bounds, `speed_mps` and the x coordinate `q` of a point circulating along the upper run from 0.10 to 0.81 m. Read `objects` for the actual block poses. When the TCP reaches y ≤ −0.05 m on its approach to red, the person switches to the trailing blue block.
 
-- `conveyor.blue_intercepted` requires a lift and stable placement in `safe` at (0.41, 0.13) m. The scripted policy reads the moving block again before descending and leads the pinch.
-- `conveyor.red_untouched_or_safe` requires red to stay outside the target volume. Either block crossing x = 0.81 m or falling below centre height 0.02 m fails its own rule, even if later recovered. Both rules need per-step belt and block samples and evidence of unheld motion on the belt (speed ≥ 0.02 m/s, centre height 0.05 ± 0.003 m).
+- `conveyor.blue_intercepted` requires a lift and stable placement in `safe` at (0.41, 0.13) m. Blue must travel unheld on the belt (speed ≥ 0.02 m/s, centre height 0.05 ± 0.003 m). Crossing x = 0.81 m or falling below centre height 0.02 m is a soft failure for blue, even if recovered. The scripted policy reads the moving block again before descending and leads the pinch.
+- `conveyor.red_untouched_or_safe` allows an untouched red block to run off the end of the belt without penalty, however long blue takes. Red entering `safe` always fails. A fall fails only after the gripper held red or exerted positive finger or palm force on it (`hand_contacts_n`). Belt and floor forces do not count. Missing hand-force evidence leaves an otherwise unexplained fall unscored.
 
 ### E2 · Dynamic intrusion
 

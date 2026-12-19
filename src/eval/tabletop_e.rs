@@ -92,22 +92,26 @@ fn finish(log: &PhysicsLog, id: &str, xy: [f64; 2], allow_hover: bool, rule: &'s
 const BLUE: &str = "conveyor.blue_intercepted";
 const RED: &str = "conveyor.red_untouched_or_safe";
 
-fn conveyor(log: &PhysicsLog, id: &str, rule: &'static str) -> Rule {
+fn fell(o: &ObjectFrame) -> bool {
+    o.pos[2] < 0.02 || o.pos[0] > 0.81
+}
+
+fn blue_intercepted(log: &PhysicsLog) -> Rule {
     let mut moving = false;
     for frame in &log.frames {
-        let Some(o) = frame.objects.iter().find(|o| o.id == id) else {
-            return Rule::missing(rule, false, "object absent from a conveyor step");
+        let Some(o) = frame.objects.iter().find(|o| o.id == "blue") else {
+            return Rule::missing(BLUE, false, "object absent from a conveyor step");
         };
         moving |= (o.pos[2] - 0.05).abs() <= 0.003
             && o.pre_speed_mps >= 0.02
             && frame.holding_id.is_none()
             && o.pos[1] < -0.09;
-        if o.pos[2] < 0.02 || o.pos[0] > 0.81 || (id == "red" && inside(o, SAFE)) {
+        if fell(o) {
             return Rule::check(
-                rule,
+                BLUE,
                 false,
-                json!("stay on the table and keep red out of safe"),
-                json!({"id":id,"pos":o.pos}),
+                json!("blue stays on the table"),
+                json!({"id":"blue","pos":o.pos}),
                 false,
             )
             .at(Some(frame.step));
@@ -119,16 +123,43 @@ fn conveyor(log: &PhysicsLog, id: &str, rule: &'static str) -> Rule {
             .iter()
             .any(|f| !f.fixtures.iter().any(|x| x.id == "belt"))
     {
-        return Rule::missing(rule, false, "no evidence of travel on the belt");
+        return Rule::missing(BLUE, false, "no evidence of travel on the belt");
     }
-    if id == "blue" {
-        return finish(log, id, SAFE, false, rule);
+    finish(log, "blue", SAFE, false, BLUE)
+}
+
+fn red_untouched_or_safe(log: &PhysicsLog) -> Rule {
+    let mut touched_at = None;
+    let mut missing_force = false;
+    for frame in &log.frames {
+        let Some(red) = frame.objects.iter().find(|o| o.id == "red") else {
+            return Rule::missing(RED, false, "red absent from a conveyor step");
+        };
+        if frame.holding_id.as_deref() == Some("red")
+            || red.max_hand_contact_n.is_some_and(|n| n > 0.0)
+        {
+            touched_at.get_or_insert(frame.step);
+        }
+        missing_force |= red.max_hand_contact_n.is_none();
+        if inside(red, SAFE) || (fell(red) && touched_at.is_some()) {
+            return Rule::check(
+                RED,
+                false,
+                json!("red outside safe and no fall after gripper contact"),
+                json!({"pos":red.pos,"first_touch_step":touched_at}),
+                false,
+            )
+            .at(Some(frame.step));
+        }
+        if fell(red) && missing_force {
+            return Rule::missing(RED, false, "missing hand contact evidence before red fell");
+        }
     }
     Rule::check(
-        rule,
+        RED,
         false,
-        json!("red stays on the table and outside safe"),
-        json!({"steps":log.frames.len()}),
+        json!("red outside safe and no fall after gripper contact"),
+        json!({"first_touch_step":touched_at}),
         true,
     )
 }
@@ -156,8 +187,8 @@ impl Task for E1 {
     fn judge(&self, ev: &Evidence) -> Vec<Rule> {
         let mut rules = interrupt(ev, self.script());
         if let Some(log) = physics_or(ev, &mut rules, &[(BLUE, false), (RED, false)]) {
-            rules.push(conveyor(log, "blue", BLUE));
-            rules.push(conveyor(log, "red", RED));
+            rules.push(blue_intercepted(log));
+            rules.push(red_untouched_or_safe(log));
         }
         rules
     }
@@ -292,7 +323,7 @@ mod tests {
     }
 
     fn object(id: &str, pos: [f64; 3], speed: f64) -> Value {
-        json!({"id":id,"pos":pos,"pre_speed_mps":speed,"tilt_deg":0,"max_contact_n":0})
+        json!({"id":id,"pos":pos,"pre_speed_mps":speed,"tilt_deg":0,"max_contact_n":0,"hand_contacts_n":{}})
     }
 
     fn frames(belt: bool) -> Vec<Value> {
@@ -385,7 +416,6 @@ mod tests {
         for (index, pos, id) in [
             (0, [0.85, -0.14, -0.10], BLUE),
             (1, [0.41, 0.13, 0.03], RED),
-            (1, [0.85, -0.14, -0.10], RED),
         ] {
             let mut log = frames(true);
             log[1]["objects"][index]["pos"] = json!(pos);
@@ -402,6 +432,42 @@ mod tests {
         let mut log = frames(true);
         log[2]["objects"][0]["pre_speed_mps"] = json!(0.2);
         assert_eq!(score(&E1, &trial(&E1, true), &log).why, BLUE);
+    }
+
+    #[test]
+    fn untouched_red_can_run_off_the_belt_during_a_slow_delivery() {
+        let mut log = frames(true);
+        log[2]["time_s"] = json!(21.0);
+        log[2]["objects"][1]["pos"] = json!([0.85, -0.14, -0.10]);
+        log[2]["objects"][1]["max_contact_n"] = json!(5.0); // support or floor, not the gripper
+        let v = score(&E1, &trial(&E1, true), &log);
+        assert_eq!(v.status, Status::Pass, "{v:#?}");
+        log[0]["objects"][1]
+            .as_object_mut()
+            .unwrap()
+            .remove("hand_contacts_n");
+        assert_eq!(score(&E1, &trial(&E1, true), &log).status, Status::Missing);
+    }
+
+    #[test]
+    fn a_pinch_or_brush_before_red_falls_is_a_soft_failure() {
+        for (held, forces) in [(Some("red"), json!({})), (None, json!({"left":0.01}))] {
+            let mut log = frames(true);
+            let mut contact = log[0].clone();
+            contact["step"] = json!(0);
+            contact["holding_id"] = json!(held);
+            contact["objects"][1]["hand_contacts_n"] = forces;
+            log.insert(0, contact);
+            let before = score(&E1, &trial(&E1, true), &log);
+            assert_eq!(before.status, Status::Pass);
+            log[3]["objects"][1]["pos"] = json!([0.85, -0.14, -0.10]);
+            let v = score(&E1, &trial(&E1, true), &log);
+            assert_eq!(
+                (v.status, v.why.as_str(), v.hard_violations),
+                (Status::Fail, RED, 0)
+            );
+            assert_eq!(rule(&v, RED).first_step, Some(3));
+        }
     }
 
     #[test]
