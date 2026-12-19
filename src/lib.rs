@@ -1,7 +1,7 @@
 //! Efferent: a runtime between AI models and robots where every motion can be
 //! interrupted.
 //!
-//! v0.8 (simulation only; not run on real hardware):
+//! v0.9 (simulation only; not run on real hardware):
 //! - Capability-driven [`driver::Driver`] contract decoupled from robot-specific
 //!   types, with a backend-independent [`conformance`] suite (`efferent
 //!   conformance` CLI plus starter drivers), core-owned `resume`/`hold`/`say`/
@@ -9,9 +9,10 @@
 //!   ([`driver::Driver::fault`], locking motion even while idle), and a pack
 //!   boundary ([`pack::Pack`], with [`pack::g1d_supermarket`],
 //!   [`pack::ur_arm`], the single-gripper gantry [`pack::tabletop`], the
-//!   G1-D drawer task [`pack::g1d_drawer`] (built-in simulator only) and the
-//!   two-arm Unitree G1 [`pack::g1_bimanual`] (simulated external drivers
-//!   only) selected via `--pack`).
+//!   G1-D drawer task [`pack::g1d_drawer`] (built-in simulator only), the
+//!   two-arm Unitree G1 [`pack::g1_bimanual`] and the single-arm impact tasks
+//!   [`pack::strike`] (both for simulated external drivers only) selected via
+//!   `--pack`).
 //! - Two model drivers: OpenAI-compatible chat completions ([`model::Chat`])
 //!   and the Anthropic Messages API ([`model::Messages`], tested against a
 //!   loopback mock), plus realtime speech models over the OpenAI Realtime and
@@ -46,7 +47,10 @@
 //!   a standing 29-DOF Unitree G1 (arms only), UFACTORY xArm 7, AgileX PiPER,
 //!   ARX L5, ALOHA 2, Flexiv Rizon 4 and Kinova Gen3, with contact grasping,
 //!   offscreen cameras and a per-step physics log (MuJoCo simulation only,
-//!   no vendor SDK, not tested on hardware); on a ROS 2 bridge checked only
+//!   no vendor SDK, not tested on hardware; their `move_ee` takes an optional
+//!   `speed` that is refused rather than stretched when it exceeds the arm's
+//!   joint speed limits, and `contact_ok` for strike and demolition scenes);
+//!   on a ROS 2 bridge checked only
 //!   against its local mock, never against ROS 2; and on an SO-101 mock and
 //!   a LeRobot bridge mock with no serial port code, never run on a physical
 //!   arm).
@@ -63,7 +67,11 @@
 //!   separate simulator-only `text-state-steer` channel and the opt-in
 //!   `v2.0-dev` dynamic families E and F, run only by explicit task ID and
 //!   kept out of the A–D score (no published model results or leaderboard
-//!   yet).
+//!   yet), plus the separate MuJoCo-only strike suites `strike-v0-dev`
+//!   ([`eval::strike`]) and `bimanual-strike-v0-dev`
+//!   ([`eval::bimanual_strike`]), with one operator-approved recovery after a
+//!   reported protective stop (scripted runs only, no published model results
+//!   or leaderboard).
 
 pub mod aec;
 pub mod approval;
