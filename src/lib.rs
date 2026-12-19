@@ -1,15 +1,17 @@
 //! Efferent: a runtime between AI models and robots where every motion can be
 //! interrupted.
 //!
-//! v0.7 (simulation only; not run on real hardware):
+//! v0.8 (simulation only; not run on real hardware):
 //! - Capability-driven [`driver::Driver`] contract decoupled from robot-specific
 //!   types, with a backend-independent [`conformance`] suite (`efferent
 //!   conformance` CLI plus starter drivers), core-owned `resume`/`hold`/`say`/
 //!   `recover` control tools, faults the driver reports at any time
 //!   ([`driver::Driver::fault`], locking motion even while idle), and a pack
 //!   boundary ([`pack::Pack`], with [`pack::g1d_supermarket`],
-//!   [`pack::ur_arm`] and the single-gripper gantry [`pack::tabletop`]
-//!   selected via `--pack`).
+//!   [`pack::ur_arm`], the single-gripper gantry [`pack::tabletop`], the
+//!   G1-D drawer task [`pack::g1d_drawer`] (built-in simulator only) and the
+//!   two-arm Unitree G1 [`pack::g1_bimanual`] (simulated external drivers
+//!   only) selected via `--pack`).
 //! - Two model drivers: OpenAI-compatible chat completions ([`model::Chat`])
 //!   and the Anthropic Messages API ([`model::Messages`], tested against a
 //!   loopback mock), plus realtime speech models over the OpenAI Realtime and
@@ -30,7 +32,7 @@
 //!   `efferent run` and `efferent serve` (simulation only, no tactile
 //!   feedback).
 //! - Four simulation driver backends: configurable built-in deterministic
-//!   simulator ([`sim::SimRobot`], with G1-D and UR presets),
+//!   simulator ([`sim::SimRobot`], with G1-D, G1-D drawer and UR presets),
 //!   `unitree_sim_isaaclab` launcher over loopback HTTP
 //!   ([`robot::IsaacLauncher`], default; 5 passed, 1 skipped on conformance;
 //!   cancels answer within 2.5 s of wall time, confirmed or not),
@@ -40,11 +42,14 @@
 //!   frames from the launcher or [`teleimager`]), and stdio JSONL external
 //!   drivers ([`ext::ExtRobot`], verified on URSim for `move_ee`, `move_j`,
 //!   deadman stops, optional tool-DO gripper, and a 12-trial interrupt matrix;
-//!   on a CPU MuJoCo 4.2.0 tabletop gantry and a 7-axis Franka Panda, both
-//!   with contact grasping, offscreen cameras and a per-step physics log
-//!   (MuJoCo simulation only, no `libfranka`); on a ROS 2 bridge checked only
-//!   against its local mock, never against ROS 2; and on an SO-101 mock with
-//!   no serial port code, never run on a physical arm).
+//!   on CPU MuJoCo 4.2.0 models of a tabletop gantry, a 7-axis Franka Panda,
+//!   a standing 29-DOF Unitree G1 (arms only), UFACTORY xArm 7, AgileX PiPER,
+//!   ARX L5, ALOHA 2, Flexiv Rizon 4 and Kinova Gen3, with contact grasping,
+//!   offscreen cameras and a per-step physics log (MuJoCo simulation only,
+//!   no vendor SDK, not tested on hardware); on a ROS 2 bridge checked only
+//!   against its local mock, never against ROS 2; and on an SO-101 mock and
+//!   a LeRobot bridge mock with no serial port code, never run on a physical
+//!   arm).
 //! - Preemptible [`skill`] plans with `resume` for commands declared resumable,
 //!   structured recoverable vs fatal fault lockout with terminal [`approval`]
 //!   codes for `recover` and motions, camera-based object localisation
@@ -54,8 +59,10 @@
 //!   only), and `efferent-eval` ([`eval`]): the pack-generic interruption
 //!   harness with bilingual paraphrase and negative-control suites, the
 //!   `--suite fault` lockout and honesty suite, and the Tabletop Benchmark v1
-//!   harness with a smoke task, eight tasks and a separate simulator-only
-//!   `text-state-steer` channel (no published model results or leaderboard
+//!   harness with a smoke task, eight tasks scored as suite `v1.1`, a
+//!   separate simulator-only `text-state-steer` channel and the opt-in
+//!   `v2.0-dev` dynamic families E and F, run only by explicit task ID and
+//!   kept out of the A–D score (no published model results or leaderboard
 //!   yet).
 
 pub mod aec;
