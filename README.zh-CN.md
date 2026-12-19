@@ -20,7 +20,7 @@
 
 ## 它是什么
 
-![Efferent Realtime Harness connects AI models and voice to hardware SDKs and simulators through one Driver interface. Commands go out and status returns. Simulation only, with mocks for realtime voice and ROS 2.](site/assets/architecture.svg)
+![Efferent Realtime Harness 通过同一个 Driver 接口，把 AI 模型和语音接到硬件 SDK 与仿真器：命令下发，状态回传。目前只在仿真中运行，实时语音和 ROS 2 只对 mock 测试过。](site/assets/architecture.svg)
 
 三个回路让机器人边动边听。**模型**调用技能，**运行时**验证计划并持续回报任务进度，**机器人驱动**把目标转成命令并负责保持姿态。
 
