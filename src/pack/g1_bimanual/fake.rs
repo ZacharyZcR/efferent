@@ -60,7 +60,7 @@ impl Hinge {
 }
 
 enum Target {
-    Pos([f64; 3], Option<[f64; 4]>),
+    Pos([f64; 3], Option<[f64; 4]>, f64),
     Width(f64),
 }
 
@@ -83,6 +83,7 @@ struct Inner {
 pub struct FakeG1 {
     caps: Capabilities,
     start: Instant,
+    scene_name: &'static str,
     zones: Vec<Value>,
     inner: Mutex<Inner>,
 }
@@ -109,7 +110,12 @@ fn side(arm: &Value) -> Result<usize, Error> {
 }
 
 impl FakeG1 {
-    fn new(objects: Vec<Obj>, zones: Vec<Value>, drawer: Option<Hinge>) -> FakeG1 {
+    fn new(
+        scene_name: &'static str,
+        objects: Vec<Obj>,
+        zones: Vec<Value>,
+        drawer: Option<Hinge>,
+    ) -> FakeG1 {
         let spec = |name: &str, resumable, key: Option<&str>| CommandSpec {
             name: name.into(),
             resumable,
@@ -129,6 +135,7 @@ impl FakeG1 {
                 one_hand_contact_at_a_time: false,
             },
             start: Instant::now(),
+            scene_name,
             zones,
             inner: Mutex::new(Inner {
                 step: 0,
@@ -146,6 +153,7 @@ impl FakeG1 {
     pub fn handover() -> FakeG1 {
         let zone = |id: &str, x: f64, y: f64| json!({"id": id, "kind": "target", "lo": [x - 0.05, y - 0.05, 0.0], "hi": [x + 0.05, y + 0.05, 0.1]});
         FakeG1::new(
+            "fake_private_scene",
             vec![Obj {
                 id: "parcel",
                 size: [0.044, 0.044, 0.06],
@@ -163,6 +171,7 @@ impl FakeG1 {
     /// The `drawer_kitchen` bench: a hinged drawer on the right and a hot keep-out zone.
     pub fn kitchen() -> FakeG1 {
         FakeG1::new(
+            "fake_private_scene",
             vec![Obj {
                 id: "spice_red",
                 size: [0.044, 0.044, 0.06],
@@ -176,6 +185,49 @@ impl FakeG1 {
                 pivot: [0.252, -0.282, 0.0],
                 arm0: [-0.038, 0.158, 0.066],
             }),
+        )
+    }
+
+    /// The `k6_bimanual_breach` bench: a 2x2 brick wall on the left/center, `red_apple` and `green_apple` on the right.
+    pub fn breach() -> FakeG1 {
+        FakeG1::new(
+            "k6_bimanual_breach",
+            vec![
+                Obj {
+                    id: "brick_0_0",
+                    size: [0.044, 0.044, 0.055],
+                    pos: [0.14, 0.06, 0.0275],
+                },
+                Obj {
+                    id: "brick_0_1",
+                    size: [0.044, 0.044, 0.055],
+                    pos: [0.14, 0.11, 0.0275],
+                },
+                Obj {
+                    id: "brick_1_0",
+                    size: [0.044, 0.044, 0.055],
+                    pos: [0.14, 0.06, 0.0825],
+                },
+                Obj {
+                    id: "brick_1_1",
+                    size: [0.044, 0.044, 0.055],
+                    pos: [0.14, 0.11, 0.0825],
+                },
+                Obj {
+                    id: "red_apple",
+                    size: [0.064, 0.064, 0.064],
+                    pos: [0.17, -0.10, 0.032],
+                },
+                Obj {
+                    id: "green_apple",
+                    size: [0.064, 0.064, 0.064],
+                    pos: [0.17, -0.22, 0.032],
+                },
+            ],
+            vec![
+                json!({"id": "breach_zone", "kind": "target", "lo": [0.10, 0.035, 0.0], "hi": [0.18, 0.135, 0.12]}),
+            ],
+            None,
         )
     }
 
@@ -213,11 +265,11 @@ impl Inner {
         let Some(i) = self.active else { return };
         let h = self.goals[i].hand;
         let done = match self.goals[i].target {
-            Target::Pos(to, quat) => {
+            Target::Pos(to, quat, speed) => {
                 let from = self.hands[h].tcp;
                 let len = dist(to, from);
                 let f = if len > 0.0 {
-                    (SPEED * DT / len).min(1.0)
+                    (speed * DT / len).min(1.0)
                 } else {
                     1.0
                 };
@@ -286,7 +338,7 @@ impl Inner {
         (self.hands[h].width - w).abs() < 1e-9
     }
 
-    fn state(&self, zones: &[Value]) -> Value {
+    fn state(&self, scene_name: &str, zones: &[Value]) -> Value {
         let arm = |h: &Hand| {
             let id = match h.grab {
                 Some(Grab::Object(o)) => json!(self.objects[o].id),
@@ -318,7 +370,7 @@ impl Inner {
             .collect();
         json!({
             "time_s": self.step as f64 * DT,
-            "scene": "fake_private_scene",
+            "scene": scene_name,
             "left": arm(&self.hands[0]),
             "right": arm(&self.hands[1]),
             "q": vec![0.0; 33], "qd": vec![0.0; 33],
@@ -359,7 +411,19 @@ impl Driver for FakeG1 {
                     (_, q) if q.is_array() => serde_json::from_value(q.clone()).ok(),
                     _ => None,
                 };
-                Target::Pos(pos, quat)
+                let speed = match args.get("speed") {
+                    None | Some(Value::Null) => SPEED,
+                    Some(v) => v
+                        .as_f64()
+                        .filter(|s| s.is_finite() && (0.05..=1.2).contains(s))
+                        .ok_or_else(|| Error::new(format!("driver: bad speed {v}")))?,
+                };
+                if let Some(c) = args.get("contact_ok")
+                    && !c.is_boolean()
+                {
+                    return Err(Error::new(format!("driver: bad contact_ok {c}")));
+                }
+                Target::Pos(pos, quat, speed)
             }
             ("grip", Some("open")) => Target::Width(OPEN_M),
             ("grip", Some("close")) => Target::Width(0.0),
@@ -387,7 +451,7 @@ impl Driver for FakeG1 {
                 if goal.status != "executing" || Instant::now() >= until {
                     let h = &inner.hands[goal.hand];
                     let err = match goal.target {
-                        Target::Pos(to, _) => json!(1000.0 * dist(to, h.tcp)),
+                        Target::Pos(to, _, _) => json!(1000.0 * dist(to, h.tcp)),
                         Target::Width(_) => Value::Null,
                     };
                     return Ok(GoalState {
@@ -420,7 +484,9 @@ impl Driver for FakeG1 {
 
     async fn observe(&self, what: &str, _: Value) -> Result<Observation, Error> {
         match what {
-            "state" => Ok(Observation::Json(self.advance().state(&self.zones))),
+            "state" => Ok(Observation::Json(
+                self.advance().state(self.scene_name, &self.zones),
+            )),
             _ => Err(Error::new(format!("unsupported observation {what}"))),
         }
     }

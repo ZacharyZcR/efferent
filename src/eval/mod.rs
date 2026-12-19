@@ -1,6 +1,7 @@
 //! Interrupt evaluation. Each pack supplies its setup, script and verdict.
 //! Both run the same session, interrupt driver and reports. See docs/eval.md.
 
+pub mod bimanual_strike;
 pub mod fault;
 pub mod metrics;
 pub mod strike;

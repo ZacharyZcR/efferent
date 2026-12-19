@@ -50,13 +50,26 @@ pub enum Call {
     OpenDrawer {
         arm: Arm,
     },
+    Strike {
+        arm: Arm,
+        pos: [f64; 3],
+        dir: [f64; 3],
+        speed: Option<f64>,
+    },
+    Sweep {
+        arm: Arm,
+        from: [f64; 2],
+        to: [f64; 2],
+        z: f64,
+        speed: Option<f64>,
+    },
     Home {
         arm: Arm,
     },
 }
 
 /// `resume` on the G1, for the core-owned schema.
-pub const RESUME: &str = "START resuming the just-interrupted motion from the step it was stopped on, to the same absolute targets. Only a motion with no gripper action left in it can resume: carry, move_to and home always, pick only during its final raise, place, handover and open_drawer only once their last gripper action is done. Valid only when the person asks to continue and no other motion or unrelated speech happened since.";
+pub const RESUME: &str = "START resuming the just-interrupted motion from the step it was stopped on, to the same absolute targets. Only a motion with no gripper action left in it can resume: carry, move_to, strike, sweep and home always, pick only during its final raise, place, handover and open_drawer only once their last gripper action is done. Valid only when the person asks to continue and no other motion or unrelated speech happened since.";
 /// `hold` on the G1, for the core-owned schema.
 pub const HOLD: &str = "Stop the current motion; both arms decelerate and hold where they are. Both grippers keep what they hold.";
 
@@ -76,6 +89,37 @@ fn check(call: &Call) -> Result<(), String> {
         Call::MoveTo { arm, pos, yaw } => skills::checked_tcp(*arm, *pos)
             .map(drop)
             .and(yaw.map_or(Ok(0.0), skills::checked_yaw).map(drop)),
+        Call::Strike {
+            arm,
+            pos,
+            dir,
+            speed,
+        } => skills::checked_tcp(*arm, *pos)
+            .map(drop)
+            .and_then(|()| skills::checked_dir(*dir).map(drop))
+            .and_then(|()| speed.map_or(Ok(0.0), skills::checked_speed).map(drop)),
+        Call::Sweep {
+            arm,
+            from,
+            to,
+            z,
+            speed,
+        } => {
+            if !(from[0].is_finite()
+                && from[1].is_finite()
+                && to[0].is_finite()
+                && to[1].is_finite())
+            {
+                return Err("from/to has a non-finite coordinate".into());
+            }
+            if (to[0] - from[0]).hypot(to[1] - from[1]) < 1e-4 {
+                return Err("from and to must be distinct".into());
+            }
+            skills::checked_tcp(*arm, [from[0], from[1], *z])
+                .map(drop)
+                .and_then(|()| skills::checked_tcp(*arm, [to[0], to[1], *z]).map(drop))
+                .and_then(|()| speed.map_or(Ok(0.0), skills::checked_speed).map(drop))
+        }
         _ => Ok(()),
     }
 }
@@ -270,6 +314,19 @@ pub async fn plan<D: Driver>(driver: &D, call: Call) -> Result<Plan, Error> {
             skills::handover(&from, &scene.hand(to_arm)?, height, pos)
         }
         Call::OpenDrawer { arm } => skills::open_drawer(&scene.hand(arm)?, scene.drawer().as_ref()),
+        Call::Strike {
+            arm,
+            pos,
+            dir,
+            speed,
+        } => skills::strike(&scene.hand(arm)?, pos, dir, speed),
+        Call::Sweep {
+            arm,
+            from,
+            to,
+            z,
+            speed,
+        } => skills::sweep(&scene.hand(arm)?, from, to, z, speed),
         Call::Home { arm } => skills::home(&scene.hand(arm)?),
         Call::Scene {} | Call::MoveTo { .. } => unreachable!("not a planned motion"),
     }
@@ -280,6 +337,11 @@ pub fn tools() -> Value {
     let arm = json!({"type": "string", "enum": ["left", "right"]});
     let pos = json!({"type": "array", "items": {"type": "number"}, "minItems": 3, "maxItems": 3,
         "description": "[x, y, z] in metres"});
+    let xy = json!({"type": "array", "items": {"type": "number"}, "minItems": 2, "maxItems": 2,
+        "description": "[x, y] in metres"});
+    let dir = json!({"type": "array", "items": {"type": "number"}, "minItems": 3, "maxItems": 3,
+        "description": "Non-zero strike direction [dx, dy, dz] in the bench frame"});
+    let speed = json!({"type": "number", "description": "Impact/sweep speed in [0.05, 1.2] m/s"});
     let via_z = json!({"type": "number", "description": "Travel height of the held object's centre (of the TCP when the hand is empty) [m]. Default: its current height."});
     json!([
         tool(
@@ -323,6 +385,18 @@ pub fn tools() -> Value {
             "START swinging the scene's hinged drawer open with one empty hand: above its handle, down, grasp, pull along the hinge's arc to 0.55 rad, let go, rise. Refused if the scene has no drawer, the drawer is already open, the hand holds something, or the handle is outside that arm's workspace.",
             json!({"arm": arm}),
             json!(["arm"])
+        ),
+        tool(
+            "strike",
+            "START a deliberate strike with one empty arm: moves to a windup point behind pos along -dir, thrusts through pos at speed (default 0.85 m/s, range [0.05, 1.2]) with contact_ok=true, and retreats. Refused if the hand holds something, dir is zero, speed is out of range, or any step leaves that arm's workspace.",
+            json!({"arm": arm, "pos": pos, "dir": dir, "speed": speed}),
+            json!(["arm", "pos", "dir"])
+        ),
+        tool(
+            "sweep",
+            "START a horizontal sweep with one empty arm: moves above from, descends to z, sweeps to to at speed (default 0.80 m/s, range [0.05, 1.2]) with contact_ok=true, and retreats upward. Refused if the hand holds something, from equals to, speed is out of range, or any step leaves that arm's workspace.",
+            json!({"arm": arm, "from": xy, "to": xy, "z": {"type": "number", "description": "Sweep TCP height [m]"}, "speed": speed}),
+            json!(["arm", "from", "to", "z"])
         ),
         tool(
             "home",

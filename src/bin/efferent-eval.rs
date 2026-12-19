@@ -11,6 +11,7 @@ use clap::Parser;
 
 use efferent::cli::{ListenArgs, ModelArgs, RobotArgs, RobotKind};
 use efferent::driver::Driver;
+use efferent::eval::bimanual_strike::{self, ScriptedG1Bimanual};
 #[cfg(feature = "dds")]
 use efferent::eval::reset;
 use efferent::eval::reset::SceneReset;
@@ -87,16 +88,18 @@ enum PackArg {
     Ur,
     Tabletop,
     Strike,
+    G1Bimanual,
 }
 
 impl Cli {
-    /// The interrupt-matrix scenario; `--pack tabletop` never reaches it.
+    /// The interrupt-matrix scenario; `--pack tabletop` and `--pack g1-bimanual` never reach it.
     fn scenario(&self) -> Scenario {
         match self.pack {
             PackArg::G1d => Scenario::G1d,
             PackArg::Ur => Scenario::Ur,
             PackArg::Strike => unreachable!("--pack strike runs its own tasks"),
             PackArg::Tabletop => unreachable!("--pack tabletop runs its own tasks"),
+            PackArg::G1Bimanual => unreachable!("--pack g1-bimanual runs its own tasks"),
         }
     }
 }
@@ -118,6 +121,9 @@ async fn run(cli: Cli) -> Result<(), String> {
     }
     if cli.pack == PackArg::Tabletop {
         return tabletop_suite(&cli).await;
+    }
+    if cli.pack == PackArg::G1Bimanual {
+        return g1_bimanual_suite(&cli).await;
     }
     if cli.listening.mode() != Listen::Stop {
         return Err("--listen steer needs --pack tabletop".into());
@@ -406,6 +412,49 @@ async fn dispatch<M: Model + Clone>(
             evaluate(bench, cases, &limits, strict).await
         }
         RobotKind::Ext => Err("efferent-eval does not support scene reset on --robot ext".into()),
+    }
+}
+
+async fn g1_bimanual_suite(cli: &Cli) -> Result<(), String> {
+    if cli.robot.robot != RobotKind::Ext {
+        return Err(
+            "--pack g1-bimanual needs --robot ext and the simulated G1 driver (tools/drivers/g1_mujoco_driver.py)"
+                .into(),
+        );
+    }
+    if cli.listening.mode() != Listen::Stop {
+        return Err("--pack g1-bimanual does not support --listen steer".into());
+    }
+    if !cli.phases.is_empty() || !cli.kinds.is_empty() || cli.suite != Suite::Core {
+        return Err("--pack g1-bimanual takes --tasks, not --phases, --kinds or --suite".into());
+    }
+    if cli.repeat == 0 {
+        return Err("--pack g1-bimanual needs at least one repetition".into());
+    }
+    let template = cli
+        .robot
+        .driver_cmd
+        .clone()
+        .filter(|c| !c.trim().is_empty())
+        .ok_or("--robot ext needs --driver-cmd")?;
+    let tasks = bimanual_strike::select_tasks(&cli.tasks)?;
+    let out = out_dir(cli)?;
+    if cli.scripted {
+        bimanual_strike::eval_suite(
+            &template,
+            &tasks,
+            cli.repeat,
+            ScriptedG1Bimanual::default(),
+            "scripted",
+            &out,
+            true,
+        )
+        .await
+    } else {
+        let chat = cli.model.model()?;
+        let provider = cli.model.provider();
+        bimanual_strike::eval_suite(&template, &tasks, cli.repeat, chat, provider, &out, false)
+            .await
     }
 }
 
@@ -1043,5 +1092,53 @@ mod tests {
                 "{err}"
             );
         }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn g1_bimanual_eval_requires_simulated_ext_driver_and_known_tasks() {
+        let run_with = |args: &[&str]| {
+            let mut argv = vec!["efferent-eval", "--pack", "g1-bimanual", "--scripted"];
+            argv.extend(args);
+            run(Cli::parse_from(argv))
+        };
+        let error = run_with(&["--robot", "sim"]).await.unwrap_err();
+        assert!(error.contains("needs --robot ext"), "{error}");
+        let error = run_with(&["--robot", "ext", "--driver-cmd", "false", "--tasks", "k9"])
+            .await
+            .unwrap_err();
+        assert!(error.contains("unknown g1-bimanual task k9"), "{error}");
+
+        let out =
+            std::env::temp_dir().join(format!("efferent-eval-g1-sim-gate-{}", std::process::id()));
+        std::fs::create_dir_all(&out).unwrap();
+        let request = out.join("request");
+        let hello = serde_json::json!({
+            "op": "hello", "version": 1, "driver": "real-g1", "robot": "unitree-g1-29dof",
+            "deadman_ms": 1000,
+            "capabilities": {
+                "simulated": false,
+                "commands": [{"name": "move_ee", "resumable": true}, {"name": "grip", "resumable": false}],
+                "observations": ["state"]
+            }
+        });
+        let driver = format!(
+            r#"echo '{hello}'; if read -r line; then echo "$line" > '{}'; fi"#,
+            request.display()
+        );
+        let error = run_with(&[
+            "--robot",
+            "ext",
+            "--driver-cmd",
+            &driver,
+            "--repeat",
+            "1",
+            "--out",
+            out.to_str().unwrap(),
+        ])
+        .await
+        .unwrap_err();
+        assert!(!request.exists(), "non-simulated driver received a request");
+        assert!(error.contains("capabilities.simulated=true"), "{error}");
+        std::fs::remove_dir_all(out).unwrap();
     }
 }

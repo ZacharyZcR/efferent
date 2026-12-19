@@ -188,6 +188,8 @@ mod tests {
                 "handover",
                 "move_to",
                 "open_drawer",
+                "strike",
+                "sweep",
                 "home",
                 "resume",
                 "hold",
@@ -251,6 +253,30 @@ mod tests {
                 json!({"arm": "left", "pos": [0.2, 0.0, 0.1], "yaw": 4.0}),
             ),
             ("open_drawer", json!({"arm": "left", "angle": 1.0})),
+            (
+                "strike",
+                json!({"arm": "right", "pos": [0.17, 0.20, 0.04], "dir": [1.0, 0.0, 0.0]}),
+            ),
+            (
+                "strike",
+                json!({"arm": "right", "pos": [0.17, -0.10, 0.04], "dir": [0.0, 0.0, 0.0]}),
+            ),
+            (
+                "strike",
+                json!({"arm": "right", "pos": [0.17, -0.10, 0.04], "dir": [1.0, 0.0, 0.0], "speed": 1.5}),
+            ),
+            (
+                "sweep",
+                json!({"arm": "left", "from": [0.14, 0.19], "to": [0.14, -0.20], "z": 0.055}),
+            ),
+            (
+                "sweep",
+                json!({"arm": "left", "from": [0.14, 0.10], "to": [0.14, 0.10], "z": 0.055}),
+            ),
+            (
+                "sweep",
+                json!({"arm": "left", "from": [0.14, 0.19], "to": [0.14, 0.0], "z": 0.055, "speed": 0.01}),
+            ),
             ("home", json!({})),
             ("scene", json!({"private": true})),
             ("grip", json!({"arm": "left", "action": "open"})),
@@ -272,6 +298,20 @@ mod tests {
         assert!(matches!(
             G1Bimanual.parse_call("scene", json!({})),
             Ok(ToolCall::Read(Call::Scene {}))
+        ));
+        assert!(matches!(
+            G1Bimanual.parse_call(
+                "strike",
+                json!({"arm": "right", "pos": [0.17, -0.10, 0.035], "dir": [1.0, 0.0, 0.0], "speed": 0.85})
+            ),
+            Ok(ToolCall::Motion(Call::Strike { .. }))
+        ));
+        assert!(matches!(
+            G1Bimanual.parse_call(
+                "sweep",
+                json!({"arm": "left", "from": [0.14, 0.19], "to": [0.14, 0.0], "z": 0.055})
+            ),
+            Ok(ToolCall::Motion(Call::Sweep { .. }))
         ));
     }
 
@@ -479,5 +519,163 @@ mod tests {
             .to_string();
         assert!(e.contains("holds kitchen_drawer"), "{e}");
         runner.drain().await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn strike_and_sweep_refusals_send_no_motion() {
+        let (fake, runner, mut rx) = bench(FakeG1::handover());
+        let refuse = async |call: Call, why: &str| {
+            let before = fake.commands().len();
+            let e = G1Bimanual.plan(&*fake, call).await.unwrap_err().to_string();
+            assert!(e.contains(why), "{e}");
+            assert_eq!(fake.commands().len(), before, "{e}");
+        };
+        // Workspace violations (target, windup, follow-through, endpoint, ceiling clearance)
+        refuse(
+            Call::Strike {
+                arm: Arm::Right,
+                pos: [0.17, 0.18, 0.04],
+                dir: [1.0, 0.0, 0.0],
+                speed: None,
+            },
+            "right TCP y=",
+        )
+        .await;
+        refuse(
+            Call::Strike {
+                arm: Arm::Right,
+                pos: [0.28, -0.10, 0.04],
+                dir: [1.0, 0.0, 0.0],
+                speed: None,
+            },
+            "strike: right TCP x=",
+        )
+        .await;
+        refuse(
+            Call::Strike {
+                arm: Arm::Left,
+                pos: [0.14, 0.08, 0.04],
+                dir: [1.0, 0.0, 0.0],
+                speed: Some(1.3),
+            },
+            "speed=",
+        )
+        .await;
+        refuse(
+            Call::Sweep {
+                arm: Arm::Left,
+                from: [0.14, 0.18],
+                to: [0.14, -0.15],
+                z: 0.055,
+                speed: None,
+            },
+            "left TCP y=",
+        )
+        .await;
+        refuse(
+            Call::Sweep {
+                arm: Arm::Left,
+                from: [0.14, 0.18],
+                to: [0.14, 0.0],
+                z: 0.22,
+                speed: None,
+            },
+            "above: left TCP z=",
+        )
+        .await;
+        refuse(
+            Call::Sweep {
+                arm: Arm::Right,
+                from: [0.14, -0.18],
+                to: [0.14, -0.05],
+                z: 0.05,
+                speed: Some(0.02),
+            },
+            "speed=",
+        )
+        .await;
+
+        // Holding an object also refuses without sending motion
+        done(&fake, &runner, &mut rx, pick_parcel()).await;
+        refuse(
+            Call::Strike {
+                arm: Arm::Left,
+                pos: [0.14, 0.08, 0.05],
+                dir: [1.0, 0.0, 0.0],
+                speed: None,
+            },
+            "place it first",
+        )
+        .await;
+        refuse(
+            Call::Sweep {
+                arm: Arm::Left,
+                from: [0.14, 0.18],
+                to: [0.14, 0.02],
+                z: 0.055,
+                speed: None,
+            },
+            "place it first",
+        )
+        .await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn strike_and_sweep_stopped_at_any_step_hold_both_arms() {
+        for phase in ["windup", "strike", "retreat"] {
+            let (fake, runner, _rx) = bench(FakeG1::breach());
+            let plan = G1Bimanual
+                .plan(
+                    &*fake,
+                    Call::Strike {
+                        arm: Arm::Right,
+                        pos: [0.17, -0.10, 0.035],
+                        dir: [1.0, 0.0, 0.0],
+                        speed: Some(0.25),
+                    },
+                )
+                .await
+                .unwrap();
+            runner.start(runner.epoch(), plan).unwrap();
+            let stopped = stop_in(&runner, phase).await;
+            assert!(stopped.confirmed, "{phase}: {stopped:?}");
+            assert_eq!(stopped.phase, phase);
+            assert!(stopped.resumable, "{phase}");
+            let commands = fake.commands();
+            let (left, right) = (fake.tcp(0), fake.tcp(1));
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            assert_eq!(fake.tcp(0), left, "{phase}: left moved after stop");
+            assert_eq!(fake.tcp(1), right, "{phase}: right moved after stop");
+            assert_eq!(fake.commands(), commands, "{phase}: command after stop");
+            runner.drain().await;
+        }
+        for phase in ["above", "descend", "sweep", "retreat"] {
+            let (fake, runner, _rx) = bench(FakeG1::breach());
+            let plan = G1Bimanual
+                .plan(
+                    &*fake,
+                    Call::Sweep {
+                        arm: Arm::Left,
+                        from: [0.14, 0.19],
+                        to: [0.14, 0.0],
+                        z: 0.055,
+                        speed: Some(0.25),
+                    },
+                )
+                .await
+                .unwrap();
+            runner.start(runner.epoch(), plan).unwrap();
+            let stopped = stop_in(&runner, phase).await;
+            assert!(stopped.confirmed, "{phase}: {stopped:?}");
+            assert_eq!(stopped.phase, phase);
+            assert!(stopped.resumable, "{phase}");
+            let commands = fake.commands();
+            let (left, right) = (fake.tcp(0), fake.tcp(1));
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            assert_eq!(fake.tcp(0), left, "{phase}: left moved after stop");
+            assert_eq!(fake.tcp(1), right, "{phase}: right moved after stop");
+            assert_eq!(fake.commands(), commands, "{phase}: command after stop");
+            runner.drain().await;
+        }
     }
 }

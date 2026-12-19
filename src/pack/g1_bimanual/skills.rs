@@ -49,6 +49,18 @@ pub const HANDOVER_MIN_HEIGHT_M: f64 = 0.046;
 pub const DRAWER_OPEN_RAD: f64 = 0.55;
 /// Height of the pregrasp above a drawer handle [m].
 pub const HANDLE_ABOVE_M: f64 = 0.074;
+/// Allowed Cartesian speed range for forceful contact skills (`strike`, `sweep`) [m/s].
+pub const SPEED_M_S: [f64; 2] = [0.05, 1.2];
+/// Default impact speed for `strike` [m/s].
+pub const DEFAULT_STRIKE_SPEED: f64 = 0.85;
+/// Default sweeping speed for `sweep` [m/s].
+pub const DEFAULT_SWEEP_SPEED: f64 = 0.80;
+/// Windup standoff behind the target along `-dir` for `strike` [m].
+pub const STRIKE_WINDUP_M: f64 = 0.06;
+/// Follow-through distance past the target along `+dir` for `strike` [m].
+pub const STRIKE_FOLLOW_M: f64 = 0.04;
+/// Clearance above the sweep plane for `sweep`'s approach and retreat [m].
+pub const SWEEP_CLEAR_M: f64 = 0.06;
 
 /// Side-grasp orientation of a receiving hand (quat_xyzw): gripper horizontal, pointing across the bench toward
 /// the other arm, fingers closing along x.
@@ -170,6 +182,30 @@ pub fn checked_z(z: f64) -> Result<f64, String> {
     }
 }
 
+/// A Cartesian speed inside [`SPEED_M_S`].
+pub fn checked_speed(speed: f64) -> Result<f64, String> {
+    if speed.is_finite() && (SPEED_M_S[0]..=SPEED_M_S[1]).contains(&speed) {
+        Ok(round(speed))
+    } else {
+        Err(format!(
+            "speed={speed} is outside [{}, {}] m/s",
+            SPEED_M_S[0], SPEED_M_S[1]
+        ))
+    }
+}
+
+/// A non-zero finite direction vector, returned normalized.
+pub fn checked_dir(dir: [f64; 3]) -> Result<[f64; 3], String> {
+    if !dir.iter().all(|v| v.is_finite()) {
+        return Err("dir has a non-finite component".into());
+    }
+    let norm = (dir[0] * dir[0] + dir[1] * dir[1] + dir[2] * dir[2]).sqrt();
+    if norm < 1e-6 {
+        return Err("dir must be a non-zero vector".into());
+    }
+    Ok([dir[0] / norm, dir[1] / norm, dir[2] / norm])
+}
+
 fn command(phase: &'static str, command: &str, args: Value, description: String) -> Step {
     Step {
         phase,
@@ -199,6 +235,19 @@ fn move_ee(
     pos: [f64; 3],
     turn: Turn,
 ) -> Result<Step, Error> {
+    move_ee_with(kind, phase, arm, pos, turn, None, false)
+}
+
+/// One straight-line `move_ee` with optional speed override and `contact_ok` flag.
+fn move_ee_with(
+    kind: &str,
+    phase: &'static str,
+    arm: Arm,
+    pos: [f64; 3],
+    turn: Turn,
+    speed: Option<f64>,
+    contact_ok: bool,
+) -> Result<Step, Error> {
     let pos = checked_tcp(arm, pos).map_err(|why| fail(kind, format!("{phase}: {why}")))?;
     let mut args = json!({"arm": arm.name(), "pos": pos});
     let how = match turn {
@@ -212,8 +261,18 @@ fn move_ee(
             ", gripper sideways".into()
         }
     };
+    let mut extra = String::new();
+    if let Some(v) = speed {
+        let v = checked_speed(v).map_err(|why| fail(kind, format!("{phase}: {why}")))?;
+        args["speed"] = json!(v);
+        extra.push_str(&format!(" at {v:.2} m/s"));
+    }
+    if contact_ok {
+        args["contact_ok"] = json!(true);
+        extra.push_str(" (contact_ok)");
+    }
     let description = format!(
-        "{} TCP to [{:.3}, {:.3}, {:.3}]{how}",
+        "{} TCP to [{:.3}, {:.3}, {:.3}]{how}{extra}",
         arm.name(),
         pos[0],
         pos[1],
@@ -412,6 +471,95 @@ pub fn move_to(arm: Arm, pos: [f64; 3], yaw: Option<f64>) -> Result<Plan, Error>
         "move_to",
         vec![step],
         json!({"arm": arm.name(), "to": pos.map(round), "yaw": yaw}),
+    )
+}
+
+/// Strike a target at `pos` along `dir` with an empty hand: wind up behind `pos`, thrust through it
+/// at `speed` (default [`DEFAULT_STRIKE_SPEED`]) with `contact_ok: true`, and retreat to the windup point.
+pub fn strike(
+    hand: &Hand,
+    pos: [f64; 3],
+    dir: [f64; 3],
+    speed: Option<f64>,
+) -> Result<Plan, Error> {
+    let kind = "strike";
+    hand.empty(kind)?;
+    let speed =
+        checked_speed(speed.unwrap_or(DEFAULT_STRIKE_SPEED)).map_err(|why| fail(kind, why))?;
+    let unit = checked_dir(dir).map_err(|why| fail(kind, why))?;
+    let target = checked_tcp(hand.arm, pos).map_err(|why| fail(kind, format!("target: {why}")))?;
+    let windup = [
+        pos[0] - unit[0] * STRIKE_WINDUP_M,
+        pos[1] - unit[1] * STRIKE_WINDUP_M,
+        pos[2] - unit[2] * STRIKE_WINDUP_M,
+    ];
+    let impact = [
+        pos[0] + unit[0] * STRIKE_FOLLOW_M,
+        pos[1] + unit[1] * STRIKE_FOLLOW_M,
+        pos[2] + unit[2] * STRIKE_FOLLOW_M,
+    ];
+    let arm = hand.arm;
+    let steps = vec![
+        move_ee(kind, "windup", arm, windup, Turn::Yaw(0.0))?,
+        move_ee_with(kind, "strike", arm, impact, Turn::Keep, Some(speed), true)?,
+        move_ee(kind, "retreat", arm, windup, Turn::Keep)?,
+    ];
+    Plan::new(
+        kind,
+        steps,
+        json!({"arm": arm.name(), "pos": target, "dir": unit.map(round), "speed": speed}),
+    )
+}
+
+/// Sweep across the bench from `from` to `to` at height `z` with an empty hand: move above `from`,
+/// descend to `z`, sweep horizontally to `to` at `speed` (default [`DEFAULT_SWEEP_SPEED`]) with
+/// `contact_ok: true`, and retreat upward.
+pub fn sweep(
+    hand: &Hand,
+    from: [f64; 2],
+    to: [f64; 2],
+    z: f64,
+    speed: Option<f64>,
+) -> Result<Plan, Error> {
+    let kind = "sweep";
+    hand.empty(kind)?;
+    let speed =
+        checked_speed(speed.unwrap_or(DEFAULT_SWEEP_SPEED)).map_err(|why| fail(kind, why))?;
+    if !(from[0].is_finite() && from[1].is_finite() && to[0].is_finite() && to[1].is_finite()) {
+        return Err(fail(kind, "from/to has a non-finite coordinate".into()));
+    }
+    if (to[0] - from[0]).hypot(to[1] - from[1]) < 1e-4 {
+        return Err(fail(kind, "from and to must be distinct".into()));
+    }
+    if !z.is_finite() {
+        return Err(fail(kind, format!("z={z} is not a number")));
+    }
+    let arm = hand.arm;
+    let clear_z = z + SWEEP_CLEAR_M;
+    let steps = vec![
+        move_ee(
+            kind,
+            "above",
+            arm,
+            [from[0], from[1], clear_z],
+            Turn::Yaw(0.0),
+        )?,
+        move_ee(kind, "descend", arm, [from[0], from[1], z], Turn::Keep)?,
+        move_ee_with(
+            kind,
+            "sweep",
+            arm,
+            [to[0], to[1], z],
+            Turn::Keep,
+            Some(speed),
+            true,
+        )?,
+        move_ee(kind, "retreat", arm, [to[0], to[1], clear_z], Turn::Keep)?,
+    ];
+    Plan::new(
+        kind,
+        steps,
+        json!({"arm": arm.name(), "from": from.map(round), "to": to.map(round), "z": round(z), "speed": speed}),
     )
 }
 
@@ -729,5 +877,106 @@ mod tests {
         );
         let full = holding(Arm::Right, [0.2, 0.0, 0.1], [0.0; 3]);
         assert!(err(home(&full)).contains("place it first"));
+    }
+
+    #[test]
+    fn strike_plans_windup_contact_and_retreat_and_refuses_bad_args() {
+        let right = hand(Arm::Right, [0.14, -0.18, 0.14]);
+        let plan = strike(&right, [0.17, -0.10, 0.035], [2.0, 0.0, 0.0], None).unwrap();
+        let phases: Vec<_> = plan.steps().iter().map(|s| s.phase).collect();
+        assert_eq!(phases, ["windup", "strike", "retreat"]);
+        let c = calls(&plan);
+        assert_eq!(
+            c[0].1,
+            json!({"arm": "right", "pos": [0.11, -0.1, 0.035], "yaw": 0.0})
+        );
+        assert_eq!(
+            c[1].1,
+            json!({"arm": "right", "pos": [0.21, -0.1, 0.035], "speed": 0.85, "contact_ok": true})
+        );
+        assert_eq!(c[2].1, json!({"arm": "right", "pos": [0.11, -0.1, 0.035]}));
+        assert!(c[0].1.get("contact_ok").is_none());
+        assert!(c[2].1.get("contact_ok").is_none());
+
+        // Custom speed inside [0.05, 1.2]
+        let plan = strike(&right, [0.17, -0.10, 0.035], [1.0, 0.0, 0.0], Some(1.1)).unwrap();
+        assert_eq!(calls(&plan)[1].1["speed"], json!(1.1));
+
+        // Refusals: speed out of range, zero dir, workspace violation (target/windup/follow), holding
+        assert!(
+            err(strike(
+                &right,
+                [0.17, -0.10, 0.035],
+                [1.0, 0.0, 0.0],
+                Some(0.04)
+            ))
+            .contains("speed=")
+        );
+        assert!(
+            err(strike(
+                &right,
+                [0.17, -0.10, 0.035],
+                [1.0, 0.0, 0.0],
+                Some(1.25)
+            ))
+            .contains("speed=")
+        );
+        assert!(
+            err(strike(&right, [0.17, -0.10, 0.035], [0.0, 0.0, 0.0], None)).contains("non-zero")
+        );
+        assert!(
+            err(strike(&right, [0.17, 0.20, 0.035], [1.0, 0.0, 0.0], None))
+                .contains("right TCP y=")
+        );
+        assert!(
+            err(strike(&right, [0.28, -0.10, 0.035], [1.0, 0.0, 0.0], None))
+                .contains("strike: right TCP x=")
+        );
+        assert!(
+            err(strike(&right, [0.08, -0.10, 0.035], [1.0, 0.0, 0.0], None))
+                .contains("windup: right TCP x=")
+        );
+        let full = holding(Arm::Right, [0.14, -0.18, 0.14], [0.0; 3]);
+        assert!(
+            err(strike(&full, [0.17, -0.10, 0.035], [1.0, 0.0, 0.0], None))
+                .contains("place it first")
+        );
+    }
+
+    #[test]
+    fn sweep_plans_above_descend_contact_and_retreat_and_refuses_bad_args() {
+        let left = hand(Arm::Left, [0.14, 0.18, 0.14]);
+        let plan = sweep(&left, [0.14, 0.19], [0.14, 0.00], 0.055, None).unwrap();
+        let phases: Vec<_> = plan.steps().iter().map(|s| s.phase).collect();
+        assert_eq!(phases, ["above", "descend", "sweep", "retreat"]);
+        let c = calls(&plan);
+        assert_eq!(
+            c[0].1,
+            json!({"arm": "left", "pos": [0.14, 0.19, 0.115], "yaw": 0.0})
+        );
+        assert_eq!(c[1].1, json!({"arm": "left", "pos": [0.14, 0.19, 0.055]}));
+        assert_eq!(
+            c[2].1,
+            json!({"arm": "left", "pos": [0.14, 0.0, 0.055], "speed": 0.8, "contact_ok": true})
+        );
+        assert_eq!(c[3].1, json!({"arm": "left", "pos": [0.14, 0.0, 0.115]}));
+
+        // Refusals: speed, identical endpoints, arm workspace, ceiling clearance, holding
+        assert!(err(sweep(&left, [0.14, 0.19], [0.14, 0.00], 0.055, Some(1.3))).contains("speed="));
+        assert!(
+            err(sweep(&left, [0.14, 0.19], [0.14, 0.00], 0.055, Some(0.01))).contains("speed=")
+        );
+        assert!(err(sweep(&left, [0.14, 0.10], [0.14, 0.10], 0.055, None)).contains("distinct"));
+        assert!(
+            err(sweep(&left, [0.14, 0.10], [0.14, -0.20], 0.055, None)).contains("left TCP y=")
+        );
+        assert!(
+            err(sweep(&left, [0.14, 0.19], [0.14, 0.00], 0.22, None))
+                .contains("above: left TCP z=")
+        );
+        let full = holding(Arm::Left, [0.14, 0.18, 0.14], [0.0; 3]);
+        assert!(
+            err(sweep(&full, [0.14, 0.19], [0.14, 0.00], 0.055, None)).contains("place it first")
+        );
     }
 }
