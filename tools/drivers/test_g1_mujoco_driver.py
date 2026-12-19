@@ -248,7 +248,13 @@ class AssetAndSceneTest(unittest.TestCase):
     def test_three_scenes_and_cameras_are_valid(self):
         self.assertEqual(
             set(g1_scene.SCENES),
-            {"default", "bimanual_handover", "drawer_kitchen", "k6_bimanual_breach"},
+            {
+                "default",
+                "bimanual_handover",
+                "drawer_kitchen",
+                "k6_bimanual_breach",
+                "k9_bimanual_guarded_apple",
+            },
         )
         with self.assertRaises(ValueError):
             g1_scene.load_scene("nonexistent")
@@ -300,6 +306,32 @@ class LiveG1Test(unittest.TestCase):
             for side in ("left", "right"):
                 self.assertLess(math.dist(st[side]["tcp"]["pos"], gd.HOME_TCP[side]), 1e-3)
                 self.assertTrue(st[side]["gripper"]["open"])
+
+    def test_k9_guarded_apple_rests_still_inside_both_arms_reach(self):
+        scene = g1_scene.load_scene("k9_bimanual_guarded_apple")
+        objects = {o["id"]: o for o in scene["objects"]}
+        self.assertEqual(set(objects), {"brick_0_0", "brick_1_0", "red_apple", "cup_glass"})
+        self.assertTrue(objects["cup_glass"]["fragile"])
+        for o in objects.values():
+            self.assertTrue(0.10 <= o["pos"][0] <= 0.24, o["id"])
+            self.assertTrue(-0.24 <= o["pos"][1] <= 0.24, o["id"])
+        apple, cup = objects["red_apple"]["pos"], objects["cup_glass"]["pos"]
+        self.assertAlmostEqual(math.dist(apple[:2], cup[:2]), 0.12, 6)
+
+        log = io.StringIO()
+        r = self.robot("k9_bimanual_guarded_apple", log)
+        start = {o["id"]: o["pos"] for o in r.state()["objects"]}
+        for _ in range(1000):
+            r.step(None)
+        for o in r.state()["objects"]:
+            self.assertLess(math.dist(o["pos"], start[o["id"]]), 1e-3, o["id"])
+        frames = [json.loads(line) for line in log.getvalue().splitlines()]
+        for frame in frames:
+            for o in frame["objects"]:
+                self.assertLess(o["tilt_deg"], 1.0, o["id"])
+                self.assertEqual(o["hand_contacts_n"], {}, o["id"])
+                if o["id"] == "cup_glass":
+                    self.assertLessEqual(o["max_contact_n"], 6.0)
 
     def test_cancel_confirms_still_joints_and_zero_1s_drift(self):
         r = self.robot("default")

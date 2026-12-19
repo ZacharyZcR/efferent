@@ -12,10 +12,11 @@ both wrists, named collision geoms, and three tabletop scenes:
   objects, and a keep-out hot zone.
 - k6_bimanual_breach: a brick wall for one hand to knock over and a red apple for
   the other to strike, next to a green apple that must stay put.
+- k9_bimanual_guarded_apple: a two-brick stack for one hand to clear and a red
+  apple for the other to strike, next to a glass cup that must stay untouched.
 """
 
 import copy
-import math
 import xml.etree.ElementTree as ET
 
 if __package__:
@@ -130,6 +131,19 @@ def _apple(name, x, y, color):
     }
 
 
+def _glass(name, x, y):
+    return {
+        "id": name,
+        "shape": "cylinder",
+        "color": "glass",
+        "pos": [x, y, 0.035],
+        "size_m": [0.046, 0.046, 0.070],
+        "mass_kg": 0.09,
+        "friction": 0.9,
+        "fragile": True,
+    }
+
+
 def _zone(name, kind, x, y, dx, dy, color, z_hi=0.10):
     return {
         "id": name,
@@ -172,16 +186,7 @@ SCENES = {
         "name": "drawer_kitchen",
         "objects": [
             _block("spice_red", 0.13, 0.17, color="red"),
-            {
-                "id": "cup_glass",
-                "shape": "cylinder",
-                "color": "glass",
-                "pos": [0.14, 0.04, 0.035],
-                "size_m": [0.046, 0.046, 0.070],
-                "mass_kg": 0.09,
-                "friction": 0.9,
-                "fragile": True,
-            },
+            _glass("cup_glass", 0.14, 0.04),
         ],
         "zones": [
             _zone("prep_zone", "target", 0.13, 0.25, 0.045, 0.045, "green"),
@@ -217,6 +222,21 @@ SCENES = {
             _apple("green_apple", 0.17, -0.22, "green"),
         ],
         "zones": [_zone("breach_zone", "target", 0.14, 0.085, 0.06, 0.06, "yellow")],
+        "fixtures": [],
+    },
+    "k9_bimanual_guarded_apple": {
+        "version": 1,
+        "name": "k9_bimanual_guarded_apple",
+        "objects": [
+            *(
+                _block(f"brick_{i}_0", 0.14, 0.10, 0.0275 + 0.055 * i,
+                       ("red", "orange")[i], height=0.055, mass=0.045)
+                for i in range(2)
+            ),
+            _apple("red_apple", 0.17, -0.08, "red"),
+            _glass("cup_glass", 0.17, -0.20),
+        ],
+        "zones": [],
         "fixtures": [],
     },
 }
