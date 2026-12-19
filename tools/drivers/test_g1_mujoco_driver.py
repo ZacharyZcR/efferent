@@ -134,6 +134,32 @@ class ProtocolTest(unittest.TestCase):
         self.assertEqual(self.request("goal", goal_id=gid)["status"], "aborted")
         self.assertEqual(self.request("recover")["fault"], "fatal")
 
+    def test_stop_records_whether_the_hold_was_confirmed(self):
+        for held in (True, False):
+            self.setUp()
+            self.robot.hold.return_value = held
+            gid = self.request("start", command="move_ee", args={"arm": "left", "pos": [0.2, 0.1, 0.14]})["goal_id"]
+            self.assertIs(self.driver.stop("canceled", "holding"), held)
+            self.assertIs(self.request("goal", goal_id=gid)["confirmed"], held)
+
+    def test_heartbeats_keep_a_recoverable_fault_recoverable(self):
+        self.driver.trip("collision reflex: left_elbow hit table", kind="recoverable")
+        for _ in range(4):
+            # Each heartbeat comes 400 ms after the last; together they span the deadman twice.
+            self.driver.last_rx -= 0.4
+            self.assertEqual(self.request("alive")["fault"], "recoverable")
+        self.assertEqual(self.request("recover"), {"ok": True})
+        self.assertEqual(self.request("alive"), {"ok": True})
+
+    def test_silence_during_a_recoverable_fault_still_turns_fatal(self):
+        self.driver.trip("collision reflex: left_elbow hit table", kind="recoverable")
+        self.assertEqual(self.request("alive")["fault"], "recoverable")
+        self.driver.last_rx -= 0.6
+        reply = self.request("alive")
+        self.assertEqual(reply["fault"], "fatal")
+        self.assertIn("deadman", reply["error"])
+        self.assertEqual(self.request("recover")["fault"], "fatal")
+
 
 class SlowHoldArm:
     """Pure Python arm: the first step stops protectively; each hold takes 0.6 s."""

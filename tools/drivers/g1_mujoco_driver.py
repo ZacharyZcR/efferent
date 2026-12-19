@@ -1020,6 +1020,7 @@ class Driver:
 
     def stop(self, status, reason, fault_kind=None):
         """Shared confirmed stop path for cancel, protective stop, deadman, EOF and faults."""
+        goal = self.active
         confirmed = False
         try:
             confirmed = bool(self.arm.hold(self.active))
@@ -1034,8 +1035,8 @@ class Driver:
 
         if self.fault and self.fault[0] == "fatal":
             status, reason = "aborted", self.fault[1]
-        if self.active is not None:
-            self.active.update(status=status, message=reason)
+        if goal is not None:
+            goal.update(status=status, message=reason, confirmed=confirmed)
             self.active = None
         return confirmed
 
@@ -1090,13 +1091,20 @@ class Driver:
             self.watchdog(now)
             op = req.get("op")
             if op == "goal":
-                return self.dispatch(op, req)
+                response = self.dispatch(op, req)
+                if "error" not in response:
+                    self.last_rx = time.monotonic()
+                return response
             if op == "recover":
                 response = self.recover()
                 if "error" not in response:
                     self.last_rx = time.monotonic()
                 return response
             if self.fault:
+                # A heartbeat still proves the host alive, so a fault a person may clear
+                # does not turn fatal under the deadman.
+                if self.fault[0] == "recoverable":
+                    self.last_rx = now
                 return self._fault_reply()
             if op != "observe" or req.get("what") != "image":
                 response = self.dispatch(op, req)

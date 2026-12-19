@@ -231,25 +231,6 @@ class Driver(g1.Driver):
     cameras = Arm.cameras
     parse = staticmethod(parse)
 
-    def stop(self, status, reason, fault_kind=None):
-        goal = self.active
-        confirmed = super().stop(status, reason, fault_kind)
-        if goal is not None:
-            goal["confirmed"] = confirmed
-        # Requests wait while the stop holds the lock; count the deadman from its end.
-        self.last_rx = max(self.last_rx, time.monotonic())
-        return confirmed
-
-    def handle(self, req):
-        reply = super().handle(req)
-        if reply.get("fault") == "recoverable":
-            # The runtime keeps beating through an error reply; the heartbeat still proves it
-            # is alive, so a fault a person may clear does not turn fatal under the deadman.
-            with self.lock:
-                if self.fault and self.fault[0] == "recoverable":
-                    self.last_rx = time.monotonic()
-        return reply
-
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)

@@ -367,28 +367,6 @@ class Driver(protocol.Driver):
     def __init__(self, arm):
         super().__init__(arm, deadman_ms=HELLO["deadman_ms"])
 
-    def handle(self, req):
-        # A valid poll or heartbeat keeps a protective stop recoverable.
-        op = req.get("op")
-        if op not in ("alive", "goal"):
-            return super().handle(req)
-        with self.lock:
-            self.watchdog(time.monotonic())
-            if op == "alive" and self.fault:
-                self.last_rx = time.monotonic()
-                return self._fault_reply()
-            response = self.dispatch(op, req)
-            if "error" not in response:
-                self.last_rx = time.monotonic()
-            return response
-
-    def stop(self, status, reason, fault_kind=None):
-        goal = self.active
-        confirmed = super().stop(status, reason, fault_kind)
-        if goal is not None:
-            goal["confirmed"] = confirmed
-        return confirmed
-
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
