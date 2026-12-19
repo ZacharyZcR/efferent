@@ -529,6 +529,41 @@ async fn steer_a_stop_word_in_a_partial_transcript_stops_the_pick_at_once() {
 }
 
 #[tokio::test(flavor = "current_thread")]
+async fn steer_a_late_stop_word_with_no_job_running_cancels_nothing() {
+    let mut r = tokio::time::timeout(LIMIT, rig_with(steer(10_000)))
+        .await
+        .unwrap();
+    let body = async {
+        r.mock.until("session.update").await;
+        r.mock.utterance().await;
+        let asked = r.mock.until("response.create").await;
+        r.mock.send(created("r1", &asked)).await;
+        let late = "conversation.item.input_audio_transcription.completed";
+        r.mock
+            .send(json!({"type": late, "item_id": "i", "transcript": "go to the bus stop"}))
+            .await;
+        let calls = [("c1", "pick", json!({"object": "apple"}))];
+        r.mock
+            .send(done("r1", "completed", "On my way.", &calls))
+            .await;
+        let out = r.mock.until("conversation.item.create").await;
+        assert_eq!(out["item"]["call_id"], "c1");
+        let said = out["item"]["output"].as_str().unwrap();
+        assert!(said.starts_with("started pick"), "{said}");
+    };
+    tokio::time::timeout(LIMIT, body).await.expect("timed out");
+
+    assert!(
+        !r.mock.seen.iter().any(|e| e["type"] == "response.cancel"),
+        "the answer is not cancelled"
+    );
+    let (log, _) = r.end().await;
+    assert_eq!(kind(&log, "abandon").count(), 0, "{log:?}");
+    let heard: Vec<_> = kind(&log, "heard").map(|e| &e["text"]).collect();
+    assert_eq!(heard, [&json!("go to the bus stop")]);
+}
+
+#[tokio::test(flavor = "current_thread")]
 async fn steer_small_talk_answered_in_time_lets_the_pick_finish() {
     let mut r = tokio::time::timeout(LIMIT, rig_with(steer(1000)))
         .await

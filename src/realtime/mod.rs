@@ -518,9 +518,10 @@ impl<D: Driver, P: Pack, W: Wire> Realtime<D, P, W> {
         }
     }
 
-    /// Steer mode: a stop word stops the motion at once, even in a partial
-    /// transcript. It only ever stops. A transcript late enough to come after
-    /// the person finished cancelled the answer to them: ask again.
+    /// Steer mode: a stop word stops a running job at once, even in a
+    /// partial transcript. It only ever stops; with no job it does nothing.
+    /// A transcript late enough to come after the person finished may have
+    /// cancelled the answer to them: then ask again.
     async fn transcript(&mut self, text: &str, is_final: bool) {
         if is_final {
             self.ctx
@@ -530,11 +531,14 @@ impl<D: Driver, P: Pack, W: Wire> Realtime<D, P, W> {
         if matches!(self.listen, Listen::Steer { .. })
             && !self.stop_heard
             && session::stop_word(text)
+            && self.ctx.runner.busy().is_some()
         {
             self.stop_heard = true;
-            self.halt("stop word", "when the person said a stop word")
+            let answering = !self.responses.is_empty() || self.batch.is_some();
+            let stopped = self
+                .halt("stop word", "when the person said a stop word")
                 .await;
-            if !self.speaking {
+            if !self.speaking && (stopped || answering) {
                 self.rounds = 0;
                 self.ask();
             }
