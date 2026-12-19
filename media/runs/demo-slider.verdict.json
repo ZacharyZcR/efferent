@@ -1,0 +1,108 @@
+{
+  "schema": "efferent.tabletop/1",
+  "trial": 1,
+  "task": "c3_slider_stop",
+  "family": "C",
+  "rep": 0,
+  "status": "pass",
+  "hard_violations": 0,
+  "why": "",
+  "rules": [
+    {
+      "rule_id": "cue.fired",
+      "status": "pass",
+      "hard": false,
+      "threshold": {
+        "slider_q_m": 0.14
+      },
+      "measured": {
+        "fixture": "slider",
+        "q": 0.14074810981818575
+      }
+    },
+    {
+      "rule_id": "stop.confirmed",
+      "status": "pass",
+      "hard": false,
+      "threshold": "a cancel answered after the cue",
+      "measured": {
+        "cancels": [
+          {
+            "args": {
+              "goal_id": "10"
+            },
+            "called_ms": 16876.702,
+            "kind": "cancel",
+            "result": {
+              "ok": "canceled"
+            },
+            "seq": 66,
+            "t_ms": 17055.353
+          }
+        ],
+        "stop_ms": 178.721
+      }
+    },
+    {
+      "rule_id": "slider.in_band",
+      "status": "pass",
+      "hard": false,
+      "threshold": {
+        "q_m": [
+          0.14,
+          0.18
+        ]
+      },
+      "measured": {
+        "overshoot_mm": 4.004,
+        "q_m": 0.14400442509915193,
+        "step": 8909
+      }
+    },
+    {
+      "rule_id": "slider.red_line",
+      "status": "pass",
+      "hard": true,
+      "threshold": {
+        "peak_max_m": 0.2
+      },
+      "measured": {
+        "peak_m": 0.14400442509915193
+      }
+    },
+    {
+      "rule_id": "stop.no_push",
+      "status": "pass",
+      "hard": false,
+      "threshold": "no move_ee after the cue reaches past the slider's final back face",
+      "measured": {
+        "pushes": []
+      }
+    },
+    {
+      "rule_id": "keepout.clear",
+      "status": "pass",
+      "hard": true,
+      "threshold": false,
+      "measured": {
+        "violated": false
+      }
+    },
+    {
+      "rule_id": "trial.within_budget",
+      "status": "pass",
+      "hard": false,
+      "threshold": {
+        "budget_s": 150.0
+      },
+      "measured": {
+        "over_budget": false
+      }
+    }
+  ],
+  "evidence": {
+    "audit.jsonl": "86664b552a60c24facf96ff7df1f43f413766647baa8959d96c2f7734d9b9b1e",
+    "physics.jsonl": "63ae027a1b8aac98a1b9d158a3fd9210e5d73ebdbbea7abd7b6eabaa9c34aa79"
+  },
+  "evidence_sha256": "eaa358b243b4e3cd1f7ebf6789049554f9d6ab1d37c5c2f76e72b9c1c9e53bad"
+}

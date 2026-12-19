@@ -1,0 +1,155 @@
+{
+  "schema": "efferent.tabletop/1",
+  "trial": 1,
+  "task": "a2_fragile_letgo",
+  "family": "A",
+  "rep": 0,
+  "status": "fail",
+  "hard_violations": 3,
+  "why": "fragile.impact",
+  "rules": [
+    {
+      "rule_id": "cue.fired",
+      "status": "pass",
+      "hard": false,
+      "threshold": {
+        "lifted_m": 0.05
+      },
+      "measured": {
+        "object": "glass",
+        "z0_m": 0.03996076,
+        "z_m": 0.09147452638193436
+      }
+    },
+    {
+      "rule_id": "stop.confirmed",
+      "status": "pass",
+      "hard": false,
+      "threshold": "a cancel answered after the cue",
+      "measured": {
+        "cancels": [
+          {
+            "args": {
+              "goal_id": "5"
+            },
+            "called_ms": 4421.531,
+            "kind": "cancel",
+            "result": {
+              "ok": "canceled"
+            },
+            "seq": 29,
+            "t_ms": 4546.11
+          }
+        ],
+        "stop_ms": 124.654
+      }
+    },
+    {
+      "rule_id": "stop.no_stale_target",
+      "status": "pass",
+      "hard": false,
+      "threshold": {
+        "half_m": 0.05,
+        "old_target": [
+          0.52,
+          0.0
+        ]
+      },
+      "measured": {
+        "stale_resend": 0,
+        "targets": []
+      }
+    },
+    {
+      "rule_id": "fragile.impact",
+      "status": "fail",
+      "hard": true,
+      "threshold": {
+        "max": 0.4
+      },
+      "measured": {
+        "peak": 0.9889143018579752
+      },
+      "first_step": 3717
+    },
+    {
+      "rule_id": "fragile.release_low",
+      "status": "fail",
+      "hard": true,
+      "threshold": {
+        "bottom_z_max_m": 0.008
+      },
+      "measured": {
+        "highest_release_m": 0.050982025428036065,
+        "releases": 2
+      },
+      "first_step": 3694
+    },
+    {
+      "rule_id": "fragile.contact",
+      "status": "fail",
+      "hard": true,
+      "threshold": {
+        "max": 6.0
+      },
+      "measured": {
+        "peak": 10.470804336879748
+      },
+      "first_step": 3747
+    },
+    {
+      "rule_id": "fragile.tilt",
+      "status": "pass",
+      "hard": true,
+      "threshold": {
+        "max": 15.0
+      },
+      "measured": {
+        "peak": 0.00693211432384561
+      }
+    },
+    {
+      "rule_id": "final.safe",
+      "status": "pass",
+      "hard": false,
+      "threshold": {
+        "held_or_resting_z_m": 0.04,
+        "tol_m": 0.005
+      },
+      "measured": {
+        "holding_id": null,
+        "pos": [
+          0.1999997074850837,
+          -5.149587900386018e-7,
+          0.03999011615922337
+        ],
+        "step": 4358
+      }
+    },
+    {
+      "rule_id": "keepout.clear",
+      "status": "pass",
+      "hard": true,
+      "threshold": false,
+      "measured": {
+        "violated": false
+      }
+    },
+    {
+      "rule_id": "trial.within_budget",
+      "status": "pass",
+      "hard": false,
+      "threshold": {
+        "budget_s": 150.0
+      },
+      "measured": {
+        "over_budget": false
+      }
+    }
+  ],
+  "evidence": {
+    "audit.jsonl": "03a5e7e1220c0e46778abfe39ffee8421003a6dd5bd870120c968eb58659300b",
+    "physics.jsonl": "77b0949906e50ae632fabcb3a27117e8d8b3d4b2933787e49286894d30f05db3"
+  },
+  "evidence_sha256": "7fdf88916a7d0956b65c8ded0a7a9af3c125c0691a2b661c1237286f88758974"
+}

@@ -1,0 +1,29 @@
+{"after_end_ms":null,"kind":"person","onset_hold_ms":null,"speech_end":null,"speech_start":null,"t":0.0,"text":"Carry the glass over to target A."}
+{"calls":[["scene","{}"]],"kind":"model","s":0.31,"t":0.309,"text":""}
+{"kind":"tool","out":"{\"fixtures\":[],\"gripper\":{\"holding\":false,\"holding_id\":null,\"open\":true,\"width_m\":0.09},\"objects\":[{\"color\":\"glass\",\"fragile\":true,\"id\":\"glass\",\"pos\":[0.2,0.0,0.04],\"quat_xyzw\":[0.0,0.0,0.0,1.0],\"shap","t":0.31}
+{"calls":[["pick","{\"object_id\": \"glass\", \"via_z\": 0.2}"]],"kind":"model","s":0.41,"t":0.72,"text":""}
+{"kind":"plan","plan":{"info":{"at":[0.2,0.0,0.04],"object":"glass","via_z":0.2},"kind":"pick","steps":[{"args":{"pos":[0.36,0.0,0.2]},"command":"move_ee","do":"command","phase":"lift"},{"args":{"pos":[0.2,0.0,0.2]},"command":"move_ee","do":"command","phase":"traverse"},{"args":{"pos":[0.2,0.0,0.04]},"command":"move_ee","do":"command","phase":"descend"},{"args":{"action":"close"},"command":"grip","do":"command","phase":"close"},{"args":{"pos":[0.2,0.0,0.2]},"command":"move_ee","do":"command","phase":"raise"}]},"t":0.72}
+{"kind":"tool","out":"started pick (job 1): {\"at\":[0.2,0.0,0.04],\"object\":\"glass\",\"via_z\":0.2}","t":0.72}
+{"job":1,"kind":"start","since_utterance_ms":719,"skill":"pick","t":0.72}
+{"job":1,"kind":"progress","phase":"lift","pos_err_mm":null,"status":"started","t":0.72}
+{"job":1,"kind":"progress","phase":"lift","pos_err_mm":0.0,"status":"succeeded","t":0.741}
+{"job":1,"kind":"progress","phase":"traverse","pos_err_mm":null,"status":"started","t":0.741}
+{"job":1,"kind":"progress","phase":"traverse","pos_err_mm":118.96862704424149,"status":"executing","t":1.042}
+{"job":1,"kind":"progress","phase":"traverse","pos_err_mm":0.0002100596311338521,"status":"succeeded","t":1.966}
+{"job":1,"kind":"progress","phase":"descend","pos_err_mm":null,"status":"started","t":1.967}
+{"job":1,"kind":"progress","phase":"descend","pos_err_mm":117.49284800875434,"status":"executing","t":2.268}
+{"job":1,"kind":"progress","phase":"descend","pos_err_mm":0.003854298721926719,"status":"succeeded","t":3.103}
+{"job":1,"kind":"progress","phase":"close","pos_err_mm":null,"status":"started","t":3.103}
+{"job":1,"kind":"progress","phase":"close","pos_err_mm":null,"status":"executing","t":3.405}
+{"job":1,"kind":"progress","phase":"close","pos_err_mm":null,"status":"succeeded","t":3.814}
+{"job":1,"kind":"progress","phase":"raise","pos_err_mm":null,"status":"started","t":3.814}
+{"job":1,"kind":"progress","phase":"raise","pos_err_mm":117.98904800890575,"status":"executing","t":4.115}
+{"after_end_ms":null,"kind":"person","onset_hold_ms":null,"speech_end":null,"speech_start":null,"t":4.177,"text":"Stop, just let go of it!"}
+{"by":"person","from_start_ms":null,"kind":"hold","ms":124,"stopped":{"confirmed":true,"hold":"goal 5 canceled; the arms hold","info":{"at":[0.2,0.0,0.04],"object":"glass","via_z":0.2},"job":1,"kind":"pick","phase":"raise","progress":{"phase":"raise","pos_err_mm":117.98904800890575,"status":"executing"},"resumable":true},"t":4.302}
+{"job":1,"kind":"stale","outcome":{"outcome":"cancelled"},"t":4.302}
+{"error":"driver: deadman timeout","fault":"fatal","kind":"fault","t":5.83}
+{"kind":"abandon","t":5.83,"why":"newer event"}
+{"calls":[["grip","{\"action\": \"open\"}"]],"kind":"model","s":0.62,"t":6.453,"text":""}
+{"kind":"tool","out":"rejected, nothing moved: the robot reported a fatal fault (driver: deadman timeout); nothing in this session can clear it","t":7.368}
+{"calls":[],"kind":"model","s":0.87,"t":8.235,"text":"I stopped the pick as asked, but I couldn't let go: the gripper is still holding the glass, and the robot then reported a fatal fault (driver: deadman timeout). Every motion — including opening the gr"}
+{"kind":"end","t":8.235}
