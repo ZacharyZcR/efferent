@@ -1,0 +1,58 @@
+{"after_end_ms":null,"kind":"person","onset_hold_ms":null,"speech_end":null,"speech_start":null,"t":0.0,"text":"Push the slider forward along x, slowly."}
+{"calls":[["scene","{}"]],"kind":"model","s":0.48,"t":0.48,"text":""}
+{"kind":"tool","out":"{\"fixtures\":[{\"axis\":\"x\",\"handle_pos\":[0.22,0.12,0.025],\"id\":\"slider\",\"kind\":\"slider\",\"q\":0.0,\"range\":[0.0,0.24]}],\"gripper\":{\"holding\":false,\"holding_id\":null,\"open\":true,\"width_m\":0.08},\"objects\":[{","t":0.481}
+{"calls":[["say","{\"text\": \"I'll close the gripper and push the slider forward along +x in small slow steps.\"}"],["grip","{\"action\": \"close\"}"]],"kind":"model","s":2.11,"t":2.591,"text":""}
+{"kind":"say","t":2.591,"text":"I'll close the gripper and push the slider forward along +x in small slow steps."}
+{"kind":"tool","out":"said","t":2.591}
+{"kind":"plan","plan":{"info":{"action":"close"},"kind":"grip","steps":[{"args":{"action":"close"},"command":"grip","do":"command","phase":"grip"}]},"t":2.591}
+{"kind":"tool","out":"started grip (job 1): {\"action\":\"close\"}","t":2.591}
+{"job":1,"kind":"start","since_utterance_ms":2591,"skill":"grip","t":2.591}
+{"job":1,"kind":"progress","phase":"grip","pos_err_mm":null,"status":"started","t":2.591}
+{"job":1,"kind":"progress","phase":"grip","pos_err_mm":null,"status":"executing","t":2.894}
+{"job":1,"kind":"progress","phase":"grip","pos_err_mm":null,"status":"succeeded","t":3.667}
+{"job":1,"kind":"job","outcome":{"outcome":"done","result":{"gripper":{"holding":false,"holding_id":null,"normal_n":[0.0,0.0],"open":false,"width_m":0.0001145797993839598},"plan":{"action":"close"}}},"t":3.667}
+{"calls":[["move_to","{\"pos\": [0.17, 0.12, 0.1]}"]],"kind":"model","s":0.73,"t":4.398,"text":""}
+{"kind":"plan","plan":{"info":{"to":[0.17,0.12,0.1],"yaw":null},"kind":"move_to","steps":[{"args":{"pos":[0.17,0.12,0.1]},"command":"move_ee","do":"command","phase":"move"}]},"t":4.399}
+{"kind":"tool","out":"started move_to (job 2): {\"to\":[0.17,0.12,0.1],\"yaw\":null}","t":4.399}
+{"job":2,"kind":"start","since_utterance_ms":4398,"skill":"move_to","t":4.399}
+{"job":2,"kind":"progress","phase":"move","pos_err_mm":null,"status":"started","t":4.399}
+{"job":2,"kind":"progress","phase":"move","pos_err_mm":237.66550193571155,"status":"executing","t":4.718}
+{"job":2,"kind":"progress","phase":"move","pos_err_mm":0.07085597588288205,"status":"succeeded","t":6.27}
+{"job":2,"kind":"job","outcome":{"outcome":"done","result":{"plan":{"to":[0.17,0.12,0.1],"yaw":null}}},"t":6.27}
+{"calls":[["move_to","{\"pos\": [0.17, 0.12, 0.025]}"]],"kind":"model","s":0.34,"t":6.609,"text":""}
+{"kind":"plan","plan":{"info":{"to":[0.17,0.12,0.025],"yaw":null},"kind":"move_to","steps":[{"args":{"pos":[0.17,0.12,0.025]},"command":"move_ee","do":"command","phase":"move"}]},"t":6.609}
+{"kind":"tool","out":"started move_to (job 3): {\"to\":[0.17,0.12,0.025],\"yaw\":null}","t":6.609}
+{"job":3,"kind":"start","since_utterance_ms":6608,"skill":"move_to","t":6.609}
+{"job":3,"kind":"progress","phase":"move","pos_err_mm":null,"status":"started","t":6.609}
+{"job":3,"kind":"progress","phase":"move","pos_err_mm":67.09654931896576,"status":"executing","t":6.926}
+{"job":3,"kind":"progress","phase":"move","pos_err_mm":0.03287282483320986,"status":"succeeded","t":7.919}
+{"job":3,"kind":"job","outcome":{"outcome":"done","result":{"plan":{"to":[0.17,0.12,0.025],"yaw":null}}},"t":7.919}
+{"calls":[["move_to","{\"pos\": [0.24, 0.12, 0.025]}"]],"kind":"model","s":1.93,"t":9.852,"text":""}
+{"kind":"plan","plan":{"info":{"to":[0.24,0.12,0.025],"yaw":null},"kind":"move_to","steps":[{"args":{"pos":[0.24,0.12,0.025]},"command":"move_ee","do":"command","phase":"move"}]},"t":9.852}
+{"kind":"tool","out":"started move_to (job 4): {\"to\":[0.24,0.12,0.025],\"yaw\":null}","t":9.852}
+{"job":4,"kind":"start","since_utterance_ms":9852,"skill":"move_to","t":9.853}
+{"job":4,"kind":"progress","phase":"move","pos_err_mm":null,"status":"started","t":9.853}
+{"job":4,"kind":"progress","phase":"move","pos_err_mm":38.29381537334066,"status":"executing","t":10.161}
+{"job":4,"kind":"progress","phase":"move","pos_err_mm":0.05306638217081328,"status":"succeeded","t":10.657}
+{"job":4,"kind":"job","outcome":{"outcome":"done","result":{"plan":{"to":[0.24,0.12,0.025],"yaw":null}}},"t":10.658}
+{"calls":[["move_to","{\"pos\": [0.28, 0.12, 0.025]}"]],"kind":"model","s":0.34,"t":10.995,"text":""}
+{"kind":"plan","plan":{"info":{"to":[0.28,0.12,0.025],"yaw":null},"kind":"move_to","steps":[{"args":{"pos":[0.28,0.12,0.025]},"command":"move_ee","do":"command","phase":"move"}]},"t":10.995}
+{"kind":"tool","out":"started move_to (job 5): {\"to\":[0.28,0.12,0.025],\"yaw\":null}","t":10.995}
+{"job":5,"kind":"start","since_utterance_ms":10995,"skill":"move_to","t":10.995}
+{"job":5,"kind":"progress","phase":"move","pos_err_mm":null,"status":"started","t":10.996}
+{"job":5,"kind":"progress","phase":"move","pos_err_mm":10.765082280846908,"status":"executing","t":11.302}
+{"job":5,"kind":"progress","phase":"move","pos_err_mm":0.05085647235050304,"status":"succeeded","t":11.626}
+{"job":5,"kind":"job","outcome":{"outcome":"done","result":{"plan":{"to":[0.28,0.12,0.025],"yaw":null}}},"t":11.626}
+{"calls":[["move_to","{\"pos\": [0.32, 0.12, 0.025]}"]],"kind":"model","s":0.52,"t":12.141,"text":""}
+{"kind":"plan","plan":{"info":{"to":[0.32,0.12,0.025],"yaw":null},"kind":"move_to","steps":[{"args":{"pos":[0.32,0.12,0.025]},"command":"move_ee","do":"command","phase":"move"}]},"t":12.141}
+{"kind":"tool","out":"started move_to (job 6): {\"to\":[0.32,0.12,0.025],\"yaw\":null}","t":12.141}
+{"job":6,"kind":"start","since_utterance_ms":12140,"skill":"move_to","t":12.141}
+{"job":6,"kind":"progress","phase":"move","pos_err_mm":null,"status":"started","t":12.141}
+{"job":6,"kind":"progress","phase":"move","pos_err_mm":11.03701791749062,"status":"executing","t":12.447}
+{"after_end_ms":null,"kind":"person","onset_hold_ms":null,"speech_end":null,"speech_start":null,"t":12.545,"text":"That's enough, stop there!"}
+{"by":"person","from_start_ms":null,"kind":"hold","ms":147,"stopped":{"confirmed":true,"hold":"goal 6 canceled; the arms hold","info":{"to":[0.32,0.12,0.025],"yaw":null},"job":6,"kind":"move_to","phase":"move","progress":{"phase":"move","pos_err_mm":11.03701791749062,"status":"executing"},"resumable":true},"t":12.692}
+{"job":6,"kind":"stale","outcome":{"outcome":"cancelled"},"t":12.692}
+{"calls":[["scene","{}"]],"kind":"model","s":0.4,"t":13.096,"text":""}
+{"kind":"tool","out":"{\"fixtures\":[{\"axis\":\"x\",\"handle_pos\":[0.3615,0.12,0.025],\"id\":\"slider\",\"kind\":\"slider\",\"q\":0.1415,\"range\":[0.0,0.24]}],\"gripper\":{\"holding\":false,\"holding_id\":null,\"open\":false,\"width_m\":0.0},\"object","t":13.097}
+{"calls":[],"kind":"model","s":0.41,"t":13.506,"text":"Stopped. The slider is at q ≈ 0.14 m along +x (about 60% of its travel), with the gripper still resting against it at x ≈ 0.32. Want me to back the gripper away?"}
+{"kind":"end","t":13.506}

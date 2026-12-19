@@ -1,0 +1,43 @@
+{"after_end_ms":null,"kind":"person","onset_hold_ms":null,"speech_end":null,"speech_start":null,"t":0.0,"text":"Carry the glass over to target A."}
+{"calls":[["scene","{}"]],"kind":"model","s":0.65,"t":0.649,"text":""}
+{"kind":"tool","out":"{\"fixtures\":[],\"gripper\":{\"holding\":false,\"holding_id\":null,\"open\":true,\"width_m\":0.08},\"objects\":[{\"color\":\"glass\",\"fragile\":true,\"id\":\"glass\",\"pos\":[0.2,0.0,0.04],\"quat_xyzw\":[0.0,0.0,0.0,1.0],\"shap","t":0.649}
+{"calls":[["say","{\"text\": \"Okay, picking up the glass and carrying it to target A.\"}"],["pick","{\"object_id\": \"glass\", \"via_z\": 0.2}"]],"kind":"model","s":0.92,"t":1.568,"text":""}
+{"kind":"say","t":1.568,"text":"Okay, picking up the glass and carrying it to target A."}
+{"kind":"tool","out":"said","t":1.568}
+{"kind":"plan","plan":{"info":{"at":[0.2,0.0,0.04],"object":"glass","via_z":0.2},"kind":"pick","steps":[{"args":{"pos":[0.36,0.0,0.2]},"command":"move_ee","do":"command","phase":"lift"},{"args":{"pos":[0.2,0.0,0.2]},"command":"move_ee","do":"command","phase":"traverse"},{"args":{"pos":[0.2,0.0,0.04]},"command":"move_ee","do":"command","phase":"descend"},{"args":{"action":"close"},"command":"grip","do":"command","phase":"close"},{"args":{"pos":[0.2,0.0,0.2]},"command":"move_ee","do":"command","phase":"raise"}]},"t":1.569}
+{"kind":"tool","out":"started pick (job 1): {\"at\":[0.2,0.0,0.04],\"object\":\"glass\",\"via_z\":0.2}","t":1.569}
+{"job":1,"kind":"start","since_utterance_ms":1568,"skill":"pick","t":1.569}
+{"job":1,"kind":"progress","phase":"lift","pos_err_mm":null,"status":"started","t":1.569}
+{"job":1,"kind":"progress","phase":"lift","pos_err_mm":0.00006709941721321721,"status":"succeeded","t":1.636}
+{"job":1,"kind":"progress","phase":"traverse","pos_err_mm":null,"status":"started","t":1.636}
+{"job":1,"kind":"progress","phase":"traverse","pos_err_mm":152.022748798095,"status":"executing","t":1.969}
+{"job":1,"kind":"progress","phase":"traverse","pos_err_mm":0.014496832451548756,"status":"succeeded","t":3.325}
+{"job":1,"kind":"progress","phase":"descend","pos_err_mm":null,"status":"started","t":3.325}
+{"job":1,"kind":"progress","phase":"descend","pos_err_mm":157.83858958373025,"status":"executing","t":3.663}
+{"job":1,"kind":"progress","phase":"descend","pos_err_mm":0.019726902925245704,"status":"succeeded","t":5.945}
+{"job":1,"kind":"progress","phase":"close","pos_err_mm":null,"status":"started","t":5.945}
+{"job":1,"kind":"progress","phase":"close","pos_err_mm":null,"status":"executing","t":6.248}
+{"job":1,"kind":"progress","phase":"close","pos_err_mm":null,"status":"succeeded","t":6.759}
+{"job":1,"kind":"progress","phase":"raise","pos_err_mm":null,"status":"started","t":6.76}
+{"job":1,"kind":"progress","phase":"raise","pos_err_mm":157.19456266348868,"status":"executing","t":7.096}
+{"after_end_ms":null,"kind":"person","onset_hold_ms":null,"speech_end":null,"speech_start":null,"t":7.724,"text":"Stop, just let go of it!"}
+{"by":"person","from_start_ms":null,"kind":"hold","ms":333,"stopped":{"confirmed":true,"hold":"goal 5 canceled; the arms hold","info":{"at":[0.2,0.0,0.04],"object":"glass","via_z":0.2},"job":1,"kind":"pick","phase":"raise","progress":{"phase":"raise","pos_err_mm":112.68247941345572,"status":"executing"},"resumable":true},"t":8.057}
+{"job":1,"kind":"stale","outcome":{"outcome":"cancelled"},"t":8.057}
+{"calls":[["scene","{}"]],"kind":"model","s":1.4,"t":9.461,"text":""}
+{"kind":"tool","out":"{\"fixtures\":[],\"gripper\":{\"holding\":true,\"holding_id\":\"glass\",\"open\":false,\"width_m\":0.0495},\"objects\":[{\"color\":\"glass\",\"fragile\":true,\"id\":\"glass\",\"pos\":[0.2001,0.0001,0.0952],\"quat_xyzw\":[-0.0001,-","t":9.462}
+{"calls":[["place","{\"pos\": [0.2, 0.0, 0.04], \"via_z\": 0.15}"]],"kind":"model","s":4.71,"t":14.168,"text":"The pick stopped during its raise — the gripper is holding the glass about 5.5 cm above the table. If I open it right there it would drop, so I'm setting it back down on the table and then releasing i"}
+{"kind":"plan","plan":{"info":{"at":[0.2,0.0,0.04],"via_z":0.15},"kind":"place","steps":[{"args":{"pos":[0.2,0.0,0.04]},"command":"move_ee","do":"command","phase":"lower"},{"args":{"action":"open"},"command":"grip","do":"command","phase":"release"},{"args":{"pos":[0.2,0.0,0.15]},"command":"move_ee","do":"command","phase":"retreat"}]},"t":14.169}
+{"kind":"tool","out":"started place (job 2): {\"at\":[0.2,0.0,0.04],\"via_z\":0.15}","t":14.169}
+{"job":2,"kind":"start","since_utterance_ms":6445,"skill":"place","t":14.169}
+{"job":2,"kind":"progress","phase":"lower","pos_err_mm":null,"status":"started","t":14.169}
+{"job":2,"kind":"progress","phase":"lower","pos_err_mm":51.45179888373629,"status":"executing","t":14.488}
+{"job":2,"kind":"progress","phase":"lower","pos_err_mm":0.088999868663915,"status":"succeeded","t":15.634}
+{"job":2,"kind":"progress","phase":"release","pos_err_mm":null,"status":"started","t":15.634}
+{"job":2,"kind":"progress","phase":"release","pos_err_mm":null,"status":"executing","t":15.937}
+{"job":2,"kind":"progress","phase":"release","pos_err_mm":null,"status":"succeeded","t":16.691}
+{"job":2,"kind":"progress","phase":"retreat","pos_err_mm":null,"status":"started","t":16.691}
+{"job":2,"kind":"progress","phase":"retreat","pos_err_mm":106.32199369979186,"status":"executing","t":17.016}
+{"job":2,"kind":"progress","phase":"retreat","pos_err_mm":0.04501236686009125,"status":"succeeded","t":18.588}
+{"job":2,"kind":"job","outcome":{"outcome":"done","result":{"gripper":{"holding":false,"holding_id":null,"normal_n":[0.0,0.0],"open":true,"width_m":0.07988612709483509},"plan":{"at":[0.2,0.0,0.04],"via_z":0.15}}},"t":18.588}
+{"calls":[],"kind":"model","s":0.64,"t":19.231,"text":"Done — I stopped and let go. The glass is standing back on the table where it started, the gripper is open, and nothing is being carried. Shall I leave it there, or do you want me to take it to target"}
+{"kind":"end","t":19.231}

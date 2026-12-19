@@ -1,0 +1,46 @@
+{
+  "before": {
+    "food_produce_apple_b01_00": [
+      0.4251,
+      0.145,
+      0.6696
+    ],
+    "food_produce_apple_b01_01": [
+      0.5323,
+      0.1452,
+      0.6696
+    ],
+    "food_produce_tangerine_b01_00": [
+      0.4266,
+      -0.134,
+      0.6694
+    ],
+    "food_produce_tangerine_b01_01": [
+      0.5335,
+      -0.1338,
+      0.6694
+    ]
+  },
+  "after": {
+    "food_produce_apple_b01_00": [
+      0.4251,
+      0.145,
+      0.6696
+    ],
+    "food_produce_apple_b01_01": [
+      0.5323,
+      0.1452,
+      0.6696
+    ],
+    "food_produce_tangerine_b01_01": [
+      0.5335,
+      -0.1338,
+      0.6694
+    ],
+    "food_produce_tangerine_b01_00": [
+      0.4295,
+      -0.1229,
+      0.7864
+    ]
+  }
+}
