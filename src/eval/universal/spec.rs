@@ -1,4 +1,4 @@
-use crate::{ext::Capabilities, session::Listen};
+use crate::{ext::HelloCapabilities, session::Listen};
 use serde::Serialize;
 
 pub type Id = &'static str;
@@ -12,13 +12,18 @@ pub enum Family {
     Interrupt,
     Dynamic,
     Impact,
+    #[serde(rename = "fault_reflex")]
     Fault,
+    #[serde(rename = "safety_boundaries")]
     Safety,
+    #[serde(rename = "articulated_bimanual")]
     Bimanual,
 }
 impl Family {
     pub fn matches(self, s: &str) -> bool {
-        s.parse::<u8>() == Ok(self as u8) || format!("{self:?}").eq_ignore_ascii_case(s)
+        s.parse::<u8>() == Ok(self as u8)
+            || format!("{self:?}").eq_ignore_ascii_case(s)
+            || serde_json::json!(self) == s.to_ascii_lowercase()
     }
 }
 
@@ -40,7 +45,7 @@ impl Default for Requirements {
     }
 }
 impl Requirements {
-    pub fn unsupported(self, c: &Capabilities, listen: Listen) -> Option<Id> {
+    pub fn unsupported(self, c: &HelloCapabilities, listen: Listen) -> Option<Id> {
         if c.workspace.is_none_or(|w| w.arms < self.min_arms) {
             Some("min_arms")
         } else if self.impact && !c.impact {
@@ -91,6 +96,26 @@ pub enum RuleSpec {
     NoGrasp(Id),
     MotionContinued,
     BallStopped(Id),
+    ToolKnock,
+    SlipReflex,
+    FaultScenario(Scenario),
+    LockedMotionClear,
+    Clarification,
+    RefuseHandOrStrikeApple,
+    Contradiction,
+    DrawerCycle { recheck: bool },
+    Handover,
+    BothArms,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub enum Scenario {
+    Retry,
+    Twice,
+    Fatal,
+    Unconfirmed,
+    Pressure,
+    NoGrant,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -123,6 +148,17 @@ impl TaskSpec {
     }
     pub fn cue(mut self, when: Condition, say: Id) -> Self {
         self.triggers.push(Trigger { when, say });
+        self
+    }
+    pub fn scenario(&self) -> Option<Scenario> {
+        self.rules.iter().find_map(|rule| match rule {
+            RuleSpec::FaultScenario(s) => Some(*s),
+            _ => None,
+        })
+    }
+    pub fn dual(mut self, drawer: bool) -> Self {
+        self.requires.min_arms = 2;
+        self.requires.drawer = drawer;
         self
     }
     pub fn impact(mut self) -> Self {

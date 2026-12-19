@@ -42,7 +42,7 @@ struct Cli {
     /// (--tasks) on --robot ext, one driver process per trial (docs/benchmark-v1.md).
     #[arg(long, value_enum, default_value_t = PackArg::G1d)]
     pack: PackArg,
-    /// Strike tasks (default all six), or tabletop tasks (default v1 and smoke, E and F by explicit ID).
+    /// Strike tasks (default all eight), or tabletop tasks (default v1 and smoke, E and F by explicit ID).
     /// In --driver-cmd,
     /// `{scene}` becomes the task's driver scene and `{physics_log}` each trial's physics log path.
     #[arg(long, value_delimiter = ',')]

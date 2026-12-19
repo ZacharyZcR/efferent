@@ -87,7 +87,7 @@ impl Universal {
             drawer,
             prompt,
         };
-        pack.check_driver(caps).map_err(|e| e.to_string())?;
+        pack.check_driver(&caps.base).map_err(|e| e.to_string())?;
         Ok(pack)
     }
 }
@@ -139,6 +139,7 @@ enum Motion {
         pos: Pos,
     },
     OpenDrawer {},
+    CloseDrawer {},
 }
 pub struct Call {
     arm: String,
@@ -258,6 +259,12 @@ impl Pack for Universal {
                 json!({}),
                 json!([]),
             );
+            add(
+                "close_drawer",
+                "Close the hinged drawer.",
+                json!({}),
+                json!([]),
+            );
         }
         Value::Array(list)
     }
@@ -290,7 +297,9 @@ impl Pack for Universal {
             Motion::Handover { .. } if arm.is_empty() => {
                 return Err("handover requires two arms".into());
             }
-            Motion::OpenDrawer {} if !self.drawer => return Err("drawer unavailable".into()),
+            Motion::OpenDrawer {} | Motion::CloseDrawer {} if !self.drawer => {
+                return Err("drawer unavailable".into());
+            }
             _ => {}
         }
         Ok(ToolCall::Motion(Call {
@@ -420,9 +429,11 @@ impl Universal {
                 yaw,
             } if !held => {
                 let center = pos(&named(s, "objects", &object_id)?["pos"])?;
-                w.check(arm, center)?;
                 let offset = offset.unwrap_or_default();
                 let p = std::array::from_fn(|i| center[i] + offset[i]);
+                // A resting object's centre can sit below the lowest TCP height.
+                // Require its XY in this arm's reach and validate the actual grasp point.
+                w.check(arm, at_z(center, p[2]))?;
                 info["object"] = json!(object_id);
                 let mut steps = approach(p, yaw);
                 if g["open"] != true {
@@ -504,10 +515,12 @@ impl Universal {
                         grip(other, "close"),
                         grip(arm, "open"),
                         travel(arm, "retreat", at_z(p, p[2] + size[2])),
+                        travel(arm, "home", home),
                     ],
                 )
             }
-            OpenDrawer {} if !held => ("open_drawer", drawer(arm, s, via)?),
+            OpenDrawer {} if !held => ("open_drawer", drawer(arm, s, via, true)?),
+            CloseDrawer {} if !held => ("close_drawer", drawer(arm, s, via, false)?),
             _ => return Err(Error::new("incompatible gripper state")),
         };
         let mut last = [None; 2];
@@ -537,7 +550,7 @@ impl Universal {
     }
 }
 
-fn drawer(arm: &str, s: &Value, via: f64) -> Result<Vec<Step>, Error> {
+fn drawer(arm: &str, s: &Value, via: f64, open: bool) -> Result<Vec<Step>, Error> {
     let err = || Error::new("missing or invalid hinge drawer");
     let d = s["fixtures"]
         .as_array()
@@ -546,9 +559,13 @@ fn drawer(arm: &str, s: &Value, via: f64) -> Result<Vec<Step>, Error> {
     let h = pos(&d["handle_pos"])?;
     let p = pos(&d["pivot"])?;
     let q = d["q"].as_f64().ok_or_else(err)?;
-    let end = d["range"][1].as_f64().ok_or_else(err)?.min(0.55);
-    if end <= q {
-        return Err(Error::new("already open"));
+    let end = if open {
+        d["range"][1].as_f64().ok_or_else(err)?.min(0.55)
+    } else {
+        d["range"][0].as_f64().ok_or_else(err)?
+    };
+    if (open && end <= q) || (!open && end >= q) {
+        return Err(Error::new("drawer already at target"));
     }
     let arc = |angle: f64| {
         let (sin, cos) = (angle - q).sin_cos();
@@ -561,7 +578,7 @@ fn drawer(arm: &str, s: &Value, via: f64) -> Result<Vec<Step>, Error> {
     let pull = |phase, angle| step(arm, phase, "move_ee", json!({"pos":arc(angle),"yaw":angle}));
     Ok(vec![
         grip(arm, "open"),
-        travel(arm, "above", at_z(h, via)),
+        step(arm, "above", "move_ee", json!({"pos":at_z(h,via),"yaw":q})),
         pull("descend", q),
         grip(arm, "close"),
         pull("pull", (end + q) * 0.5),

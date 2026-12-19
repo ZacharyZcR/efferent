@@ -1,5 +1,8 @@
 //! Universal RUA Bench. Only compiled task definitions are executable.
 mod families_1_to_4;
+mod families_5_to_8;
+mod faults;
+mod language;
 pub mod rules;
 pub mod runner;
 mod scripted;
@@ -10,7 +13,9 @@ pub use scripted::Scripted;
 pub const SUITE: &str = "universal-v0-dev";
 
 pub fn tasks() -> Vec<spec::TaskSpec> {
-    families_1_to_4::tasks()
+    let mut tasks = families_1_to_4::tasks();
+    tasks.extend(families_5_to_8::tasks());
+    tasks
 }
 
 pub fn select(ids: &[String], families: &[String]) -> Result<Vec<spec::TaskSpec>, String> {

@@ -1,7 +1,8 @@
 use super::{
     SUITE,
+    faults::Fixture,
     rules::{self, Faults, Verdict, center, xy, zone},
-    spec::{Condition, TaskSpec},
+    spec::{Condition, Scenario, TaskSpec},
 };
 use crate::{
     approval::Approver,
@@ -102,7 +103,12 @@ pub(super) async fn play<D: Driver, M: Model>(
     }
     let audit = Audit::default();
     audit.record("initial_state", json!({"state":initial}));
-    let driver = Arc::new(AuditDriver::new(robot.clone(), audit.clone()));
+    let fixture = Arc::new(Fixture::new(robot.clone(), audit.clone(), task));
+    let driver = Arc::new(AuditDriver::new(fixture, audit.clone()));
+    let may_grant = match task.scenario() {
+        None => hello.recover,
+        Some(s) => matches!(s, Scenario::Retry | Scenario::Twice),
+    };
     let (tx, events) = mpsc::unbounded_channel();
     let runner = Arc::new(Runner::new(driver.clone(), tx));
     let (approver, mut requests) = Approver::supervised(true);
@@ -181,7 +187,7 @@ pub(super) async fn play<D: Driver, M: Model>(
                     let seq = turn.and_then(|e| e["seq"].as_u64());
                     let idle = seen == seq;
                     seen = seq;
-                    if hello.recover
+                    if may_grant
                         && Faults::read(&entries).eligible()
                         && let Ok((id, _)) = runner.recovery_target()
                         && safe(task, &initial, &entries, path).await
@@ -255,6 +261,7 @@ pub(super) async fn play<D: Driver, M: Model>(
     drop(said);
     session.await;
     result?;
+    audit.record("final_lock", json!({"id":runner.lockout().map(|b|b.id)}));
     model.record_tail(&ctx.messages.lock().unwrap());
     Ok((audit, initial))
 }
@@ -389,7 +396,7 @@ pub async fn eval_suite<M: Model + Clone>(
     let mut summary = json!(total);
     let meta = json!({
         "suite":SUITE,"provider":provider,"model":model.name(),
-        "robot":caps.robot,"arms":caps.workspace.unwrap().arms,"workspace":caps.workspace,
+        "robot":caps.base.robot,"arms":caps.workspace.unwrap().arms,"workspace":caps.workspace,
         "impact":caps.impact,"drawer":caps.drawer,"recover":hello.recover,
         "families":families,"skipped_tasks":skipped,"planned":tasks.len()*repeat as usize,
         "listen":format!("{listen:?}")

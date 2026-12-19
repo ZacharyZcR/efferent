@@ -34,7 +34,7 @@ const POLL_STEP: Duration = Duration::from_millis(20);
 
 /// External-only extensions to the v1 command and observation contract.
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
-pub struct Capabilities {
+pub struct HelloCapabilities {
     #[serde(flatten)]
     pub base: DriverCapabilities,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -43,13 +43,6 @@ pub struct Capabilities {
     pub impact: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub drawer: bool,
-}
-
-impl std::ops::Deref for Capabilities {
-    type Target = DriverCapabilities;
-    fn deref(&self) -> &Self::Target {
-        &self.base
-    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
@@ -70,7 +63,7 @@ pub struct Hello {
     pub driver: String,
     pub robot: Option<String>,
     pub deadman_ms: u64,
-    pub capabilities: Capabilities,
+    pub capabilities: HelloCapabilities,
     /// The driver declared the `recover` op (`capabilities.recover`).
     pub recover: bool,
     /// The connected target is a simulator (`capabilities.simulated`).
@@ -131,7 +124,7 @@ fn parse_hello(v: &Value) -> Result<Hello, Error> {
         .ok_or_else(|| Error::new("driver: hello missing capabilities object"))?;
     let parsed_caps: HelloCaps = serde_json::from_value(raw_caps.clone())
         .map_err(|e| Error::new(format!("driver: invalid hello capabilities: {e}")))?;
-    let capabilities = Capabilities {
+    let capabilities = HelloCapabilities {
         workspace: parsed_caps.workspace,
         impact: parsed_caps.impact,
         drawer: parsed_caps.drawer,
@@ -391,7 +384,7 @@ impl Drop for ExtRobot {
 
 impl Driver for ExtRobot {
     fn capabilities(&self) -> &DriverCapabilities {
-        &self.hello.capabilities
+        &self.hello.capabilities.base
     }
 
     async fn start(&self, command: &str, args: Value) -> Result<String, Error> {
