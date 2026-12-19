@@ -15,6 +15,7 @@ use crate::skill::Plan;
 pub mod g1_bimanual;
 pub mod g1d_drawer;
 pub mod g1d_supermarket;
+pub mod strike;
 pub mod tabletop;
 pub mod ur_arm;
 

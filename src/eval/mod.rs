@@ -3,6 +3,7 @@
 
 pub mod fault;
 pub mod metrics;
+pub mod strike;
 pub mod summary;
 pub mod tabletop;
 pub mod tabletop_abc;

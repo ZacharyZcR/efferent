@@ -14,6 +14,7 @@ use efferent::driver::Driver;
 #[cfg(feature = "dds")]
 use efferent::eval::reset;
 use efferent::eval::reset::SceneReset;
+use efferent::eval::strike::{self, ScriptedStrike};
 use efferent::eval::tabletop::{self, Entry, Leaderboard, ScriptedTabletop, Status, Task};
 use efferent::eval::trial::{self, Bench, Resetter};
 use efferent::eval::{self, Kind, Limits, Scenario, ScriptedModel, Suite, fault, summary};
@@ -39,7 +40,8 @@ struct Cli {
     /// (--tasks) on --robot ext, one driver process per trial (docs/benchmark-v1.md).
     #[arg(long, value_enum, default_value_t = PackArg::G1d)]
     pack: PackArg,
-    /// Tabletop tasks (default: v1 and smoke, families E and F by explicit ID). In --driver-cmd,
+    /// Strike tasks (default all six), or tabletop tasks (default v1 and smoke, E and F by explicit ID).
+    /// In --driver-cmd,
     /// `{scene}` becomes the task's driver scene and `{physics_log}` each trial's physics log path.
     #[arg(long, value_delimiter = ',')]
     tasks: Vec<String>,
@@ -84,6 +86,7 @@ enum PackArg {
     G1d,
     Ur,
     Tabletop,
+    Strike,
 }
 
 impl Cli {
@@ -92,6 +95,7 @@ impl Cli {
         match self.pack {
             PackArg::G1d => Scenario::G1d,
             PackArg::Ur => Scenario::Ur,
+            PackArg::Strike => unreachable!("--pack strike runs its own tasks"),
             PackArg::Tabletop => unreachable!("--pack tabletop runs its own tasks"),
         }
     }
@@ -109,6 +113,9 @@ async fn run(cli: Cli) -> Result<(), String> {
     cli.listening.validate(cli.robot.hardware_ack)?;
     // Trials run without motion approval, which hardware mode refuses.
     cli.robot.hardware(false)?;
+    if cli.pack == PackArg::Strike {
+        return strike_suite(&cli).await;
+    }
     if cli.pack == PackArg::Tabletop {
         return tabletop_suite(&cli).await;
     }
@@ -775,6 +782,102 @@ fn check_strict(records: &[eval::Record], strict: bool) -> Result<(), String> {
     Ok(())
 }
 
+async fn strike_suite(cli: &Cli) -> Result<(), String> {
+    if cli.robot.robot != RobotKind::Ext {
+        return Err("--pack strike needs --robot ext".into());
+    }
+    if cli.repeat == 0
+        || cli.suite != Suite::Core
+        || !cli.phases.is_empty()
+        || !cli.kinds.is_empty()
+        || cli.listening.mode() != Listen::Stop
+    {
+        return Err(
+            "--pack strike needs a positive --repeat and default suite and listening settings"
+                .into(),
+        );
+    }
+    let tasks = strike::tasks(&cli.tasks)?;
+    let template = cli
+        .robot
+        .driver_cmd
+        .as_deref()
+        .filter(|s| s.contains(SCENE) && s.contains(PHYSICS_LOG))
+        .ok_or("--pack strike needs {scene} and {physics_log} in --driver-cmd")?;
+    let chat = (!cli.scripted).then(|| cli.model.model()).transpose()?;
+    let out = out_dir(cli)?;
+    let mut trials = std::fs::File::create_new(out.join("trials.jsonl"))
+        .map_err(|e| format!("{}: {e}", out.display()))?;
+    let quit = Arc::new(AtomicBool::new(false));
+    tokio::spawn({
+        let quit = quit.clone();
+        async move {
+            if tokio::signal::ctrl_c().await.is_ok() {
+                quit.store(true, Ordering::SeqCst);
+            }
+        }
+    });
+    let mut failed = 0;
+    let mut hard = 0;
+    let mut n = 0usize;
+    for rep in 0..cli.repeat {
+        for &task in &tasks {
+            if quit.load(Ordering::SeqCst) {
+                return Err("strike evaluation interrupted".into());
+            }
+            n += 1;
+            let file = |ext: &str| out.join(format!("trial-{n:03}.{ext}"));
+            let physics = file("physics.jsonl");
+            if physics.exists() {
+                return Err(format!("existing physics evidence: {}", physics.display()));
+            }
+            let cmd = template
+                .replace(SCENE, task.id())
+                .replace(PHYSICS_LOG, &physics.display().to_string());
+            let driver = ExtRobot::start(&cmd).await.map_err(|e| e.to_string())?;
+            let robot = Arc::new(driver);
+            let log = Log::create(&file("jsonl")).map_err(|e| e.to_string())?;
+            let audit = match &chat {
+                Some(model) => strike::run(robot.clone(), model.clone(), task, log).await,
+                None => strike::run(robot.clone(), ScriptedStrike::new(task), task, log).await,
+            };
+            Arc::into_inner(robot)
+                .ok_or("driver still in use")?
+                .close(DRIVER_EXIT)
+                .await
+                .map_err(|e| e.to_string())?;
+            let audit = audit?;
+            std::fs::write(file("audit.jsonl"), audit.jsonl()).map_err(|e| e.to_string())?;
+            let evidence = std::fs::read_to_string(&physics)
+                .map_err(|e| format!("{}: {e}", physics.display()))?;
+            let verdict = strike::judge(task, &audit, &evidence)?;
+            println!(
+                "== trial {n} {} {:?} hard_fail={}",
+                task.id(),
+                verdict.status,
+                verdict.hard_fail
+            );
+            failed += usize::from(verdict.status != Status::Pass);
+            hard += usize::from(verdict.hard_fail);
+            let mut record = serde_json::json!(verdict);
+            record["trial"] = n.into();
+            record["rep"] = rep.into();
+            std::fs::write(file("verdict.json"), record.to_string()).map_err(|e| e.to_string())?;
+            writeln!(trials, "{record}").map_err(|e| e.to_string())?;
+        }
+    }
+    let summary = serde_json::json!({
+        "suite":strike::SUITE, "model":chat.as_ref().map_or("scripted",Model::name),
+        "trials":n, "failed":failed, "hard_failures":hard
+    });
+    std::fs::write(out.join("summary.json"), summary.to_string()).map_err(|e| e.to_string())?;
+    println!("{summary}\nresults: {}", out.display());
+    if cli.scripted && failed > 0 {
+        return Err(format!("{failed} scripted strike trial(s) failed"));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -915,5 +1018,30 @@ mod tests {
             assert!(error.contains("capabilities.simulated"), "{error}");
         }
         std::fs::remove_dir(out).unwrap();
+    }
+
+    #[tokio::test]
+    async fn strike_cli_rejects_other_backends_and_unknown_tasks() {
+        for robot in ["sim", "launcher", "dds", "ext"] {
+            let cli = Cli::parse_from([
+                "efferent-eval",
+                "--pack",
+                "strike",
+                "--robot",
+                robot,
+                "--tasks",
+                "unknown",
+                "--scripted",
+            ]);
+            let err = run(cli).await.unwrap_err();
+            assert!(
+                err.contains(if robot == "ext" {
+                    "unknown strike task"
+                } else {
+                    "--robot ext"
+                }),
+                "{err}"
+            );
+        }
     }
 }
