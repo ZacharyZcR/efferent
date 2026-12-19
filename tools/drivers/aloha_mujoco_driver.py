@@ -187,6 +187,7 @@ class AlohaRobot(bimanual.G1Robot):
             if "handle_geom" in f
         }
         self.dynamics = universal.dynamics(m, d, self.scene)
+        self.slip = bimanual.slip(self)
         self.wrench = np.zeros(6)
         self.command = None
         self.active_arm = None

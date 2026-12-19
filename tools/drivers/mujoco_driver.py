@@ -233,18 +233,26 @@ class Slip:
         self.since = None
         self.saved = None
 
+    def holder(self):
+        """The grip actuators holding `object` with the TCP at or past `x`, or None."""
+        a = self.arm
+        if a.data.site("tcp").xpos[0] >= self.x and a.measure_grip()["holding_id"] == self.object:
+            return list(a.grip_actuators)
+        return None
+
     def update(self):
         a = self.arm
-        m, ids = a.model, list(a.grip_actuators)
+        m = a.model
         if self.saved is None:
-            x = a.data.site("tcp").xpos[0]
-            if x >= self.x and a.measure_grip()["holding_id"] == self.object:
-                self.saved = m.actuator_gainprm[ids].copy(), m.actuator_biasprm[ids].copy()
+            ids = self.holder()
+            if ids:
+                self.saved = ids, m.actuator_gainprm[ids].copy(), m.actuator_biasprm[ids].copy()
                 m.actuator_gainprm[ids] = 0
                 m.actuator_biasprm[ids] = 0
                 self.since = a.data.time
         elif self.since is not None and a.data.time - self.since >= SLIP_S:
-            m.actuator_gainprm[ids], m.actuator_biasprm[ids] = self.saved
+            ids, gain, bias = self.saved
+            m.actuator_gainprm[ids], m.actuator_biasprm[ids] = gain, bias
             self.since = None
 
 

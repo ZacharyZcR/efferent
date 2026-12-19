@@ -291,6 +291,23 @@ class G1PhysicsLog:
         self.stream.write(json.dumps(record, allow_nan=False, separators=(",", ":")) + "\n")
 
 
+class Slip(base.Slip):
+    """mujoco_driver's slip on whichever hand holds the object with its TCP at or past x."""
+
+    def holder(self):
+        r = self.arm
+        for side in ARMS:
+            arm = r.arms[side]
+            past = r.data.site_xpos[arm["site"]][0] >= self.x
+            if past and r.measure_grip(side)["holding_id"] == self.object:
+                return [arm["gact"]]
+        return None
+
+
+def slip(robot):
+    return Slip(robot, robot.scene["slip"]) if "slip" in robot.scene else None
+
+
 class G1Robot:
     """29-DOF Unitree G1 tabletop simulation with bimanual DLS IK and full-arm safety."""
 
@@ -407,6 +424,7 @@ class G1Robot:
             if "handle_geom" in f
         }
         self.dynamics = universal.dynamics(m, self.data, self.scene)
+        self.slip = slip(self)
         self.wrench = np.zeros(6)
         self.command = None
         self.active_arm = None
@@ -844,6 +862,8 @@ class G1Robot:
             goal["pos_err_mm"] = 1000.0 * math.dist(self.target, self.data.site_xpos[site])
 
     def advance(self, braking=False):
+        if self.slip:
+            self.slip.update()
         if self.log:
             speeds = self.log.speeds()
         if self.dynamics:
