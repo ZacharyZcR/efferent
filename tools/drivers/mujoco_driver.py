@@ -553,6 +553,8 @@ class Driver:
                 self.fault = "hold not confirmed"
         except Exception as exc:
             self.fault = f"hold failed: {exc}"
+        # Heartbeats queued behind the lock during our own hold are not host silence.
+        self.last_rx = time.monotonic()
         if self.fault:
             status, reason = "aborted", self.fault
         if self.active is not None:

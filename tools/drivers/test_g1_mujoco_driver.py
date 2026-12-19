@@ -12,6 +12,7 @@ import math
 import os
 import re
 import tempfile
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -132,6 +133,52 @@ class ProtocolTest(unittest.TestCase):
         self.assertIn("deadman", reply["error"])
         self.assertEqual(self.request("goal", goal_id=gid)["status"], "aborted")
         self.assertEqual(self.request("recover")["fault"], "fatal")
+
+
+class SlowHoldArm:
+    """Pure Python arm: the first step stops protectively; each hold takes 0.6 s."""
+
+    dt = 0.01
+
+    def __init__(self):
+        self.holding = threading.Event()
+
+    def start(self, command, target):
+        pass
+
+    def step(self, goal):
+        if goal is not None and goal["status"] == "executing":
+            goal.update(status="aborted", message="collision reflex", protective=True)
+
+    def hold(self, goal):
+        self.holding.set()
+        time.sleep(0.6)
+        return True
+
+
+class HoldDeadmanTest(unittest.TestCase):
+    def setUp(self):
+        self.driver = gd.Driver(SlowHoldArm(), deadman_ms=500)
+        grip = {"arm": "left", "action": "close"}
+        self.driver.handle({"op": "start", "command": "grip", "args": grip})
+        self.worker = threading.Thread(target=self.driver.run, daemon=True)
+        self.worker.start()
+        self.assertTrue(self.driver.arm.holding.wait(2.0))
+
+    def test_heartbeat_queued_behind_protective_hold_stays_recoverable(self):
+        self.assertEqual(self.driver.handle({"op": "alive"})["fault"], "recoverable")
+        self.assertEqual(self.driver.handle({"op": "recover"}), {"ok": True})
+        self.assertEqual(self.driver.handle({"op": "alive"}), {"ok": True})
+        with self.driver.lock:
+            self.driver.trip("EOF", kind="fatal")
+        self.worker.join(3.0)
+        self.assertFalse(self.worker.is_alive())
+
+    def test_silence_after_protective_hold_still_trips_deadman(self):
+        self.worker.join(3.0)
+        self.assertFalse(self.worker.is_alive())
+        self.assertEqual(self.driver.fault, ("fatal", "deadman timeout"))
+        self.assertEqual(self.driver.handle({"op": "recover"})["fault"], "fatal")
 
 
 class AssetAndSceneTest(unittest.TestCase):

@@ -1025,6 +1025,8 @@ class Driver:
             confirmed = bool(self.arm.hold(self.active))
         except Exception as exc:
             self.fault = ("fatal", f"hold failed: {exc}")
+        # Heartbeats queued behind the lock during our own hold are not host silence.
+        self.last_rx = time.monotonic()
         if not confirmed and (self.fault is None or self.fault[0] != "fatal"):
             self.fault = ("fatal", "hold not confirmed")
         elif fault_kind is not None and (self.fault is None or self.fault[0] != "fatal"):
