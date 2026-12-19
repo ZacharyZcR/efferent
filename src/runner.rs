@@ -115,6 +115,8 @@ struct Status {
     /// goal id is not back yet), or the job saw the stop first and is
     /// cancelling its goal. `stop` then waits for the job to report.
     in_flight: bool,
+    /// This job has not yet joined the previous job's cancellation tail.
+    waiting_on_tail: bool,
     progress: Value,
     /// Last completed goal results keyed by `CommandSpec.result_key`, carried over if resumed.
     results: serde_json::Map<String, Value>,
@@ -466,11 +468,12 @@ impl<D: Driver> Runner<D> {
         let id = inner.next_id;
         let cancel = Arc::new(AtomicBool::new(false));
         let cancel_notify = Arc::new(Notify::new());
+        let tail = inner.tail.take();
         let status = Arc::new(Mutex::new(Status {
+            waiting_on_tail: tail.is_some(),
             results: initial_results.clone(),
             ..Status::default()
         }));
-        let tail = inner.tail.take();
         let saved_plan = plan.clone();
         let work = Work {
             id,
@@ -487,6 +490,7 @@ impl<D: Driver> Runner<D> {
             if let Some(tail) = tail {
                 let _ = tail.await;
             }
+            work.status.lock().unwrap().waiting_on_tail = false;
             let outcome = if work.cancelled() {
                 Outcome::Cancelled
             } else if let Some(why) = work.blocked.lock().unwrap().as_ref().map(|b| b.why.clone()) {
@@ -537,7 +541,7 @@ impl<D: Driver> Runner<D> {
     pub async fn stop(&self) -> Option<Stopped> {
         let (stopped, report) = {
             let mut inner = self.lock();
-            let (goal, in_flight, step, phase, progress, results, replanned) = {
+            let (goal, in_flight, waiting_on_tail, step, phase, progress, results, replanned) = {
                 let job = inner.current.as_ref()?;
                 let mut s = job.status.lock().unwrap();
                 if s.ended && !(inner.closed && s.hold.is_some()) {
@@ -548,6 +552,7 @@ impl<D: Driver> Runner<D> {
                 (
                     s.goal.take(),
                     s.in_flight,
+                    s.waiting_on_tail,
                     s.step,
                     s.phase,
                     s.progress.clone(),
@@ -587,7 +592,7 @@ impl<D: Driver> Runner<D> {
                         let _ = tx.send(cancel_confirmed(&*driver, &goal, limit, &blocked).await);
                         let _ = handle.await;
                     }
-                    None if !in_flight => {
+                    None if !in_flight && !waiting_on_tail => {
                         let _ = tx.send((
                             "no arm goal was active; the arms hold their last goal".into(),
                             true,
@@ -595,10 +600,16 @@ impl<D: Driver> Runner<D> {
                         let _ = handle.await;
                     }
                     None => {
-                        // The job owns the cancel of its goal; wait for it.
+                        // Join this job and any cancellation tail it is waiting on.
                         let _ = handle.await;
                         let hold = status.lock().unwrap().hold.take();
-                        let _ = tx.send(hold.unwrap_or_else(|| ("the job exited".into(), true)));
+                        let _ =
+                            tx.send(hold.unwrap_or_else(
+                                || match blocked.lock().unwrap().as_ref() {
+                                    Some(lock) => (lock.why.clone(), false),
+                                    None => ("the job exited".into(), true),
+                                },
+                            ));
                     }
                 }
             }));
@@ -2279,6 +2290,67 @@ pub(crate) mod tests {
             "canceled",
             "confirm() must not lose the unconfirmed goal when failed() also calls block()"
         );
+    }
+
+    async fn stop_queued_job_after_pending_cancel(confirmed: bool) {
+        let (robot, runner, mut rx) = setup(Fake {
+            cancel_gate: Some(Semaphore::new(0)),
+            refuse_cancel: AtomicBool::new(!confirmed),
+            ..Fake::default()
+        });
+        let plan = || skill::reach(Arm::Left, [0.4, 0.15, 0.85], [0.0, 0.0, 0.0, 1.0]).unwrap();
+        let first_job = runner.start(runner.epoch(), plan()).unwrap();
+        until(|| robot.commands().iter().any(|c| c == "move_ee g1 returned")).await;
+
+        let mut first_stop = Box::pin(runner.stop());
+        let first_poll =
+            std::future::poll_fn(|cx| std::task::Poll::Ready(first_stop.as_mut().poll(cx))).await;
+        assert!(first_poll.is_pending());
+        let queued_job = runner.start(runner.epoch(), plan()).unwrap();
+        let mut queued_stop = Box::pin(runner.stop());
+        let queued_poll =
+            std::future::poll_fn(|cx| std::task::Poll::Ready(queued_stop.as_mut().poll(cx))).await;
+        assert!(queued_poll.is_pending());
+        tokio::task::yield_now().await;
+        let early =
+            std::future::poll_fn(|cx| std::task::Poll::Ready(queued_stop.as_mut().poll(cx))).await;
+        let was_pending = early.is_pending();
+        assert_eq!(robot.goal_status("g1"), "executing");
+        robot.cancel_gate.as_ref().unwrap().add_permits(1);
+        let first = first_stop.await.unwrap();
+        let queued = match early {
+            std::task::Poll::Ready(report) => report.unwrap(),
+            std::task::Poll::Pending => queued_stop.await.unwrap(),
+        };
+        runner.drain().await;
+        assert_eq!(ended(&mut rx, first_job).await, Outcome::Cancelled);
+        assert_eq!(ended(&mut rx, queued_job).await, Outcome::Cancelled);
+        assert!(
+            was_pending,
+            "a queued stop must wait for the previous cancellation report"
+        );
+        assert_eq!(first.confirmed, confirmed);
+        assert_eq!(queued.confirmed, confirmed, "{}", queued.hold);
+        assert_eq!(runner.blocked().is_none(), confirmed);
+        assert_eq!(
+            robot
+                .commands()
+                .iter()
+                .filter(|c| c.starts_with("move_ee ") && c.ends_with("returned"))
+                .count(),
+            1
+        );
+        runner.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn queued_stop_waits_for_the_previous_confirmed_cancel() {
+        stop_queued_job_after_pending_cancel(true).await;
+    }
+
+    #[tokio::test]
+    async fn queued_stop_preserves_the_previous_unconfirmed_cancel() {
+        stop_queued_job_after_pending_cancel(false).await;
     }
 
     #[tokio::test]
