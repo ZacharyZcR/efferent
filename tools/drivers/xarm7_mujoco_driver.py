@@ -14,11 +14,13 @@ if __package__:
     from . import franka_mujoco_driver as tabletop
     from . import g1_mujoco_driver as protocol
     from . import mujoco_driver as base
+    from . import universal_scenes as universal
     from . import xarm7_scene
 else:
     import franka_mujoco_driver as tabletop
     import g1_mujoco_driver as protocol
     import mujoco_driver as base
+    import universal_scenes as universal
     import xarm7_scene
 
 HELLO = {
@@ -36,6 +38,7 @@ HELLO = {
             **tabletop.HELLO["capabilities"]["probe"],
             "start": {"command": "move_ee", "args": {"pos": [0.36, 0.18, 0.2]}},
         },
+        **universal.capabilities("xarm7"),
     },
 }
 
@@ -72,8 +75,8 @@ class Arm(tabletop.Arm):
         d.qpos[:7] = d.ctrl[:7] = self.rest
         mj.mj_forward(m, d)
         self.classify()
-        name = "part" if scene else "box"
-        self.graspable = {m.geom(name).id: name}
+        names = [o["id"] for o in scene["objects"]] if scene else ["box"]
+        self.graspable = {m.geom(n).id: n for n in names}
         self.wrench = np.zeros(6)
         self.init_scene(physics_log)
         if scene:
@@ -239,16 +242,20 @@ class Driver(protocol.Driver):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
-    parser.add_argument("--scene", default="default", choices=("default", "keepout"))
+    parser.add_argument("--scene", default="default", help="default, keepout or universal:<task_id>")
     parser.add_argument("--physics-log", help="private per-step JSONL file")
     args = parser.parse_args()
+    try:
+        scene = universal.load(args.scene, "xarm7", xarm7_scene.scene)
+    except ValueError as exc:
+        parser.error(str(exc))
     try:
         stream = (
             open(args.physics_log, "x", encoding="utf-8", buffering=1)
             if args.physics_log else nullcontext()
         )
         with stream as log:
-            base.serve(xarm7_scene.scene(args.scene), log, Arm, Driver, HELLO)
+            base.serve(scene, log, Arm, Driver, HELLO)
     except OSError as exc:
         sys.exit(str(exc))
 

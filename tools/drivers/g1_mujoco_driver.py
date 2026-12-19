@@ -24,9 +24,11 @@ from contextlib import nullcontext
 if __package__:
     from . import g1_scene
     from . import mujoco_driver as base
+    from . import universal_scenes as universal
 else:
     import g1_scene
     import mujoco_driver as base
+    import universal_scenes as universal
 
 HOME_TCP = {
     "left": [0.14, 0.18, 0.14],
@@ -59,6 +61,7 @@ HELLO = {
             },
             "hold_pos": "/left/tcp/pos",
         },
+        **universal.capabilities("g1"),
     },
 }
 
@@ -203,6 +206,9 @@ class G1PhysicsLog:
         r = self.robot
         if tcp_positions is None:
             tcp_positions = [r.data.site_xpos[r.arms[side]["site"]].tolist() for side in ARMS]
+        if r.dynamics and r.dynamics.intruder is not None:
+            if universal.touching(r.data, r.dynamics.intruder, self.keepout_geoms):
+                return True
         for z in self.keepouts:
             for tcp in tcp_positions:
                 if all(lo <= x <= hi for lo, x, hi in zip(z["lo"], tcp, z["hi"])):
@@ -262,8 +268,9 @@ class G1PhysicsLog:
         held_ids = (left_grip["holding_id"], right_grip["holding_id"])
         objects = [self.object_sample(n, speeds[n], forces[n]) for n in self.vel]
         fixtures = []
-        for name in self.peaks:
-            q = float(r.data.joint(name).qpos[0])
+        for f in r.scene["fixtures"]:
+            name = f["id"]
+            q = base.fixture_q(r.data, f)
             self.peaks[name] = max(self.peaks[name], q)
             fixtures.append({"id": name, "q": q, "peak": self.peaks[name]})
         self.step += 1
@@ -399,6 +406,7 @@ class G1Robot:
             for f in self.scene["fixtures"]
             if "handle_geom" in f
         }
+        self.dynamics = universal.dynamics(m, self.data, self.scene)
         self.wrench = np.zeros(6)
         self.command = None
         self.active_arm = None
@@ -838,7 +846,11 @@ class G1Robot:
     def advance(self, braking=False):
         if self.log:
             speeds = self.log.speeds()
+        if self.dynamics:
+            self.dynamics.before()
         self.mj.mj_step(self.model, self.data)
+        if self.dynamics:
+            self.dynamics.after()
         if self.log:
             forces = self.log.contact_forces()
         if self.log or not braking:
@@ -996,6 +1008,9 @@ class G1Robot:
         d = self.data
         fixtures = []
         for f in self.scene["fixtures"]:
+            if "_q" in f:
+                fixtures.append(base.fixture_state(d, f))
+                continue
             handle_geom = f.get("handle_geom", f["id"])
             fixtures.append(
                 {
@@ -1210,8 +1225,7 @@ def main():
     parser.add_argument(
         "--scene",
         default="default",
-        choices=tuple(g1_scene.SCENES),
-        help="built-in G1 bimanual scene",
+        help=f"built-in G1 bimanual scene ({', '.join(g1_scene.SCENES)}) or universal:<task_id>",
     )
     parser.add_argument(
         "--deadman-ms",
@@ -1224,7 +1238,7 @@ def main():
     if not 100 <= args.deadman_ms <= 10000:
         parser.error("--deadman-ms must be in 100..10000")
     try:
-        scene = g1_scene.load_scene(args.scene)
+        scene = universal.load(args.scene, "g1", g1_scene.load_scene)
         stream = (
             nullcontext()
             if args.physics_log is None

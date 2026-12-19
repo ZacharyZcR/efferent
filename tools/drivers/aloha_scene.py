@@ -222,6 +222,10 @@ def mjcf(scene, root=None):
         )
     ET.SubElement(body, "body", name="box")  # mujoco_scenes.mjcf replaces the bench's "box"
     world = ET.fromstring(scenes.mjcf(ET.tostring(world, encoding="unicode"), scene))
+    if any(o["shape"] == "cylinder" for o in scene["objects"]):
+        # dress_objects draws a glass with the lab bench's glass materials.
+        bench = ET.fromstring(franka_scene.WORLD).find("asset")
+        world.find("asset").extend(m for m in bench if m.get("name", "").startswith("glass"))
     franka_scene.dress_objects(world, {o["id"] for o in scene["objects"]})
     return ET.tostring(world, encoding="unicode")
 

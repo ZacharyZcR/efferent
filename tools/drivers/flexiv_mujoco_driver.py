@@ -18,11 +18,13 @@ if __package__:
     from . import flexiv_scene
     from . import franka_mujoco_driver as tabletop
     from . import mujoco_driver as base
+    from . import universal_scenes as universal
     from . import xarm7_mujoco_driver as recoverable
 else:
     import flexiv_scene
     import franka_mujoco_driver as tabletop
     import mujoco_driver as base
+    import universal_scenes as universal
     import xarm7_mujoco_driver as recoverable
 
 HELLO = {
@@ -37,6 +39,7 @@ HELLO = {
         "commands": tabletop.HELLO["capabilities"]["commands"],
         "observations": ["state", "image"],
         "probe": tabletop.HELLO["capabilities"]["probe"],
+        **universal.capabilities("flexiv"),
     },
 }
 
@@ -160,13 +163,16 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument(
         "--scene", default="default",
-        help="default, keepout, a built-in gantry scene name or a .json path",
+        help="default, keepout, a built-in gantry scene name, universal:<task_id> or a .json path",
     )
     parser.add_argument("--mirror-y", action="store_true", help="mirror a1_redirect across Y=0")
     parser.add_argument("--physics-log", help="private per-step JSONL file")
     args = parser.parse_args()
     try:
-        scene = flexiv_scene.load_scene(args.scene, args.mirror_y)
+        scene = universal.load(
+            args.scene, "flexiv", lambda name: flexiv_scene.load_scene(name, args.mirror_y),
+            args.mirror_y,
+        )
         stream = (
             nullcontext()
             if args.physics_log is None

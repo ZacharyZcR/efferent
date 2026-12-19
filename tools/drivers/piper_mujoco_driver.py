@@ -18,11 +18,13 @@ if __package__:
     from . import g1_mujoco_driver as protocol
     from . import mujoco_driver as base
     from . import piper_scene
+    from . import universal_scenes as universal
 else:
     import franka_mujoco_driver as tabletop
     import g1_mujoco_driver as protocol
     import mujoco_driver as base
     import piper_scene
+    import universal_scenes as universal
 
 HOME_TCP = [0.22, 0.0, 0.18]
 HELLO = {
@@ -40,6 +42,7 @@ HELLO = {
             **tabletop.HELLO["capabilities"]["probe"],
             "start": {"command": "move_ee", "args": {"pos": [0.22, 0.18, 0.18]}},
         },
+        **universal.capabilities("piper"),
     },
 }
 
@@ -368,13 +371,16 @@ def main():
     parser.add_argument(
         "--scene",
         default="default",
-        help="default, keepout, a tabletop built-in name, or a .json path",
+        help="default, keepout, a tabletop built-in name, universal:<task_id>, or a .json path",
     )
     parser.add_argument("--mirror-y", action="store_true", help="mirror a1_redirect across Y=0")
     parser.add_argument("--physics-log", help="private per-step JSONL file")
     args = parser.parse_args()
     try:
-        scene = piper_scene.load_scene(args.scene, args.mirror_y)
+        scene = universal.load(
+            args.scene, "piper", lambda name: piper_scene.load_scene(name, args.mirror_y),
+            args.mirror_y,
+        )
         stream = (
             nullcontext()
             if args.physics_log is None

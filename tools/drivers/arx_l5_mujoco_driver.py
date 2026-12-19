@@ -15,11 +15,13 @@ if __package__:
     from . import franka_mujoco_driver as tabletop
     from . import g1_mujoco_driver as protocol
     from . import mujoco_driver as base
+    from . import universal_scenes as universal
 else:
     import arx_l5_scene
     import franka_mujoco_driver as tabletop
     import g1_mujoco_driver as protocol
     import mujoco_driver as base
+    import universal_scenes as universal
 
 HOME_TCP = [0.22, 0.0, 0.18]
 HELLO = {
@@ -37,6 +39,7 @@ HELLO = {
             **tabletop.HELLO["capabilities"]["probe"],
             "start": {"command": "move_ee", "args": {"pos": [0.16, 0.14, 0.16]}},
         },
+        **universal.capabilities("arx_l5"),
     },
 }
 
@@ -377,16 +380,20 @@ class Driver(protocol.Driver):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
-    parser.add_argument("--scene", default="default", choices=("default", "keepout"))
+    parser.add_argument("--scene", default="default", help="default, keepout or universal:<task_id>")
     parser.add_argument("--physics-log", help="private per-step JSONL file")
     args = parser.parse_args()
+    try:
+        scene = universal.load(args.scene, "arx_l5", arx_l5_scene.scene)
+    except ValueError as exc:
+        parser.error(str(exc))
     try:
         stream = (
             open(args.physics_log, "x", buffering=1, encoding="utf-8")
             if args.physics_log else nullcontext()
         )
         with stream as log:
-            base.serve(arx_l5_scene.scene(args.scene), log, Arm, Driver, HELLO)
+            base.serve(scene, log, Arm, Driver, HELLO)
     except (OSError, FileNotFoundError) as exc:
         sys.exit(str(exc))
 

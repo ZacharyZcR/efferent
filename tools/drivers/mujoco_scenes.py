@@ -421,7 +421,10 @@ def mjcf(base, s):
         marker(world, [*centre[:2], 0.0005], [*half[:2], 0.0005], MARKERS[z["color"]])
     if s["name"] == "k2_hand_safety":
         ET.SubElement(world, "geom", name="human_hand", rgba="1 .42 .12 .65", **STILL_HAND)
-    if s["fixtures"] and s["fixtures"][0]["id"] in CONVEYORS:
+    if "universal" in s:
+        # A built-in universal_scenes task brings its own private mechanism bodies.
+        world.extend(ET.fromstring(s["universal"]["mjcf"]))
+    elif s["fixtures"] and s["fixtures"][0]["id"] in CONVEYORS:
         # The e1 top run extends beyond both benches so unsupported blocks fall freely.
         name = s["fixtures"][0]["id"]
         _, pos, size, contact = CONVEYORS[name]

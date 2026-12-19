@@ -19,10 +19,12 @@ if __package__:
     from . import franka_scene
     from . import mujoco_driver as base
     from . import mujoco_scenes as scenes
+    from . import universal_scenes as universal
 else:
     import franka_scene
     import mujoco_driver as base
     import mujoco_scenes as scenes
+    import universal_scenes as universal
 
 HOME_TCP = [0.36, 0.0, 0.20]
 HELLO = {
@@ -44,6 +46,7 @@ HELLO = {
             "conflict": {"command": "grip", "args": {"action": "close"}},
             "hold_pos": "/tcp/pos",
         },
+        **universal.capabilities("franka"),
     },
 }
 
@@ -566,13 +569,16 @@ class Driver(base.Driver):
 def main():
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument(
-        "--scene", default="default", help="default, a built-in name or a .json path"
+        "--scene", default="default",
+        help="default, a built-in name, universal:<task_id> or a .json path",
     )
     parser.add_argument("--mirror-y", action="store_true", help="mirror a1_redirect across Y=0")
     parser.add_argument("--physics-log", help="private per-step JSONL file")
     args = parser.parse_args()
     try:
-        scene = scenes.load(args.scene, args.mirror_y)
+        scene = universal.load(
+            args.scene, "franka", lambda name: scenes.load(name, args.mirror_y), args.mirror_y
+        )
         stream = (
             nullcontext()
             if args.physics_log is None

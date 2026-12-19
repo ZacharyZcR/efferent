@@ -66,7 +66,7 @@ class SimulationOnlyTest(unittest.TestCase):
             "argparse", "copy", "hashlib", "math", "os", "sys", "tempfile", "time",
             "contextlib", "pathlib", "urllib.request", "xml.etree.ElementTree",
             "flexiv_scene", "mujoco_driver", "mujoco_scenes", "fetch_flexiv_assets",
-            "franka_scene", "franka_mujoco_driver", "xarm7_mujoco_driver",
+            "franka_scene", "franka_mujoco_driver", "xarm7_mujoco_driver", "universal_scenes",
         }
         for name in ("flexiv_mujoco_driver.py", "flexiv_scene.py", "fetch_flexiv_assets.py"):
             tree = ast.parse((HERE / name).read_text(encoding="utf-8"))

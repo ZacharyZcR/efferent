@@ -21,10 +21,12 @@ if __package__:
     from . import aloha_scene
     from . import g1_mujoco_driver as bimanual
     from . import mujoco_driver as base
+    from . import universal_scenes as universal
 else:
     import aloha_scene
     import g1_mujoco_driver as bimanual
     import mujoco_driver as base
+    import universal_scenes as universal
 
 ARMS = bimanual.ARMS
 DOF = 6
@@ -45,6 +47,7 @@ HELLO = {
             **bimanual.HELLO["capabilities"]["probe"],
             "start": {"command": "move_ee", "args": {"arm": "left", "pos": [-0.06, 0.12, 0.16]}},
         },
+        **universal.capabilities("aloha"),
     },
 }
 
@@ -178,7 +181,12 @@ class AlohaRobot(bimanual.G1Robot):
 
         self._classify_geoms()
         self.graspable = {int(m.geom(o["id"]).id): o["id"] for o in self.scene["objects"]}
-        self.handles = {}
+        self.handles = {
+            int(m.geom(f["handle_geom"]).id): f["id"]
+            for f in self.scene["fixtures"]
+            if "handle_geom" in f
+        }
+        self.dynamics = universal.dynamics(m, d, self.scene)
         self.wrench = np.zeros(6)
         self.command = None
         self.active_arm = None
@@ -392,9 +400,16 @@ class Driver(bimanual.Driver):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
-    parser.add_argument("--scene", default="default", choices=tuple(aloha_scene.SCENES))
+    parser.add_argument(
+        "--scene", default="default",
+        help=f"{', '.join(aloha_scene.SCENES)} or universal:<task_id>",
+    )
     parser.add_argument("--physics-log", help="private per-step JSONL file")
     args = parser.parse_args()
+    try:
+        scene = universal.load(args.scene, "aloha", aloha_scene.load_scene)
+    except ValueError as exc:
+        parser.error(str(exc))
     try:
         stream = (
             open(args.physics_log, "x", encoding="utf-8", buffering=1)
@@ -402,7 +417,7 @@ def main():
             else nullcontext()
         )
         with stream as log:
-            base.serve(aloha_scene.load_scene(args.scene), log, AlohaRobot, Driver, HELLO)
+            base.serve(scene, log, AlohaRobot, Driver, HELLO)
     except OSError as exc:  # includes missing or modified Menagerie assets
         sys.exit(str(exc))
 

@@ -687,6 +687,9 @@ def _add_scene_entities(world, asset, contact, scene):
     for fix in scene["fixtures"]:
         if fix["kind"] == "hinge_drawer":
             _add_drawer_kitchen_fixture(world, contact)
+    if "universal" in scene:
+        # A built-in universal_scenes task brings its own private mechanism bodies.
+        world.extend(ET.fromstring(scene["universal"]["mjcf"]))
 
 
 def mjcf(scene, root=None):

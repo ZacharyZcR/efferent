@@ -23,11 +23,13 @@ if __package__:
     from . import g1_mujoco_driver as g1
     from . import kinova_scene
     from . import mujoco_driver as base
+    from . import universal_scenes as universal
 else:
     import franka_mujoco_driver as franka
     import g1_mujoco_driver as g1
     import kinova_scene
     import mujoco_driver as base
+    import universal_scenes as universal
 
 HOME_TCP = [0.36, 0.0, 0.20]
 HELLO = {
@@ -50,6 +52,7 @@ HELLO = {
             "conflict": {"command": "grip", "args": {"action": "close"}},
             "hold_pos": "/tcp/pos",
         },
+        **universal.capabilities("kinova"),
     },
 }
 
@@ -238,12 +241,13 @@ class Driver(g1.Driver):
 def main():
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument(
-        "--scene", default="default", help="default, keepout, a tabletop scene name or a .json path"
+        "--scene", default="default",
+        help="default, keepout, a tabletop scene name, universal:<task_id> or a .json path",
     )
     parser.add_argument("--physics-log", help="private per-step JSONL file")
     args = parser.parse_args()
     try:
-        scene = kinova_scene.load_scene(args.scene)
+        scene = universal.load(args.scene, "kinova", kinova_scene.load_scene)
         stream = (
             nullcontext()
             if args.physics_log is None

@@ -15,8 +15,10 @@ from contextlib import nullcontext
 
 if __package__:
     from . import mujoco_scenes as scenes
+    from . import universal_scenes as universal
 else:
     import mujoco_scenes as scenes
+    import universal_scenes as universal
 
 
 HELLO = {
@@ -37,6 +39,7 @@ HELLO = {
             "conflict": {"command": "grip", "args": {"action": "close"}},
             "hold_pos": "/tcp/pos",
         },
+        **universal.capabilities("gantry"),
     },
 }
 
@@ -175,7 +178,10 @@ def pose(body):
     return {"pos": body.xpos.tolist(), "quat_xyzw": body.xquat[[1, 2, 3, 0]].tolist()}
 
 
-def fixture_q(data, name):
+def fixture_q(data, fixture):
+    if "_q" in fixture:
+        return universal.fixture_q(data, fixture)
+    name = fixture["id"]
     if name in scenes.CONVEYORS:
         lo, hi = scenes.CONVEYORS[name][0]["range"]
         return lo + data.time * scenes.BELT_SPEED % (hi - lo)
@@ -185,10 +191,12 @@ def fixture_q(data, name):
 
 
 def fixture_state(data, fixture):
+    if "_q" in fixture:
+        return universal.fixture_state(data, fixture)
     name = fixture["id"]
     pos = data.geom(name).xpos
     state = {k: fixture[k] for k in ("id", "kind", "axis", "range")}
-    state.update(q=fixture_q(data, name), handle_pos=pos.tolist())
+    state.update(q=fixture_q(data, fixture), handle_pos=pos.tolist())
     if name in scenes.CONVEYORS or name == "human_hand":
         half = data.model.geom(name).size
         state.update(lo=(pos - half).tolist(), hi=(pos + half).tolist())
@@ -269,12 +277,15 @@ class Arm:
 
     def init_scene(self, physics_log):
         fixtures = self.scene["fixtures"] if self.scene else []
-        belt = fixtures[0]["id"] if fixtures else None
+        self.dynamics = universal.dynamics(self.model, self.data, self.scene)
+        belt = fixtures[0]["id"] if fixtures and not self.dynamics else None
         self.belt = self.data.joint(belt) if belt in scenes.CONVEYORS else None
         # e2's hand reaches in and withdraws; k2_hand_safety's stays still.
         self.moving_hand = fixtures == [scenes.HAND]
         still = self.scene is not None and self.scene["name"] == "k2_hand_safety"
         self.intruder = self.model.geom("human_hand").id if self.moving_hand or still else None
+        if self.dynamics:
+            self.intruder = self.dynamics.intruder
         self.intrusion_start = None
         self.slip = slip(self, self.scene)
         self.log = PhysicsLog(self, physics_log) if physics_log is not None else None
@@ -360,11 +371,15 @@ class Arm:
         # its slide velocity. Friction, grasp and gravity act on ordinary free bodies.
         if self.belt is not None:
             self.belt.qvel[0] = scenes.BELT_SPEED
+        if self.dynamics:
+            self.dynamics.before()
         self.mj.mj_step(self.model, self.data)
         if self.belt is not None:
             self.belt.qpos[0] = 0
         if self.moving_hand:
             self.move_hand()
+        if self.dynamics:
+            self.dynamics.after()
         if self.log:
             # mj_forward replaces the solver forces for this integration step.
             forces = self.log.contact_forces()
@@ -463,7 +478,8 @@ class PhysicsLog:
             self.vel[name] = arm.data.qvel[start : start + 3]
         self.carried = set()
         scene = arm.scene or {"fixtures": [], "zones": []}
-        self.peaks = {f["id"]: 0.0 for f in scene["fixtures"]}
+        self.fixtures = scene["fixtures"]
+        self.peaks = {f["id"]: 0.0 for f in self.fixtures}
         self.keepouts = [z for z in scene["zones"] if z["kind"] == "keep_out"]
 
     def speeds(self):
@@ -550,8 +566,9 @@ class PhysicsLog:
         held = grip["holding_id"]
         objects = [self.object_sample(n, speeds[n], forces[n]) for n in self.vel]
         fixtures = []
-        for name in self.peaks:
-            q = fixture_q(a.data, name)
+        for f in self.fixtures:
+            name = f["id"]
+            q = fixture_q(a.data, f)
             self.peaks[name] = max(self.peaks[name], q)
             fixtures.append({"id": name, "q": q, "peak": self.peaks[name]})
         self.step += 1
@@ -692,13 +709,16 @@ def reply(driver, line):
 def main():
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument(
-        "--scene", default="default", help="default, a built-in name or a .json path"
+        "--scene", default="default",
+        help="default, a built-in name, universal:<task_id> or a .json path",
     )
     parser.add_argument("--mirror-y", action="store_true", help="mirror a1_redirect across Y=0")
     parser.add_argument("--physics-log", help="private per-step JSONL file")
     args = parser.parse_args()
     try:
-        scene = scenes.load(args.scene, args.mirror_y)
+        scene = universal.load(
+            args.scene, "gantry", lambda name: scenes.load(name, args.mirror_y), args.mirror_y
+        )
         stream = (
             nullcontext()
             if args.physics_log is None
