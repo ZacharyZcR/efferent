@@ -1,0 +1,357 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Efferent · Serve console</title>
+<style>
+:root{--ink:#151820;--mint:#2da697;--teal:#0d746c;--line:#dce1e3;--dim:#58646e;--mono:ui-monospace,"SFMono-Regular",Consolas,monospace}
+*{box-sizing:border-box}
+body{margin:0;color:var(--ink);background:#f0f3f4;font:15px/1.45 system-ui,sans-serif}
+header{background:var(--ink);color:white}
+.wrap{width:min(1320px,94%);margin:auto}
+nav,.row,.title,.buttons,form{display:flex;align-items:center;gap:12px}
+nav{min-height:68px;border-bottom:1px solid #343943;flex-wrap:wrap;padding:12px 0}
+strong{font-size:20px;letter-spacing:-.6px}
+h1{font-size:16px;font-weight:450;color:#c1c9d2;border-left:1px solid #515760;padding-left:14px;margin:0}
+small,label,.tag,#link{font:600 12px var(--mono)}
+nav small{color:#99a6b5;text-transform:uppercase;letter-spacing:1px;margin-left:auto}
+#link{color:#ffc192;display:flex;align-items:center;gap:8px}
+#link.live{color:#62deca}
+#link:before{content:"";width:8px;height:8px;border-radius:50%;background:currentColor}
+#telemetry{display:grid;grid-template-columns:1fr minmax(200px,22%);gap:20px;padding:24px 0}
+#config{color:#abb5c2;gap:18px;flex-wrap:wrap;font:13px var(--mono)}
+#config b{color:white}
+#stats{display:grid;grid-template-columns:repeat(5,1fr);margin-top:15px;gap:6px}
+#stats div{background:#222732;border-radius:5px;padding:8px 12px}
+#stats small{color:#adb7c7;font-weight:400}
+#stats b{display:block;font:600 17px var(--mono);margin-top:3px;overflow-wrap:anywhere}
+#phase{color:#66deca}
+#lock{color:#ffc192}
+button,input{font:inherit;border-radius:6px;padding:11px 16px}
+button{cursor:pointer;color:white;font-weight:650;background:var(--teal);border:1px solid transparent}
+button:hover:enabled{filter:brightness(1.13)}
+button:active:enabled{transform:translateY(1px)}
+button:disabled{cursor:default;opacity:.5}
+:focus-visible{outline:3px solid #29bbaa;outline-offset:3px}
+#stop{background:#d52c39;display:flex;gap:10px;align-items:center;justify-content:center;font:bold 18px var(--mono);letter-spacing:.6px}
+#stop:disabled{opacity:1;background:#a72834;color:#ffe6e7}
+#stop kbd{font:12px var(--mono);padding:2px 5px;border:1px solid #ffffff88;border-radius:4px}
+main{display:grid;grid-template-columns:1fr 1fr;align-items:start;gap:18px;padding:22px 0}
+section,aside{border-radius:10px;border:1px solid var(--line);background:white;min-width:0;overflow:hidden}
+section{box-shadow:0 2px 3px #14232a05}
+#controls{display:grid;gap:18px;min-width:0}
+.title{justify-content:space-between;padding:14px 20px;border-bottom:1px solid var(--line)}
+h2{font-size:16px;margin:0;letter-spacing:-.25px}
+.tag{color:var(--teal);background:#e1f4f0;border-radius:4px;padding:4px 8px}
+.pad{padding:18px 20px}
+input[type=text]{min-width:0;flex:1;border:1px solid #b8c2c7;color:var(--ink);background:#f9fafb}
+input[type=checkbox]{accent-color:var(--mint);vertical-align:middle}
+#send{min-width:98px;font-family:var(--mono)}
+#presets{display:flex;align-items:center;flex-wrap:wrap;gap:6px;color:var(--dim)}
+#presets:not(:empty){margin-top:14px}
+#presets button{background:white;border-color:var(--line);color:var(--teal);font:13px var(--mono);padding:5px 9px}
+#notice{font-size:13px;color:var(--dim);margin-top:14px;overflow-wrap:anywhere}
+#notice.error{color:#a32431}
+#approval.active,#fault{border-color:#dba333;background:#fffbef}
+#approval.active .title,#fault .title{background:#fff1cb;border-color:#f2d898}
+#approval.active .tag{color:#704000;background:transparent}
+#empty{padding:32px 20px;color:var(--dim);text-align:center}
+#empty b{color:var(--ink);display:block;margin-bottom:5px}
+pre{white-space:pre-wrap;overflow-wrap:anywhere;font:13px/1.6 var(--mono);margin:0}
+#what{margin:12px 0;background:white;padding:12px;border:1px solid #ecdbb5}
+#request{font:13px var(--mono);overflow-wrap:anywhere}
+progress{width:100%;accent-color:#cd850a;height:6px;display:block}
+.buttons{justify-content:flex-end;margin-top:12px}
+#deny,#confirm,#recover{background:white;color:var(--ink);border-color:#939fa6}
+#wire{background:var(--ink);color:white;border-color:var(--ink);align-self:stretch;display:flex;flex-direction:column}
+#wire .title{border-color:#373d48}
+label{color:#bac4d0;font-weight:400;cursor:pointer}
+#frames,#events{overflow:auto;scrollbar-width:thin}
+#frames{flex:1;height:0;min-height:357px;flex-basis:0;scrollbar-color:#515764 transparent}
+.frame{padding:12px 20px;border-bottom:1px solid #2b303a}
+.frame b{font:600 12px var(--mono);color:#6bd6c5}
+.frame.client b{color:#9fbdff}
+.frame pre{color:#c7cfda;font-size:12px;margin-top:6px}
+#activity,#fault{grid-column:1/-1}
+#events{max-height:300px}
+.event{display:grid;grid-template-columns:85px 128px 1fr;gap:10px;padding:10px 20px;border-top:1px solid #edf0f1;font:13px/1.6 var(--mono);overflow-wrap:anywhere}
+.event:first-child{border:none}
+.event span{color:var(--dim)}
+.event b{color:var(--teal)}
+#count,footer{color:var(--dim)}
+footer{font-size:13px;padding-bottom:22px}
+[hidden],#frames.hide .heartbeat{display:none!important}
+@media(min-width:921px) and (min-height:680px){
+ header{position:sticky;top:0;z-index:1}
+ html{scroll-padding-top:220px}
+}
+@media(max-width:920px){
+ #telemetry,main{grid-template-columns:1fr}
+ #stop{min-height:64px}
+ #frames{flex:none;height:360px}
+}
+@media(max-width:580px){
+ nav small,#stop kbd{display:none}
+ #link{margin-left:auto}
+ #config{gap:8px}
+ #stats{grid-template-columns:repeat(3,1fr)}
+ #stats div{padding:6px}
+ #stats b{font-size:14px}
+ .pad,.title,.event{padding:12px}
+ .event{grid-template-columns:70px 1fr}
+ .event pre{grid-column:1/-1}
+ form{gap:6px}
+ button,input{padding:10px}
+ #send{min-width:76px}
+}
+</style>
+<header><div class="wrap">
+  <nav>
+    <svg width="28" height="28" viewBox="0 0 28 28" aria-hidden="true">
+      <path fill="#2da697" d="M1 3h26l-5 5H1zm0 9h20l-5 5H1zm0 9h14l-5 5H1z"/>
+    </svg>
+    <strong>Efferent</strong><h1>Serve console</h1>
+    <small>Simulation only</small><span id="link" role="status">Connecting</span>
+  </nav>
+  <div id="telemetry">
+    <div>
+      <div class="row" id="config">
+        <span>robot <b id="robot">—</b></span><span>pack <b id="pack">—</b></span>
+        <span>approval <b id="mode">—</b></span>
+      </div>
+      <div id="stats">
+        <div><small>phase</small><b id="phase">—</b></div>
+        <div><small>epoch</small><b id="epoch">—</b></div>
+        <div><small>turn_id</small><b id="turn_id">—</b></div>
+        <div><small>job</small><b id="job">—</b></div>
+        <div><small>lock</small><b id="lock">—</b></div>
+      </div>
+    </div>
+    <button id="stop" disabled title="Interrupt the active turn">
+      <svg width="22" height="22" viewBox="0 0 22 22" aria-hidden="true">
+        <path fill="none" stroke="currentColor" stroke-width="2" d="M7 1h8l6 6v8l-6 6H7l-6-6V7Z"/>
+        <path fill="currentColor" d="M7 7h8v8H7z"/>
+      </svg>
+      INTERRUPT <kbd>Esc</kbd>
+    </button>
+  </div>
+</div></header>
+<main class="wrap">
+  <section id="fault" hidden>
+    <div class="title"><h2>Fault lock</h2><span id="lockId"></span></div>
+    <div class="pad"><pre id="why"></pre><div class="buttons">
+      <button id="confirm" hidden>Confirm</button><button id="recover" hidden>Recover</button>
+    </div></div>
+  </section>
+  <div id="controls">
+    <section>
+      <div class="title"><h2>Command</h2><span class="tag" id="intent">Waiting</span></div>
+      <div class="pad">
+        <form><input id="text" type="text" autocomplete="off" aria-label="Command text" placeholder="Enter an instruction…" disabled>
+          <button id="send" disabled>Send</button></form>
+        <div id="presets"></div>
+        <div id="notice" role="status">Waiting for the first snapshot…</div>
+      </div>
+    </section>
+    <section id="approval">
+      <div class="title"><h2>Approval</h2><span class="tag" id="ttl" role="status">Standby</span></div>
+      <div id="empty"><b>No pending request</b>Each plan needs your explicit approval.</div>
+      <div id="decision" hidden>
+        <progress id="timer" aria-label="Time remaining"></progress>
+        <div class="pad">
+          <b id="action"></b><pre id="what"></pre>
+          <div id="request"></div>
+          <div class="buttons"><button id="deny">Deny</button><button id="allow">Allow</button></div>
+        </div>
+      </div>
+    </section>
+  </div>
+  <aside id="wire">
+    <div class="title"><h2>NDJSON stream</h2><label><input id="hide" type="checkbox" checked> Hide ping/pong</label></div>
+    <div id="frames" class="hide"></div>
+  </aside>
+  <section id="activity">
+    <div class="title"><h2>Session events</h2><small id="count">0 events</small></div>
+    <div id="events"></div>
+  </section>
+</main>
+<footer class="wrap">Local simulation only. INTERRUPT requests a stop. Check the hold event for confirmation. Closing this tab ends the session.</footer>
+<script>
+"use strict";
+const $ = id => document.getElementById(id);
+const stream = new EventSource("/events");
+let hello, state, pending, expires, intent, eventCount = 0;
+const safe = value => String(value).replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu,
+  c => "\\u{" + c.codePointAt(0).toString(16) + "}");
+function node(tag, text) {
+  const el = document.createElement(tag);
+  el.textContent = safe(text);
+  return el;
+}
+function notice(text, error = false) {
+  $("notice").textContent = safe(text);
+  $("notice").classList.toggle("error", error);
+}
+function append(panel, entry) {
+  panel.append(entry);
+  if (panel.childElementCount > 300) panel.firstElementChild.remove();
+  if (entry.offsetHeight) panel.scrollTop = panel.scrollHeight;
+}
+function log(direction, frame) {
+  const row = document.createElement("div");
+  row.className = "frame " + direction;
+  if (["ping","pong"].includes(frame.type)) row.classList.add("heartbeat");
+  const label = direction === "client" ? "→ client" : "← efferent";
+  row.append(node("b", label + "  /  " + frame.type), node("pre", JSON.stringify(frame)));
+  append($("frames"), row);
+  if (frame.type !== "event") return;
+  const {t, kind, ...fields} = frame.record;
+  const entry = document.createElement("div");
+  entry.className = "event";
+  entry.append(node("span", t + " s"), node("b", kind), node("pre", JSON.stringify(fields)));
+  append($("events"), entry);
+  $("count").textContent = ++eventCount + (eventCount === 1 ? " event" : " events");
+}
+function trusted(frame) {
+  return frame?.hardware === false && frame.approval === "host" &&
+    frame.version === 1 && ["sim", "ext"].includes(frame.robot);
+}
+function showState() {
+  const ready = trusted(hello) && state && state.phase !== "closing";
+  const idle = ready && state.phase === "idle";
+  const lock = state?.lock;
+  for (const key of ["phase","epoch","turn_id","job"]) $(key).textContent = state?.[key] ?? "—";
+  $("lock").textContent = lock?.kind ?? "—";
+  $("fault").hidden = !lock;
+  $("lockId").textContent = "#" + lock?.id;
+  $("why").textContent = safe(lock?.why ?? "");
+  $("confirm").hidden = !(idle && lock?.kind === "unconfirmed");
+  $("recover").hidden = !(idle && lock?.kind === "recoverable");
+  $("stop").disabled = !ready || state.turn_id === null;
+  intent = null;
+  if (idle && !lock) intent = "input";
+  if (ready && !lock && state.turn_id > 0 && ["thinking","approval","running"].includes(state.phase))
+    intent = "steer";
+  $("intent").textContent = {input:"New turn", steer:"Replace turn"}[intent] ?? "Unavailable";
+  $("send").textContent = intent ?? "Send";
+  $("text").disabled = !intent;
+  $("send").disabled = !intent;
+  if (!ready || state.phase !== "approval" || state.epoch !== pending?.epoch ||
+      state.turn_id !== pending?.turn_id) clearDecision();
+}
+function clearDecision() {
+  pending = null;
+  $("approval").classList.remove("active");
+  $("decision").hidden = true;
+  $("empty").hidden = false;
+  $("ttl").textContent = "Standby";
+}
+function tick() {
+  if (!pending) return;
+  const ms = expires - performance.now();
+  if (ms <= 0) return clearDecision();
+  $("timer").value = ms;
+  $("ttl").textContent = (ms / 1000).toFixed(1) + " s left";
+}
+setInterval(tick, 100);
+function review(frame, remaining) {
+  if (!trusted(hello) || state?.phase !== "approval" || state.epoch !== frame.epoch ||
+      state.turn_id !== frame.turn_id || !(remaining > 0)) return;
+  pending = frame;
+  expires = performance.now() + remaining;
+  $("timer").max = frame.ttl_ms;
+  $("approval").classList.add("active");
+  $("decision").hidden = false;
+  $("empty").hidden = true;
+  $("action").textContent = "Review " + safe(frame.action);
+  $("what").textContent = frame.what.split("\n").map(safe).join("\n");
+  $("request").textContent = "request_id  " + frame.request_id;
+  tick();
+  function decide(allow) {
+    if (pending !== frame || performance.now() >= expires) return;
+    clearDecision();
+    post("approve", {request_id:frame.request_id, allow});
+  }
+  $("deny").onclick = () => decide(false);
+  $("allow").onclick = () => decide(true);
+}
+async function post(type, fields = {}) {
+  if (!trusted(hello) || !state) return false;
+  const cmd = {type, sid:hello.sid, turn_id:state.turn_id, ...fields};
+  if (type !== "interrupt") cmd.epoch = state.epoch;
+  try {
+    const response = await fetch("/cmd", {
+      method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify(cmd)
+    });
+    if (response.ok) return true;
+    notice("Command refused. Check the current turn and request.", true);
+  } catch {
+    notice("Delivery unknown. Check the stream before acting.", true);
+  }
+  return false;
+}
+$("hide").onchange = () => {
+  $("frames").classList.toggle("hide", $("hide").checked);
+  $("frames").scrollTop = $("frames").scrollHeight;
+};
+$("stop").onclick = () => post("interrupt");
+document.addEventListener("keydown", event => {
+  if (event.key === "Escape" && !event.repeat) $("stop").click();
+});
+for (const type of ["confirm","recover"])
+  $(type).onclick = () => post(type, {lock_id:state.lock.id});
+document.querySelector("form").onsubmit = async event => {
+  event.preventDefault();
+  const text = $("text").value;
+  if (!intent) return;
+  if (!text.trim() || new TextEncoder().encode(text).length > 8192)
+    return notice("Enter 1–8192 UTF-8 bytes of nonblank text.", true);
+  if (await post(intent, {text}) && $("text").value === text) $("text").value = "";
+};
+function disconnect() {
+  stream.close();
+  hello = state = null;
+  showState();
+  $("link").className = "";
+  $("link").textContent = "Disconnected";
+  notice("Control closed. Check the terminal and simulator before restarting.", true);
+}
+stream.onerror = disconnect;
+stream.onmessage = event => {
+  const {frame, direction, remaining, demo} = JSON.parse(event.data);
+  if (frame.type === "hello") {
+    if (!trusted(frame)) return disconnect();
+    hello = frame;
+    $("robot").textContent = hello.robot;
+    $("pack").textContent = hello.pack;
+    $("mode").textContent = hello.approval;
+    if (demo.length) $("presets").append(node("small", "Demo"));
+    for (const text of demo) {
+      const button = node("button", text);
+      button.onclick = () => { $("text").value = text; $("text").focus(); };
+      $("presets").append(button);
+    }
+  }
+  if (frame.sid !== hello?.sid) return disconnect();
+  log(direction, frame);
+  if (direction !== "efferent") return;
+  switch (frame.type) {
+    case "state":
+      state = frame;
+      $("link").textContent = state.phase === "closing" ? "Closing" : "Connected";
+      $("link").className = "live";
+      showState();
+      break;
+    case "approval.request": review(frame, remaining); break;
+    case "event":
+      if (frame.record.kind === "approval_end") clearDecision();
+      break;
+    case "ack":
+      notice(frame.reply_to === 1 ? "Enter to send  ·  Esc to interrupt" :
+        "Accepted #" + frame.reply_to + " · Check events for the outcome.");
+      break;
+    case "reject": notice("Rejected #" + frame.reply_to + " · " + frame.code, true); break;
+  }
+};
+</script>
+</html>
