@@ -1,7 +1,7 @@
 //! Efferent: a runtime between AI models and robots where every motion can be
 //! interrupted.
 //!
-//! v0.6 (simulation only; not run on real hardware):
+//! v0.7 (simulation only; not run on real hardware):
 //! - Capability-driven [`driver::Driver`] contract decoupled from robot-specific
 //!   types, with a backend-independent [`conformance`] suite (`efferent
 //!   conformance` CLI plus starter drivers), core-owned `resume`/`hold`/`say`/
@@ -24,7 +24,11 @@
 //!   drivers. Simulator-only `--listen steer` ([`session::Listen`]) keeps
 //!   motion going while the model answers, with a shared stop-word lexicon
 //!   and a stop deadline; hardware mode requires `--listen stop` and
-//!   terminal approval.
+//!   terminal approval. A local reflex ([`session::Heard::Reflex`]) stops
+//!   motion in either listen mode and keeps it locked until the hold is
+//!   confirmed; on the tabletop pack a 50 ms grasp watch raises it in
+//!   `efferent run` and `efferent serve` (simulation only, no tactile
+//!   feedback).
 //! - Four simulation driver backends: configurable built-in deterministic
 //!   simulator ([`sim::SimRobot`], with G1-D and UR presets),
 //!   `unitree_sim_isaaclab` launcher over loopback HTTP
@@ -36,9 +40,11 @@
 //!   frames from the launcher or [`teleimager`]), and stdio JSONL external
 //!   drivers ([`ext::ExtRobot`], verified on URSim for `move_ee`, `move_j`,
 //!   deadman stops, optional tool-DO gripper, and a 12-trial interrupt matrix;
-//!   on a CPU MuJoCo 4.2.0 tabletop gantry with contact grasping, an offscreen
-//!   camera and a per-step physics log; and on a ROS 2 bridge checked only
-//!   against its local mock, never against ROS 2).
+//!   on a CPU MuJoCo 4.2.0 tabletop gantry and a 7-axis Franka Panda, both
+//!   with contact grasping, offscreen cameras and a per-step physics log
+//!   (MuJoCo simulation only, no `libfranka`); on a ROS 2 bridge checked only
+//!   against its local mock, never against ROS 2; and on an SO-101 mock with
+//!   no serial port code, never run on a physical arm).
 //! - Preemptible [`skill`] plans with `resume` for commands declared resumable,
 //!   structured recoverable vs fatal fault lockout with terminal [`approval`]
 //!   codes for `recover` and motions, camera-based object localisation
