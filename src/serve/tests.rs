@@ -1,7 +1,12 @@
 use super::*;
 use crate::driver::FaultKind;
 use crate::log::Log;
-use crate::pack::g1d_supermarket::skills;
+use crate::pack::g1d_supermarket::{G1dSupermarket, skills};
+use crate::pack::tabletop::{
+    Tabletop,
+    fake::{FakeTable, block},
+    skills as table,
+};
 use crate::robot::Arm;
 use crate::runner::{Runner, tests::Fake};
 use serde_json::Value;
@@ -31,9 +36,9 @@ fn home() -> Value {
         "name":"home", "arguments":r#"{"arm":"left"}"#}}]})
 }
 
-struct Rig {
-    robot: Arc<Fake>,
-    runner: Arc<Runner<Fake>>,
+struct Rig<D = Fake> {
+    robot: Arc<D>,
+    runner: Arc<Runner<D>>,
     wire: Wire,
     reader: wire::Reader,
     out: mpsc::Receiver<String>,
@@ -47,11 +52,23 @@ struct Rig {
 impl Rig {
     async fn new(fake: Fake, script: Vec<Value>, probe: bool) -> Self {
         let (tx, events) = mpsc::unbounded_channel();
-        Self::with_events(fake, script, probe, tx, events).await
+        Self::with_events(fake, G1dSupermarket, script, probe, tx, events).await
     }
 
+    async fn running(fake: Fake) -> Self {
+        let mut r = Self::new(fake, vec![home()], false).await;
+        let allow = r.input().await;
+        r.send(allow);
+        r.until(|v| v["record"]["kind"] == "start").await;
+        assert_eq!(r.robot.goal_status("g1"), "executing");
+        r
+    }
+}
+
+impl<D: Driver> Rig<D> {
     async fn with_events(
-        fake: Fake,
+        fake: D,
+        pack: impl Pack,
         script: Vec<Value>,
         probe: bool,
         tx: mpsc::UnboundedSender<Event>,
@@ -70,7 +87,7 @@ impl Rig {
         let (approver, proposals) = Approver::supervised(!probe);
         // Only the fake probe fixture skips the interactive terminal.
         let approver = if probe { Approver::Off } else { approver };
-        let ctx = Ctx::new(robot.clone(), runner.clone(), approver, log);
+        let ctx = Ctx::with_pack(robot.clone(), runner.clone(), pack, approver, log);
         let task = tokio::spawn(
             Session::new(Arc::new(ctx), Arc::new(Script(Mutex::new(script.into()))))
                 .serve(events, inbox, proposals, probe),
@@ -129,15 +146,6 @@ impl Rig {
     async fn input(&mut self) -> Value {
         self.send(json!({"type":"input","epoch":0,"turn_id":null,"text":"home"}));
         self.approval().await
-    }
-
-    async fn running(fake: Fake) -> Self {
-        let mut r = Self::new(fake, vec![home()], false).await;
-        let allow = r.input().await;
-        r.send(allow);
-        r.until(|v| v["record"]["kind"] == "start").await;
-        assert_eq!(r.robot.goal_status("g1"), "executing");
-        r
     }
 
     async fn end(self, ok: bool) -> Vec<Value> {
@@ -350,7 +358,15 @@ async fn queued_ended_after_stop_none_only_releases_the_job_slot() {
         auto_succeed_moves: 1.into(),
         ..Default::default()
     };
-    let mut r = Rig::with_events(fake, vec![home(), home()], false, tx, events).await;
+    let mut r = Rig::with_events(
+        fake,
+        G1dSupermarket,
+        vec![home(), home()],
+        false,
+        tx,
+        events,
+    )
+    .await;
     let allow = r.input().await;
     r.send(allow);
     let ended = loop {
@@ -499,4 +515,169 @@ async fn idle_fault_and_replacement_withdraw_recovery_without_waking_chat() {
     assert_eq!(r.robot.commands(), ["recover"]);
     let log = r.end(true).await;
     assert!(!log.iter().any(|v| v["kind"] == "model"));
+}
+
+fn tool(name: &str, args: Value) -> Value {
+    json!({"role":"assistant","tool_calls":[{"id":name,"type":"function",
+        "function":{"name":name,"arguments":args.to_string()}}]})
+}
+
+fn carry() -> Value {
+    tool("carry", json!({"pos":[0.5,0.0,0.1],"via_z":0.25}))
+}
+
+impl Rig<FakeTable> {
+    async fn tabletop(robot: FakeTable, script: Vec<Value>) -> Self {
+        let (tx, events) = mpsc::unbounded_channel();
+        Self::with_events(robot, Tabletop::default(), script, false, tx, events).await
+    }
+
+    async fn drop_in(&mut self, phase: &str) -> Value {
+        let progress = self.until(|v| v["record"]["phase"] == phase).await;
+        self.robot.lose_grasp();
+        let stopping = self.phase("stopping").await;
+        assert_eq!(stopping["turn_id"], 1);
+        assert_ne!(stopping["epoch"], progress["epoch"]);
+        let reflex = self.until(|v| v["record"]["kind"] == "reflex").await;
+        assert_eq!(reflex["epoch"], progress["epoch"]);
+        assert_eq!(reflex["turn_id"], 1);
+        assert_eq!(reflex["record"]["reason"], "grasp lost");
+        assert!(reflex["record"]["detected"].is_number());
+        let hold = self.until(|v| v["record"]["kind"] == "hold").await;
+        assert_eq!(hold["record"]["by"], "reflex");
+        assert!(hold["record"]["from_reflex_ms"].is_number());
+        assert_eq!(hold["record"]["stopped"]["phase"], phase);
+        let end = self.until(|v| v["record"]["kind"] == "turn_end").await;
+        assert_eq!(end["turn_id"], 1);
+        assert_eq!(end["record"]["status"], "interrupted");
+        hold["record"]["stopped"].clone()
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn carry_reflex_requires_fresh_words_and_approval_before_resume() {
+    let resume = tool("resume", json!({}));
+    let script = vec![
+        carry(),
+        carry(),
+        resume.clone(),
+        tool("recover", json!({})),
+        json!({"role":"assistant","content":"stopped"}),
+        resume,
+    ];
+    let mut r = Rig::tabletop(FakeTable::new(vec![block()]).holding(0), script).await;
+    let allow = r.input().await;
+    r.send(allow.clone());
+    assert_eq!(r.drop_in("traverse").await["confirmed"], true);
+    let idle = r.phase("idle").await;
+    assert_ne!(idle["epoch"], allow["epoch"]);
+    assert!(idle["turn_id"].is_null() && idle["job"].is_null() && idle["lock"].is_null());
+    assert!(r.runner.reflex_at().is_some());
+    assert!(r.runner.resume_plan().is_err());
+    r.send(json!({"type":"steer","epoch":allow["epoch"],"turn_id":1,"text":"resume"}));
+    r.until(|v| v["code"] == "stale_epoch").await;
+    r.phase("idle").await;
+    r.send(json!({"type":"input","epoch":idle["epoch"],"turn_id":null,"text":"stop"}));
+    for _ in 0..3 {
+        let tool = r.until(|v| v["record"]["kind"] == "tool").await;
+        assert!(
+            tool["record"]["out"]
+                .as_str()
+                .unwrap()
+                .contains("after a reflex stop")
+        );
+    }
+    let idle = r.phase("idle").await;
+    assert_eq!(r.robot.goal_statuses(), ["succeeded", "canceled"]);
+    r.send(json!({"type":"input","epoch":idle["epoch"],"turn_id":null,"text":"continue"}));
+    let allow = r.approval().await;
+    assert!(r.runner.reflex_at().is_none());
+    assert!(r.runner.resume_plan().is_ok());
+    r.send(allow);
+    r.phase("idle").await;
+    assert_eq!(
+        r.robot.goal_statuses(),
+        ["succeeded", "canceled", "succeeded", "succeeded"]
+    );
+    let log = r.end(true).await;
+    assert!(log.iter().any(|v| v["kind"] == "stale" && v["job"] == 1));
+    assert!(log.iter().any(|v| v["kind"] == "approval_end"
+        && v["action"] == "resume"
+        && v["status"] == "allowed"));
+}
+
+#[tokio::test(start_paused = true)]
+async fn unconfirmed_reflex_stays_locked_without_retry() {
+    let mut robot = FakeTable::new(vec![block()]).holding(0);
+    robot.refused_cancels = Some(Mutex::new(0));
+    let mut r = Rig::tabletop(robot, vec![carry()]).await;
+    let allow = r.input().await;
+    r.send(allow);
+    assert_eq!(r.drop_in("traverse").await["confirmed"], false);
+    let idle = r.phase("idle").await;
+    assert_eq!(idle["lock"]["kind"], "unconfirmed");
+    for command in ["input", "confirm", "recover"] {
+        let mut frame = json!({"type":command,"epoch":idle["epoch"],"turn_id":null});
+        if command == "input" {
+            frame["text"] = json!("continue");
+        } else {
+            frame["lock_id"] = idle["lock"]["id"].clone();
+        }
+        r.send(frame);
+        r.until(|v| v["code"] == "locked").await;
+        assert_eq!(r.phase("idle").await["lock"], idle["lock"]);
+    }
+    let robot = r.robot.clone();
+    let log = r.end(false).await;
+    assert_eq!(*robot.refused_cancels.as_ref().unwrap().lock().unwrap(), 1);
+    assert_eq!(log.iter().filter(|v| v["kind"] == "model").count(), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn reflex_withdraws_pending_approval() {
+    let mut r = Rig::tabletop(
+        FakeTable::new(vec![block()]).holding(0),
+        vec![tool("grip", json!({"action":"open"}))],
+    )
+    .await;
+    let old = r.input().await;
+    // Inject a guarded job while the model is still waiting on its proposal.
+    let plan = table::carry([0.36, 0.0, 0.2], [0.5, 0.0, 0.1], Some(0.25), None).unwrap();
+    r.runner.start(r.runner.epoch(), plan).unwrap();
+    assert_eq!(r.drop_in("traverse").await["confirmed"], true);
+    r.phase("idle").await;
+    r.send(old);
+    r.until(|v| v["code"] == "stale_epoch").await;
+    assert_eq!(r.robot.goal_statuses(), ["succeeded", "canceled"]);
+    let log = r.end(true).await;
+    assert!(
+        log.iter()
+            .any(|v| v["kind"] == "approval_end" && v["status"] == "withdrawn")
+    );
+    assert!(log.iter().any(|v| v["kind"] == "abandon"));
+}
+
+#[tokio::test(start_paused = true)]
+async fn host_and_model_cannot_forge_or_disable_pick_reflex() {
+    let mut r = Rig::tabletop(
+        FakeTable::new(vec![block()]),
+        vec![
+            tool("reflex", json!({})),
+            tool("disable_reflex", json!({})),
+            tool("pick", json!({"object_id":"r1"})),
+        ],
+    )
+    .await;
+    for kind in ["unknown", "reflex", "disable_reflex", "event"] {
+        let frame = json!({"type":kind,"sid":r.sid,"seq":2});
+        assert!(r.reader.receive(frame.to_string().as_bytes()).is_none());
+    }
+    let allow = r.input().await;
+    assert!(r.runner.reflex_at().is_none());
+    r.send(allow);
+    assert_eq!(r.drop_in("raise").await["confirmed"], true);
+    r.phase("idle").await;
+    let log = r.end(true).await;
+    assert_eq!(log.iter().filter(|v| v["kind"] == "rejected").count(), 2);
+    assert_eq!(log.iter().filter(|v| v["kind"] == "reflex").count(), 1);
 }

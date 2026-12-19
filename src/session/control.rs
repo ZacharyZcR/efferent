@@ -21,6 +21,7 @@ pub(super) struct Control {
     last: u64,
     checking: Option<u64>,
     stopping: Option<BoxFuture<'static, Option<Stopped>>>,
+    reflex: Option<(String, Instant)>,
     replacement: Option<String>,
     previous: Value,
 }
@@ -31,6 +32,9 @@ impl Control {
     }
     pub(super) fn opened(&self) -> bool {
         !self.previous.is_null()
+    }
+    pub(super) fn watching(&self) -> bool {
+        self.opened() && self.stopping.is_none()
     }
     pub(super) fn can_wake(&self) -> bool {
         !self.wire().lost() && self.turn.is_some() && self.stopping.is_none()
@@ -91,6 +95,7 @@ impl<D: Driver, M: Model, P: Pack> Session<D, M, P> {
             last: 0,
             checking: None,
             stopping: None,
+            reflex: None,
             replacement: None,
             previous: Value::Null,
         };
@@ -150,7 +155,7 @@ impl<D: Driver, M: Model, P: Pack> Session<D, M, P> {
             Input::Stopped(report) => {
                 c.stopping = None;
                 let held = report.is_some();
-                self.held(report);
+                self.held(c, report);
                 self.cleanup(events).await;
                 self.end_turn(c, "interrupted");
                 if let Some(text) = c.replacement.take()
@@ -270,7 +275,9 @@ impl<D: Driver, M: Model, P: Pack> Session<D, M, P> {
                     .filter(|b| b.id == lock_id)
                     .ok_or("stale_lock")?;
                 let recovery = matches!(command, Command::Recover { .. });
-                if (recovery && runner.recoverable().is_err())
+                // confirm() can retry cancellation. Never retry a reflex stop.
+                if runner.reflex_at().is_some()
+                    || (recovery && runner.recoverable().is_err())
                     || (!recovery && lock.fault.is_some())
                 {
                     return Err("locked");
@@ -350,7 +357,7 @@ impl<D: Driver, M: Model, P: Pack> Session<D, M, P> {
         }
         c.begin();
         self.spoke = Some(Instant::now());
-        if !just_stopped {
+        if !just_stopped && (self.ctx.runner.reflex_at().is_none() || !stop_word(&text)) {
             self.ctx.runner.note_speech();
         }
         self.plan_words(&text, None);
@@ -433,6 +440,13 @@ impl<D: Driver, M: Model, P: Pack> Session<D, M, P> {
         let _ = answer.send(status == "allowed" && !c.wire().lost());
     }
 
+    pub(super) fn controller_reflex(&mut self, c: &mut Control, reason: String, detected: Instant) {
+        self.ctx.runner.require_speech();
+        c.reflex.get_or_insert((reason, detected));
+        self.stop_turn(c, None);
+        self.snapshot(c, None);
+    }
+
     fn stop_turn(&mut self, c: &mut Control, replacement: Option<String>) {
         c.replacement = replacement;
         if c.stopping.is_some() {
@@ -454,7 +468,11 @@ impl<D: Driver, M: Model, P: Pack> Session<D, M, P> {
         self.ctx.log.event("hush", json!({}));
     }
 
-    fn held(&self, report: Option<Stopped>) {
+    fn held(&self, c: &mut Control, report: Option<Stopped>) {
+        if let Some((reason, detected)) = c.reflex.take() {
+            self.report_reflex(reason, detected, report);
+            return;
+        }
         if let Some(stopped) = report {
             self.ctx
                 .log
@@ -526,7 +544,7 @@ impl<D: Driver, M: Model, P: Pack> Session<D, M, P> {
             None => self.ctx.runner.stop().await,
         };
         let unconfirmed = stopped.as_ref().is_some_and(|s| !s.confirmed);
-        self.held(stopped);
+        self.held(&mut c, stopped);
         self.cleanup(events).await;
         self.ctx.runner.clear_paused();
         if let Some(handle) = self.turn.take() {

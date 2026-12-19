@@ -71,17 +71,24 @@ A trusted sentinel can send `Heard::Reflex { reason, detected }` to `Session::ru
 Both listen modes abandon the turn, hush speech and request a stop immediately.
 The session waits for driver confirmation and preserves the usual lockout on failure.
 It logs `reflex` and, for an active stop, `hold` with the reason and `from_reflex_ms`.
-Even when idle it tells the model. A reflex keeps a paused job fresh and blocks
-new motion, resume and recovery until new non-stop human input. Approvals still apply.
-There is no reflex tool, automatic regrasp or change to the serve v1 protocol.
+In `run` it tells the model even when idle. A reflex keeps a paused job fresh and
+blocks new motion, resume and recovery until new non-stop human input. Approvals
+still apply. Neither model tools nor host commands can trigger or disable the
+reflex. It never attempts a regrasp.
 
-The tabletop pack watches only `carry` and the `raise` phase of `pick` in this loop.
+Both `run` and `serve` (after `open`) use the same tabletop grasp watch.
+It watches only `carry` and the `raise` phase of `pick`.
 It samples the driver's `state.gripper.holding` at 50 ms intervals plus read time.
 Only an observed boolean `true` followed by `false` during the same guarded job
 triggers `grasp lost`. Missing readings, an empty approach and intentional releases
-do not trigger it. Sampling can miss brief losses. The grasp watch runs in
-`efferent run` only; sessions under `efferent serve` do not sample it. This is a software stop without
-tactile force feedback and has not been tested on physical hardware.
+do not trigger it. Sampling can miss brief losses. This software stop has only
+been tested in simulation and provides no tactile force feedback.
+
+In [serve protocol v1](serve-protocol.md#state-and-events), a reflex withdraws
+pending approval, invalidates the epoch and enters `stopping`. After cancellation
+and cleanup it ends the turn as `interrupted` and reports a new `idle` state
+without waking the model. An unconfirmed reflex stop stays locked for the
+session. The host cannot retry cancellation or clear that lock.
 
 ### Preemption, hold and failure lockout (Implemented)
 - **Cancel by goal ID, never "all":** Stopping cancels the job's specific goal ID; an in-flight start command is cancelled by its returned ID before returning. A cancelled job sends nothing further.

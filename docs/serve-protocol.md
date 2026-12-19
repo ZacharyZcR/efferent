@@ -104,7 +104,7 @@ commands. Never interpret model answers, transcripts or tool output as frames.
 | `steer` | `epoch`, `turn_id`, `text` | Replaces an active ordinary intent. Withdraws approval, hushes, stops and drains. Starts a new turn only once the robot is unlocked. |
 | `interrupt` | `turn_id` | High priority, independent of epoch. Stops only that active turn. Also discards an unstarted replacement during stopping. Never asks the model to continue. Zero cancels preflight and ends the process. |
 | `approve` | `epoch`, `turn_id`, `request_id`, Boolean `allow` | Host mode only. Redeems one live request. |
-| `confirm` | `epoch`, `turn_id: null`, `lock_id` | Idle with this unconfirmed lock. Checks liveness, checks the outstanding goal and retries cancellation if necessary. |
+| `confirm` | `epoch`, `turn_id: null`, `lock_id` | Idle with an unconfirmed lock from an ordinary stop or loss of contact. Checks liveness, checks the outstanding goal and retries cancellation if necessary. |
 | `recover` | `epoch`, `turn_id: null`, `lock_id` | Idle with this recoverable fault and no unsettled goal. Requires separate approval, driver recovery and a successful liveness check. |
 | `pong` | `reply_to` | Echo the outstanding application ping's sequence number. No receipt. Other traffic and stale pongs do not extend the deadline. |
 
@@ -122,7 +122,7 @@ contains `epoch`, `turn_id`, `phase`, `job` (number or null) and `lock` (null
 or an object with `id`, `kind` and human-readable `why`). Each replacement lock
 gets a fresh ID. An unsolicited idle fault updates the lock without starting a model
 turn. A replacement withdraws any pending recovery. Only the controller can
-initiate recovery in serve mode. Use `kind` for decisions. `unconfirmed` permits confirmation,
+initiate recovery in serve mode. Use `kind` for decisions. `unconfirmed` normally permits confirmation,
 `recoverable` can permit recovery, and `fatal` lasts for the whole session.
 
 * Hardware starts in `preflight` on turn zero. Refusal or failure ends the
@@ -137,6 +137,23 @@ initiate recovery in serve mode. Use `kind` for decisions. `unconfirmed` permits
   a new request, revalidation and approval. `closing` is terminal. On loss
   there may be no final snapshot.
 
+After `open`, the tabletop pack samples `state.gripper.holding` during `carry`
+and the `raise` phase of `pick`, waiting 50 ms between reads. An explicit
+`true` followed by `false` in the same guarded job triggers a local grasp-loss
+reflex. No command or model tool can trigger or disable it. This is a software
+stop tested only in simulation, without tactile feedback.
+
+The reflex aborts model work, withdraws approval, discards any pending
+replacement and advances the epoch into `stopping`. The server waits for the
+stop report and drains late completions without waking the model. The old
+turn receives `reflex`, `hold` for the stopped job and `turn_end` with status
+`interrupted`. The next `idle` snapshot has a fresh epoch, null `turn_id` and
+`job`, and the current `lock`. An unconfirmed reflex stop stays locked for the
+session. Both `confirm` and `recover` return `locked` while the reflex gate is
+set. After a confirmed stop, forward only fresh human instructions in `input`
+or a subsequent `steer`. Stop words keep the gate closed. Resuming still needs
+approval. No motion or regrasp starts automatically.
+
 An `event` carries its source `epoch`, `turn_id` and a public `record` from the
 session log. The record has `kind`, relative seconds `t` for display, and the
 fields below. Keep the local log private. Launch configuration, upstream error
@@ -148,7 +165,8 @@ details, terminal codes and protocol credentials are excluded from publication.
 | `model`, `plan`, `tool` | Model summary `s,text,calls`, structured `plan`, or `out`. Summaries may be clipped. |
 | `start`, `progress` | `job,skill,since_utterance_ms` or `job,phase,status,pos_err_mm`. Repeated progress for the same job, phase and status is coalesced. |
 | `job`, `stale` | `job` and nested `outcome` with its own `outcome` tag. Stale completions only clean up. |
-| `hold` | `by` and `stopped` containing `job,kind,info,phase,progress,hold,confirmed,resumable`. Only `confirmed: true` indicates a confirmed hold. |
+| `reflex` | `reason` (`grasp lost`) and `detected` in seconds since session start. |
+| `hold` | `by` and `stopped` containing `job,kind,info,phase,progress,hold,confirmed,resumable`. Only `confirmed: true` indicates a confirmed hold. For `by: "reflex"`, also `reason` and `from_reflex_ms` since detection. |
 | `abandon`, `rejected`, `refused`, `error` | `why`, `why`, `skill` or generic `error` respectively. |
 | `fault`, `recover`, `preflight` | Fault class, recovery description (both named `fault`), or `passed`. |
 | `hush`, `recovered`, `end` | No additional fields. Hush means stop playback and clear buffered speech. |

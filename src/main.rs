@@ -94,8 +94,9 @@ struct Common {
     #[arg(long, default_value = "http://127.0.0.1:8090")]
     launcher: String,
     /// Robot and task pack: `g1d` (Unitree G1-D supermarket), `ur` (single UR e-Series arm, with
-    /// --robot sim or --robot ext and tools/drivers/ur_rtde_driver.py) or `tabletop` (a tabletop gantry with
-    /// one gripper, with --robot ext and tools/drivers/mujoco_driver.py; see docs/benchmark-v1.md).
+    /// --robot sim or --robot ext and tools/drivers/ur_rtde_driver.py) or `tabletop` (with --robot ext and
+    /// tools/drivers/mujoco_driver.py for the gantry or tools/drivers/franka_mujoco_driver.py for
+    /// the 7-axis Franka arm, see docs/benchmark-v1.md).
     #[arg(long, value_enum, default_value_t = PackKind::G1d)]
     pack: PackKind,
     /// JSON scene for --robot sim. Defaults to the selected pack's built-in scene.

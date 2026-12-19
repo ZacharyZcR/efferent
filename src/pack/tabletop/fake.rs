@@ -79,6 +79,8 @@ pub struct FakeTable {
     scene: Option<&'static str>,
     zones: Vec<Value>,
     inner: Mutex<Inner>,
+    /// When set, refuse and count every cancel.
+    pub refused_cancels: Option<Mutex<usize>>,
 }
 
 /// The block every fake table has: red, 44 x 44 x 60 mm, resting at the middle of the table.
@@ -121,6 +123,7 @@ impl FakeTable {
                 json!({"id": "B", "kind": "target", "lo": [0.45, -0.17, 0.0], "hi": [0.55, -0.07, 0.32]}),
                 json!({"id": "K", "kind": "keep_out", "lo": [0.10, -0.22, 0.0], "hi": [0.18, -0.14, 0.32]}),
             ],
+            refused_cancels: None,
             inner: Mutex::new(Inner {
                 step: 0,
                 speed: SPEED,
@@ -400,6 +403,10 @@ impl Driver for FakeTable {
     }
 
     async fn cancel_goal(&self, id: &str) -> Result<String, Error> {
+        if let Some(count) = &self.refused_cancels {
+            *count.lock().unwrap() += 1;
+            return Err(Error::new("cancel not confirmed"));
+        }
         let mut inner = self.advance();
         let i = id
             .parse::<usize>()

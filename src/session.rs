@@ -570,16 +570,23 @@ impl<D: Driver, M: Model, P: Pack> Session<D, M, P> {
             tokio::select! {
                 biased;
                 () = quitting(&mut quit) => break,
-                Some(input) = control::next(&mut control) => {
-                    let c = control.as_mut().unwrap();
-                    if !self.handle(c, input, &mut events).await { break; }
-                },
                 () = deadline(self.steer_due) => self.steer_timeout().await,
                 heard = async { said.as_mut().unwrap().recv().await }, if said.is_some() => match heard {
                     Some(input) => self.heard(input).await,
                     None => said = None,
                 },
-                input = grasp.watch(&self.ctx), if control.is_none() => self.heard(input).await,
+                Heard::Reflex { reason, detected } = grasp.watch(&self.ctx),
+                    if control.as_ref().is_none_or(Control::watching) => {
+                    if let Some(c) = &mut control {
+                        self.controller_reflex(c, reason, detected);
+                    } else {
+                        self.reflex(reason, detected).await;
+                    }
+                },
+                Some(input) = control::next(&mut control) => {
+                    let c = control.as_mut().unwrap();
+                    if !self.handle(c, input, &mut events).await { break; }
+                },
                 () = deadline(self.onset.as_ref().map(|o| o.deadline)) => self.no_words("timeout"),
                 Some(event) = events.recv(), if control.as_ref().is_none_or(|c| c.opened()) => {
                     let fault = matches!(event, Event::Fault(_));
@@ -650,6 +657,11 @@ impl<D: Driver, M: Model, P: Pack> Session<D, M, P> {
             // An abandoned model hold may already own the cancel.
             self.ctx.runner.drain().await;
         }
+        self.report_reflex(reason, detected, stopped);
+        self.wake();
+    }
+
+    fn report_reflex(&self, reason: String, detected: Instant, stopped: Option<Stopped>) {
         let elapsed = ms(detected);
         let log = &self.ctx.log;
         log.event(
@@ -665,7 +677,6 @@ impl<D: Driver, M: Model, P: Pack> Session<D, M, P> {
         }
         note += " Tell the person and wait for a new instruction.";
         self.ctx.push(json!({"role": "user", "content": note}));
-        self.wake();
     }
 
     /// Hold on voice onset, before the words are known. What was said, if
