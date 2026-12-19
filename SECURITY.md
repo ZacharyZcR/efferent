@@ -41,7 +41,7 @@ With `--provider openai-realtime`, Efferent opens a WebSocket to `<base_url>?mod
 - A key or credential header is refused over plain `ws://` unless the host is loopback (`localhost`, `127.0.0.1`, or `[::1]`).
 - The WebSocket handshake follows no redirects and uses no environment proxy. Errors and logs carry no URL, header or key.
 - Neither server may start a response by itself: OpenAI's voice detection is set to `create_response: false`, and Gemini's automatic activity detection is disabled, so a model answers only when the runtime asks, after the note that a motion was stopped.
-- With `gemini-live`, barge-in comes from a loudness gate on the client with fixed thresholds and no echo cancellation: the robot's own voice in the microphone counts as the person and stops the motion, and a person quieter than the gate is not heard at all.
+- With `gemini-live`, barge-in comes from a loudness gate on the client with fixed thresholds, after an echo canceller tested only on synthetic audio: echo it misses (a path longer than 128 ms, a drifting delay) counts as the person and stops the motion, and a person quieter than the gate is not heard at all.
 - `--mic-cmd` and `--speaker-cmd` run user-supplied shell commands via `sh -c "exec ..."`. Pass only trusted local commands.
 - Both providers are tested only against loopback mock servers and `--robot sim`; neither has been run against the real OpenAI or Gemini API or a live microphone ([docs/realtime.md](docs/realtime.md)).
 

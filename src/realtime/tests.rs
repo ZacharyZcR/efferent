@@ -88,6 +88,23 @@ impl Mock {
             .collect()
     }
 
+    /// The next note the client added to the conversation.
+    async fn note(&mut self) -> String {
+        loop {
+            let event = self.until("conversation.item.create").await;
+            if let Some(text) = event["item"]["content"][0]["text"].as_str() {
+                return text.into();
+            }
+        }
+    }
+
+    /// What the input transcription heard so far in item `i2`.
+    async fn heard(&mut self, delta: &str) {
+        let kind = "conversation.item.input_audio_transcription.delta";
+        self.send(json!({"type": kind, "item_id": "i2", "delta": delta}))
+            .await;
+    }
+
     fn outputs(&self, call: &str) -> Vec<&str> {
         self.seen
             .iter()
@@ -129,6 +146,10 @@ struct Rig {
 }
 
 async fn rig() -> Rig {
+    rig_with(Listen::Stop).await
+}
+
+async fn rig_with(listen: Listen) -> Rig {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("ws://{}/v1/realtime", listener.local_addr().unwrap());
     let endpoint = Endpoint::openai(&url, MODEL, Some(Key("sk-test".into())));
@@ -171,6 +192,7 @@ async fn rig() -> Rig {
         Arc::new(ctx),
         OpenAiWire::new(&endpoint),
         socket.unwrap(),
+        listen,
         mic_rx,
         speaker_tx,
         events,
@@ -192,6 +214,11 @@ async fn rig() -> Rig {
 }
 
 impl Rig {
+    /// Wait until the speaker is hushed: the loop heard the person.
+    async fn hushed(&mut self) {
+        while self.speaker.recv().await.unwrap() != Playback::Hush {}
+    }
+
     /// Run the clock until the pick has been in pregrasp for 0.3 s: the arm is moving.
     async fn reaching(&self) {
         for _ in 0..2000 {
@@ -431,6 +458,193 @@ async fn an_unconfirmed_stop_on_barge_in_locks_out_every_later_motion() {
     assert!(r.runner.blocked().is_some(), "motions stay locked");
     let (log, _) = r.end().await;
     assert_eq!(kind(&log, "plan").count(), 1, "{log:?}");
+}
+
+fn steer(ms: u64) -> Listen {
+    Listen::Steer {
+        due: Duration::from_millis(ms),
+    }
+}
+
+/// The arm moves while the clock runs.
+async fn assert_moving(r: &Rig) {
+    let before = r.left_pos().await;
+    r.sim.advance(Duration::from_millis(200));
+    assert_ne!(r.left_pos().await, before, "the arm moves");
+    assert!(r.runner.busy().is_some());
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn steer_a_stop_word_in_a_partial_transcript_stops_the_pick_at_once() {
+    let mut r = tokio::time::timeout(LIMIT, rig_with(steer(10_000)))
+        .await
+        .unwrap();
+    let body = async {
+        let update = r.mock.until("session.update").await;
+        let session = &update["session"];
+        let instructions = session["instructions"].as_str().unwrap();
+        assert!(instructions.contains("Exception for steer mode"));
+        let transcription = &session["audio"]["input"]["transcription"];
+        assert_eq!(transcription["model"], super::openai::TRANSCRIBE);
+        r.mock.utterance().await;
+        r.pick("r1", "c1", "apple").await;
+        r.reaching().await;
+
+        // The person starts to speak: hushed, but the pick goes on.
+        r.mock.vad("speech_started").await;
+        r.hushed().await;
+        assert_moving(&r).await;
+
+        // "please st" + "op": the stop word is in the words so far.
+        r.mock.heard("please st").await;
+        r.mock.heard("op").await;
+        let note = r.mock.note().await;
+        assert!(
+            note.contains("Your pick was stopped when the person said a stop word; the arms hold"),
+            "{note}"
+        );
+        assert!(r.runner.busy().is_none());
+        let held = r.left_pos().await;
+        r.sim.advance(Duration::from_secs(1));
+        assert_eq!(r.left_pos().await, held, "the arm holds");
+
+        // The complete transcript stops nothing more; the model is asked.
+        let done = "conversation.item.input_audio_transcription.completed";
+        r.mock
+            .send(json!({"type": done, "item_id": "i2", "transcript": "please stop"}))
+            .await;
+        r.mock.vad("speech_stopped").await;
+        r.mock.vad("committed").await;
+        r.mock.until("response.create").await;
+    };
+    tokio::time::timeout(LIMIT, body).await.expect("timed out");
+
+    let (log, _) = r.end().await;
+    let holds: Vec<_> = kind(&log, "hold").collect();
+    assert_eq!(holds.len(), 1, "{holds:?}");
+    assert_eq!(holds[0]["by"], "stop word");
+    assert_eq!(holds[0]["stopped"]["confirmed"], true);
+    let heard: Vec<_> = kind(&log, "heard").map(|e| &e["text"]).collect();
+    assert_eq!(heard, [&json!("please stop")]);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn steer_small_talk_answered_in_time_lets_the_pick_finish() {
+    let mut r = tokio::time::timeout(LIMIT, rig_with(steer(1000)))
+        .await
+        .unwrap();
+    let body = async {
+        r.mock.until("session.update").await;
+        r.mock.utterance().await;
+        r.pick("r1", "c1", "apple").await;
+        r.reaching().await;
+
+        r.mock.vad("speech_started").await;
+        r.hushed().await;
+        r.mock.heard("nice weather").await;
+        r.mock.vad("speech_stopped").await;
+        r.mock.vad("committed").await;
+        let note = r.mock.note().await;
+        assert!(
+            note.contains("Your pick is still running") && note.contains("It was NOT stopped"),
+            "{note}"
+        );
+
+        // The model only talks: the deadline is off, the pick goes on.
+        let asked = r.mock.until("response.create").await;
+        r.mock.send(created("r2", &asked)).await;
+        r.mock
+            .send(done("r2", "completed", "Yes, lovely.", &[]))
+            .await;
+        tokio::time::sleep(Duration::from_millis(1300)).await;
+        assert_moving(&r).await;
+
+        let asked = r.mock.until_moving(&r.sim, "response.create").await;
+        let notes = r.mock.notes();
+        let last = notes.last().unwrap();
+        assert!(last.contains("done:"), "{last}");
+        r.mock.send(created("r3", &asked)).await;
+        r.mock
+            .send(done("r3", "completed", "Here it is.", &[]))
+            .await;
+    };
+    tokio::time::timeout(LIMIT, body).await.expect("timed out");
+
+    assert!(
+        !r.sim
+            .commands()
+            .iter()
+            .any(|c| c.starts_with("cancel_goal")),
+        "{:?}",
+        r.sim.commands()
+    );
+    let (log, _) = r.end().await;
+    assert_eq!(kind(&log, "hold").count(), 0);
+    let jobs: Vec<_> = kind(&log, "job").collect();
+    assert_eq!(jobs.len(), 1, "{jobs:?}");
+    assert_eq!(jobs[0]["outcome"]["outcome"], "done");
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn steer_without_an_answer_by_the_deadline_stops_the_pick() {
+    let mut r = tokio::time::timeout(LIMIT, rig_with(steer(300)))
+        .await
+        .unwrap();
+    let body = async {
+        r.mock.until("session.update").await;
+        r.mock.utterance().await;
+        r.pick("r1", "c1", "apple").await;
+        r.reaching().await;
+
+        r.mock.utterance().await;
+        let note = r.mock.note().await;
+        assert!(note.contains("It was NOT stopped"), "{note}");
+        let asked = r.mock.until("response.create").await;
+        r.mock.send(created("r2", &asked)).await;
+
+        // The model says nothing more: the pick is stopped, and the model is
+        // asked to tell the person.
+        let note = r.mock.note().await;
+        assert!(
+            note.contains("Your pick was stopped on steer timeout; the arms hold"),
+            "{note}"
+        );
+        assert!(r.runner.busy().is_none());
+        r.mock.until("response.create").await;
+    };
+    tokio::time::timeout(LIMIT, body).await.expect("timed out");
+
+    assert!(
+        r.mock
+            .seen
+            .iter()
+            .any(|e| e["type"] == "response.cancel" && e.get("response_id").is_none()),
+        "the late answer is cancelled"
+    );
+    let (log, _) = r.end().await;
+    let holds: Vec<_> = kind(&log, "hold").collect();
+    assert_eq!(holds.len(), 1, "{holds:?}");
+    assert_eq!(holds[0]["by"], "steer timeout");
+}
+
+#[test]
+fn input_transcription_deltas_add_up_per_item() {
+    let mut w = OpenAiWire::new(&Endpoint::openai(URL, MODEL, None));
+    let mut decode = |event: Value| w.decode(&Message::text(event.to_string()));
+    let delta = |item: &str, d: &str| json!({"type": "conversation.item.input_audio_transcription.delta", "item_id": item, "delta": d});
+    let heard = |text: &str, is_final: bool| {
+        vec![Down::Transcript {
+            text: text.into(),
+            is_final,
+        }]
+    };
+    assert_eq!(decode(delta("a", "hold ")), heard("hold ", false));
+    assert_eq!(decode(delta("a", "on")), heard("hold on", false));
+    assert_eq!(decode(delta("b", "ok")), heard("ok", false), "a new item");
+    let done = json!({"type": "conversation.item.input_audio_transcription.completed",
+        "item_id": "b", "transcript": "okay"});
+    assert_eq!(decode(done), heard("okay", true));
+    assert_eq!(decode(delta("c", "x")), heard("x", false));
 }
 
 #[test]

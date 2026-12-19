@@ -9,14 +9,24 @@
 //! to the provider's messages.
 //!
 //! Barge-in is the server's voice activity detection, or the loop's loudness
-//! gate for a server that has none the client can use. The moment the person
+//! gate for a server that has none the client can use. The microphone first
+//! goes through an echo canceller ([`crate::aec`], 24 kHz) fed with the voice
+//! sent to the speaker, so the robot's own voice is not the person; when both
+//! speak at once the person still gets through. The moment the person
 //! speaks: everything asked for before can no longer start (a new epoch), the
 //! output audio is hushed and any audio of an older response is dropped, and
 //! the motion is stopped (the robot holds, or motions stay locked if it did
 //! not confirm). The model is asked again only once the person finished, with
 //! the stop already in its conversation.
 //!
-//! Tested only against loopback mock servers and `--robot sim`; see
+//! With `--listen steer` (simulator only, [`Listen::Steer`]) a running job is
+//! not stopped when the person starts to speak. A stop word
+//! ([`session::stop_word`]) in the transcript of what they say stops it at
+//! once; otherwise the model must answer by the steer deadline, or the job is
+//! stopped.
+//!
+//! Tested only against loopback mock servers, `--robot sim` and synthetic
+//! audio; never against the real APIs or a live microphone. See
 //! docs/realtime.md.
 
 pub mod gemini;
@@ -27,7 +37,7 @@ pub use openai::OpenAiWire;
 
 use std::collections::{HashSet, VecDeque};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
@@ -42,12 +52,13 @@ use tokio_tungstenite::tungstenite::{self, Message};
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 
 use crate::Error;
+use crate::aec::Aec;
 use crate::driver::Driver;
 use crate::model::{self, Endpoint};
 use crate::pack::Pack;
 use crate::robot::clip;
 use crate::runner::Event;
-use crate::session::{self, Ctx};
+use crate::session::{self, Ctx, Listen};
 
 /// Audio both ways is 16-bit little-endian mono PCM at this rate.
 pub const RATE: usize = 24_000;
@@ -94,6 +105,12 @@ pub enum Down {
     /// The person's audio is complete; the loop asks.
     Committed {
         item: Option<String>,
+    },
+    /// What the person said so far in this utterance; `is_final` once the
+    /// transcript is complete.
+    Transcript {
+        text: String,
+        is_final: bool,
     },
     /// A response began, answering the [`Up::Ask`] of `epoch`. `None` if the
     /// server does not say: then it is taken as the current epoch.
@@ -257,12 +274,13 @@ pub async fn start<D: Driver, P: Pack, W: Wire>(
     ctx: Arc<Ctx<D, P>>,
     wire: W,
     endpoint: &Endpoint,
+    listen: Listen,
     mic: mpsc::Receiver<Vec<u8>>,
     speaker: mpsc::UnboundedSender<Playback>,
     events: mpsc::UnboundedReceiver<Event>,
 ) -> Result<(), Error> {
     let socket = connect::<W>(endpoint).await?;
-    run(ctx, wire, socket, mic, speaker, events).await;
+    run(ctx, wire, socket, listen, mic, speaker, events).await;
     Ok(())
 }
 
@@ -289,15 +307,21 @@ async fn send_all(socket: &mut Socket, messages: Vec<Message>) -> bool {
 
 /// Run a realtime session until the socket closes or Ctrl+C. `mic` carries
 /// PCM chunks of 100 ms, `speaker` gets the model's voice and the hushes.
+/// `listen` must be [`Listen::Stop`] unless the robot is simulated.
 pub async fn run<D: Driver, P: Pack, W: Wire>(
     ctx: Arc<Ctx<D, P>>,
     mut wire: W,
     mut socket: Socket,
+    listen: Listen,
     mut mic: mpsc::Receiver<Vec<u8>>,
     speaker: mpsc::UnboundedSender<Playback>,
     mut events: mpsc::UnboundedReceiver<Event>,
 ) {
-    let prompt = format!("{}{SPOKEN}", ctx.pack.system_prompt());
+    let steer = match listen {
+        Listen::Stop => "",
+        Listen::Steer { .. } => session::STEER_PROMPT,
+    };
+    let prompt = format!("{}{steer}{SPOKEN}", ctx.pack.system_prompt());
     let setup = wire.configure(&prompt, &functions(&ctx.pack));
     let (out, mut outbox) = mpsc::unbounded_channel();
     let mut rt = Realtime {
@@ -305,11 +329,16 @@ pub async fn run<D: Driver, P: Pack, W: Wire>(
         wire,
         out,
         speaker,
+        echo: Echo::default(),
         gate: (!W::DIALECT.server_vad).then(Gate::default),
         responses: HashSet::new(),
         batch: None,
         rounds: 0,
         last_progress: None,
+        listen,
+        steer_due: None,
+        speaking: false,
+        stop_heard: false,
     };
     let (quit_tx, mut quit) = watch::channel(false);
     let ctrl_c = tokio::spawn({
@@ -344,6 +373,7 @@ pub async fn run<D: Driver, P: Pack, W: Wire>(
                 None => listening = false,
             },
             Some(event) = events.recv() => rt.job_event(event),
+            () = session::deadline(rt.steer_due) => rt.steer_timeout().await,
             started = batch_done(&mut rt.batch) => {
                 rt.batch = None;
                 if !started {
@@ -362,7 +392,7 @@ pub async fn run<D: Driver, P: Pack, W: Wire>(
             .event("error", json!({"error": "realtime: connection lost"}));
     }
     rt.abandon();
-    let _ = rt.speaker.send(Playback::Hush);
+    rt.hush();
     if let Some(stopped) = rt.ctx.runner.stop().await {
         rt.ctx
             .log
@@ -379,6 +409,8 @@ struct Realtime<D, P, W> {
     /// What goes to the server, in order.
     out: mpsc::UnboundedSender<Up>,
     speaker: mpsc::UnboundedSender<Playback>,
+    /// Takes the robot's own voice out of the microphone.
+    echo: Echo,
     /// Hears the person when the server does not.
     gate: Option<Gate>,
     /// Responses of the current epoch that have not ended. Audio and tool
@@ -388,6 +420,13 @@ struct Realtime<D, P, W> {
     /// Responses asked for since the person or a job last spoke.
     rounds: usize,
     last_progress: Option<(u64, &'static str, String)>,
+    listen: Listen,
+    /// Steer mode: the job is stopped unless the model answered by then.
+    steer_due: Option<Instant>,
+    /// The person started to speak and has not finished.
+    speaking: bool,
+    /// A stop word already stopped the motion in this utterance.
+    stop_heard: bool,
 }
 
 /// The tool calls of one response, running. Resolves to whether a motion started.
@@ -407,9 +446,11 @@ impl<D: Driver, P: Pack, W: Wire> Realtime<D, P, W> {
                 self.barge_in("server_vad", audio_start_ms).await;
             }
             Down::Committed { item } => self.committed(item),
+            Down::Transcript { text, is_final } => self.transcript(&text, is_final).await,
             Down::Created { id, epoch } => self.created(id, epoch),
             Down::Audio { id, pcm } => {
                 if self.responses.contains(&id) {
+                    self.echo.play(&pcm);
                     let _ = self.speaker.send(Playback::Pcm(pcm));
                 }
             }
@@ -426,9 +467,10 @@ impl<D: Driver, P: Pack, W: Wire> Realtime<D, P, W> {
         }
     }
 
-    /// One microphone chunk: up to the server, and through the loudness
-    /// gate if the server does not hear the person.
+    /// One microphone chunk, without the robot's voice: up to the server,
+    /// and through the loudness gate if the server does not hear the person.
     async fn hear(&mut self, pcm: Vec<u8>) {
+        let pcm = self.echo.cancel(pcm);
         let flipped = self.gate.as_mut().and_then(|g| g.hear(&pcm));
         self.send(Up::Audio(pcm));
         match flipped {
@@ -438,35 +480,104 @@ impl<D: Driver, P: Pack, W: Wire> Realtime<D, P, W> {
         }
     }
 
-    /// The person finished: ask, after any stop note.
+    /// The person finished: ask, after any stop note. In steer mode a job
+    /// still running keeps running, and the model must answer by the steer
+    /// deadline.
     fn committed(&mut self, item: Option<String>) {
         self.ctx.log.event("person", json!({"item": item}));
         self.rounds = 0;
+        self.speaking = false;
+        if let Listen::Steer { due } = self.listen
+            && let Some(kind) = self.ctx.runner.busy()
+        {
+            let now = tokio::time::Instant::now().into_std();
+            self.steer_due.get_or_insert(now + due);
+            let phase = self.ctx.runner.phase().map_or("starting", |(p, _)| p);
+            let note = format!(
+                "[runtime, t={}s] Your {kind} is still running, phase {phase}. It was NOT stopped. Reply without tools to let it continue, or call hold.",
+                self.ctx.log.t()
+            );
+            self.send(Up::Note(note));
+        }
         self.ask();
     }
 
     /// The person started to speak: drop everything asked for before, hush,
-    /// and stop the motion. The model is asked again once the person finished.
+    /// and stop the motion, or in steer mode leave a running job to the
+    /// model. The model is asked again once the person finished.
     async fn barge_in(&mut self, by: &str, audio_start_ms: Option<u64>) {
         self.ctx
             .log
             .event("onset", json!({"by": by, "audio_start_ms": audio_start_ms}));
-        self.abandon();
-        let _ = self.speaker.send(Playback::Hush);
-        match self.ctx.runner.stop().await {
-            Some(stopped) => {
-                self.ctx
-                    .log
-                    .event("hold", json!({"by": "person", "stopped": stopped}));
-                let note = format!(
-                    "[runtime, t={}s] {}",
-                    self.ctx.log.t(),
-                    session::stopped_note(&stopped, "the moment the person spoke")
-                );
-                self.send(Up::Note(note));
-            }
-            None => self.ctx.runner.note_speech(),
+        (self.speaking, self.stop_heard) = (true, false);
+        if matches!(self.listen, Listen::Steer { .. }) && self.ctx.runner.busy().is_some() {
+            self.abandon();
+            self.hush();
+        } else if !self.halt("person", "the moment the person spoke").await {
+            self.ctx.runner.note_speech();
         }
+    }
+
+    /// Steer mode: a stop word stops the motion at once, even in a partial
+    /// transcript. It only ever stops. A transcript late enough to come after
+    /// the person finished cancelled the answer to them: ask again.
+    async fn transcript(&mut self, text: &str, is_final: bool) {
+        if is_final {
+            self.ctx
+                .log
+                .event("heard", json!({"text": clip(text, 200)}));
+        }
+        if matches!(self.listen, Listen::Steer { .. })
+            && !self.stop_heard
+            && session::stop_word(text)
+        {
+            self.stop_heard = true;
+            self.halt("stop word", "when the person said a stop word")
+                .await;
+            if !self.speaking {
+                self.rounds = 0;
+                self.ask();
+            }
+        }
+    }
+
+    /// The model did not answer by the steer deadline: stop the job, and ask
+    /// the model to tell the person.
+    async fn steer_timeout(&mut self) {
+        self.steer_due = None;
+        if self.ctx.runner.busy().is_some() && self.halt("steer timeout", "on steer timeout").await
+        {
+            self.rounds = 0;
+            self.ask();
+        }
+    }
+
+    /// Drop everything asked for before, hush, and stop the motion; the stop
+    /// goes into the conversation. Returns whether a job was stopped.
+    async fn halt(&mut self, by: &str, when: &str) -> bool {
+        self.steer_due = None;
+        self.abandon();
+        self.hush();
+        let Some(stopped) = self.ctx.runner.stop().await else {
+            return false;
+        };
+        self.ctx
+            .log
+            .event("hold", json!({"by": by, "stopped": stopped}));
+        let note = format!(
+            "[runtime, t={}s] {}",
+            self.ctx.log.t(),
+            session::stopped_note(&stopped, when)
+        );
+        self.send(Up::Note(note));
+        true
+    }
+
+    /// Stop the speaker. What it had not played yet is no echo to cancel,
+    /// and the next player may have another delay.
+    fn hush(&mut self) {
+        self.echo = Echo::default();
+        let _ = self.speaker.send(Playback::Hush);
     }
 
     /// Nothing asked for before now can start or be heard. Returns whether a
@@ -530,6 +641,10 @@ impl<D: Driver, P: Pack, W: Wire> Realtime<D, P, W> {
             "calls": calls.iter().map(|c| json!([c["function"]["name"], clip(c["function"]["arguments"].as_str().unwrap_or(""), 160)])).collect::<Vec<_>>(),
         }));
         if calls.is_empty() {
+            if status == "completed" && self.batch.is_none() {
+                // The model answered in steer mode: the job goes on.
+                self.steer_due = None;
+            }
             return;
         }
         if status != "completed" {
@@ -567,13 +682,16 @@ impl<D: Driver, P: Pack, W: Wire> Realtime<D, P, W> {
     }
 
     fn job_event(&mut self, event: Event) {
+        if matches!(event, Event::Ended { .. } | Event::Fault(_)) {
+            self.steer_due = None;
+        }
         let (runner, log) = (&self.ctx.runner, &self.ctx.log);
         let Some(note) = session::job_note(runner, log, &mut self.last_progress, None, event)
         else {
             return;
         };
         if self.abandon() {
-            let _ = self.speaker.send(Playback::Hush);
+            self.hush();
         }
         self.send(Up::Note(note));
         self.rounds = 0;
@@ -625,8 +743,8 @@ const ONSET: usize = 2;
 const OFFSET: usize = 6;
 
 /// Voice activity by loudness, for a server whose own detection cannot be
-/// used. It has no echo cancellation: the robot's voice in the microphone
-/// counts as the person.
+/// used. It hears the microphone after [`Echo`]: the robot's voice is
+/// cancelled only as far as the echo path is learned and fits in 128 ms.
 #[derive(Default)]
 struct Gate {
     speaking: bool,
@@ -650,6 +768,64 @@ impl Gate {
         self.speaking = !self.speaking;
         Some(self.speaking)
     }
+}
+
+/// Echo cancellation block: 20 ms, five to a microphone chunk.
+const ECHO_BLOCK: usize = RATE / 50;
+
+/// The voice sent to the speaker, cancelled from the microphone. The voice is
+/// aligned to the microphone by sample count from the next chunk after it
+/// arrives; the canceller learns the rest of the delay (player, device and
+/// room), up to 128 ms.
+struct Echo {
+    aec: Aec,
+    /// Voice the microphone has not heard yet.
+    far: VecDeque<f32>,
+    /// Microphone samples left until the last voice is out of the echo path.
+    tail: usize,
+}
+
+impl Default for Echo {
+    fn default() -> Echo {
+        Echo {
+            aec: Aec::new(RATE, ECHO_BLOCK),
+            far: VecDeque::new(),
+            tail: 0,
+        }
+    }
+}
+
+impl Echo {
+    fn play(&mut self, pcm: &[u8]) {
+        self.far.extend(samples(pcm));
+    }
+
+    /// One microphone chunk without the echo. Untouched while nothing played.
+    fn cancel(&mut self, pcm: Vec<u8>) -> Vec<u8> {
+        if self.far.is_empty() && self.tail == 0 {
+            return pcm;
+        }
+        let mut mic = samples(&pcm);
+        let n = mic.len().min(self.far.len());
+        let mut reference: Vec<f32> = self.far.drain(..n).collect();
+        reference.resize(mic.len(), 0.0);
+        self.tail = if n > 0 {
+            RATE * 128 / 1000
+        } else {
+            self.tail.saturating_sub(mic.len())
+        };
+        self.aec.process(&mut mic, &reference);
+        mic.iter()
+            .flat_map(|x| ((x * 32768.0).round().clamp(-32768.0, 32767.0) as i16).to_le_bytes())
+            .collect()
+    }
+}
+
+/// s16le PCM as samples in [-1, 1).
+fn samples(pcm: &[u8]) -> Vec<f32> {
+    let pcm = pcm.as_chunks().0.iter();
+    pcm.map(|&b| f32::from(i16::from_le_bytes(b)) / 32768.0)
+        .collect()
 }
 
 /// Root mean square of s16le PCM, as a fraction of full scale.

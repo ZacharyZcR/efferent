@@ -13,6 +13,9 @@
 //! no turn has answered yet, oldest first, and gives each new turn the
 //! oldest. An ask that never gets a turn makes later turns look older than
 //! they are, never newer: they are dropped as stale, nothing stale runs.
+//!
+//! The person's words come from `inputAudioTranscription`, for stop words
+//! and the log: the text so far, until the turn it was input to ends.
 
 use std::collections::{HashMap, VecDeque};
 
@@ -43,6 +46,8 @@ pub struct GeminiWire {
     turns: u64,
     /// The name of each tool call, which its response repeats.
     names: HashMap<String, String>,
+    /// What the person said since the last turn ended.
+    heard: String,
 }
 
 struct Turn {
@@ -64,6 +69,7 @@ impl GeminiWire {
             interrupted: false,
             turns: 0,
             names: HashMap::new(),
+            heard: String::new(),
         }
     }
 
@@ -91,8 +97,16 @@ impl GeminiWire {
         self.turn.as_mut().expect("just opened")
     }
 
-    /// End the turn being received, or an empty one.
+    /// End the turn being received, or an empty one, and the person's words
+    /// it was the answer to.
     fn close(&mut self, status: &str, downs: &mut Vec<Down>) {
+        if !self.heard.is_empty() {
+            let text = std::mem::take(&mut self.heard);
+            downs.push(Down::Transcript {
+                text,
+                is_final: true,
+            });
+        }
         self.open(downs);
         let turn = self.turn.take().expect("just opened");
         let status = if turn.cancelled { "cancelled" } else { status };
@@ -105,6 +119,14 @@ impl GeminiWire {
     }
 
     fn content(&mut self, content: &Value, downs: &mut Vec<Down>) {
+        if let Some(text) = content["inputTranscription"]["text"].as_str() {
+            self.heard.push_str(text);
+            let text = self.heard.clone();
+            downs.push(Down::Transcript {
+                text,
+                is_final: false,
+            });
+        }
         let parts = content["modelTurn"]["parts"]
             .as_array()
             .map_or(&[][..], Vec::as_slice);
@@ -178,8 +200,9 @@ impl Wire for GeminiWire {
         server_vad: false,
     };
 
-    /// One `setup`: the prompt and tools, audio out, and no automatic
-    /// activity detection, so that only the loop's asks start a turn.
+    /// One `setup`: the prompt and tools, audio out, transcripts of both
+    /// sides, and no automatic activity detection, so that only the loop's
+    /// asks start a turn.
     fn configure(&mut self, prompt: &str, tools: &[Value]) -> Vec<Message> {
         let declarations: Vec<Value> = tools.iter().map(declaration).collect();
         let mut setup = json!({
@@ -191,6 +214,7 @@ impl Wire for GeminiWire {
                 "automaticActivityDetection": {"disabled": true},
                 "turnCoverage": "TURN_INCLUDES_ALL_INPUT",
             },
+            "inputAudioTranscription": {},
             "outputAudioTranscription": {},
         });
         setup.as_object_mut().unwrap().extend(self.extra.clone());

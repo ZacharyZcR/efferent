@@ -14,8 +14,10 @@
 //!   and the Anthropic Messages API ([`model::Messages`], tested against a
 //!   loopback mock), plus realtime speech models over the OpenAI Realtime and
 //!   Gemini Live WebSocket APIs ([`realtime`], one barge-in loop behind a
-//!   Sans-IO [`realtime::Wire`]; tested only against loopback mock servers
-//!   and `--robot sim`, never against the real APIs or a live microphone).
+//!   Sans-IO [`realtime::Wire`], with the pure-Rust echo canceller [`aec`]
+//!   at 24 kHz and simulator-only `--listen steer`; tested only against
+//!   loopback mock servers, `--robot sim` and synthetic audio, never against
+//!   the real APIs or a live microphone).
 //! - `efferent serve` ([`serve`]): one trusted controller over stdio NDJSON or
 //!   an authenticated loopback WebSocket, with host approval
 //!   (`--approval host`) on simulators only; tested only with simulated
@@ -50,6 +52,7 @@
 //!   `text-state-steer` channel (no published model results or leaderboard
 //!   yet).
 
+pub mod aec;
 pub mod approval;
 pub mod base;
 pub mod cli;

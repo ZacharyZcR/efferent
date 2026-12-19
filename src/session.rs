@@ -95,6 +95,10 @@ pub fn stop_word(text: &str) -> bool {
     WORDS.iter().any(|word| text.contains(word))
 }
 
+/// Added to the system prompt in steer mode: the pack prompts assume every
+/// utterance stops motion.
+pub(crate) const STEER_PROMPT: &str = "\nException for steer mode: when the runtime reports a job still running, it has not stopped. Call hold to stop it or reply without tools to let it continue.";
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Listen {
     #[default]
@@ -532,7 +536,7 @@ impl<D: Driver, M: Model, P: Pack> Session<D, M, P> {
             if let Some(Value::String(prompt)) =
                 messages.first_mut().and_then(|m| m.get_mut("content"))
             {
-                prompt.push_str("\nException for steer mode: when the runtime reports a job still running, it has not stopped. Call hold to stop it or reply without tools to let it continue.");
+                prompt.push_str(STEER_PROMPT);
             }
         }
         self
@@ -1012,7 +1016,7 @@ async fn quitting(quit: &mut watch::Receiver<bool>) {
     let _ = quit.wait_for(|q| *q).await.is_ok();
 }
 
-async fn deadline(at: Option<Instant>) {
+pub(crate) async fn deadline(at: Option<Instant>) {
     match at {
         Some(at) => tokio::time::sleep_until(at.into()).await,
         None => std::future::pending().await,

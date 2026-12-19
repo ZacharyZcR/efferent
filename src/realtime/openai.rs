@@ -1,7 +1,8 @@
 //! The OpenAI Realtime API. Its server voice activity detection interrupts a
 //! response but never creates one (`create_response: false`); the loop asks
 //! with `response.create`, tagged with the epoch in `response.metadata`,
-//! which the server echoes in `response.created`.
+//! which the server echoes in `response.created`. The person's words come
+//! from the input audio transcription, for stop words and the log.
 
 use serde_json::{Map, Value, json};
 use tokio_tungstenite::tungstenite::Message;
@@ -12,17 +13,42 @@ use crate::session;
 
 pub const URL: &str = "wss://api.openai.com/v1/realtime";
 pub const MODEL: &str = "gpt-realtime";
+/// Transcribes the person's audio, with deltas while they speak.
+pub const TRANSCRIBE: &str = "gpt-4o-mini-transcribe";
 
 pub struct OpenAiWire {
     /// Merged into the session.
     extra: Map<String, Value>,
+    /// The item being transcribed and its text so far.
+    heard: (String, String),
 }
 
 impl OpenAiWire {
     pub fn new(endpoint: &Endpoint) -> OpenAiWire {
         OpenAiWire {
             extra: endpoint.extra.clone(),
+            heard: Default::default(),
         }
+    }
+
+    /// What the person said so far in one item of input audio.
+    fn heard(&mut self, event: &Value) -> Option<Down> {
+        let item = event["item_id"].as_str().unwrap_or("");
+        let (text, is_final) = match event["type"].as_str()? {
+            "conversation.item.input_audio_transcription.delta" => {
+                if self.heard.0 != item {
+                    self.heard = (item.into(), String::new());
+                }
+                self.heard.1.push_str(event["delta"].as_str()?);
+                (self.heard.1.clone(), false)
+            }
+            "conversation.item.input_audio_transcription.completed" => {
+                self.heard = Default::default();
+                (event["transcript"].as_str()?.into(), true)
+            }
+            _ => return None,
+        };
+        Some(Down::Transcript { text, is_final })
     }
 }
 
@@ -44,8 +70,8 @@ impl Wire for OpenAiWire {
     };
 
     /// One `session.update`: the prompt and tool table, PCM audio both ways,
-    /// and server voice activity detection that interrupts the model but
-    /// leaves asking it again to the loop.
+    /// server voice activity detection that interrupts the model but leaves
+    /// asking it again to the loop, and transcription of the person.
     fn configure(&mut self, prompt: &str, tools: &[Value]) -> Vec<Message> {
         let tools: Vec<Value> = tools
             .iter()
@@ -59,6 +85,7 @@ impl Wire for OpenAiWire {
             "audio": {
                 "input": {
                     "format": format,
+                    "transcription": {"model": TRANSCRIBE},
                     "turn_detection": {"type": "server_vad", "create_response": false, "interrupt_response": true},
                 },
                 "output": {"format": format},
@@ -96,7 +123,11 @@ impl Wire for OpenAiWire {
             return Vec::new();
         };
         match serde_json::from_str(text.as_str()) {
-            Ok(event) => down(&event).into_iter().collect(),
+            Ok(event) => self
+                .heard(&event)
+                .or_else(|| down(&event))
+                .into_iter()
+                .collect(),
             Err(_) => vec![Down::Error("an event is not JSON".into())],
         }
     }

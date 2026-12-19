@@ -152,6 +152,7 @@ enum Brain {
     Realtime {
         api: Realtime,
         endpoint: Endpoint,
+        listen: Listen,
         mic: String,
         speaker: Option<String>,
     },
@@ -172,9 +173,6 @@ impl Brain {
             return model.model().map(|chat| Brain::Chat(chat, listen));
         };
         let provider = model.provider();
-        if listen != Listen::Stop {
-            return Err(format!("--provider {provider} requires --listen stop"));
-        }
         if script {
             return Err(format!(
                 "--provider {provider} hears --mic-cmd, not a --script"
@@ -186,9 +184,22 @@ impl Brain {
         Ok(Brain::Realtime {
             api,
             endpoint,
+            listen,
             mic,
             speaker: audio.speaker_cmd,
         })
+    }
+
+    /// Steer mode, which needs a simulated robot.
+    fn steers(&self) -> bool {
+        matches!(
+            self,
+            Brain::Chat(_, Listen::Steer { .. })
+                | Brain::Realtime {
+                    listen: Listen::Steer { .. },
+                    ..
+                }
+        )
     }
 
     fn name(&self) -> &str {
@@ -462,7 +473,7 @@ async fn run(
         }
         RobotKind::Ext => {
             let r = robot.open_ext().await?;
-            if matches!(brain, Brain::Chat(_, Listen::Steer { .. })) && !r.hello().simulated {
+            if brain.steers() && !r.hello().simulated {
                 return Err("--listen steer requires an external driver declaring capabilities.simulated=true".into());
             }
             if serving && !r.hello().simulated && hardware.is_none() {
@@ -564,6 +575,7 @@ async fn drive_pack<D: Driver, P: Pack>(
         Brain::Realtime {
             api,
             endpoint,
+            listen,
             mic,
             speaker,
         } => {
@@ -577,11 +589,11 @@ async fn drive_pack<D: Driver, P: Pack>(
             return match api {
                 Realtime::OpenAi => {
                     let wire = realtime::OpenAiWire::new(e);
-                    realtime::start(ctx, wire, e, mic, speaker, events_rx).await
+                    realtime::start(ctx, wire, e, listen, mic, speaker, events_rx).await
                 }
                 Realtime::GeminiLive => {
                     let wire = realtime::GeminiWire::new(e);
-                    realtime::start(ctx, wire, e, mic, speaker, events_rx).await
+                    realtime::start(ctx, wire, e, listen, mic, speaker, events_rx).await
                 }
             }
             .map_err(|e| e.to_string());
@@ -666,15 +678,80 @@ fn stamp() -> String {
     )
 }
 
-#[test]
-fn hardware_rejects_steer_before_model_or_driver_setup() {
-    let Command::Run { common, audio, .. } =
-        Cli::parse_from(["efferent", "run", "--hardware-ack", "--listen", "steer"]).command
-    else {
+#[cfg(test)]
+fn brain(args: &[&str]) -> Result<Brain, String> {
+    let args = ["efferent", "run"].iter().chain(args);
+    let Command::Run { common, audio, .. } = Cli::parse_from(args).command else {
         unreachable!()
     };
+    Brain::new(&common, *audio, false)
+}
+
+#[test]
+fn hardware_rejects_steer_before_model_or_driver_setup() {
+    let steer = ["--hardware-ack", "--listen", "steer", "--mic-cmd", "true"];
+    for provider in [
+        &[][..],
+        &["--provider", "openai-realtime"],
+        &["--provider", "gemini-live"],
+    ] {
+        let args = [&steer[..], provider].concat();
+        assert_eq!(
+            brain(&args).err().as_deref(),
+            Some("--listen steer is simulator-only; hardware requires --listen stop"),
+            "{provider:?}"
+        );
+    }
+}
+
+#[test]
+fn realtime_steer_is_opt_in_on_a_simulator() {
+    let realtime = |extra: &[&str]| {
+        let args = [
+            "--provider",
+            "gemini-live",
+            "--key",
+            "none",
+            "--mic-cmd",
+            "true",
+        ];
+        match brain(&[&args[..], extra].concat()) {
+            Ok(Brain::Realtime { listen, .. }) => listen,
+            _ => panic!("not a realtime brain"),
+        }
+    };
+    assert_eq!(realtime(&[]), Listen::Stop);
+    assert!(
+        !brain(&[
+            "--provider",
+            "openai-realtime",
+            "--key",
+            "none",
+            "--mic-cmd",
+            "true"
+        ])
+        .unwrap()
+        .steers()
+    );
+    let args = [
+        "--provider",
+        "openai-realtime",
+        "--key",
+        "none",
+        "--mic-cmd",
+        "true",
+        "--listen",
+        "steer",
+    ];
+    assert!(
+        brain(&args).unwrap().steers(),
+        "an external driver must declare simulated=true"
+    );
+    let steer = realtime(&["--listen", "steer", "--steer-due-ms", "800"]);
     assert_eq!(
-        Brain::new(&common, *audio, false).err().as_deref(),
-        Some("--listen steer is simulator-only; hardware requires --listen stop")
+        steer,
+        Listen::Steer {
+            due: Duration::from_millis(800)
+        }
     );
 }

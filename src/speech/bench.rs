@@ -680,9 +680,9 @@ mod tests {
 
     #[tokio::test(flavor = "current_thread")]
     async fn acoustic_loopback_only_a_person_holds_the_moving_pick() {
-        use crate::speech::aec::tests::room;
+        use crate::aec::tests::room;
         for person in [false, true] {
-            let (far, mic) = room(48);
+            let (far, mic) = room(RATE as usize, audio::CHUNK, 48);
             // A fixed 160 ms of device latency plus the unknown room delays.
             let delay = Duration::from_millis(160);
             let mut mic = [vec![0.0; 5 * audio::CHUNK], mic].concat();

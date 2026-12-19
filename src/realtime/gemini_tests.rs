@@ -132,6 +132,10 @@ struct Rig {
 }
 
 async fn rig() -> Rig {
+    rig_with(Listen::Stop).await
+}
+
+async fn rig_with(listen: Listen) -> Rig {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("ws://{}/ws/live", listener.local_addr().unwrap());
     let endpoint = Endpoint::openai(&url, MODEL, Some(Key("gk-test".into())));
@@ -178,6 +182,7 @@ async fn rig() -> Rig {
         Arc::new(ctx),
         GeminiWire::new(&endpoint),
         socket.unwrap(),
+        listen,
         mic_rx,
         speaker_tx,
         events,
@@ -412,6 +417,77 @@ async fn barge_in_during_a_pick_holds_drops_stale_audio_and_replans() {
     assert_eq!(onsets, [&json!("loudness"); 3]);
 }
 
+/// Samples as s16le PCM.
+fn pcm(samples: &[f32]) -> Vec<u8> {
+    let sample = |x: &f32| ((x * 32768.0) as i16).to_le_bytes();
+    samples.iter().flat_map(sample).collect()
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn the_robots_own_voice_is_no_barge_in_but_the_person_over_it_is() {
+    use crate::aec::tests::room;
+    let mut r = tokio::time::timeout(LIMIT, rig()).await.unwrap();
+    // 1.2 s of the robot's voice, and its echo in the microphone.
+    let (voice, echo) = room(RATE, ECHO_BLOCK, 60);
+    let chunks: Vec<&[f32]> = echo.chunks(RATE / 10).collect();
+    assert!(
+        chunks[1..].iter().all(|c| rms(&pcm(c)) > 2.0 * LOUD),
+        "without echo cancellation every chunk is a voice"
+    );
+    let body = async {
+        let setup = &r.mock.next().await["setup"];
+        assert_eq!(setup["inputAudioTranscription"], json!({}));
+        r.mock.send(json!({"setupComplete": {}})).await;
+        r.speak().await;
+        r.silence().await;
+        r.mock.ask().await;
+        r.mock.voice(&pcm(&voice)).await;
+        r.until_played(Playback::Pcm(pcm(&voice))).await;
+
+        // 800 ms of echo alone: the gate hears nothing.
+        for c in &chunks[..8] {
+            r.mic.send(pcm(c)).await.unwrap();
+        }
+        // The person speaks over the robot: barge-in.
+        for (i, c) in chunks[8..].iter().enumerate() {
+            let start = (8 + i) * c.len();
+            let both: Vec<f32> = c
+                .iter()
+                .enumerate()
+                .map(|(j, y)| {
+                    let t = (start + j) as f32 * std::f32::consts::TAU / RATE as f32;
+                    y + 0.18 * (231.0 * t).sin() + 0.06 * (462.0 * t).sin()
+                })
+                .collect();
+            r.mic.send(pcm(&both)).await.unwrap();
+        }
+        r.until_played(Playback::Hush).await;
+        r.silence().await;
+        r.mock.ask().await;
+    };
+    tokio::time::timeout(LIMIT, body).await.expect("timed out");
+
+    let sent: Vec<f64> = r
+        .mock
+        .seen
+        .iter()
+        .filter_map(|e| e["realtimeInput"]["audio"]["data"].as_str())
+        .map(|data| rms(&unbase64(data).unwrap()))
+        .collect();
+    let echoed = &sent[ONSET + OFFSET..][..8];
+    assert!(
+        echoed.iter().all(|&x| x < LOUD / 2.0),
+        "the echo goes up cancelled: {echoed:?}"
+    );
+    let (log, _) = r.end().await;
+    let onsets: Vec<_> = kind(&log, "onset").map(|e| &e["by"]).collect();
+    assert_eq!(
+        onsets.len(),
+        2,
+        "the first request and the person over the echo"
+    );
+}
+
 fn wire() -> GeminiWire {
     GeminiWire::new(&Endpoint::openai(URL, MODEL, None))
 }
@@ -476,6 +552,32 @@ fn each_turn_answers_the_oldest_open_ask() {
         [created("turn-4", 6), done("turn-4", "completed", "")],
         "a turn the model declined still answers its ask"
     );
+}
+
+#[test]
+fn the_input_transcript_adds_up_until_its_turn_ends() {
+    let mut w = wire();
+    let heard = |t: &str| json!({"serverContent": {"inputTranscription": {"text": t}}});
+    let transcript = |text: &str, is_final: bool| Down::Transcript {
+        text: text.into(),
+        is_final,
+    };
+    w.encode(Up::Ask { epoch: 1 });
+    assert_eq!(decode(&mut w, heard("wait ")), [transcript("wait ", false)]);
+    assert_eq!(
+        decode(&mut w, heard("a moment")),
+        [transcript("wait a moment", false)],
+        "the person's words open no turn"
+    );
+    assert_eq!(
+        decode(&mut w, json!({"serverContent": {"turnComplete": true}})),
+        [
+            transcript("wait a moment", true),
+            created("turn-1", 1),
+            done("turn-1", "completed", "")
+        ]
+    );
+    assert_eq!(decode(&mut w, heard("ok")), [transcript("ok", false)]);
 }
 
 #[test]

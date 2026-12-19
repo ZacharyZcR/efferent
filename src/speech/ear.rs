@@ -15,9 +15,9 @@ use sherpa_onnx::{
 };
 use tokio::sync::mpsc;
 
-use super::aec::Aec;
 use super::audio::{CHUNK, RATE};
 use super::{Spoken, model};
+use crate::aec::Aec;
 use crate::log::Log;
 use crate::session::{Heard, Utterance};
 
@@ -187,7 +187,7 @@ impl Ear {
             last: Instant::now(),
             in_voice: false,
             onset_sent: false,
-            aec: Aec::default(),
+            aec: Aec::new(RATE as usize, CHUNK),
         }
     }
 
