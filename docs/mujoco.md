@@ -6,6 +6,9 @@ parallel fingers starts above a 50 g box in the default scene. The box has a
 free joint. Only contact and friction carry it during a lift. Gravity is
 9.81 m/s² and the physics step is 2 ms.
 
+[franka-sim.md](franka-sim.md) runs a 7-axis Franka Emika Panda on the same
+table with the same protocol, scenes and physics log.
+
 ## Run on a CPU
 
 From the repository root on Ubuntu 24.04 with `python3-venv` and `libosmesa6`

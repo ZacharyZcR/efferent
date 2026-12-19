@@ -191,6 +191,15 @@ class Arm:
         Image.fromarray(self.renderer.render()).save(buf, format="JPEG", quality=90)
         return {"image_base64": base64.b64encode(buf.getvalue()).decode("ascii")}
 
+    def tag(self, geom):
+        return self.model.geom(geom).name
+
+    def hand_geoms(self):
+        return (*self.pads, self.model.geom("palm").id)
+
+    def joint_speeds(self):
+        return self.data.qvel[:6].tolist()
+
     def contacts(self):
         for i, c in enumerate(self.data.contact):
             self.mj.mj_contactForce(self.model, self.data, i, self.wrench)
@@ -223,7 +232,7 @@ class Arm:
             "time_s": d.time,
             "tcp": self.tcp(),
             "q": d.qpos[:6].tolist(),
-            "qd": d.qvel[:6].tolist(),
+            "qd": self.joint_speeds(),
             "gripper": self.gripper(),
         }
         if self.scene is None:
@@ -324,7 +333,7 @@ class PhysicsLog:
         self.arm = arm
         self.stream = stream
         self.step = 0
-        self.hand = {*arm.pads, arm.model.geom("palm").id}
+        self.hand = set(arm.hand_geoms())
         self.keepout_geoms = (*self.hand, *arm.graspable)
         self.vel = {}
         for name in arm.graspable.values():
@@ -345,7 +354,7 @@ class PhysicsLog:
             for obj, other in ((a, b), (b, a)):
                 if obj in self.arm.graspable:
                     row = forces[self.arm.graspable[obj]]
-                    tag = self.arm.model.geom(other).name
+                    tag = self.arm.tag(other)
                     row[tag] = max(force, row.get(tag, 0.0))
         return forces
 
@@ -417,7 +426,7 @@ class PhysicsLog:
             "time_s": a.data.time,
             "braking": braking,
             "tcp": tcp,
-            "qd": a.data.qvel[:6].tolist(),
+            "qd": a.joint_speeds(),
             "holding_id": held,
             "width_m": grip["width_m"],
             "normal_n": grip["normal_n"],
@@ -430,6 +439,9 @@ class PhysicsLog:
 
 
 class Driver:
+    cameras = ("desk",)
+    parse = staticmethod(target)
+
     def __init__(self, arm):
         self.arm = arm
         self.goals = {}
@@ -489,12 +501,14 @@ class Driver:
             if op != "observe" or req.get("what") != "image":
                 response = self.dispatch(op, req)
                 if "error" not in response:
-                    self.last_rx = now
+                    # Physics pauses while a request holds the lock, so count from its end.
+                    self.last_rx = time.monotonic()
                 return response
-            if req.get("args") != {"camera": "desk"}:
-                return {"error": "image requires camera desk"}
+            camera = req.get("args")
+            if camera not in [{"camera": c} for c in self.cameras]:
+                return {"error": f"image requires camera {' or '.join(self.cameras)}"}
             self.last_rx = now
-            self.arm.renderer.update_scene(self.arm.data, camera="desk")
+            self.arm.renderer.update_scene(self.arm.data, camera=camera["camera"])
         # Only the scene snapshot needs the lock. GL and JPEG can block.
         return {"data": self.arm.camera()}
 
@@ -506,7 +520,7 @@ class Driver:
                 return {"error": "arm or gripper busy"}
             command = req.get("command")
             try:
-                self.arm.start(command, target(command, req.get("args")))
+                self.arm.start(command, self.parse(command, req.get("args")))
             except (ValueError, OverflowError) as exc:
                 return {"error": str(exc)}
             gid = str(len(self.goals) + 1)
@@ -559,20 +573,20 @@ def main():
         serve(scene, log)
 
 
-def serve(scene, log):
+def serve(scene, log, arm_type=Arm, driver_type=Driver, hello=HELLO):
     if sys.platform.startswith("linux") and "MUJOCO_GL" not in os.environ:
         os.environ["MUJOCO_GL"] = "osmesa" if ctypes.util.find_library("OSMesa") else "egl"
     import mujoco
 
-    arm = Arm(mujoco, scene, log)
+    arm = arm_type(mujoco, scene, log)
     with mujoco.Renderer(arm.model, height=480, width=640) as arm.renderer:
         arm.renderer.update_scene(arm.data, camera="desk")
         arm.camera()  # Initialise GL before the first heartbeat deadline.
-        driver = Driver(arm)
+        driver = driver_type(arm)
         worker = threading.Thread(target=driver.run, daemon=True)
         worker.start()
         try:
-            print(json.dumps(HELLO), flush=True)
+            print(json.dumps(hello), flush=True)
             for line in sys.stdin.buffer:
                 print(json.dumps(reply(driver, line), allow_nan=False), flush=True)
         finally:
