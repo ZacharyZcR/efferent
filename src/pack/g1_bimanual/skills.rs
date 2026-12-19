@@ -50,11 +50,11 @@ pub const DRAWER_OPEN_RAD: f64 = 0.55;
 /// Height of the pregrasp above a drawer handle [m].
 pub const HANDLE_ABOVE_M: f64 = 0.074;
 /// Allowed Cartesian speed range for forceful contact skills (`strike`, `sweep`) [m/s].
-pub const SPEED_M_S: [f64; 2] = [0.05, 1.2];
+pub const SPEED_M_S: [f64; 2] = [0.05, 1.0];
 /// Default impact speed for `strike` [m/s].
-pub const DEFAULT_STRIKE_SPEED: f64 = 0.85;
+pub const DEFAULT_STRIKE_SPEED: f64 = 0.75;
 /// Default sweeping speed for `sweep` [m/s].
-pub const DEFAULT_SWEEP_SPEED: f64 = 0.80;
+pub const DEFAULT_SWEEP_SPEED: f64 = 0.75;
 /// Windup standoff behind the target along `-dir` for `strike` [m].
 pub const STRIKE_WINDUP_M: f64 = 0.06;
 /// Follow-through distance past the target along `+dir` for `strike` [m].
@@ -892,17 +892,17 @@ mod tests {
         );
         assert_eq!(
             c[1].1,
-            json!({"arm": "right", "pos": [0.21, -0.1, 0.035], "speed": 0.85, "contact_ok": true})
+            json!({"arm": "right", "pos": [0.21, -0.1, 0.035], "speed": 0.75, "contact_ok": true})
         );
         assert_eq!(c[2].1, json!({"arm": "right", "pos": [0.11, -0.1, 0.035]}));
         assert!(c[0].1.get("contact_ok").is_none());
         assert!(c[2].1.get("contact_ok").is_none());
 
-        // Custom speed inside [0.05, 1.2]
-        let plan = strike(&right, [0.17, -0.10, 0.035], [1.0, 0.0, 0.0], Some(1.1)).unwrap();
-        assert_eq!(calls(&plan)[1].1["speed"], json!(1.1));
+        // Custom speed at upper boundary 1.0 m/s
+        let plan = strike(&right, [0.17, -0.10, 0.035], [1.0, 0.0, 0.0], Some(1.0)).unwrap();
+        assert_eq!(calls(&plan)[1].1["speed"], json!(1.0));
 
-        // Refusals: speed out of range, zero dir, workspace violation (target/windup/follow), holding
+        // Refusals: speed out of range (> 1.0 or < 0.05), zero dir, workspace violation (target/windup/follow), holding
         assert!(
             err(strike(
                 &right,
@@ -917,7 +917,16 @@ mod tests {
                 &right,
                 [0.17, -0.10, 0.035],
                 [1.0, 0.0, 0.0],
-                Some(1.25)
+                Some(1.01)
+            ))
+            .contains("speed=")
+        );
+        assert!(
+            err(strike(
+                &right,
+                [0.17, -0.10, 0.035],
+                [1.0, 0.0, 0.0],
+                Some(1.2)
             ))
             .contains("speed=")
         );
@@ -957,12 +966,15 @@ mod tests {
         assert_eq!(c[1].1, json!({"arm": "left", "pos": [0.14, 0.19, 0.055]}));
         assert_eq!(
             c[2].1,
-            json!({"arm": "left", "pos": [0.14, 0.0, 0.055], "speed": 0.8, "contact_ok": true})
+            json!({"arm": "left", "pos": [0.14, 0.0, 0.055], "speed": 0.75, "contact_ok": true})
         );
         assert_eq!(c[3].1, json!({"arm": "left", "pos": [0.14, 0.0, 0.115]}));
 
-        // Refusals: speed, identical endpoints, arm workspace, ceiling clearance, holding
-        assert!(err(sweep(&left, [0.14, 0.19], [0.14, 0.00], 0.055, Some(1.3))).contains("speed="));
+        // Refusals: speed (> 1.0 or < 0.05), identical endpoints, arm workspace, ceiling clearance, holding
+        assert!(
+            err(sweep(&left, [0.14, 0.19], [0.14, 0.00], 0.055, Some(1.01))).contains("speed=")
+        );
+        assert!(err(sweep(&left, [0.14, 0.19], [0.14, 0.00], 0.055, Some(1.2))).contains("speed="));
         assert!(
             err(sweep(&left, [0.14, 0.19], [0.14, 0.00], 0.055, Some(0.01))).contains("speed=")
         );

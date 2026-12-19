@@ -263,7 +263,7 @@ mod tests {
             ),
             (
                 "strike",
-                json!({"arm": "right", "pos": [0.17, -0.10, 0.04], "dir": [1.0, 0.0, 0.0], "speed": 1.5}),
+                json!({"arm": "right", "pos": [0.17, -0.10, 0.04], "dir": [1.0, 0.0, 0.0], "speed": 1.05}),
             ),
             (
                 "sweep",
@@ -302,7 +302,7 @@ mod tests {
         assert!(matches!(
             G1Bimanual.parse_call(
                 "strike",
-                json!({"arm": "right", "pos": [0.17, -0.10, 0.035], "dir": [1.0, 0.0, 0.0], "speed": 0.85})
+                json!({"arm": "right", "pos": [0.17, -0.10, 0.035], "dir": [1.0, 0.0, 0.0], "speed": 0.75})
             ),
             Ok(ToolCall::Motion(Call::Strike { .. }))
         ));
@@ -556,7 +556,18 @@ mod tests {
                 arm: Arm::Left,
                 pos: [0.14, 0.08, 0.04],
                 dir: [1.0, 0.0, 0.0],
-                speed: Some(1.3),
+                speed: Some(1.05),
+            },
+            "speed=",
+        )
+        .await;
+        refuse(
+            Call::Sweep {
+                arm: Arm::Left,
+                from: [0.14, 0.18],
+                to: [0.14, 0.0],
+                z: 0.055,
+                speed: Some(1.2),
             },
             "speed=",
         )

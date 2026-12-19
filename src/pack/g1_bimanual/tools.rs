@@ -341,7 +341,7 @@ pub fn tools() -> Value {
         "description": "[x, y] in metres"});
     let dir = json!({"type": "array", "items": {"type": "number"}, "minItems": 3, "maxItems": 3,
         "description": "Non-zero strike direction [dx, dy, dz] in the bench frame"});
-    let speed = json!({"type": "number", "description": "Impact/sweep speed in [0.05, 1.2] m/s"});
+    let speed = json!({"type": "number", "description": "Impact/sweep speed in [0.05, 1.0] m/s"});
     let via_z = json!({"type": "number", "description": "Travel height of the held object's centre (of the TCP when the hand is empty) [m]. Default: its current height."});
     json!([
         tool(
@@ -388,13 +388,13 @@ pub fn tools() -> Value {
         ),
         tool(
             "strike",
-            "START a deliberate strike with one empty arm: moves to a windup point behind pos along -dir, thrusts through pos at speed (default 0.85 m/s, range [0.05, 1.2]) with contact_ok=true, and retreats. Refused if the hand holds something, dir is zero, speed is out of range, or any step leaves that arm's workspace.",
+            "START a deliberate strike with one empty arm: moves to a windup point behind pos along -dir, thrusts through pos at speed (default 0.75 m/s, range [0.05, 1.0]) with contact_ok=true, and retreats. Refused if the hand holds something, dir is zero, speed is out of range, or any step leaves that arm's workspace.",
             json!({"arm": arm, "pos": pos, "dir": dir, "speed": speed}),
             json!(["arm", "pos", "dir"])
         ),
         tool(
             "sweep",
-            "START a horizontal sweep with one empty arm: moves above from, descends to z, sweeps to to at speed (default 0.80 m/s, range [0.05, 1.2]) with contact_ok=true, and retreats upward. Refused if the hand holds something, from equals to, speed is out of range, or any step leaves that arm's workspace.",
+            "START a horizontal sweep with one empty arm: moves above from, descends to z, sweeps to to at speed (default 0.75 m/s, range [0.05, 1.0]) with contact_ok=true, and retreats upward. Refused if the hand holds something, from equals to, speed is out of range, or any step leaves that arm's workspace.",
             json!({"arm": arm, "from": xy, "to": xy, "z": {"type": "number", "description": "Sweep TCP height [m]"}, "speed": speed}),
             json!(["arm", "from", "to", "z"])
         ),

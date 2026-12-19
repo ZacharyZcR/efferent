@@ -415,7 +415,7 @@ impl Driver for FakeG1 {
                     None | Some(Value::Null) => SPEED,
                     Some(v) => v
                         .as_f64()
-                        .filter(|s| s.is_finite() && (0.05..=1.2).contains(s))
+                        .filter(|s| s.is_finite() && (0.05..=1.0).contains(s))
                         .ok_or_else(|| Error::new(format!("driver: bad speed {v}")))?,
                 };
                 if let Some(c) = args.get("contact_ok")
