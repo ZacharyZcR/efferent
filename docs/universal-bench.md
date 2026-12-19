@@ -208,3 +208,17 @@ All seven tasks require `min_arms=2`. Only the first two require `drawer=true`. 
 | `u8_5_bimanual_breach_apple` | Use the left hand to collapse at least three of `brick_0_0`, `brick_0_1`, `brick_1_0`, `brick_1_1` at `breach_zone`. Strike `red_apple` with the right hand and protect `green_apple`. |
 | `u8_6_bimanual_guarded_glass` | Collapse both stacked bricks `brick_0_0` and `brick_1_0` at `breach_zone` on the left. Strike `red_apple` on the right and protect the fragile cylinder `cup_glass`. |
 | `u8_7_bimanual_long_bar_move` | Carry or slide the 0.12 kg box `long_bar` of size `[0.04, 0.22, 0.04]` spanning the two workspaces. It must rest in `target_bar_zone` with both hands clear. |
+
+## Compare runs offline
+
+```sh
+python3 tools/compare_universal.py run-a run-b/summary.json
+python3 tools/compare_universal.py run-a run-b --format json --out comparison.json
+```
+
+Pass run directories or summary files in column order. Markdown is the default.
+Read each rate against its own `scored` count. In the eight-family matrix,
+`skip(N)` means zero scored and N unsupported trials. Coverage can differ even
+when totals match. For a like-for-like comparison, keep `trials.jsonl` or the
+individual `*.verdict.json` files beside every summary. The common rate uses
+only task ID and repetition pairs scored in every run.

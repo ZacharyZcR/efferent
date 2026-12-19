@@ -102,7 +102,8 @@ class Arm(tabletop.Arm):
                 if body[b] in flexiv_scene.FINGERS:
                     self.finger[g] = flexiv_scene.FINGERS.index(body[b])
         self.palm = m.geom("palm").id
-        self.static = {g for g in range(m.ngeom) if m.geom_bodyid[g] in (0, m.body("base").id)}
+        base_id = m.body("link1").parentid[0]
+        self.static = {g for g in range(m.ngeom) if m.geom_bodyid[g] in (0, base_id)}
 
     def clear(self, command):
         """After fk: the TCP above the box floor, no arm or hand geom touching the bench or the

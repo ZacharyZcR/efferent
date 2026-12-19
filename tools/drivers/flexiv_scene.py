@@ -125,16 +125,20 @@ def mjcf(scene, root=None):
     for geom in world.find("worldbody").iter("geom"):
         if geom.get("pos") == "-.10 0 .0006":  # the bench's base plate
             geom.set("pos", f"{BASE_POS[0]} 0 .0006")
-    for a, b in (("world", "base"), ("left_finger", "right_finger"), ("link7", "left_finger"),
+    ids = {o["id"] for o in scene["objects"]} if scene else {"box"}
+    # f2_tower owns "base". A colon keeps the robot body outside the scene ID namespace.
+    base = "flexiv:base" if "base" in ids else "base"
+    arm = arm_xml(root)
+    arm.find("worldbody/body[@name='base']").set("name", base)
+    for a, b in (("world", base), ("left_finger", "right_finger"), ("link7", "left_finger"),
                  ("link7", "right_finger")):
         ET.SubElement(contact, "exclude", body1=a, body2=b)
     for name, cam in bench.CAMERAS.items():
         ET.SubElement(world.find("worldbody"), "camera", name=name, pos=numbers(cam["eye"]),
                       xyaxes=bench.lookat(cam["eye"], cam["target"]), fovy=str(cam["fovy"]))
-    bench.merge(world, arm_xml(root))
+    bench.merge(world, arm)
     xml = scenes.mjcf(ET.tostring(world, encoding="unicode"), scene)
     out = ET.fromstring(xml)
-    ids = {o["id"] for o in scene["objects"]} if scene else {"box"}
     bench.dress_objects(out, ids)
     if scene and scene["fixtures"] == [scenes.SLIDER]:
         bench.dress_slider(out)

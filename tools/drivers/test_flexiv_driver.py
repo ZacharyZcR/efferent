@@ -177,6 +177,17 @@ class LiveTest(unittest.TestCase):
     def arm(self, scene=None, log=None):
         return fd.Arm(self.mj, flexiv_scene.load_scene(scene) if scene else None, log)
 
+    def test_tower_stays_stacked_at_rest(self):
+        arm = self.arm("f2_tower")
+        self.assertIn(arm.model.geom("base_0").id, arm.static)
+        self.assertNotIn(arm.model.geom("base").id, arm.static)
+        blocks = [arm.data.body(name) for name in ("base", "mid", "top")]
+        start = [body.xpos.copy() for body in blocks]
+        while arm.data.time < 1.0:
+            arm.step(None)
+        for body, pos in zip(blocks, start):
+            self.assertLess(math.dist(body.xpos, pos), 0.002)
+
     def run_goal(self, arm, command, args, limit=8.0):
         arm.start(command, tabletop.parse(command, args))
         goal, t0 = {"status": "executing"}, arm.data.time

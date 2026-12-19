@@ -1,0 +1,99 @@
+"""Offline comparison checks using synthetic evaluator output."""
+
+import io
+import json
+import tempfile
+import unittest
+from contextlib import redirect_stderr, redirect_stdout
+from pathlib import Path
+
+from tools import compare_universal as compare
+
+
+class CompareTest(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+
+    def fixture(self, name, model="a", arms=1, skip=None, **changes):
+        path = self.root / name
+        path.mkdir()
+        families = dict(precision=dict(scored=2, passed=1, skipped_unsupported=0, infra=2))
+        skipped = []
+        if skip:
+            skipped.append(dict(id=skip, rep=0, status="skipped_unsupported"))
+            families["articulated_bimanual"] = dict(scored=0, passed=0, skipped_unsupported=1, infra=0)
+        elif arms == 2:
+            families["articulated_bimanual"] = dict(scored=1, passed=0, skipped_unsupported=0, infra=0)
+        scored = 3 if arms == 2 and not skip else 2
+        data = dict(suite="universal-v0-dev", provider="local", model=model, robot=f"sim-{arms}",
+                    arms=arms, planned=scored + 2 + len(skipped), scored=scored, passed=1,
+                    skipped_unsupported=len(skipped), skipped_tasks=skipped, families=families,
+                    infra=2, first_try=0, after_recover=1, retried_after_abort=0, hard_violations=1)
+        (path / "summary.json").write_text(json.dumps(data | changes))
+        return path
+
+    def test_same_robot_markdown(self):
+        a, b = self.fixture("one"), self.fixture("two", model="b")
+        with redirect_stdout(io.StringIO()) as out:
+            compare.main([str(a), str(b / "summary.json")])
+        md = out.getvalue()
+        for label in (*compare.COUNTS, *compare.LABELS, "arms", "1/2 (50.00%)", "b | local | sim-1"):
+            self.assertIn(label, md)
+        for i in range(1, 9):
+            self.assertIn(f"Family {i} ·", md)
+        self.assertNotIn("Coverage differs", md)
+        self.assertIn("unavailable", md)
+
+    def test_different_arms(self):
+        report = compare.compare([self.fixture("one", skip="x"), self.fixture("two", arms=2)])
+        md = compare.markdown(report)
+        self.assertIn("own scored denominator", md)
+        self.assertIn("common scored intersection", md)
+        self.assertIn("Family 8 · articulated_bimanual | skip(1) | 0/1", md)
+
+    def test_different_denominators_without_skips(self):
+        report = compare.compare([self.fixture("one"), self.fixture("two", arms=2)])
+        self.assertIn("Coverage differs", report["warnings"][0])
+
+    def test_equal_totals_different_skips(self):
+        report = compare.compare([self.fixture("one", skip="x"), self.fixture("two", skip="y")])
+        self.assertIn("Coverage differs", report["warnings"][0])
+
+    def test_intersection_json(self):
+        a, b = self.fixture("one"), self.fixture("two")
+        rows = [dict(id="x", rep=0, verdict=dict(status="pass")),
+                dict(id="x", rep=1, verdict=dict(status="fail")),
+                dict(id="y", rep=0, verdict=dict(status="missing")),
+                dict(id="z", rep=0, infra="timeout")]
+        (a / "trials.jsonl").write_text("\n".join(map(json.dumps, rows)))
+        rows[0]["id"] = "y"
+        rows[1]["rep"] = 0
+        rows[2]["rep"] = 1
+        for i, row in enumerate(rows):
+            (b / f"{i}.verdict.json").write_text(json.dumps(row))
+        output = self.root / "report.json"
+        compare.main([str(a), str(b), "--format", "json", "--out", str(output)])
+        report = json.loads(output.read_text())
+        self.assertEqual([r["common"] for r in report["runs"]],
+                         [dict(scored=1, passed=1, percent=100), dict(scored=1, passed=0, percent=0)])
+        self.assertIn("Coverage differs", report["warnings"][0])
+
+    def test_empty_intersection(self):
+        paths = [self.fixture(name) for name in ("one", "two")]
+        for path in paths:
+            rows = [dict(id=path.name, rep=i, verdict=dict(status=s))
+                    for i, s in enumerate(("pass", "fail"))]
+            (path / "trials.jsonl").write_text("\n".join(map(json.dumps, rows)))
+        self.assertIn("0/0 (n/a)", compare.markdown(compare.compare(paths)))
+
+    def test_invalid_input(self):
+        broken = self.root / "broken.json"
+        broken.write_text("{")
+        for path in (broken, self.fixture("wrong", suite="other"), self.fixture("invalid", scored=-1)):
+            with self.subTest(path=path), redirect_stderr(io.StringIO()) as err:
+                with self.assertRaises(SystemExit) as exc:
+                    compare.main([str(path)])
+                self.assertEqual(exc.exception.code, 2)
+                self.assertIn(str(path), err.getvalue())
