@@ -52,16 +52,18 @@ joints of all arms in the order listed.
 | Preset | Arms (`state.tcp` keys) | `move_j` length | Joints | Grippers | Geometry and limits |
 | --- | --- | --- | --- | --- | --- |
 | `so101` | `arm` | 5 | `shoulder_pan`, `shoulder_lift`, `elbow_flex`, `wrist_flex`, `wrist_roll` | `gripper` | SO-101 URDF (see [References](#references-and-licenses)) |
-| `koch` | `arm` | 5 | same names as `so101` | `gripper` | nominal placeholder |
-| `aloha_bimanual` | `left`, `right` | 12 | `{left,right}_` + `waist`, `shoulder`, `elbow`, `forearm_roll`, `wrist_angle`, `wrist_rotate` | `left_gripper`, `right_gripper` | nominal placeholder |
-| `openarm_7dof` | `arm` | 7 | `joint_1` … `joint_7` | `gripper` | nominal placeholder |
+| `mock_5dof` | `arm` | 5 | same names as `so101` | `gripper` | nominal placeholder |
+| `mock_bimanual` | `left`, `right` | 12 | `{left,right}_` + `waist`, `shoulder`, `elbow`, `forearm_roll`, `wrist_angle`, `wrist_rotate` | `left_gripper`, `right_gripper` | nominal placeholder |
+| `mock_7dof` | `arm` | 7 | `joint_1` … `joint_7` | `gripper` | nominal placeholder |
 
 Only `so101` uses numbers from a published robot model. The other three
 presets use round, made-up link lengths and joint limits so the mock has a
-plausible shape. **They are not models of the Koch, ALOHA (ViperX) or OpenArm
-hardware**, and their joint zero and direction conventions are not taken from
-any vendor. Replace them with the robot's own calibrated model before any
-hardware work. The ALOHA preset omits the mechanically coupled shadow motors.
+plausible shape. **They do not model any real robot**, and their joint zero
+and direction conventions are not taken from any vendor. Motor key names follow
+the LeRobot Koch, ALOHA and OpenArm configurations respectively; the geometry
+is a placeholder. Replace it with the robot's own calibrated model before any
+hardware work. `mock_bimanual` omits ALOHA's mechanically coupled shadow
+motors.
 
 ## Commands and state
 
@@ -90,7 +92,7 @@ hardware work. The ALOHA preset omits the mechanically coupled shadow motors.
   `grippers.<name>.pos` and `tcp.<arm>.pos`, the nominal tool position (m) of
   each arm from forward kinematics. `probe.hold_pos` points at the first arm's
   `tcp.<arm>.pos`, so the conformance drift check covers that arm only. The
-  Python tests also check the second ALOHA arm.
+  Python tests also check the second `mock_bimanual` arm.
 - LeRobot robots report positions only. `joints.vel` is a position difference
   over at least 10 ms.
 - Only one goal runs at a time. Starts are refused while a goal is active or
@@ -199,5 +201,6 @@ robot, with an emergency stop in reach and reduced speed:
 - The adapter methods and `"<motor>.pos"` keys follow
   [huggingface/lerobot](https://github.com/huggingface/lerobot) (Apache-2.0).
   No LeRobot code is included or imported.
-- Koch, ALOHA and OpenArm presets reuse only motor naming conventions. Their
-  geometry and limits are placeholders, not taken from any vendor model.
+- `mock_5dof`, `mock_bimanual` and `mock_7dof` reuse only the motor key names
+  of the LeRobot Koch, ALOHA and OpenArm configurations. Their geometry and
+  limits are placeholders, not taken from any vendor model.

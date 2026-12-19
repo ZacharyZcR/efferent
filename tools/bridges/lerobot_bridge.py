@@ -59,7 +59,7 @@ SO101 = Arm(
 )
 
 # The remaining presets use nominal placeholder geometry and limits for the mock.
-KOCH = Arm(
+MOCK_5DOF = Arm(
     "arm",
     SO101.joints,
     ((-1.57, 1.57), (-1.57, 1.57), (-1.57, 1.57), (-1.57, 1.57), (-2.6, 2.6)),
@@ -76,7 +76,7 @@ KOCH = Arm(
 )
 
 
-def viperx(side, x, yaw):
+def mock_6dof(side, x, yaw):
     names = ("waist", "shoulder", "elbow", "forearm_roll", "wrist_angle", "wrist_rotate")
     return Arm(
         side,
@@ -96,7 +96,7 @@ def viperx(side, x, yaw):
     )
 
 
-OPENARM = Arm(
+MOCK_7DOF = Arm(
     "arm",
     tuple(f"joint_{i}" for i in range(1, 8)),
     ((-1.4, 1.4), (-1.5, 1.5), (-2.8, 2.8), (-0.1, 2.4), (-2.8, 2.8), (-1.5, 1.5), (-2.8, 2.8)),
@@ -116,9 +116,9 @@ OPENARM = Arm(
 
 PRESETS = {
     "so101": (SO101,),
-    "koch": (KOCH,),
-    "aloha_bimanual": (viperx("left", -0.469, 0), viperx("right", 0.469, math.pi)),
-    "openarm_7dof": (OPENARM,),
+    "mock_5dof": (MOCK_5DOF,),
+    "mock_bimanual": (mock_6dof("left", -0.469, 0), mock_6dof("right", 0.469, math.pi)),
+    "mock_7dof": (MOCK_7DOF,),
 }
 
 

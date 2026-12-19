@@ -60,14 +60,14 @@ async fn so101_preset_passes_the_driver_suite() {
 }
 
 #[tokio::test]
-async fn openarm_7dof_preset_passes_the_driver_suite() {
-    passes_the_driver_suite("openarm_7dof").await;
+async fn mock_7dof_preset_passes_the_driver_suite() {
+    passes_the_driver_suite("mock_7dof").await;
 }
 
 #[tokio::test]
-async fn aloha_bimanual_preset_passes_cli_including_deadman() {
+async fn mock_bimanual_preset_passes_cli_including_deadman() {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_efferent"));
-    let driver = format!("{BRIDGE} --preset aloha_bimanual");
+    let driver = format!("{BRIDGE} --preset mock_bimanual");
     cmd.args(["conformance", "--driver-cmd", &driver, "--json"])
         .kill_on_drop(true);
     let out = tokio::time::timeout(Duration::from_secs(15), cmd.output())

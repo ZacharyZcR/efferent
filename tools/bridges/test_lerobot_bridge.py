@@ -59,9 +59,9 @@ class BridgeTest(unittest.TestCase):
     def test_every_preset_declares_simulation_and_runs_its_probe(self):
         for preset, joints, arms in (
             ("so101", 5, ["arm"]),
-            ("koch", 5, ["arm"]),
-            ("aloha_bimanual", 12, ["left", "right"]),
-            ("openarm_7dof", 7, ["arm"]),
+            ("mock_5dof", 5, ["arm"]),
+            ("mock_bimanual", 12, ["left", "right"]),
+            ("mock_7dof", 7, ["arm"]),
         ):
             with self.subTest(preset):
                 self.configure(preset)
@@ -140,7 +140,7 @@ class BridgeTest(unittest.TestCase):
                 self.assertTrue(self.bridge.still())
 
     def test_streamed_trapezoid_respects_speed_and_acceleration(self):
-        self.configure("openarm_7dof", "--joint-speed", "0.4", "--joint-accel", "1.0")
+        self.configure("mock_7dof", "--joint-speed", "0.4", "--joint-accel", "1.0")
         q = [0.6, -0.3, 0.45, 0.2, -0.15, 0.3, 0.1]
         gid = self.move(q)
         dt, goals, path, servo = 0.01, [self.robot.goal[:7]], [], 0.0
@@ -162,7 +162,7 @@ class BridgeTest(unittest.TestCase):
             self.assertLess(max(fractions) - min(fractions), 0.06)
 
     def test_cancel_confirms_a_held_stop_without_drift(self):
-        for preset in ("so101", "aloha_bimanual"):
+        for preset in ("so101", "mock_bimanual"):
             with self.subTest(preset):
                 self.configure(preset)
                 gid = self.move()
@@ -206,7 +206,7 @@ class BridgeTest(unittest.TestCase):
         self.assertEqual(self.request("cancel", goal_id=grip)["status"], "canceled")
 
     def test_bimanual_grip_names_one_gripper_and_reports_holding(self):
-        self.configure("aloha_bimanual")
+        self.configure("mock_bimanual")
         gid = self.start("grip", action="open")["goal_id"]
         self.advance(4.5)
         reply = self.request("goal", goal_id=gid)
