@@ -474,8 +474,10 @@ pub fn move_to(arm: Arm, pos: [f64; 3], yaw: Option<f64>) -> Result<Plan, Error>
     )
 }
 
-/// Strike a target at `pos` along `dir` with an empty hand: wind up behind `pos`, thrust through it
-/// at `speed` (default [`DEFAULT_STRIKE_SPEED`]) with `contact_ok: true`, and retreat to the windup point.
+/// Strike a target at `pos` along `dir` with an empty hand: close the gripper if open (so the parallel
+/// fingers form a compact impact surface instead of straddling small targets), wind up behind `pos`,
+/// thrust through it at `speed` (default [`DEFAULT_STRIKE_SPEED`]) with `contact_ok: true`, and retreat
+/// to the windup point.
 pub fn strike(
     hand: &Hand,
     pos: [f64; 3],
@@ -499,11 +501,15 @@ pub fn strike(
         pos[2] + unit[2] * STRIKE_FOLLOW_M,
     ];
     let arm = hand.arm;
-    let steps = vec![
+    let mut steps = Vec::new();
+    if hand.open {
+        steps.push(grip("close", arm, true));
+    }
+    steps.extend([
         move_ee(kind, "windup", arm, windup, Turn::Yaw(0.0))?,
         move_ee_with(kind, "strike", arm, impact, Turn::Keep, Some(speed), true)?,
         move_ee(kind, "retreat", arm, windup, Turn::Keep)?,
-    ];
+    ]);
     Plan::new(
         kind,
         steps,
@@ -511,9 +517,9 @@ pub fn strike(
     )
 }
 
-/// Sweep across the bench from `from` to `to` at height `z` with an empty hand: move above `from`,
-/// descend to `z`, sweep horizontally to `to` at `speed` (default [`DEFAULT_SWEEP_SPEED`]) with
-/// `contact_ok: true`, and retreat upward.
+/// Sweep across the bench from `from` to `to` at height `z` with an empty hand: close the gripper if open,
+/// move above `from`, descend to `z`, sweep horizontally to `to` at `speed` (default
+/// [`DEFAULT_SWEEP_SPEED`]) with `contact_ok: true`, and retreat upward.
 pub fn sweep(
     hand: &Hand,
     from: [f64; 2],
@@ -536,7 +542,11 @@ pub fn sweep(
     }
     let arm = hand.arm;
     let clear_z = z + SWEEP_CLEAR_M;
-    let steps = vec![
+    let mut steps = Vec::new();
+    if hand.open {
+        steps.push(grip("close", arm, true));
+    }
+    steps.extend([
         move_ee(
             kind,
             "above",
@@ -555,7 +565,7 @@ pub fn sweep(
             true,
         )?,
         move_ee(kind, "retreat", arm, [to[0], to[1], clear_z], Turn::Keep)?,
-    ];
+    ]);
     Plan::new(
         kind,
         steps,
@@ -884,22 +894,32 @@ mod tests {
         let right = hand(Arm::Right, [0.14, -0.18, 0.14]);
         let plan = strike(&right, [0.17, -0.10, 0.035], [2.0, 0.0, 0.0], None).unwrap();
         let phases: Vec<_> = plan.steps().iter().map(|s| s.phase).collect();
-        assert_eq!(phases, ["windup", "strike", "retreat"]);
+        assert_eq!(phases, ["close", "windup", "strike", "retreat"]);
         let c = calls(&plan);
         assert_eq!(
-            c[0].1,
-            json!({"arm": "right", "pos": [0.11, -0.1, 0.035], "yaw": 0.0})
+            c[0],
+            ("grip".into(), json!({"arm": "right", "action": "close"}))
         );
         assert_eq!(
             c[1].1,
+            json!({"arm": "right", "pos": [0.11, -0.1, 0.035], "yaw": 0.0})
+        );
+        assert_eq!(
+            c[2].1,
             json!({"arm": "right", "pos": [0.21, -0.1, 0.035], "speed": 0.75, "contact_ok": true})
         );
-        assert_eq!(c[2].1, json!({"arm": "right", "pos": [0.11, -0.1, 0.035]}));
-        assert!(c[0].1.get("contact_ok").is_none());
-        assert!(c[2].1.get("contact_ok").is_none());
+        assert_eq!(c[3].1, json!({"arm": "right", "pos": [0.11, -0.1, 0.035]}));
+        assert!(c[1].1.get("contact_ok").is_none());
+        assert!(c[3].1.get("contact_ok").is_none());
 
-        // Custom speed at upper boundary 1.0 m/s
-        let plan = strike(&right, [0.17, -0.10, 0.035], [1.0, 0.0, 0.0], Some(1.0)).unwrap();
+        // Already closed hand skips the close step; custom speed at upper boundary 1.0 m/s
+        let closed = Hand {
+            open: false,
+            ..right.clone()
+        };
+        let plan = strike(&closed, [0.17, -0.10, 0.035], [1.0, 0.0, 0.0], Some(1.0)).unwrap();
+        let phases: Vec<_> = plan.steps().iter().map(|s| s.phase).collect();
+        assert_eq!(phases, ["windup", "strike", "retreat"]);
         assert_eq!(calls(&plan)[1].1["speed"], json!(1.0));
 
         // Refusals: speed out of range (> 1.0 or < 0.05), zero dir, workspace violation (target/windup/follow), holding
@@ -955,20 +975,33 @@ mod tests {
     #[test]
     fn sweep_plans_above_descend_contact_and_retreat_and_refuses_bad_args() {
         let left = hand(Arm::Left, [0.14, 0.18, 0.14]);
-        let plan = sweep(&left, [0.14, 0.19], [0.14, 0.00], 0.055, None).unwrap();
+        let plan = sweep(&left, [0.08, 0.085], [0.24, 0.085], 0.085, None).unwrap();
         let phases: Vec<_> = plan.steps().iter().map(|s| s.phase).collect();
-        assert_eq!(phases, ["above", "descend", "sweep", "retreat"]);
+        assert_eq!(phases, ["close", "above", "descend", "sweep", "retreat"]);
         let c = calls(&plan);
         assert_eq!(
-            c[0].1,
-            json!({"arm": "left", "pos": [0.14, 0.19, 0.115], "yaw": 0.0})
+            c[0],
+            ("grip".into(), json!({"arm": "left", "action": "close"}))
         );
-        assert_eq!(c[1].1, json!({"arm": "left", "pos": [0.14, 0.19, 0.055]}));
         assert_eq!(
-            c[2].1,
-            json!({"arm": "left", "pos": [0.14, 0.0, 0.055], "speed": 0.75, "contact_ok": true})
+            c[1].1,
+            json!({"arm": "left", "pos": [0.08, 0.085, 0.145], "yaw": 0.0})
         );
-        assert_eq!(c[3].1, json!({"arm": "left", "pos": [0.14, 0.0, 0.115]}));
+        assert_eq!(c[2].1, json!({"arm": "left", "pos": [0.08, 0.085, 0.085]}));
+        assert_eq!(
+            c[3].1,
+            json!({"arm": "left", "pos": [0.24, 0.085, 0.085], "speed": 0.75, "contact_ok": true})
+        );
+        assert_eq!(c[4].1, json!({"arm": "left", "pos": [0.24, 0.085, 0.145]}));
+
+        let closed = Hand {
+            open: false,
+            ..left.clone()
+        };
+        let plan = sweep(&closed, [0.08, 0.085], [0.24, 0.085], 0.085, Some(0.6)).unwrap();
+        let phases: Vec<_> = plan.steps().iter().map(|s| s.phase).collect();
+        assert_eq!(phases, ["above", "descend", "sweep", "retreat"]);
+        assert_eq!(calls(&plan)[2].1["speed"], json!(0.6));
 
         // Refusals: speed (> 1.0 or < 0.05), identical endpoints, arm workspace, ceiling clearance, holding
         assert!(

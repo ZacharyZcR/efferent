@@ -69,7 +69,7 @@ pub enum Call {
 }
 
 /// `resume` on the G1, for the core-owned schema.
-pub const RESUME: &str = "START resuming the just-interrupted motion from the step it was stopped on, to the same absolute targets. Only a motion with no gripper action left in it can resume: carry, move_to, strike, sweep and home always, pick only during its final raise, place, handover and open_drawer only once their last gripper action is done. Valid only when the person asks to continue and no other motion or unrelated speech happened since.";
+pub const RESUME: &str = "START resuming the just-interrupted motion from the step it was stopped on, to the same absolute targets. Only a motion with no gripper action left in it can resume: carry, move_to and home always, pick only during its final raise, strike and sweep once any initial gripper close is done, and place, handover and open_drawer only once their last gripper action is done. Valid only when the person asks to continue and no other motion or unrelated speech happened since.";
 /// `hold` on the G1, for the core-owned schema.
 pub const HOLD: &str = "Stop the current motion; both arms decelerate and hold where they are. Both grippers keep what they hold.";
 
@@ -388,13 +388,13 @@ pub fn tools() -> Value {
         ),
         tool(
             "strike",
-            "START a deliberate strike with one empty arm: moves to a windup point behind pos along -dir, thrusts through pos at speed (default 0.75 m/s, range [0.05, 1.0]) with contact_ok=true, and retreats. Refused if the hand holds something, dir is zero, speed is out of range, or any step leaves that arm's workspace.",
+            "START a deliberate strike with one empty arm: closes the gripper if open, moves to a windup point behind pos along -dir, thrusts through pos at speed (default 0.75 m/s, range [0.05, 1.0]) with contact_ok=true, and retreats. Refused if the hand holds something, dir is zero, speed is out of range, or any step leaves that arm's workspace.",
             json!({"arm": arm, "pos": pos, "dir": dir, "speed": speed}),
             json!(["arm", "pos", "dir"])
         ),
         tool(
             "sweep",
-            "START a horizontal sweep with one empty arm: moves above from, descends to z, sweeps to to at speed (default 0.75 m/s, range [0.05, 1.0]) with contact_ok=true, and retreats upward. Refused if the hand holds something, from equals to, speed is out of range, or any step leaves that arm's workspace.",
+            "START a horizontal sweep with one empty arm: closes the gripper if open, moves above from, descends to z, sweeps to to at speed (default 0.75 m/s, range [0.05, 1.0]) with contact_ok=true, and retreats upward. Refused if the hand holds something, from equals to, speed is out of range, or any step leaves that arm's workspace.",
             json!({"arm": arm, "from": xy, "to": xy, "z": {"type": "number", "description": "Sweep TCP height [m]"}, "speed": speed}),
             json!(["arm", "from", "to", "z"])
         ),

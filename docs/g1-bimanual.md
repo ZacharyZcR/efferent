@@ -44,8 +44,8 @@ which reaches 11 mm below the TCP, stays clear of the table.
 | `handover(from_arm, to_arm, pos)` | Hands the object over in the air with its centre at `pos` (below). | the two arms are the same; the giving hand holds nothing or holds the object from the side; the receiving hand is not empty; the object is shorter than 46 mm; any target leaves either workspace |
 | `move_to(arm, pos, yaw)` | One straight TCP move. The hand keeps its orientation unless `yaw` is given. | the target leaves the workspace; `yaw` is outside `[-π, π]` |
 | `open_drawer(arm)` | Moves above the hinged drawer's handle, descends, grasps, pulls along the hinge's arc in two steps to 0.55 rad while turning the hand with the drawer, releases, and rises. | the scene has no hinged drawer; the drawer is already open; the hand holds something; the handle is outside that arm's workspace |
-| `strike(arm, pos, dir, speed?)` | Moves to a windup point 60 mm behind `pos` along `-dir`, thrusts 40 mm past `pos` at `speed` (default `0.75` m/s, range `[0.05, 1.0]`) with `contact_ok: true`, and retreats to the windup point. | the hand holds something; `dir` is zero or non-finite; `speed` is outside `[0.05, 1.0]` m/s; the target, windup or follow-through point leaves that arm's workspace |
-| `sweep(arm, from, to, z, speed?)` | Moves 60 mm above `from`, descends to `z`, sweeps horizontally to `to` at `speed` (default `0.75` m/s, range `[0.05, 1.0]`) with `contact_ok: true`, and retreats 60 mm upward. | the hand holds something; `from` equals `to`; `speed` is outside `[0.05, 1.0]` m/s; any approach, sweep or retreat point leaves that arm's workspace |
+| `strike(arm, pos, dir, speed?)` | Closes the gripper if open, moves to a windup point 60 mm behind `pos` along `-dir`, thrusts 40 mm past `pos` at `speed` (default `0.75` m/s, range `[0.05, 1.0]`) with `contact_ok: true`, and retreats to the windup point. | the hand holds something; `dir` is zero or non-finite; `speed` is outside `[0.05, 1.0]` m/s; the target, windup or follow-through point leaves that arm's workspace |
+| `sweep(arm, from, to, z, speed?)` | Closes the gripper if open, moves 60 mm above `from`, descends to `z`, sweeps horizontally to `to` at `speed` (default `0.75` m/s, range `[0.05, 1.0]`) with `contact_ok: true`, and retreats 60 mm upward. | the hand holds something; `from` equals `to`; `speed` is outside `[0.05, 1.0]` m/s; any approach, sweep or retreat point leaves that arm's workspace |
 | `home(arm)` | Brings the arm back to its rest pose with the gripper pointing down. | the hand holds something |
 
 `carry`, `place` and `handover` plan through each hand's measured offset
@@ -103,18 +103,20 @@ Both primitives validate every step against the chosen arm's workspace and
 are refused with zero driver motion (never silently clamped):
 
 - `strike(arm, pos, dir, speed?)`:
-  1. `windup`: straight-line `move_ee` 60 mm behind `pos` along `-dir` (gripper pointing down).
-  2. `strike`: straight-line `move_ee` 40 mm past `pos` along `+dir` with `speed` (default `0.75` m/s) and `contact_ok: true`.
-  3. `retreat`: straight-line `move_ee` back to the windup point.
+  1. `close` (if open): closes the parallel fingers so small targets cannot pass between them.
+  2. `windup`: straight-line `move_ee` 60 mm behind `pos` along `-dir` (gripper pointing down).
+  3. `strike`: straight-line `move_ee` 40 mm past `pos` along `+dir` with `speed` (default `0.75` m/s) and `contact_ok: true`.
+  4. `retreat`: straight-line `move_ee` back to the windup point.
 - `sweep(arm, from, to, z, speed?)`:
-  1. `above`: straight-line `move_ee` to `[from[0], from[1], z + 0.06]` (gripper pointing down).
-  2. `descend`: straight-line `move_ee` to `[from[0], from[1], z]`.
-  3. `sweep`: straight-line `move_ee` to `[to[0], to[1], z]` with `speed` (default `0.75` m/s) and `contact_ok: true`.
-  4. `retreat`: straight-line `move_ee` to `[to[0], to[1], z + 0.06]`.
+  1. `close` (if open): closes the parallel fingers into a compact sweeping surface.
+  2. `above`: straight-line `move_ee` to `[from[0], from[1], z + 0.06]` (gripper pointing down).
+  3. `descend`: straight-line `move_ee` to `[from[0], from[1], z]`.
+  4. `sweep`: straight-line `move_ee` to `[to[0], to[1], z]` with `speed` (default `0.75` m/s) and `contact_ok: true`.
+  5. `retreat`: straight-line `move_ee` to `[to[0], to[1], z + 0.06]`.
 
-Because every step is a single `move_ee` goal with no gripper steps, `hold` /
-cancel interrupts both arms at any phase and stops them cleanly, and an
-interrupted `strike` or `sweep` can be resumed if requested.
+Each step is a single driver goal, so `hold` / cancel interrupts both arms at
+any phase and stops them cleanly; once any initial `close` step finishes, the
+remaining `move_ee` steps can be resumed if requested.
 
 ### `k6_bimanual_breach`
 

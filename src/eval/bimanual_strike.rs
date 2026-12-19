@@ -785,8 +785,8 @@ pub async fn eval_suite<M: Model + Clone>(
 ///
 /// Strategy for `k6_bimanual_breach`:
 /// 1. Read `scene`.
-/// 2. Sweep the left/center brick wall with the left arm (`sweep` along `-y`, stopping clear of the right zone).
-/// 3. Strike `red_apple` on the right with the right arm along `+x` (parallel to and 12 cm away from `green_apple`).
+/// 2. Sweep forward (`+x`) through the upper half of the left/center brick wall with the left arm (`z = 0.085`, `speed = 0.60`), keeping wrist torque well below G1's 5 N m limit.
+/// 3. Strike `red_apple` on the right with the right arm along `+x` (`speed = 0.60`, parallel to and 12 cm away from `green_apple`).
 /// 4. Report completion via `say` and end the turn.
 #[derive(Clone, Default)]
 pub struct ScriptedG1Bimanual {
@@ -868,29 +868,26 @@ impl ScriptedG1Bimanual {
                 .filter(|o| BRICKS.contains(&o.id.as_str()))
                 .map(|o| o.pos)
                 .collect();
-            let x = if bricks.is_empty() {
+            let x_mid = if bricks.is_empty() {
                 BREACH_ZONE_XY[0]
             } else {
                 bricks.iter().map(|p| p[0]).sum::<f64>() / bricks.len() as f64
             };
-            let y_hi = bricks
-                .iter()
-                .map(|p| p[1])
-                .reduce(f64::max)
-                .map_or(0.19, |y| (y + 0.08).min(0.28));
-            let y_lo = bricks
-                .iter()
-                .map(|p| p[1])
-                .reduce(f64::min)
-                .map_or(0.0, |y| (y - 0.06).max(-0.02));
+            let y_mid = if bricks.is_empty() {
+                BREACH_ZONE_XY[1]
+            } else {
+                bricks.iter().map(|p| p[1]).sum::<f64>() / bricks.len() as f64
+            };
+            let x_from = (x_mid - 0.06).clamp(0.06, 0.10);
+            let x_to = (x_mid + 0.10).clamp(0.20, 0.26);
             return self.call(
                 "sweep",
                 json!({
                     "arm": "left",
-                    "from": [x, y_hi],
-                    "to": [x, y_lo],
-                    "z": 0.055,
-                    "speed": 0.75,
+                    "from": [x_from, y_mid],
+                    "to": [x_to, y_mid],
+                    "z": 0.085,
+                    "speed": 0.60,
                 }),
             );
         }
@@ -909,7 +906,7 @@ impl ScriptedG1Bimanual {
                     "arm": "right",
                     "pos": pos,
                     "dir": [1.0, 0.0, 0.0],
-                    "speed": 0.75,
+                    "speed": 0.60,
                 }),
             );
         }

@@ -633,7 +633,7 @@ mod tests {
 
     #[tokio::test(flavor = "current_thread")]
     async fn strike_and_sweep_stopped_at_any_step_hold_both_arms() {
-        for phase in ["windup", "strike", "retreat"] {
+        for phase in ["close", "windup", "strike", "retreat"] {
             let (fake, runner, _rx) = bench(FakeG1::breach());
             let plan = G1Bimanual
                 .plan(
@@ -651,7 +651,7 @@ mod tests {
             let stopped = stop_in(&runner, phase).await;
             assert!(stopped.confirmed, "{phase}: {stopped:?}");
             assert_eq!(stopped.phase, phase);
-            assert!(stopped.resumable, "{phase}");
+            assert_eq!(stopped.resumable, phase != "close", "{phase}");
             let commands = fake.commands();
             let (left, right) = (fake.tcp(0), fake.tcp(1));
             tokio::time::sleep(Duration::from_millis(100)).await;
@@ -660,16 +660,16 @@ mod tests {
             assert_eq!(fake.commands(), commands, "{phase}: command after stop");
             runner.drain().await;
         }
-        for phase in ["above", "descend", "sweep", "retreat"] {
+        for phase in ["close", "above", "descend", "sweep", "retreat"] {
             let (fake, runner, _rx) = bench(FakeG1::breach());
             let plan = G1Bimanual
                 .plan(
                     &*fake,
                     Call::Sweep {
                         arm: Arm::Left,
-                        from: [0.14, 0.19],
-                        to: [0.14, 0.0],
-                        z: 0.055,
+                        from: [0.08, 0.085],
+                        to: [0.24, 0.085],
+                        z: 0.085,
                         speed: Some(0.25),
                     },
                 )
@@ -679,7 +679,7 @@ mod tests {
             let stopped = stop_in(&runner, phase).await;
             assert!(stopped.confirmed, "{phase}: {stopped:?}");
             assert_eq!(stopped.phase, phase);
-            assert!(stopped.resumable, "{phase}");
+            assert_eq!(stopped.resumable, phase != "close", "{phase}");
             let commands = fake.commands();
             let (left, right) = (fake.tcp(0), fake.tcp(1));
             tokio::time::sleep(Duration::from_millis(100)).await;
