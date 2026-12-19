@@ -970,6 +970,8 @@ class G1Robot:
                     "range": f["range"],
                     "q": float(d.joint(f["id"]).qpos[0]),
                     "handle_pos": d.geom(handle_geom).xpos.tolist(),
+                    # A hinged drawer body's origin is its hinge axis point.
+                    **({"pivot": d.body(f["id"]).xpos.tolist()} if f["kind"] == "hinge_drawer" else {}),
                 }
             )
         return {

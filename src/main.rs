@@ -13,6 +13,7 @@ use efferent::driver::Driver;
 use efferent::log::Log;
 use efferent::model::{Api, Endpoint, Model};
 use efferent::pack::Pack;
+use efferent::pack::g1_bimanual::G1Bimanual;
 use efferent::pack::g1d_drawer::G1dDrawer;
 use efferent::pack::g1d_supermarket::G1dSupermarket;
 use efferent::pack::tabletop::Tabletop;
@@ -95,10 +96,11 @@ struct Common {
     #[arg(long, default_value = "http://127.0.0.1:8090")]
     launcher: String,
     /// Robot and task pack: `g1d` (Unitree G1-D supermarket), `g1d-drawer` (Unitree G1-D
-    /// articulated drawer manipulation), `ur` (single UR e-Series arm, with
-    /// --robot sim or --robot ext and tools/drivers/ur_rtde_driver.py) or `tabletop` (with --robot ext and
-    /// tools/drivers/mujoco_driver.py for the gantry or tools/drivers/franka_mujoco_driver.py for
-    /// the 7-axis Franka arm, see docs/benchmark-v1.md).
+    /// articulated drawer manipulation), `g1-bimanual` (Unitree G1 two-arm pick, handover and drawer, with
+    /// --robot ext and the simulated tools/drivers/g1_mujoco_driver.py, see docs/g1-bimanual.md), `ur`
+    /// (single UR e-Series arm, with --robot sim or --robot ext and tools/drivers/ur_rtde_driver.py) or
+    /// `tabletop` (with --robot ext and tools/drivers/mujoco_driver.py for the gantry or
+    /// tools/drivers/franka_mujoco_driver.py for the 7-axis Franka arm, see docs/benchmark-v1.md).
     #[arg(long, value_enum, default_value_t = PackKind::G1d)]
     pack: PackKind,
     /// JSON scene for --robot sim. Defaults to the selected pack's built-in scene.
@@ -216,6 +218,7 @@ impl Brain {
 enum PackKind {
     G1d,
     G1dDrawer,
+    G1Bimanual,
     Ur,
     Tabletop,
 }
@@ -225,6 +228,7 @@ impl PackKind {
         match self {
             Self::G1d => "g1d",
             Self::G1dDrawer => "g1d-drawer",
+            Self::G1Bimanual => "g1-bimanual",
             Self::Ur => "ur",
             Self::Tabletop => "tabletop",
         }
@@ -337,6 +341,21 @@ fn check_pack_robot(pack: PackKind, robot: RobotKind) -> Result<(), String> {
             "--pack g1d-drawer runs only on --robot sim; no other backend exposes the drawer yet"
                 .into(),
         );
+    }
+    if pack == PackKind::G1Bimanual && robot != RobotKind::Ext {
+        return Err(
+            "--pack g1-bimanual runs only on --robot ext with a simulated driver such as tools/drivers/g1_mujoco_driver.py"
+                .into(),
+        );
+    }
+    Ok(())
+}
+
+/// What the external driver's own `hello` declared, checked against the pack: `g1-bimanual` was validated only
+/// in simulation, so it refuses a driver that does not declare `capabilities.simulated=true`.
+fn check_pack_driver(pack: PackKind, simulated: bool) -> Result<(), String> {
+    if pack == PackKind::G1Bimanual && !simulated {
+        return Err("--pack g1-bimanual is validated only in simulation: the external driver did not declare capabilities.simulated=true".into());
     }
     Ok(())
 }
@@ -489,6 +508,7 @@ async fn run(
         }
         RobotKind::Ext => {
             let r = robot.open_ext().await?;
+            check_pack_driver(pack, r.hello().simulated)?;
             if brain.steers() && !r.hello().simulated {
                 return Err("--listen steer requires an external driver declaring capabilities.simulated=true".into());
             }
@@ -542,6 +562,12 @@ async fn drive<D: Driver>(
         PackKind::G1dDrawer => {
             drive_pack(
                 robot, preflight, G1dDrawer, brain, approver, log, steps, speech, stamp,
+            )
+            .await
+        }
+        PackKind::G1Bimanual => {
+            drive_pack(
+                robot, preflight, G1Bimanual, brain, approver, log, steps, speech, stamp,
             )
             .await
         }
@@ -816,4 +842,49 @@ fn cli_g1d_drawer_accepts_only_sim_and_rejects_other_backends() {
         unreachable!()
     };
     assert!(check_pack_robot(common.pack, common.robot.robot).is_err());
+}
+
+#[test]
+fn cli_g1_bimanual_accepts_only_ext_on_run_and_serve() {
+    for command in ["run", "serve"] {
+        for (robot_args, ok) in [
+            (&["--robot", "ext", "--driver-cmd", "true"][..], true),
+            (&["--robot", "sim"][..], false),
+            (&["--robot", "launcher"][..], false),
+            (&["--robot", "dds"][..], false),
+        ] {
+            let mut args = vec!["efferent", command, "--pack", "g1-bimanual"];
+            args.extend_from_slice(robot_args);
+            let common = match Cli::parse_from(args).command {
+                Command::Run { common, .. } | Command::Serve { common, .. } => common,
+                _ => unreachable!(),
+            };
+            assert!(common.pack == PackKind::G1Bimanual);
+            assert_eq!(common.pack.name(), "g1-bimanual");
+            let res = check_pack_robot(common.pack, common.robot.robot);
+            assert_eq!(res.is_ok(), ok, "{command} {robot_args:?}: {res:?}");
+            if let Err(e) = res {
+                assert!(
+                    e.contains("--pack g1-bimanual runs only on --robot ext"),
+                    "{e}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn g1_bimanual_needs_a_driver_that_declares_simulated() {
+    let e = check_pack_driver(PackKind::G1Bimanual, false).unwrap_err();
+    assert!(e.contains("capabilities.simulated=true"), "{e}");
+    assert!(check_pack_driver(PackKind::G1Bimanual, true).is_ok());
+    // other packs keep their own rules for external drivers
+    for pack in [
+        PackKind::Tabletop,
+        PackKind::Ur,
+        PackKind::G1d,
+        PackKind::G1dDrawer,
+    ] {
+        assert!(check_pack_driver(pack, false).is_ok());
+    }
 }

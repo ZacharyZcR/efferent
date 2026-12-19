@@ -371,6 +371,10 @@ class LiveG1Test(unittest.TestCase):
         log = io.StringIO()
         r = self.robot("drawer_kitchen", log)
         hp = r.data.geom("drawer_handle").xpos.copy()
+        fixture = r.state()["fixtures"][0]
+        self.assertEqual(fixture["kind"], "hinge_drawer")
+        for got, want in zip(fixture["pivot"], (0.252, -0.282, 0.0)):
+            self.assertAlmostEqual(got, want, places=6)
 
         def arc(theta):
             hx, hy = 0.252, -0.282

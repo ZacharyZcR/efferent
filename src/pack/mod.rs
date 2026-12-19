@@ -12,6 +12,7 @@ use crate::driver::{Capabilities, Driver};
 use crate::robot::clip;
 use crate::skill::Plan;
 
+pub mod g1_bimanual;
 pub mod g1d_drawer;
 pub mod g1d_supermarket;
 pub mod tabletop;

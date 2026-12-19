@@ -117,7 +117,8 @@ executes at a time; planning failures return an error without moving.
 `observe("state", {})` returns `time_s`, `scene`, per-arm `left` and `right`
 objects (`tcp`, 9-element `q`/`qd`, `gripper`), full 33-DOF `q`/`qd` (15 lower
 body/waist + 14 arm + 4 finger joints), `objects`, `zones`, and `fixtures`
-(including `kitchen_drawer` hinge angle `q` in radians and `handle_pos`).
+(including `kitchen_drawer` hinge angle `q` in radians, `handle_pos`, and the
+hinge axis point `pivot`).
 
 ## Stops, reflexes, and keep-out coverage
 
