@@ -13,6 +13,7 @@ use efferent::driver::Driver;
 use efferent::log::Log;
 use efferent::model::{Api, Endpoint, Model};
 use efferent::pack::Pack;
+use efferent::pack::g1d_drawer::G1dDrawer;
 use efferent::pack::g1d_supermarket::G1dSupermarket;
 use efferent::pack::tabletop::Tabletop;
 use efferent::pack::ur_arm::UrArm;
@@ -93,7 +94,8 @@ struct Common {
     /// The simulator launcher, on this machine (forward a remote one with ssh -L).
     #[arg(long, default_value = "http://127.0.0.1:8090")]
     launcher: String,
-    /// Robot and task pack: `g1d` (Unitree G1-D supermarket), `ur` (single UR e-Series arm, with
+    /// Robot and task pack: `g1d` (Unitree G1-D supermarket), `g1d-drawer` (Unitree G1-D
+    /// articulated drawer manipulation), `ur` (single UR e-Series arm, with
     /// --robot sim or --robot ext and tools/drivers/ur_rtde_driver.py) or `tabletop` (with --robot ext and
     /// tools/drivers/mujoco_driver.py for the gantry or tools/drivers/franka_mujoco_driver.py for
     /// the 7-axis Franka arm, see docs/benchmark-v1.md).
@@ -213,6 +215,7 @@ impl Brain {
 #[derive(Clone, Copy, PartialEq, ValueEnum)]
 enum PackKind {
     G1d,
+    G1dDrawer,
     Ur,
     Tabletop,
 }
@@ -221,6 +224,7 @@ impl PackKind {
     fn name(self) -> &'static str {
         match self {
             Self::G1d => "g1d",
+            Self::G1dDrawer => "g1d-drawer",
             Self::Ur => "ur",
             Self::Tabletop => "tabletop",
         }
@@ -466,6 +470,7 @@ async fn run(
         RobotKind::Sim => {
             let scene = match sim_scene {
                 Some(path) => SimScene::load(path).map_err(|e| e.to_string())?,
+                None if pack == PackKind::G1dDrawer => SimScene::g1d_drawer(),
                 None if pack == PackKind::Ur => SimScene::ur5e(),
                 None => SimScene::supermarket(),
             };
@@ -520,6 +525,12 @@ async fn drive<D: Driver>(
                 steps,
                 speech,
                 stamp,
+            )
+            .await
+        }
+        PackKind::G1dDrawer => {
+            drive_pack(
+                robot, preflight, G1dDrawer, brain, approver, log, steps, speech, stamp,
             )
             .await
         }
@@ -754,4 +765,14 @@ fn realtime_steer_is_opt_in_on_a_simulator() {
             due: Duration::from_millis(800)
         }
     );
+}
+
+#[test]
+fn cli_accepts_g1d_drawer_pack() {
+    let cli = Cli::parse_from(["efferent", "run", "--pack", "g1d-drawer", "--robot", "sim"]);
+    let Command::Run { common, .. } = cli.command else {
+        unreachable!()
+    };
+    assert!(common.pack == PackKind::G1dDrawer);
+    assert_eq!(common.pack.name(), "g1d-drawer");
 }

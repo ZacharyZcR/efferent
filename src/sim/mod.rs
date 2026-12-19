@@ -22,8 +22,8 @@ use crate::robot::{Arm, GoalState, SceneObject};
 
 mod scene;
 mod ur;
-pub use scene::SimScene;
 use scene::{G1d, Profile};
+pub use scene::{SimDrawer, SimScene};
 
 /// Fixed integration step [s] so stepping 1.0 s once or 100 × 10 ms yields the same trajectory.
 const DT: f64 = 0.01;
@@ -221,6 +221,48 @@ enum Robot {
     Ur(ur::Arm),
 }
 
+struct DrawerState {
+    cfg: SimDrawer,
+    open_m: f64,
+    /// `(arm index, handle_x - tcp_x)` while a gripper holds the drawer handle.
+    gripped_by: Option<(usize, f64)>,
+}
+
+impl DrawerState {
+    fn new(cfg: SimDrawer) -> Self {
+        let open_m = cfg.initial_open_m;
+        Self {
+            cfg,
+            open_m,
+            gripped_by: None,
+        }
+    }
+
+    fn handle_pos(&self) -> [f64; 3] {
+        [
+            self.cfg.handle_closed_pos[0] - self.open_m,
+            self.cfg.handle_closed_pos[1],
+            self.cfg.handle_closed_pos[2],
+        ]
+    }
+
+    fn interior_pos(&self) -> [f64; 3] {
+        let h = self.handle_pos();
+        [h[0] + self.cfg.interior_offset_x, h[1], self.cfg.interior_z]
+    }
+
+    fn contains_xy(&self, pos: [f64; 3]) -> bool {
+        let c = self.interior_pos();
+        (pos[0] - c[0]).abs() <= self.cfg.interior_half_xy[0]
+            && (pos[1] - c[1]).abs() <= self.cfg.interior_half_xy[1]
+    }
+
+    fn reset(&mut self) {
+        self.open_m = self.cfg.initial_open_m;
+        self.gripped_by = None;
+    }
+}
+
 struct World {
     robot: Robot,
     time_s: f64,
@@ -239,6 +281,8 @@ struct World {
     lin_target: f64,
     ang_target: f64,
     objects: Vec<SimObject>,
+    in_drawer: Vec<bool>,
+    drawer: Option<DrawerState>,
     goals: BTreeMap<u64, Goal>,
     next_goal: u64,
     faults: Faults,
@@ -281,14 +325,16 @@ fn approach(cur: f64, target: f64, max_delta: f64) -> f64 {
 
 impl World {
     fn new(scene: SimScene) -> Self {
-        let (robot, arms, objects) = match scene.0 {
+        let (robot, arms, objects, drawer) = match scene.0 {
             Profile::G1d(mut g) => {
                 let objects = std::mem::take(&mut g.objects);
+                let drawer = g.drawer.take().map(DrawerState::new);
                 let arms = g.initial_arms().into();
-                (Robot::G1d(g), arms, objects)
+                (Robot::G1d(g), arms, objects, drawer)
             }
-            Profile::Ur(u) => (Robot::Ur(ur::Arm::new(u)), vec![], vec![]),
+            Profile::Ur(u) => (Robot::Ur(ur::Arm::new(u)), vec![], vec![], None),
         };
+        let in_drawer = vec![false; objects.len()];
         Self {
             robot,
             time_s: 0.0,
@@ -305,6 +351,8 @@ impl World {
             lin_target: 0.0,
             ang_target: 0.0,
             objects,
+            in_drawer,
+            drawer,
             goals: BTreeMap::new(),
             next_goal: 1,
             faults: Faults::default(),
@@ -336,6 +384,10 @@ impl World {
         }
         for o in &mut self.objects {
             o.pos_base = o.initial_pos;
+        }
+        self.in_drawer.fill(false);
+        if let Some(drawer) = &mut self.drawer {
+            drawer.reset();
         }
     }
 
@@ -376,6 +428,7 @@ impl World {
             };
             self.arms[idx] = m.start.interpolate(&m.target, f);
             self.sync_held_object(idx);
+            self.sync_drawer(idx);
             let (pos_err_m, _) = self.arms[idx].error_to(&m.target);
             let err_mm = (pos_err_m * 1e5).round() / 100.0;
             if let Some(g) = self.goals.get_mut(&m.goal) {
@@ -398,6 +451,52 @@ impl World {
         }
     }
 
+    fn sync_drawer(&mut self, idx: usize) {
+        let Some(drawer) = &mut self.drawer else {
+            return;
+        };
+        let tcp = self.arms[idx].p;
+        let old_open = drawer.open_m;
+        let handle = drawer.handle_pos();
+        let mut new_open = old_open;
+        if let Some((holder, offset_x)) = drawer.gripped_by {
+            if holder == idx {
+                if (tcp[1] - handle[1]).abs() > 0.05 || (tcp[2] - handle[2]).abs() > 0.05 {
+                    drawer.gripped_by = None;
+                } else {
+                    new_open = (drawer.cfg.handle_closed_pos[0] - (tcp[0] + offset_x))
+                        .clamp(0.0, drawer.cfg.max_open_m);
+                }
+            }
+        } else if self.held[idx].is_none()
+            && (tcp[1] - handle[1]).abs() <= 0.06
+            && (tcp[2] - handle[2]).abs() <= 0.05
+            && tcp[0] > handle[0]
+            && tcp[0] <= drawer.cfg.handle_closed_pos[0] + 0.04
+        {
+            new_open = (drawer.cfg.handle_closed_pos[0] - tcp[0]).clamp(0.0, old_open);
+        }
+        drawer.open_m = new_open;
+        let delta = new_open - old_open;
+        if delta.abs() > 1e-12 {
+            for (i, obj) in self.objects.iter_mut().enumerate() {
+                if self.in_drawer[i]
+                    && self.held[0].is_none_or(|(h, _)| h != i)
+                    && self.held[1].is_none_or(|(h, _)| h != i)
+                {
+                    obj.pos_base[0] -= delta;
+                }
+            }
+        }
+    }
+
+    fn holds_drawer(&self, idx: usize) -> bool {
+        self.drawer
+            .as_ref()
+            .and_then(|d| d.gripped_by)
+            .is_some_and(|(h, _)| h == idx)
+    }
+
     fn step_grips(&mut self, dt: f64) {
         for idx in 0..2 {
             let Some(mut m) = self.grip_motion[idx].take() else {
@@ -411,8 +510,9 @@ impl World {
             };
             let next_width = m.from + f * (m.to - m.from);
             if m.close {
-                // Check grasp when fingers close to or past object width.
-                if self.held[idx].is_none() && next_width <= HELD_WIDTH_M {
+                // Check grasp when fingers close to or past object/handle width.
+                if self.held[idx].is_none() && !self.holds_drawer(idx) && next_width <= HELD_WIDTH_M
+                {
                     let tcp = self.arms[idx].p;
                     let other_held = self.held[1 - idx].map(|(i, _)| i);
                     if let Some((obj_i, obj)) = self
@@ -428,18 +528,39 @@ impl World {
                             obj.pos_base[2] - tcp[2],
                         ];
                         self.held[idx] = Some((obj_i, off));
+                        self.in_drawer[obj_i] = false;
+                    } else if let Some(drawer) = &mut self.drawer
+                        && drawer.gripped_by.is_none()
+                        && dist3(tcp, drawer.handle_pos()) <= GRASP_RADIUS_M
+                    {
+                        let offset_x = drawer.handle_pos()[0] - tcp[0];
+                        drawer.gripped_by = Some((idx, offset_x));
                     }
                 }
-                self.grip_width[idx] = if self.held[idx].is_some() {
+                self.grip_width[idx] = if self.held[idx].is_some() || self.holds_drawer(idx) {
                     next_width.max(HELD_WIDTH_M)
                 } else {
                     next_width
                 };
             } else {
+                if let Some(drawer) = &mut self.drawer
+                    && drawer.gripped_by.is_some_and(|(h, _)| h == idx)
+                {
+                    drawer.gripped_by = None;
+                }
                 if let Some((obj_i, _)) = self.held[idx].take() {
-                    // Released object settles back onto the counter height.
+                    // Released object settles into the open drawer interior or back onto the counter.
                     let o = &mut self.objects[obj_i];
-                    o.pos_base[2] = o.initial_pos[2];
+                    if let Some(drawer) = &self.drawer
+                        && drawer.open_m >= 0.10
+                        && drawer.contains_xy(o.pos_base)
+                    {
+                        o.pos_base[2] = drawer.cfg.interior_z;
+                        self.in_drawer[obj_i] = true;
+                    } else {
+                        o.pos_base[2] = o.initial_pos[2];
+                        self.in_drawer[obj_i] = false;
+                    }
                 }
                 self.grip_width[idx] = next_width;
             }
@@ -970,6 +1091,33 @@ impl SimRobot {
                 "yaw": (w.odom.yaw * 1e4).round() / 1e4,
                 "lin": (w.odom.lin * 1e4).round() / 1e4,
                 "ang": (w.odom.ang * 1e4).round() / 1e4,
+            });
+        }
+        if config.grippers {
+            let grip = |idx: usize| {
+                let holding_object = w.held[idx].map(|(i, _)| w.objects[i].name.clone());
+                let holding = holding_object.is_some() || w.holds_drawer(idx);
+                json!({
+                    "width_m": (w.grip_width[idx] * 1e4).round() / 1e4,
+                    "holding": holding,
+                    "holding_object": holding_object,
+                })
+            };
+            state["grippers"] = json!({
+                "left": grip(0),
+                "right": grip(1),
+            });
+        }
+        if let Some(drawer) = &w.drawer {
+            let round4 = |p: [f64; 3]| p.map(|v| (v * 1e4).round() / 1e4);
+            state["drawer"] = json!({
+                "name": drawer.cfg.name,
+                "open_m": (drawer.open_m * 1e4).round() / 1e4,
+                "max_open_m": (drawer.cfg.max_open_m * 1e4).round() / 1e4,
+                "handle_pos": round4(drawer.handle_pos()),
+                "interior_pos": round4(drawer.interior_pos()),
+                "interior_half_xy": drawer.cfg.interior_half_xy,
+                "gripped_by": drawer.gripped_by.map(|(idx, _)| arm_name(idx)),
             });
         }
         Ok(state)
@@ -1553,5 +1701,79 @@ mod tests {
         })
         .await
         .expect("timed out");
+    }
+
+    #[tokio::test]
+    async fn drawer_scene_pulls_clamps_carries_red_block_and_resets() {
+        let sim = SimRobot::with_scene(Clock::manual(), SimScene::g1d_drawer());
+        let before = sim.state().await.unwrap();
+        assert_eq!(before["drawer"]["name"], "drawer_bottom");
+        assert_eq!(before["drawer"]["open_m"], 0.0);
+        assert_eq!(before["drawer"]["handle_pos"], json!([0.54, 0.12, 0.72]));
+        let block0 = sim.find("red_block").await.unwrap();
+        assert_eq!(block0.len(), 1);
+        assert_eq!(block0[0].pos_base, [0.46, -0.15, 0.73]);
+
+        // Move left arm to handle, close to grip handle, pull beyond max_open_m -> clamped at 0.22 m.
+        let id = sim
+            .move_ee(Arm::Left, [0.54, 0.12, 0.72], [0.0, 0.0, 0.0, 1.0])
+            .await
+            .unwrap();
+        sim.advance(Duration::from_secs(12));
+        assert_eq!(
+            sim.goal(&id, Duration::ZERO).await.unwrap().status,
+            "succeeded"
+        );
+        let id = sim.grip(Arm::Left, true).await.unwrap();
+        sim.advance(Duration::from_secs(3));
+        let g = sim.goal(&id, Duration::ZERO).await.unwrap();
+        assert_eq!(g.status, "succeeded");
+        assert_eq!(g.result["holding"], true);
+        assert_eq!(sim.state().await.unwrap()["drawer"]["gripped_by"], "left");
+
+        // Attempt pulling past max_open_m (0.22 m -> x = 0.32): clamped to 0.22 m.
+        let id = sim
+            .move_ee(Arm::Left, [0.25, 0.12, 0.72], [0.0, 0.0, 0.0, 1.0])
+            .await
+            .unwrap();
+        sim.advance(Duration::from_secs(12));
+        assert_eq!(
+            sim.goal(&id, Duration::ZERO).await.unwrap().status,
+            "succeeded"
+        );
+        let st = sim.state().await.unwrap();
+        assert_eq!(st["drawer"]["open_m"], 0.22);
+        assert_eq!(st["drawer"]["handle_pos"], json!([0.32, 0.12, 0.72]));
+
+        // Release handle and reset restores drawer and red block.
+        let id = sim.grip(Arm::Left, false).await.unwrap();
+        sim.advance(Duration::from_secs(3));
+        assert_eq!(
+            sim.goal(&id, Duration::ZERO).await.unwrap().status,
+            "succeeded"
+        );
+        assert!(sim.state().await.unwrap()["drawer"]["gripped_by"].is_null());
+
+        sim.reset_scene();
+        assert_eq!(sim.state().await.unwrap(), before);
+        assert_eq!(
+            sim.find("red_block").await.unwrap()[0].pos_base,
+            block0[0].pos_base
+        );
+    }
+
+    #[test]
+    fn invalid_drawer_scenes_fail_closed() {
+        for bad in [
+            json!({"profile": "g1d", "drawer": {"name": "", "handle_closed_pos": [0.54, 0.12, 0.72], "max_open_m": 0.22, "interior_offset_x": 0.1, "interior_z": 0.7, "interior_half_xy": [0.08, 0.09]}}),
+            json!({"profile": "g1d", "drawer": {"name": "d", "handle_closed_pos": [0.54, 0.12, 0.72], "max_open_m": 0.0, "interior_offset_x": 0.1, "interior_z": 0.7, "interior_half_xy": [0.08, 0.09]}}),
+            json!({"profile": "g1d", "drawer": {"name": "d", "handle_closed_pos": [0.54, 0.12, 0.72], "max_open_m": 0.22, "initial_open_m": 0.3, "interior_offset_x": 0.1, "interior_z": 0.7, "interior_half_xy": [0.08, 0.09]}}),
+            json!({"profile": "g1d", "drawer": {"name": "d", "handle_closed_pos": [0.54, 0.12, 0.72], "max_open_m": 0.50, "interior_offset_x": 0.1, "interior_z": 0.7, "interior_half_xy": [0.08, 0.09]}}),
+        ] {
+            assert!(
+                serde_json::from_value::<SimScene>(bad.clone()).is_err(),
+                "{bad}"
+            );
+        }
     }
 }

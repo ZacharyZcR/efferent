@@ -20,6 +20,77 @@ struct ArmPose {
     quat_xyzw: [f64; 4],
 }
 
+/// One sliding drawer mechanism in a G1-D simulated scene.
+///
+/// The drawer pulls out toward the robot along `-x` from `handle_closed_pos[0]`
+/// up to `max_open_m`, and exposes an interior cavity behind the handle (`+x`).
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SimDrawer {
+    pub name: String,
+    pub handle_closed_pos: [f64; 3],
+    pub max_open_m: f64,
+    #[serde(default)]
+    pub initial_open_m: f64,
+    pub interior_offset_x: f64,
+    pub interior_z: f64,
+    pub interior_half_xy: [f64; 2],
+}
+
+impl SimDrawer {
+    pub(super) fn validate(&self) -> Result<(), Error> {
+        if self.name.trim().is_empty() {
+            return Err(Error::new("drawer name must be nonempty"));
+        }
+        if !self.max_open_m.is_finite() || self.max_open_m <= 0.0 {
+            return Err(Error::new("drawer max_open_m must be finite and positive"));
+        }
+        if !self.initial_open_m.is_finite()
+            || !(0.0..=self.max_open_m).contains(&self.initial_open_m)
+        {
+            return Err(Error::new(
+                "drawer initial_open_m must be within [0, max_open_m]",
+            ));
+        }
+        if !self.interior_offset_x.is_finite() || self.interior_offset_x <= 0.0 {
+            return Err(Error::new(
+                "drawer interior_offset_x must be finite and positive",
+            ));
+        }
+        if !self.interior_z.is_finite()
+            || !(WORKSPACE[2].0..=WORKSPACE[2].1).contains(&self.interior_z)
+        {
+            return Err(Error::new("drawer interior_z is outside the workspace"));
+        }
+        if !self
+            .interior_half_xy
+            .iter()
+            .all(|v| v.is_finite() && *v > 0.0)
+        {
+            return Err(Error::new(
+                "drawer interior_half_xy must be finite and positive",
+            ));
+        }
+        let open_pos = [
+            self.handle_closed_pos[0] - self.max_open_m,
+            self.handle_closed_pos[1],
+            self.handle_closed_pos[2],
+        ];
+        for pos in [self.handle_closed_pos, open_pos] {
+            let inside = pos
+                .iter()
+                .zip(WORKSPACE)
+                .all(|(v, (lo, hi))| v.is_finite() && (lo..=hi).contains(v));
+            if !inside {
+                return Err(Error::new(
+                    "drawer handle travel exceeds the G1-D workspace",
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub(super) struct G1d {
@@ -32,6 +103,7 @@ pub(super) struct G1d {
     /// Declare `Capabilities::one_hand_contact_at_a_time`, as the Isaac Sim backends do.
     pub one_hand_contact_at_a_time: bool,
     pub objects: Vec<SimObject>,
+    pub drawer: Option<SimDrawer>,
 }
 
 impl Default for G1d {
@@ -54,7 +126,26 @@ impl G1d {
             base: true,
             one_hand_contact_at_a_time: false,
             objects,
+            drawer: None,
         }
+    }
+
+    pub(super) fn drawer_preset() -> Self {
+        let mut g = Self::with_objects(vec![SimObject::new(
+            "red_block",
+            [0.46, -0.15, 0.73],
+            0.025,
+        )]);
+        g.drawer = Some(SimDrawer {
+            name: "drawer_bottom".into(),
+            handle_closed_pos: [0.54, 0.12, 0.72],
+            max_open_m: 0.22,
+            initial_open_m: 0.0,
+            interior_offset_x: 0.10,
+            interior_z: 0.70,
+            interior_half_xy: [0.08, 0.09],
+        });
+        g
     }
 
     fn validate(&self) -> Result<(), Error> {
@@ -83,6 +174,9 @@ impl G1d {
             {
                 return Err(Error::new("invalid object geometry"));
             }
+        }
+        if let Some(drawer) = &self.drawer {
+            drawer.validate()?;
         }
         Ok(())
     }
@@ -166,6 +260,12 @@ impl TryFrom<Profile> for SimScene {
 impl SimScene {
     pub fn supermarket() -> Self {
         Self(Profile::G1d(G1d::default()))
+    }
+
+    /// Built-in Unitree G1-D drawer scene (`--pack g1d-drawer --robot sim`):
+    /// a sliding bottom drawer and a 5 cm red block reachable by both arms.
+    pub fn g1d_drawer() -> Self {
+        Self(Profile::G1d(G1d::drawer_preset()))
     }
 
     pub fn ur5e() -> Self {

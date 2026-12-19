@@ -8,6 +8,7 @@ use efferent::driver::Driver;
 use efferent::log::Log;
 use efferent::model::Model;
 use efferent::pack::Pack;
+use efferent::pack::g1d_drawer::G1dDrawer;
 use efferent::pack::g1d_supermarket::G1dSupermarket;
 use efferent::pack::ur_arm::UrArm;
 use efferent::pack::ur_arm::skills::HOME_Q;
@@ -30,11 +31,16 @@ async fn state(sim: &SimRobot) -> Value {
 
 #[tokio::test(flavor = "current_thread")]
 async fn presets_pass_their_pack_and_driver_checks() {
-    for (scene, ur) in [(SimScene::supermarket(), false), (SimScene::ur5e(), true)] {
+    for (scene, ur) in [
+        (SimScene::supermarket(), false),
+        (SimScene::g1d_drawer(), false),
+        (SimScene::ur5e(), true),
+    ] {
         let sim = Arc::new(SimRobot::with_scene(Clock::manual(), scene));
         let caps = sim.capabilities();
         assert_eq!(UrArm::for_driver(caps).check_driver(caps).is_ok(), ur);
         assert_eq!(G1dSupermarket.check_driver(caps).is_ok(), !ur);
+        assert_eq!(G1dDrawer.check_driver(caps).is_ok(), !ur);
         if !ur {
             assert_eq!(caps, SimRobot::new().capabilities());
         }
