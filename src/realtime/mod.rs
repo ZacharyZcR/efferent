@@ -183,8 +183,9 @@ pub trait Wire: Send + 'static {
 
     /// The first messages: the prompt, the tools (`name`, `description`,
     /// `parameters` as JSON schema), audio formats, and the setup the safety
-    /// contract needs.
-    fn configure(&mut self, prompt: &str, tools: &[Value]) -> Vec<Message>;
+    /// contract needs. With `transcribe` (steer mode only), the server also
+    /// transcribes the person ([`Down::Transcript`]).
+    fn configure(&mut self, prompt: &str, tools: &[Value], transcribe: bool) -> Vec<Message>;
 
     /// Whether the server accepted the setup. Nothing but `configure` is
     /// sent before.
@@ -317,12 +318,10 @@ pub async fn run<D: Driver, P: Pack, W: Wire>(
     speaker: mpsc::UnboundedSender<Playback>,
     mut events: mpsc::UnboundedReceiver<Event>,
 ) {
-    let steer = match listen {
-        Listen::Stop => "",
-        Listen::Steer { .. } => session::STEER_PROMPT,
-    };
+    let steering = matches!(listen, Listen::Steer { .. });
+    let steer = if steering { session::STEER_PROMPT } else { "" };
     let prompt = format!("{}{steer}{SPOKEN}", ctx.pack.system_prompt());
-    let setup = wire.configure(&prompt, &functions(&ctx.pack));
+    let setup = wire.configure(&prompt, &functions(&ctx.pack), steering);
     let (out, mut outbox) = mpsc::unbounded_channel();
     let mut rt = Realtime {
         ctx,
@@ -490,6 +489,11 @@ impl<D: Driver, P: Pack, W: Wire> Realtime<D, P, W> {
         if let Listen::Steer { due } = self.listen
             && let Some(kind) = self.ctx.runner.busy()
         {
+            // Only an answer to what the person just said may clear the
+            // deadline, not one to a note that came while they spoke.
+            if self.abandon() {
+                self.hush();
+            }
             let now = tokio::time::Instant::now().into_std();
             self.steer_due.get_or_insert(now + due);
             let phase = self.ctx.runner.phase().map_or("starting", |(p, _)| p);

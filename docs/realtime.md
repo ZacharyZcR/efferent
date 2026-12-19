@@ -57,21 +57,21 @@ This is tested only on synthetic audio: a voiced and noisy robot voice reflected
 
 - The person starts to speak while a job runs: the loop hushes the speaker and drops what was asked for before (a new epoch), but does not stop the job. Without a running job it is a normal barge-in.
 - The person's words, from the input transcription, contain a stop word (`session::stop_word`, the one lexicon of the whole crate), even in a partial transcript mid-sentence, while a job runs: the job is stopped at once, as in a barge-in, and the stop is added as a note. Once per utterance. A stop word only ever stops; it never resumes a job, and a stopped job still needs the person to speak again before `resume`. With no job running a stop word does nothing, so a late "go to the bus stop" does not cancel the model's answer. If the transcript comes only after the person finished and the stop cancelled a job or an answer, the model is asked again with the stop in its context.
-- The person finished while the job still runs: a note tells the model the job was not stopped, the model is asked, and the steer deadline starts (`--steer-due-ms` after this; a later utterance keeps the first deadline).
+- The person finished while the job still runs: any answer still open (say, to a job note that came while they spoke) is dropped, so only an answer to what they said can clear the deadline; then a note tells the model the job was not stopped, the model is asked, and the steer deadline starts (`--steer-due-ms` after this; a later utterance keeps the first deadline).
 - The deadline passes while the job still runs and the model has not answered: the job is stopped (`steer timeout`), a note says so and the model is asked again. A model `hold` stops it as usual.
 - The deadline is cleared when a current response completes with no tool calls, a job ends or faults, or any stop happens.
 
-In steer mode the system prompt gets the same exception sentence as a chat session. The transcription that carries the stop words is the provider's own, asynchronous to the audio: a stop word reaches the loop only when the provider has transcribed it, which is later than a loudness onset. A transcript late enough can stop a motion the same utterance asked for; a stop is the safe side.
+In steer mode the system prompt gets the same exception sentence as a chat session, and the setup asks the provider to transcribe the person's audio. **Input transcription is on only in steer mode**: with `--listen stop` the setup carries no transcription field, nothing extra is billed, and the person's words are not logged. The transcription that carries the stop words is the provider's own, asynchronous to the audio: a stop word reaches the loop only when the provider has transcribed it, which is later than a loudness onset. A transcript late enough can stop a motion the same utterance asked for; a stop is the safe side.
 
 ## OpenAI Realtime
 
-On connect the client sends one `session.update`: the pack's system prompt, the full tool table (`pack::tools`, including `hold`, `resume`, `say`, `recover`), PCM audio in and out at 24 kHz, input transcription with `gpt-4o-mini-transcribe`, and `server_vad` turn detection with `interrupt_response: true` and `create_response: false`, so the client decides when the model is asked.
+On connect the client sends one `session.update`: the pack's system prompt, the full tool table (`pack::tools`, including `hold`, `resume`, `say`, `recover`), PCM audio in and out at 24 kHz, input transcription with `gpt-4o-mini-transcribe` (steer mode only), and `server_vad` turn detection with `interrupt_response: true` and `create_response: false`, so the client decides when the model is asked.
 
 | Server event | Loop event |
 | --- | --- |
 | `input_audio_buffer.speech_started` | The person starts to speak. |
 | `input_audio_buffer.committed` | The person finished: `response.create`, tagged with the current epoch in `response.metadata`. |
-| `conversation.item.input_audio_transcription.delta` / `.completed` | The person's words so far: the deltas of one item added up, then the complete transcript. |
+| `conversation.item.input_audio_transcription.delta` / `.completed` | Steer mode only: the person's words so far, the deltas of one item added up, then the complete transcript. |
 | `response.created` | A response begins, in the epoch its `metadata` echoes. A stale one gets `response.cancel`. |
 | `response.output_audio.delta` (and the beta `response.audio.delta`) | Response audio. |
 | `response.done` | A response ends; its `function_call` items are the batch. |
@@ -83,7 +83,7 @@ Tool calls are taken only from `response.done`, never from `response.function_ca
 
 Gemini's automatic activity detection answers by itself as soon as the person stops, before the runtime could add the stop note, and Gemini has no switch like OpenAI's `create_response: false`. So the setup turns it off, and the client does the rest:
 
-- `setup`: `models/<model>`, `responseModalities: ["AUDIO"]`, the prompt as `systemInstruction`, the tools as `functionDeclarations` with `behavior: NON_BLOCKING` (a function without arguments has no `parameters`; Gemini refuses an empty object schema), `realtimeInputConfig.automaticActivityDetection.disabled: true` with `turnCoverage: TURN_INCLUDES_ALL_INPUT`, `inputAudioTranscription` for stop words and the log, and `outputAudioTranscription` for the log. Nothing else is sent until `setupComplete`.
+- `setup`: `models/<model>`, `responseModalities: ["AUDIO"]`, the prompt as `systemInstruction`, the tools as `functionDeclarations` with `behavior: NON_BLOCKING` (a function without arguments has no `parameters`; Gemini refuses an empty object schema), `realtimeInputConfig.automaticActivityDetection.disabled: true` with `turnCoverage: TURN_INCLUDES_ALL_INPUT`, `inputAudioTranscription` for stop words and the log (steer mode only), and `outputAudioTranscription` for the log. Nothing else is sent until `setupComplete`.
 - The microphone streams as `realtimeInput.audio` (`audio/pcm;rate=24000`). **No `activityStart` or `activityEnd` is ever sent**: with manual activity detection, the end of an activity starts a turn, and Gemini does not promise to order `realtimeInput` against `clientContent`. The person's audio since the last turn belongs to the next turn.
 - **The client hears the person** with a loudness gate in the loop, after [echo cancellation](#echo-cancellation): 200 ms of chunks above about -34 dBFS RMS is the person starting to speak (barge-in), 600 ms below it is the person finished (ask). Echo the canceller misses is still a barge-in: until it has met a real room, use headphones or keep the speaker away from the microphone.
 - A note (the stop, a job's outcome) is `clientContent` with `turnComplete: false`. An ask is `clientContent` with `turnComplete: true`, the only message that starts a turn. Gemini adds `clientContent` to the context in order, so the stop note is there before the model answers.
@@ -93,7 +93,7 @@ Gemini's automatic activity detection answers by itself as soon as the person st
 | Server message | Loop event |
 | --- | --- |
 | `setupComplete` | The client starts sending. |
-| `serverContent.inputTranscription` | The person's words so far, added up until the turn they were input to ends; they open no turn. |
+| `serverContent.inputTranscription` | Steer mode only: the person's words so far, added up until the turn they were input to ends; they open no turn. |
 | `serverContent.modelTurn` / `outputTranscription` / `toolCall` | A turn begins with its first content. Gemini echoes nothing of the ask, so the wire keeps the epochs of the asks no turn has answered yet and gives each new turn the oldest. A turn nobody asked for is dropped whole. Audio parts are response audio; `toolCall` function calls join the turn's batch. |
 | `serverContent.turnComplete` | The turn ends `completed`; its calls are the batch. A bare `turnComplete` with no turn open answers the oldest ask with nothing (the model declined). |
 | `serverContent.interrupted` | The turn ends `interrupted`; its calls are answered as not run. A `turnComplete` right after belongs to it. |
@@ -118,7 +118,9 @@ If an ask never gets a turn, later turns are matched to older asks than they ans
 - `realtime::gemini_tests::barge_in_during_a_pick_holds_drops_stale_audio_and_replans` (Gemini): the same story against a Gemini mock that sends binary frames, with the person's voice as loud and silent microphone chunks. Also checked: the key arrives in `x-goog-api-key` and not in the URL, the setup disables automatic activity detection and declares non-blocking tools, nothing is sent before `setupComplete`, the stop note (`turnComplete: false`) arrives before the next ask, no activity signal is ever sent, and tool results go back `SILENT` with their function names.
 - `an_unconfirmed_stop_on_barge_in_locks_out_every_later_motion` (OpenAI): the simulator refuses the cancel; the model is told the robot did not confirm the stop, motions lock, and the model's next `pick` is rejected without any motion command.
 - `the_robots_own_voice_is_no_barge_in_but_the_person_over_it_is` (Gemini): the model speaks 1.2 s of synthetic voice and its echo over four paths comes back through the microphone, loud enough that every chunk would trip the gate: no barge-in, and the audio sent up is cancelled below half the gate's threshold. Then a person's voice on top of the echo (double talk): barge-in.
-- `steer_a_stop_word_in_a_partial_transcript_stops_the_pick_at_once` (OpenAI, `--listen steer`): the person speaks during a pick, which keeps moving; transcription deltas `please st` + `op` stop it at once (confirmed hold, noted); the complete transcript stops nothing more. Also checked: the steer exception in the prompt and transcription in the session.
+- `steer_a_stop_word_in_a_partial_transcript_stops_the_pick_at_once` (OpenAI, `--listen steer`): the person speaks during a pick, which keeps moving; transcription deltas `please st` + `op` stop it at once (confirmed hold, noted); the complete transcript stops nothing more. Also checked: the steer exception in the prompt and transcription in the session (and none in the session of a `--listen stop` run, in both barge-in tests).
+- `steer_only_an_answer_to_the_person_clears_the_deadline` (OpenAI): while the person speaks during a pick, a runner note makes the loop ask; the person finishes, then the answer to that note completes without tools. It is stale, the deadline holds, and the pick is stopped on `steer timeout`.
+- `input_transcription_is_set_up_only_for_steering` (both wires): the setup asks for input transcription only in steer mode.
 - `steer_a_late_stop_word_with_no_job_running_cancels_nothing` (OpenAI): idle robot, the transcript "go to the bus stop" arrives while the model answers: nothing is cancelled and the answer's `pick` runs.
 - `steer_small_talk_answered_in_time_lets_the_pick_finish` (OpenAI): small talk during a pick, the model answers without tools; after the deadline has passed the pick still moves and finishes, with no cancel.
 - `steer_without_an_answer_by_the_deadline_stops_the_pick` (OpenAI): the model's answer never completes; at the deadline the pick is stopped (`steer timeout`), the open answer is cancelled and the model is asked again.
@@ -130,6 +132,7 @@ If an ask never gets a turn, later turns are matched to older asks than they ans
 ## Limits
 
 - No `conversation.item.truncate` (OpenAI) or equivalent: after a barge-in the model's transcript still holds what it generated but the person never heard.
-- The input transcription is the provider's, after the audio: a stop word acts later than the loudness or voice onset, and only as fast as the provider transcribes. The transcription model name for OpenAI is unverified against the real API.
+- With `--listen stop` there is no input transcription: the log records that the person spoke, not what they said.
+- In steer mode the input transcription is the provider's, after the audio: a stop word acts later than the loudness or voice onset, and only as fast as the provider transcribes. The transcription model name for OpenAI is unverified against the real API.
 - Audio is fixed at 24 kHz mono PCM16; the voice is the server default.
 - Gemini Live: the loudness gate has fixed thresholds; with the echo canceller in front it is still a stand-in for the offline ear's Silero VAD. Whether `inputAudioTranscription` arrives while the person speaks or only with the model's turn is unverified. Whether Gemini handles audio without activity signals, `SILENT` tool results and non-blocking calls as its reference says is unverified until the first real run.

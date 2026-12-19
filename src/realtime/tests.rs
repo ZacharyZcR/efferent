@@ -141,6 +141,8 @@ struct Rig {
     handshake: (Option<String>, String),
     mic: mpsc::Sender<Vec<u8>>,
     speaker: mpsc::UnboundedReceiver<Playback>,
+    /// Runner events, as the runner would send them.
+    events: mpsc::UnboundedSender<Event>,
     session: JoinHandle<()>,
     log: PathBuf,
 }
@@ -172,7 +174,7 @@ async fn rig_with(listen: Listen) -> Rig {
     let (socket, ws) = tokio::join!(connect::<OpenAiWire>(&endpoint), accept);
     let sim = Arc::new(SimRobot::with_clock(Clock::manual(), supermarket_objects()));
     let (events_tx, events) = mpsc::unbounded_channel();
-    let runner = Arc::new(Runner::new(sim.clone(), events_tx));
+    let runner = Arc::new(Runner::new(sim.clone(), events_tx.clone()));
     static RUN: AtomicUsize = AtomicUsize::new(0);
     let log = std::env::temp_dir().join(format!(
         "efferent-realtime-{}-{}.jsonl",
@@ -208,14 +210,17 @@ async fn rig_with(listen: Listen) -> Rig {
         handshake,
         mic,
         speaker,
+        events: events_tx,
         session,
         log,
     }
 }
 
 impl Rig {
-    /// Wait until the speaker is hushed: the loop heard the person.
+    /// Wait for the voice of the pick's answer, then the hush after it: the
+    /// loop heard the person speak during the pick.
     async fn hushed(&mut self) {
+        while !matches!(self.speaker.recv().await.unwrap(), Playback::Pcm(_)) {}
         while self.speaker.recv().await.unwrap() != Playback::Hush {}
     }
 
@@ -294,6 +299,10 @@ async fn barge_in_during_a_pick_holds_drops_stale_audio_and_replans() {
         assert_eq!(input["format"], json!({"type": "audio/pcm", "rate": 24000}));
         assert_eq!(input["turn_detection"]["type"], "server_vad");
         assert_eq!(input["turn_detection"]["create_response"], false);
+        assert!(
+            input.get("transcription").is_none(),
+            "no transcription unless steering"
+        );
         let tools: Vec<&str> = session["tools"]
             .as_array()
             .unwrap()
@@ -660,6 +669,76 @@ async fn steer_without_an_answer_by_the_deadline_stops_the_pick() {
     let holds: Vec<_> = kind(&log, "hold").collect();
     assert_eq!(holds.len(), 1, "{holds:?}");
     assert_eq!(holds[0]["by"], "steer timeout");
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn steer_only_an_answer_to_the_person_clears_the_deadline() {
+    let mut r = tokio::time::timeout(LIMIT, rig_with(steer(300)))
+        .await
+        .unwrap();
+    let body = async {
+        r.mock.until("session.update").await;
+        r.mock.utterance().await;
+        r.pick("r1", "c1", "apple").await;
+        r.reaching().await;
+
+        // While the person speaks, the runtime tells the model something
+        // (a fault report stands in for any runner note) and asks.
+        r.mock.vad("speech_started").await;
+        r.hushed().await;
+        let fault = crate::Error::new("simulated fault report");
+        r.events.send(Event::Fault(fault)).unwrap();
+        let asked = r.mock.until("response.create").await;
+        r.mock.send(created("r2", &asked)).await;
+
+        // The person finished; then the answer to the runner note completes
+        // without tools. It did not hear the person: the deadline holds.
+        r.mock.vad("speech_stopped").await;
+        r.mock.vad("committed").await;
+        r.mock.until("response.create").await;
+        r.mock.send(done("r2", "completed", "Noted.", &[])).await;
+        let note = loop {
+            let note = r.mock.note().await;
+            if note.contains("steer timeout") {
+                break note;
+            }
+        };
+        assert!(
+            note.contains("Your pick was stopped on steer timeout; the arms hold"),
+            "{note}"
+        );
+        assert!(r.runner.busy().is_none());
+    };
+    tokio::time::timeout(LIMIT, body).await.expect("timed out");
+
+    let (log, _) = r.end().await;
+    let holds: Vec<_> = kind(&log, "hold").collect();
+    assert_eq!(holds.len(), 1, "{holds:?}");
+    assert_eq!(holds[0]["by"], "steer timeout");
+    let stale: Vec<_> = kind(&log, "stale")
+        .filter_map(|e| e["response"].as_str())
+        .collect();
+    assert_eq!(stale, ["r2"], "only the answer to the runner note is stale");
+}
+
+#[test]
+fn input_transcription_is_set_up_only_for_steering() {
+    let mut w = OpenAiWire::new(&Endpoint::openai(URL, MODEL, None));
+    let input = |m: Vec<Message>| {
+        let update: Value = serde_json::from_str(m[0].to_text().unwrap()).unwrap();
+        update["session"]["audio"]["input"].clone()
+    };
+    assert!(
+        input(w.configure("p", &[], false))
+            .get("transcription")
+            .is_none()
+    );
+    let steer = input(w.configure("p", &[], true));
+    assert_eq!(
+        steer["transcription"],
+        json!({"model": super::openai::TRANSCRIBE})
+    );
+    assert_eq!(steer["turn_detection"]["create_response"], false);
 }
 
 #[test]

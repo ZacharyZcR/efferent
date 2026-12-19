@@ -1,8 +1,8 @@
 //! The OpenAI Realtime API. Its server voice activity detection interrupts a
 //! response but never creates one (`create_response: false`); the loop asks
 //! with `response.create`, tagged with the epoch in `response.metadata`,
-//! which the server echoes in `response.created`. The person's words come
-//! from the input audio transcription, for stop words and the log.
+//! which the server echoes in `response.created`. In steer mode the person's
+//! words come from the input audio transcription, for stop words and the log.
 
 use serde_json::{Map, Value, json};
 use tokio_tungstenite::tungstenite::Message;
@@ -71,8 +71,9 @@ impl Wire for OpenAiWire {
 
     /// One `session.update`: the prompt and tool table, PCM audio both ways,
     /// server voice activity detection that interrupts the model but leaves
-    /// asking it again to the loop, and transcription of the person.
-    fn configure(&mut self, prompt: &str, tools: &[Value]) -> Vec<Message> {
+    /// asking it again to the loop, and with `transcribe` transcription of
+    /// the person.
+    fn configure(&mut self, prompt: &str, tools: &[Value], transcribe: bool) -> Vec<Message> {
         let tools: Vec<Value> = tools
             .iter()
             .map(|f| json!({"type": "function", "name": f["name"], "description": f["description"], "parameters": f["parameters"]}))
@@ -85,7 +86,6 @@ impl Wire for OpenAiWire {
             "audio": {
                 "input": {
                     "format": format,
-                    "transcription": {"model": TRANSCRIBE},
                     "turn_detection": {"type": "server_vad", "create_response": false, "interrupt_response": true},
                 },
                 "output": {"format": format},
@@ -93,6 +93,9 @@ impl Wire for OpenAiWire {
             "tools": tools,
             "tool_choice": "auto",
         });
+        if transcribe {
+            session["audio"]["input"]["transcription"] = json!({"model": TRANSCRIBE});
+        }
         session.as_object_mut().unwrap().extend(self.extra.clone());
         vec![message(
             json!({"type": "session.update", "session": session}),

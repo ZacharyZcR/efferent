@@ -436,7 +436,10 @@ async fn the_robots_own_voice_is_no_barge_in_but_the_person_over_it_is() {
     );
     let body = async {
         let setup = &r.mock.next().await["setup"];
-        assert_eq!(setup["inputAudioTranscription"], json!({}));
+        assert!(
+            setup.get("inputAudioTranscription").is_none(),
+            "no transcription unless steering"
+        );
         r.mock.send(json!({"setupComplete": {}})).await;
         r.speak().await;
         r.silence().await;
@@ -552,6 +555,20 @@ fn each_turn_answers_the_oldest_open_ask() {
         [created("turn-4", 6), done("turn-4", "completed", "")],
         "a turn the model declined still answers its ask"
     );
+}
+
+#[test]
+fn input_transcription_is_set_up_only_for_steering() {
+    let setup = |transcribe: bool| {
+        let sent = sent_json(wire().configure("p", &[], transcribe));
+        sent[0]["setup"].clone()
+    };
+    assert!(setup(false).get("inputAudioTranscription").is_none());
+    let steer = setup(true);
+    assert_eq!(steer["inputAudioTranscription"], json!({}));
+    assert_eq!(steer["outputAudioTranscription"], json!({}));
+    let detection = &steer["realtimeInputConfig"]["automaticActivityDetection"];
+    assert_eq!(detection["disabled"], true);
 }
 
 #[test]

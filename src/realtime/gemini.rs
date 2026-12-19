@@ -14,8 +14,9 @@
 //! oldest. An ask that never gets a turn makes later turns look older than
 //! they are, never newer: they are dropped as stale, nothing stale runs.
 //!
-//! The person's words come from `inputAudioTranscription`, for stop words
-//! and the log: the text so far, until the turn it was input to ends.
+//! In steer mode the person's words come from `inputAudioTranscription`, for
+//! stop words and the log: the text so far, until the turn it was input to
+//! ends.
 
 use std::collections::{HashMap, VecDeque};
 
@@ -200,10 +201,10 @@ impl Wire for GeminiWire {
         server_vad: false,
     };
 
-    /// One `setup`: the prompt and tools, audio out, transcripts of both
-    /// sides, and no automatic activity detection, so that only the loop's
-    /// asks start a turn.
-    fn configure(&mut self, prompt: &str, tools: &[Value]) -> Vec<Message> {
+    /// One `setup`: the prompt and tools, audio out, the model's transcript
+    /// (and with `transcribe` the person's), and no automatic activity
+    /// detection, so that only the loop's asks start a turn.
+    fn configure(&mut self, prompt: &str, tools: &[Value], transcribe: bool) -> Vec<Message> {
         let declarations: Vec<Value> = tools.iter().map(declaration).collect();
         let mut setup = json!({
             "model": format!("models/{}", self.model),
@@ -214,9 +215,11 @@ impl Wire for GeminiWire {
                 "automaticActivityDetection": {"disabled": true},
                 "turnCoverage": "TURN_INCLUDES_ALL_INPUT",
             },
-            "inputAudioTranscription": {},
             "outputAudioTranscription": {},
         });
+        if transcribe {
+            setup["inputAudioTranscription"] = json!({});
+        }
         setup.as_object_mut().unwrap().extend(self.extra.clone());
         vec![message(json!({"setup": setup}))]
     }
