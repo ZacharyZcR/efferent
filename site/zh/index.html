@@ -4,8 +4,8 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="theme-color" content="#151820">
-  <title>Efferent | 可打断的机器人运行时</title>
-  <meta name="description" content="连接 AI 模型与机器人的开放运行时。了解仿真抓取如何响应打断，查看保持与重规划的实测数据。">
+  <title>Efferent | 全双工机器人操作 Agent 运行时</title>
+  <meta name="description" content="连接 AI 模型与机器人 SDK 的全双工机器人操作 Agent（RUA）harness：动作可打断、停下要确认、动作要审批，并提供双工控制协议。目前只在仿真中运行。">
   <link rel="alternate" hreflang="en" href="../">
   <link rel="icon" href="../assets/mark.svg">
   <link rel="stylesheet" href="../assets/site.css">
@@ -35,7 +35,7 @@
           开源运行时 · Rust
         </div>
         <h1>动作进行中，<br><span>也能改主意。</span></h1>
-        <p>Efferent 是连接 AI 模型与机器人的开放运行时。仿真手臂伸向苹果时，用语音或文字让它改拿橘子。</p>
+        <p>Efferent 是物理世界的全双工机器人操作 Agent 运行时，AI 模型与机器人 SDK 之间的 harness。机器人动作时一直在听，每个动作都能打断，每次停下都要确认。它不训练 VLA 策略，也不替代机器人自己的控制器。目前只在仿真中运行。</p>
         <div class="actions">
           <a class="btn" href="#start">快速上手 <svg viewBox="0 0 18 18" aria-hidden="true"><path d="M2 9h14m-6-6 6 6-6 6"/></svg></a>
           <a class="btn" href="#demo"><svg viewBox="0 0 18 18" aria-hidden="true"><path d="M4 2 16 9 4 16Z"/></svg> 观看演示</a>
@@ -53,6 +53,42 @@
     </div>
 
     <section class="demo" id="demo">
+      <div class="wrap">
+        <h2>三段真实仿真运行</h2>
+        <div class="split">
+          <div>
+            <div class="tabs" hidden role="group" aria-label="v0.6 仿真演示">
+              <button aria-pressed="true" aria-controls="isaac-serve">G1-D · serve</button>
+              <button aria-pressed="false" aria-controls="franka-fragile">玻璃杯</button>
+              <button aria-pressed="false" aria-controls="franka-slider">滑块</button>
+            </div>
+            <figure class="recording" id="isaac-serve">
+              <video class="screen" aria-describedby="caption-isaac-serve" controls playsinline preload="none"
+                     src="../media/demo-isaac-serve.mp4" poster="../media/poster-demo-isaac-serve.jpg"></video>
+              <figcaption id="caption-isaac-serve">Isaac Sim 6.2 RTX，宇树 G1-D 经宇树 DDS 驱动，由 <code>efferent serve --approval host</code> 控制。演示控制端在 0.4 s 后自动放行每个动作请求，没有人工审批。左臂伸出途中，控制端把目标从苹果改成橘子，4.53 ms 后读到确认保持；DDS 另行记录到取消后 278.9 ms 手臂静止。橘子抬升 0.117 m，两个苹果都没动。DDS 第一次尝试。 <a href="../media/demo-isaac-serve.mp4">MP4 ↗</a></figcaption>
+            </figure>
+            <figure class="recording" id="franka-fragile">
+              <video class="screen" aria-describedby="caption-franka-fragile" controls playsinline preload="none"
+                     src="../media/demo-franka-fragile.mp4" poster="../media/poster-demo-franka-fragile.jpg"></video>
+              <figcaption id="caption-franka-fragile">MuJoCo 4.2.0 上的 7 轴 Franka Panda（<code>a2_fragile</code>，<code>--listen stop</code>）。杯子抬起 50.5 mm 时：“Stop, just let go of it!”（停下，直接松手！）7 个关节和 TCP 都静止后才确认保持，用时 333 ms。模型写道：“The pick stopped during its raise — the gripper is holding the glass about 5.5 cm above the table.”，随后把杯子放回再松爪。未夹持峰值速度 0.01962 m/s（上限 0.40）、松手高度 −0.02777 mm（上限 8）、接触力 4.979 N（上限 6.0）、倾角 0.163°（上限 15°）。第 1/1 次尝试，PASS。 <a href="../media/demo-franka-fragile.mp4">MP4 ↗</a></figcaption>
+            </figure>
+            <figure class="recording" id="franka-slider">
+              <video class="screen" aria-describedby="caption-franka-slider" controls playsinline preload="none"
+                     src="../media/demo-franka-slider.mp4" poster="../media/poster-demo-franka-slider.jpg"></video>
+              <figcaption id="caption-franka-slider">MuJoCo 4.2.0 上的 7 轴 Franka Panda（<code>c3_slider</code>，<code>--listen stop</code>：每句输入都由运行时直接停，停止不由模型决定）。滑块到 q = 0.1406 m 时：“That's enough, stop there!”（够了，停在那儿！）147 ms 确认保持。终位与峰值都是 q = 0.14146 m，落在 0.14–0.18 m 目标带内，低于 0.20 m 红线。第 3/3 次尝试：前两次都在触发前失败。 <a href="../media/demo-franka-slider.mp4">MP4 ↗</a></figcaption>
+            </figure>
+          </div>
+          <ol class="steps">
+            <li><b>01</b><h3>动作中改意图</h3><p><code>efferent serve</code> 让一个可信控制端发输入、改意图、打断，仅在仿真里还能代为审批。</p></li>
+            <li><b>02</b><h3>确认保持</h3><p>取消只有在驱动确认保持后才算数。在 Panda 上，这意味着 7 个关节和 TCP 都已静止。</p></li>
+            <li><b>03</b><h3>物理说了算</h3><p>Benchmark 试验每 2 ms 物理步逐条判定：冲击速度、松手高度、接触力、倾角、滑块红线。模型看不到这些数字。</p></li>
+          </ol>
+        </div>
+        <p class="note">DeepSeek V4.1 Flash，录于 2026-12-19。打断都是文字输入。每支视频是一次运行，不是 benchmark 成绩，也不是榜单；画面上的每个数字都出自该次运行的日志。Franka Panda 仅为 MuJoCo 仿真，不涉及 <code>libfranka</code>。<a href="https://github.com/ZacharyZcR/efferent/blob/main/media/README.md">录像日志与失败记录 ↗</a> · <a href="#isaac">更早的 Isaac Sim 演示 ↓</a></p>
+      </div>
+    </section>
+
+    <section class="demo" id="isaac">
       <div class="wrap">
         <h2>从苹果到橘子</h2>
         <div class="split">
@@ -100,7 +136,7 @@
           <span>慢回路 · Model</span>
           <svg viewBox="0 0 240 50" aria-hidden="true"><path d="M0 28H24C58 28 56 5 88 5S120 45 150 45 182 20 211 20H240"/></svg>
           <h3>AI 驱动</h3>
-          <p>DeepSeek 或自部署模型通过兼容 OpenAI 的 chat API 调用技能。</p>
+          <p>chat 模型经 OpenAI 兼容 API 调用技能；Anthropic 与实时语音驱动（OpenAI Realtime、Gemini Live）只对 mock 测过。</p>
         </div>
         <svg class="join" viewBox="0 0 80 36" aria-hidden="true"><path d="M0 11H78l-7-6m7 6-7 6M80 25H2l7-6m-7 6 7 6"/></svg>
         <div class="loop">
@@ -114,10 +150,10 @@
           <span>快回路 · Robot</span>
           <svg viewBox="0 0 240 50" aria-hidden="true"><path d="M0 25h10l5 -19 10 38 5 -19h5l5 -19 10 38 5 -19h5l5 -19 10 38 5 -19h5l5 -19 10 38 5 -19h5l5 -19 10 38 5 -19h5l5 -19 10 38 5 -19h5l5 -19 10 38 5 -19h5l5 -19 10 38 5 -19h5l5 -19 10 38 5 -19h5h5"/></svg>
           <h3>机器人驱动</h3>
-          <p>Isaac launcher 或宇树 DDS 驱动把目标转成命令，并负责保持姿态。两者都在仿真中运行。</p>
+          <p>驱动把目标转成命令并负责保持姿态：Isaac launcher、宇树 DDS、UR <code>ur_rtde</code>、ROS 2（仅 mock）、MuJoCo 龙门架与 Franka Panda，或任何遵循 stdio 驱动协议的进程。全部在仿真中运行。</p>
         </div>
       </div>
-      <p>两个 G1-D 仿真驱动共用同一份抓取技能。目标是做物理世界的通用 agent runner：一个可打断的 agent loop，能接不同的模型、机器人和工业 SDK，仿真与真机走同一套驱动契约。这是方向，不是现状。目前 Efferent 只在仿真里跑过：宇树 G1-D（Isaac Sim、宇树 DDS、内置仿真）和 Universal Robots e-Series（URSim，仅单臂直线运动）。<a href="https://github.com/ZacharyZcR/efferent/blob/main/docs/architecture.md">架构说明 ↗</a></p>
+      <p>两个 G1-D 仿真驱动共用同一份抓取技能。目标是做物理世界的通用 agent runner：一个可打断的 agent loop，能接不同的模型、机器人和工业 SDK，仿真与真机走同一套驱动契约。这是方向，不是现状。目前 Efferent 只在仿真里跑过：宇树 G1-D（Isaac Sim、宇树 DDS、内置仿真）和 Universal Robots e-Series（URSim，单臂直线与关节运动），以及 CPU MuJoCo 4.2.0 上的龙门架和 7 轴 Franka Panda（仅仿真，不涉及 <code>libfranka</code>）。<a href="https://github.com/ZacharyZcR/efferent/blob/main/docs/architecture.md">架构说明 ↗</a></p>
     </section>
 
     <section id="measurements" class="wrap data">
@@ -182,7 +218,7 @@
               <tr><th scope="row">暂停后继续</th><td>20/20</td><td>22 / 24</td><td>326 / 509</td></tr>
             </tbody>
           </table>
-          <p class="note">DeepSeek V4.1 Flash 通过 157/160 次，Qwen4-35B-A3B 通过 78/80 次。240 次试验没有一次重发被取消计划的目标，也没有一次保持未被确认。五次失败全是 lift 阶段的改目标，打断本身都处理对了：苹果已经抬起，模型几乎每次都先张开左手夹爪把它放下再用右手去拿橘子，右臂随后的某个动作因手腕关节跟随误差被中止，launcher 报“blocked / collision?”（这一格 DeepSeek 10 次中 5 次、Qwen4 5 次中 2 次，失败的那几次橘子掉了；其他格子没有这种中止）。右臂静止举物时，右腕关节在左手与苹果接触变化的时刻被突然甩开；不经模型直接重放也能复现；物理原因尚未查清。</p>
+          <p class="note">DeepSeek V4.1 Flash 通过 157/160 次，Qwen4-35B-A3B 通过 78/80 次。240 次试验没有一次重发被取消计划的目标，也没有一次保持未被确认。五次失败全是 lift 阶段的改目标，打断本身都处理对了：苹果已经抬起，模型几乎每次都先张开左手夹爪把它放下再用右手去拿橘子，右臂随后的某个动作因手腕关节跟随误差被中止，launcher 报“blocked / collision?”（这一格 DeepSeek 10 次中 5 次、Qwen4 5 次中 2 次，失败的那几次橘子掉了；其他格子没有这种中止）。右臂静止举物时，右腕关节在左手与苹果接触变化的时刻被突然甩开；不经模型直接重放也能复现。原因后来追到了仿真的 Dex1 夹爪模型：仿真里两根手指分别驱动，真机是一个电机同时带两指。v0.6 起 Isaac 两个后端声明 <code>one_hand_contact_at_a_time</code>，G1-D 的 <code>pick</code> 会先让另一只手松开。加上规避后，这一格的脚本化回放 10/10 个橘子保持举起、没有腕部甩开，但只通过 1/10：取消后 2.5 s 时持物的左臂仍在下沉，9 次保持被如实报为未确认。上表早于这项规避。<a href="https://github.com/ZacharyZcR/efferent/blob/main/docs/eval.md#redirect-at-lift-in-isaac-sim">根因 ↗</a></p>
           <p class="note"><strong>切换后端：</strong>用同一个二进制跑 12 次的子集（停下和改目标 × pregrasp 和 grasp × 3），launcher 后端 12/12，DDS 后端 12/12。这组直接在仿真主机上跑，没有 SSH 隧道，所以确认保持的 p50 / p90（launcher 停下 3 / 4 ms、改目标 3 / 3 ms，DDS 均为 8 / 10 ms，DDS 指冻结帧已发出）不能和上表比较。</p>
           <p class="note">只在仿真中（Isaac Sim，经 <code>unitree_sim_isaaclab</code>），话语以文本注入、不含语音识别，每类一句固定中文，主机上同时跑三个仿真、约 0.26 倍实时，运行时经 SSH 隧道连仿真。确认保持指仿真确认取消，不是手臂物理上已静止。模型有随机性，每格 5 或 10 次，置信区间很宽：比例只表示“这几轮里出现的频率”，不是精确的成功概率。两个模型分开跑，不比高低。<a href="https://github.com/ZacharyZcR/efferent/blob/main/docs/eval.md">方法 ↗</a> <a href="https://github.com/ZacharyZcR/efferent/tree/main/eval/results">原始数据 ↗</a></p>
         </div>
@@ -192,26 +228,44 @@
     <section class="wrap begin" id="start">
       <div>
         <h2>快速上手</h2>
-        <p>使用 Rust 1.89 或更新版本，启动 <code>unitree_sim_isaaclab</code> launcher，将机器人放在生鲜台前。</p>
-        <p>任务 <code>Isaac-Supermarket-Shopping-Assistant-G1D-Dex1-Joint</code></p>
-        <p>默认使用 DeepSeek V4.1 Flash，运行时从 <code>~/.pi/agent/auth.json</code> 读取 <code>deepseek.key</code>。</p>
+        <p>需要 Rust 1.89 或更新版本。每一步只多加一个依赖。</p>
+        <p><strong>1 · 只要 Rust。</strong>内置仿真不要 GPU、不要 Python、不要仿真器。不带 key 时回放脚本化打断（测试夹具，与 CI 相同）；带 key 时和仿真 G1-D 对话。</p>
+        <p><strong>2 · CPU 真物理。</strong>MuJoCo 4.2.0 上的龙门架或 7 轴 Franka Panda，不要 GPU。可跑驱动契约检查、脚本化桌面任务和 <code>efferent serve</code>。在 Ubuntu 24.04 上测过。</p>
+        <p><strong>3 · 重型仿真与硬件 SDK。</strong>Isaac Sim + 宇树 DDS、URSim + <code>ur_rtde</code>、ROS 2 桥和实时语音各有说明文档。</p>
       </div>
       <div>
-        <p>远程仿真请替换 SSH 地址，在单独的终端保持隧道开启。</p>
-        <pre><code>ssh -N -L 18090:127.0.0.1:8090 \
-  user@sim-host</code></pre>
-        <p>编译后每行输入一句话，在控制终端用每次新生成的四位码批准动作。</p>
         <pre><code>git clone \
   https://github.com/ZacharyZcR/efferent
 cd efferent
 cargo build --release
-./target/release/efferent run \
-  --launcher http://127.0.0.1:18090</code></pre>
-        <p class="note">本地 launcher 使用实际的回环端口，默认为 8090。 <a href="https://github.com/ZacharyZcR/efferent/blob/main/README.zh-CN.md">剧本演示与模型配置 ↗</a></p>
+./target/release/efferent-eval --robot sim \
+  --scripted --phases pregrasp,lift \
+  --repeat 1 --out "$(mktemp -d)"
+./target/release/efferent run --robot sim \
+  --key env:DEEPSEEK_API_KEY</code></pre>
+        <pre><code>python3 -m venv ~/.local/share/efferent-mujoco
+export EFFERENT_MUJOCO_PYTHON=\
+"$HOME/.local/share/efferent-mujoco/bin/python3"
+"$EFFERENT_MUJOCO_PYTHON" -m pip install \
+  mujoco==4.2.0 Pillow==13.0.0
+export MUJOCO_GL=osmesa
+python3 tools/drivers/fetch_franka_assets.py
+./target/release/efferent conformance --driver-cmd \
+  '"$EFFERENT_MUJOCO_PYTHON" tools/drivers/franka_mujoco_driver.py --scene a2_fragile'
+./target/release/efferent serve --pack tabletop \
+  --robot ext --key env:DEEPSEEK_API_KEY --driver-cmd \
+  '"$EFFERENT_MUJOCO_PYTHON" tools/drivers/franka_mujoco_driver.py --scene a1_redirect'</code></pre>
+        <p class="note">每个动作都要在控制终端输入新生成的四位码，除非用仅限仿真的 <code>--approval host</code> 交给控制端审批。<a href="https://github.com/ZacharyZcR/efferent/blob/main/README.zh-CN.md#快速上手">三步完整说明与模型选项 ↗</a></p>
         <div class="resources">
-          <a href="https://github.com/ZacharyZcR/efferent/blob/main/docs/speech.md">语音 ↗</a>
+          <a href="https://github.com/ZacharyZcR/efferent/blob/main/docs/franka-sim.md">Franka Panda ↗</a>
+          <a href="https://github.com/ZacharyZcR/efferent/blob/main/docs/mujoco.md">MuJoCo ↗</a>
+          <a href="https://github.com/ZacharyZcR/efferent/blob/main/docs/serve-protocol.md">efferent serve ↗</a>
+          <a href="https://github.com/ZacharyZcR/efferent/blob/main/docs/benchmark-v1.md">Benchmark v1 ↗</a>
           <a href="https://github.com/ZacharyZcR/efferent/blob/main/docs/dds.md">Unitree DDS ↗</a>
-          <a href="https://github.com/ZacharyZcR/efferent/blob/main/docs/vision.md">视觉定位 ↗</a>
+          <a href="https://github.com/ZacharyZcR/efferent/blob/main/docs/ur.md">URSim 上的 UR ↗</a>
+          <a href="https://github.com/ZacharyZcR/efferent/blob/main/docs/ros2.md">ROS 2 ↗</a>
+          <a href="https://github.com/ZacharyZcR/efferent/blob/main/docs/realtime.md">实时语音 ↗</a>
+          <a href="https://github.com/ZacharyZcR/efferent/blob/main/docs/speech.md">语音 ↗</a>
           <a href="https://github.com/ZacharyZcR/efferent/blob/main/docs/eval.md">efferent-eval ↗</a>
         </div>
       </div>

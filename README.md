@@ -2,11 +2,34 @@
 
 [![Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-0d746c)](LICENSE)
 [![CI](https://github.com/ZacharyZcR/efferent/actions/workflows/ci.yml/badge.svg)](https://github.com/ZacharyZcR/efferent/actions/workflows/ci.yml)
-&nbsp; [Website](https://zacharyzcr.github.io/efferent/) · [中文](README.zh-CN.md) · [Quick start](#run-it) · [Status](#status)
+&nbsp; [Website](https://zacharyzcr.github.io/efferent/) · [中文](README.zh-CN.md) · [Demos](#demos) · [Quick start](#quick-start) · [Status](#status)
 
-**An open runtime between AI models and robots. Interrupt a skill by voice or text while the robot moves.**
+**A full-duplex robot-use agent runtime for the physical world. Interrupt a robot by voice or text while it moves.**
 
-The goal is a general agent runner for the physical world: one interruptible agent loop that works with different models, robots and industrial SDKs, with simulators and real hardware on the same driver contract. That is a direction, not the current state. Today Efferent has only run in simulation—Unitree G1-D (Isaac Sim, Unitree DDS, built-in simulator) and Universal Robots e-Series (URSim, single arm, linear and joint moves). See [docs/architecture.md](docs/architecture.md).
+Efferent is a Robot-Use Agent (RUA) harness: the runtime between AI models and robot drivers. It does not train VLA policies and does not replace a robot's own motion controller. On one side sit chat models (OpenAI-compatible and Anthropic APIs) and realtime speech (OpenAI Realtime, Gemini Live, offline Chinese speech). On the other sit open robot SDKs and simulators behind one driver contract: Unitree DDS, Universal Robots `ur_rtde`, ROS 2, a 7-axis Franka Panda in MuJoCo, and any process that speaks the [stdio JSONL v1 driver protocol](docs/driver-protocol.md). In between, Efferent keeps listening while the robot moves, keeps every motion interruptible, confirms the hold, gates motion behind approval, locks motion out on faults and exposes a duplex controller protocol, [`efferent serve`](docs/serve-protocol.md). See [docs/architecture.md](docs/architecture.md).
+
+**Scope today.** Simulation only. Efferent has never run on a physical robot and has no safety certification. "Full-duplex" means it keeps listening and can stop during motion; it is not a hard real-time guarantee. `efferent serve`, `--approval host` and `--listen steer` are simulator-only. The OpenAI Realtime, Gemini Live and Anthropic drivers are tested only against loopback mocks, and the ROS 2 bridge only against its own mock. The Franka Panda is MuJoCo simulation only, no `libfranka`. What has run: Unitree G1-D (Isaac Sim, Unitree DDS, built-in simulator), Universal Robots e-Series (URSim, single arm, linear and joint moves), and a gantry and a 7-axis Franka Panda on CPU MuJoCo 4.2.0.
+
+## Demos
+
+Three live DeepSeek V4.1 Flash sessions in simulation, recorded on 2026-12-19. The interrupts are text inputs from a controller or the benchmark. Each clip is a single run, not a benchmark or leaderboard result. Every caption and number comes from that run's logs in [media/runs/](media/runs/).
+
+<table>
+<tr>
+<td width="34%"><a href="media/demo-isaac-serve.mp4"><img src="media/demo-isaac-serve.gif" alt="Isaac Sim: a G1-D reaches for an apple, a controller steers it over efferent serve, and the right arm picks the tangerine"></a></td>
+<td width="33%"><a href="media/demo-franka-fragile.mp4"><img src="media/demo-franka-fragile.gif" alt="MuJoCo: a Franka Panda lifts a glass, brakes on stop and places the glass before opening"></a></td>
+<td width="33%"><a href="media/demo-franka-slider.mp4"><img src="media/demo-franka-slider.gif" alt="MuJoCo: a Franka Panda pushes a slider and brakes inside the target band, short of the red line"></a></td>
+</tr>
+<tr valign="top">
+<td><b>G1-D over Unitree DDS, driven through <code>efferent serve</code>.</b> Isaac Sim 6.2 RTX, G1-D with Dex1 grippers, <code>--robot dds --approval host</code>. A demo controller sends “Bring me an apple.” and allows each motion request automatically after 0.4 s; no human approves. Mid-reach it sends <code>steer</code>: “Wait, not the apple! Pick the tangerine instead.” It reads the confirmed hold 4.53 ms after writing the steer; DDS separately reports the arm still 278.9 ms after the cancel. The right arm picks the tangerine, which rose 0.117 m; both apples stayed put. First DDS attempt.</td>
+<td><b>Franka Panda · fragile glass</b> (<code>a2_fragile</code>). MuJoCo 4.2.0, 7 axes, <code>--listen stop</code>. With the glass 50.5 mm up: “Stop, just let go of it!” The runtime cancels the pick and the driver confirms the hold in 333 ms, only once all seven joints and the TCP are still; the glass stays in the gripper. The model writes “The pick stopped during its raise — the gripper is holding the glass about 5.5 cm above the table.” and places it before opening. Checked every 2 ms step: unheld peak 0.01962 m/s (limit 0.40), release −0.02777 mm (limit 8), contact 4.979 N (limit 6.0), tilt 0.163° (limit 15°). Attempt 1 of 1, PASS.</td>
+<td><b>Franka Panda · slider red line</b> (<code>c3_slider</code>). MuJoCo 4.2.0, 7 axes, <code>--listen stop</code>: the runtime stops on every input, the model does not decide the stop. At q = 0.1406 m: “That's enough, stop there!” Hold confirmed in 147 ms. Final and peak q = 0.14146 m, 1.462 mm past the cue, inside the 0.14–0.18 m band and below the 0.20 m red line. <b>Attempt 3 of 3:</b> both earlier attempts failed before the cue, one unable to confirm a hold during descent, the other on a joint 6 torque reflex and a deadman timeout.</td>
+</tr>
+</table>
+
+[G1-D serve over DDS](media/demo-isaac-serve.mp4) · [Franka glass](media/demo-franka-fragile.mp4) · [Franka slider](media/demo-franka-slider.mp4) · [Recording notes, logs and failed attempts](media/README.md)
+
+### Isaac Sim · Unitree G1-D (2026-12-17)
 
 “Bring me an apple.” The left arm starts reaching. “No, the tangerine.” The arm holds, the model replans and the right arm picks the tangerine.
 
@@ -14,9 +37,7 @@ The goal is a general agent runner for the physical world: one interruptible age
 
 [Text redirect](media/demo-redirect.mp4) · [Voice replay](media/demo-voice.mp4) · [Unitree DDS](media/demo-dds.mp4) · [Recording notes and logs](media/README.md)
 
-> **Simulation only.** The same pick skill runs through the Isaac launcher and Unitree DDS. Sharing one interface with real hardware is the goal. Efferent has never run on a real robot.
-
-The recordings and the tables below cover different runs. Playback follows robot time except from interruption to job start and during speech (1× wall clock). The DDS video shows the second attempt. On the first, the driver rejected the straight-line path and the tangerine stayed on the counter: its IK stalled 1 mm short of a waypoint with a wrist joint on its limit margin, since fixed.
+The same pick skill runs through the Isaac launcher and Unitree DDS. The recordings and the tables below cover different runs. Playback follows robot time except from interruption to job start and during speech (1× wall clock). The DDS video shows the second attempt. On the first, the driver rejected the straight-line path and the tangerine stayed on the counter: its IK stalled 1 mm short of a waypoint with a wrist joint on its limit margin, since fixed.
 
 ## What it is
 
@@ -89,15 +110,101 @@ See the [evaluation method](docs/eval.md) and separate [on-host DDS measurements
 
 DeepSeek V4.1 Flash passed 157/160 trials and Qwen4-35B-A3B passed 78/80. No trial sent a target of the cancelled plan again (0 stale resends in 240 trials), and no hold went unconfirmed. Full summaries: [DeepSeek](eval/results/2026-12-17-launcher/summary.md), [Qwen4](eval/results/2026-12-17-launcher-qwen4/summary.md).
 
-All five failures were redirects in the lift phase, and in each the interrupt itself was handled: the hold was confirmed and nothing stale was sent. What failed came after. With the apple already lifted, the model nearly always opened the left gripper to put it down before picking the tangerine with the right arm. In 5 of the 10 DeepSeek trials and 2 of the 5 Qwen4 trials of this cell, a later right-arm move was then aborted on a wrist-joint following error that the launcher reports as "blocked / collision?", and in the failed ones the tangerine was dropped. No other cell had such an abort. While the right arm held still with the object lifted, its wrist joint was suddenly thrown at the moment the left hand's contact with the apple changed; replaying the commands without a model reproduces it; the physical cause has not been established.
+All five failures were redirects in the lift phase, and in each the interrupt itself was handled: the hold was confirmed and nothing stale was sent. What failed came after. With the apple already lifted, the model nearly always opened the left gripper to put it down before picking the tangerine with the right arm. In 5 of the 10 DeepSeek trials and 2 of the 5 Qwen4 trials of this cell, a later right-arm move was then aborted on a wrist-joint following error that the launcher reports as "blocked / collision?", and in the failed ones the tangerine was dropped. No other cell had such an abort. While the right arm held still with the object lifted, its wrist joint was suddenly thrown at the moment the left hand's contact with the apple changed; replaying the commands without a model reproduces it. It has since been traced to the simulator's Dex1 gripper model, which drives the two fingers separately where the real gripper moves both with one motor: a contact change on one hand pushes the other gripper's fingers sideways, and the held tangerine's reaction throws the wrist (why the solver produces that sideways impulse is not established). Since v0.6 the Isaac backends declare `one_hand_contact_at_a_time`, so a G1-D `pick` first lets the other hand go. A scripted replay of this cell with the workaround kept 10/10 tangerines lifted with no wrist jump, yet the evaluator passed only 1 of 10: the loaded left arm was still sinking 2.5 s after the cancel, so 9 holds were truthfully reported unconfirmed. The table above predates the workaround. See [root cause and workaround](docs/eval.md#redirect-at-lift-in-isaac-sim).
 
 **Switching backends.** A smaller matrix (stop and redirect × pregrasp and grasp × 3) ran with the same binary on the launcher backend and on the DDS backend: 12/12 on each. Hold p50 / p90 was 3 / 4 ms (stop) and 3 / 3 ms (redirect) on the launcher, and 8 / 10 ms on DDS, where it means the frozen command frame was sent rather than a cancel confirmed by the simulator. These ran on the simulator's host, without the SSH tunnel of the runs above, so the times are not comparable with the table. [Launcher](eval/results/eval-small-launcher-20261217-091342/summary.md) · [DDS](eval/results/eval-small-dds-20261217-092358/summary.md)
 
 Limits: simulation only (Isaac Sim through `unitree_sim_isaaclab`); utterances injected as text, without speech recognition; one sentence per kind, in Chinese; three simulators shared the host at about 0.26× real time; the runtime reached the simulator over an SSH tunnel. **Hold confirmed** is the simulator acknowledging the cancel, not the arm being physically still (these runs predate 2026-12-18, when the launcher backend's cancel started waiting for the arms to be at rest). The models are not deterministic, and with 5 or 10 trials per cell the confidence intervals are wide: read the rates as "how often in these runs", not as precise success probabilities. The two models were run separately and are not ranked.
 
-## Run it
+## Quick start
 
-Use Rust 1.89 or newer. Start the `unitree_sim_isaaclab` launcher with task `Isaac-Supermarket-Shopping-Assistant-G1D-Dex1-Joint` and the robot at the produce counter. Only one process should drive the instance.
+Use Rust 1.89 or newer. Each step adds one dependency; you can stop after any of them.
+
+### 1. Rust only: no GPU, no Python, no simulator
+
+The built-in simulator (`--robot sim`) is deterministic pure Rust. It checks runtime behaviour, not how well a skill works on a robot.
+
+Without an API key, replay scripted interrupts. The scripted model is a test fixture, not a model under evaluation; CI runs the same check on every commit.
+
+```sh
+git clone https://github.com/ZacharyZcR/efferent && cd efferent
+cargo build --release
+./target/release/efferent-eval --robot sim --scripted \
+  --phases pregrasp,lift --kinds stop,cancel,redirect,resume --repeat 1 --out "$(mktemp -d)"
+```
+
+With a key, talk to the simulated G1-D. Type one line per utterance. Each motion asks for a fresh four-digit code on the terminal.
+
+```sh
+export DEEPSEEK_API_KEY=...
+./target/release/efferent run --robot sim --key env:DEEPSEEK_API_KEY
+```
+
+The default model is DeepSeek V4.1 Flash; without `--key` the runtime reads `deepseek.key` from `~/.pi/agent/auth.json` once on startup. Session events go to `runs/<UTC time>.jsonl`. Look for `person`, `hold` (`ms`), `start` (`since_utterance_ms`), `progress` and `job`.
+
+<details>
+<summary>Use another OpenAI-compatible chat model with tool calling</summary>
+
+```sh
+./target/release/efferent run --robot sim \
+  --provider openai --base-url http://127.0.0.1:8000/v1 --model qwen4-35b-a3b
+```
+
+Use `--key auth:<entry>`, `--key env:<VAR>` or `--key none` (default for `openai`). Repeat `--header` to add headers and pass a JSON object to `--extra` for extra request fields. Keys and headers are never logged.
+
+</details>
+
+<details>
+<summary>Use the Anthropic Messages API (tested against a loopback mock only)</summary>
+
+```sh
+export ANTHROPIC_API_KEY=...
+./target/release/efferent run --robot sim --provider anthropic
+```
+
+The defaults are `--base-url https://api.anthropic.com` (`/v1/messages` is appended), `--model claude-opus-5-5` and `--key env:ANTHROPIC_API_KEY`; `--key` overrides the key source as for the other providers. The key goes in the `x-api-key` header. `--extra` may set fields such as `max_tokens` (default 16000) or `output_config`, but not `model`, `messages`, `tools`, `stream` or `system`. The driver sends `anthropic-version: 2026-10-21`, which rejects `temperature`, `top_p` and `top_k`.
+
+</details>
+
+### 2. CPU physics: MuJoCo 4.2.0, no GPU
+
+Two drivers share the tabletop scenes: a gantry with a yaw wrist and two fingers ([docs/mujoco.md](docs/mujoco.md)) and the 7-axis Franka Panda from MuJoCo Menagerie ([docs/franka-sim.md](docs/franka-sim.md)). Only contact and friction carry what they grasp. Tested on Linux (Ubuntu 24.04 with `python3-venv` and `libosmesa6`). The Panda meshes are not in the repository; the fetch script downloads them from a pinned commit and checks each file's SHA-256.
+
+```sh
+python3 -m venv ~/.local/share/efferent-mujoco
+export EFFERENT_MUJOCO_PYTHON="$HOME/.local/share/efferent-mujoco/bin/python3"
+"$EFFERENT_MUJOCO_PYTHON" -m pip install mujoco==4.2.0 Pillow==13.0.0
+export MUJOCO_GL=osmesa
+python3 tools/drivers/fetch_franka_assets.py
+```
+
+Without a key, check the driver contract, then run the glass and slider tasks with the scripted model (again a fixture, not a model result). For the gantry, use `tools/drivers/mujoco_driver.py` instead.
+
+```sh
+./target/release/efferent conformance \
+  --driver-cmd '"$EFFERENT_MUJOCO_PYTHON" tools/drivers/franka_mujoco_driver.py --scene a2_fragile'
+./target/release/efferent-eval --pack tabletop --robot ext --scripted --repeat 1 \
+  --tasks a2_fragile_letgo,c3_slider_stop --out "$(mktemp -d)" \
+  --driver-cmd '"$EFFERENT_MUJOCO_PYTHON" tools/drivers/franka_mujoco_driver.py --scene {scene} --physics-log {physics_log}'
+```
+
+With a key, drive the glass scene yourself, or put a controller on top with `efferent serve`. It speaks the [serve protocol](docs/serve-protocol.md) over stdio NDJSON by default and asks for terminal approval unless you pass the simulator-only `--approval host`.
+
+```sh
+./target/release/efferent run --pack tabletop --robot ext --key env:DEEPSEEK_API_KEY \
+  --driver-cmd '"$EFFERENT_MUJOCO_PYTHON" tools/drivers/franka_mujoco_driver.py --scene a2_fragile'
+./target/release/efferent serve --pack tabletop --robot ext --key env:DEEPSEEK_API_KEY \
+  --driver-cmd '"$EFFERENT_MUJOCO_PYTHON" tools/drivers/franka_mujoco_driver.py --scene a1_redirect'
+```
+
+Tasks, rules and the scripted results: [docs/benchmark-v1.md](docs/benchmark-v1.md). No model results are published and there is no leaderboard yet. To record and render a run like the demos, see [media/README.md](media/README.md).
+
+### 3. Heavier simulators and hardware SDKs
+
+<details>
+<summary>Isaac Sim + Unitree G1-D through the launcher (GPU, <code>unitree_sim_isaaclab</code>)</summary>
+
+Start the `unitree_sim_isaaclab` launcher with task `Isaac-Supermarket-Shopping-Assistant-G1D-Dex1-Joint` and the robot at the produce counter. Only one process should drive the instance.
 
 The launcher must be on loopback. For a remote simulator, replace the SSH destination and keep the tunnel open in a separate terminal.
 
@@ -112,7 +219,7 @@ cargo build --release
 ./target/release/efferent run --launcher http://127.0.0.1:18090
 ```
 
-The local launcher defaults to port 8090. The examples use forwarded port 18090. The default model is DeepSeek V4.1 Flash. The runtime reads `deepseek.key` from `~/.pi/agent/auth.json` once on startup.
+The local launcher defaults to port 8090. The examples use forwarded port 18090.
 
 To replay the text redirect **with approval disabled**, watch the simulation while it runs.
 
@@ -121,34 +228,24 @@ To replay the text redirect **with approval disabled**, watch the simulation whi
   --script examples/demo.json --no-approval
 ```
 
-Session events go to `runs/<UTC time>.jsonl`. Look for `person`, `hold` (`ms`), `start` (`since_utterance_ms`), `progress` and `job`.
+</details>
 
 <details>
-<summary>Use another OpenAI-compatible chat model with tool calling</summary>
+<summary>Isaac Sim + Unitree DDS, with a controller on <code>efferent serve</code></summary>
+
+On the simulator host (DDS on `lo`, domain 1), with `G1D_URDF` pointing to `g1_d_with_dex1_1.urdf`. This is how the G1-D demo above was run; the controller follows the [serve protocol](docs/serve-protocol.md). Setup, limits and measurements: [docs/dds.md](docs/dds.md).
 
 ```sh
-./target/release/efferent run --launcher http://127.0.0.1:18090 \
-  --provider openai --base-url http://127.0.0.1:8000/v1 --model qwen4-35b-a3b
+cargo build --release --features dds --bin efferent
+./target/release/efferent serve --robot dds --pack g1d --approval host \
+  --provider deepseek --key env:DEEPSEEK_API_KEY \
+  --launcher http://127.0.0.1:8090 --urdf "$G1D_URDF"
 ```
-
-Use `--key auth:<entry>`, `--key env:<VAR>` or `--key none` (default for `openai`). Repeat `--header` to add headers and pass a JSON object to `--extra` for extra request fields. Keys and headers are never logged.
 
 </details>
 
 <details>
-<summary>Use the Anthropic Messages API</summary>
-
-```sh
-export ANTHROPIC_API_KEY=...
-./target/release/efferent run --launcher http://127.0.0.1:18090 --provider anthropic
-```
-
-The defaults are `--base-url https://api.anthropic.com` (`/v1/messages` is appended), `--model claude-opus-5-5` and `--key env:ANTHROPIC_API_KEY`; `--key` overrides the key source as for the other providers. The key goes in the `x-api-key` header. `--extra` may set fields such as `max_tokens` (default 16000) or `output_config`, but not `model`, `messages`, `tools`, `stream` or `system`. The driver sends `anthropic-version: 2026-10-21`, which rejects `temperature`, `top_p` and `top_k`.
-
-</details>
-
-<details>
-<summary>Replay offline Chinese speech</summary>
+<summary>Replay offline Chinese speech (Isaac launcher)</summary>
 
 ```sh
 scripts/fetch-speech-models.sh
@@ -161,7 +258,8 @@ The download is about 420 MB and SHA-256 checked. This replay also disables appr
 
 </details>
 
-[Run the same skill over DDS](docs/dds.md) · [Find objects with the cameras](docs/vision.md) · [Evaluate interruptions](docs/eval.md) · [Contribute](CONTRIBUTING.md)
+- Robot SDKs: [Unitree DDS](docs/dds.md) · [Universal Robots `ur_rtde` on URSim](docs/ur.md) · [ROS 2 bridge (mock only)](docs/ros2.md) · [Write your own driver](docs/driver-protocol.md)
+- Models and control: [Realtime speech providers (mock only)](docs/realtime.md) · [`efferent serve` protocol](docs/serve-protocol.md) · [Find objects with the cameras](docs/vision.md) · [Evaluate interruptions](docs/eval.md) · [Contribute](CONTRIBUTING.md)
 
 ## Status
 

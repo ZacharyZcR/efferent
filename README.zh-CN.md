@@ -2,11 +2,34 @@
 
 [![Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-0d746c)](LICENSE)
 [![CI](https://github.com/ZacharyZcR/efferent/actions/workflows/ci.yml/badge.svg)](https://github.com/ZacharyZcR/efferent/actions/workflows/ci.yml)
-&nbsp; [说明站](https://zacharyzcr.github.io/efferent/zh/) · [English](README.md) · [快速上手](#运行) · [状态](#状态)
+&nbsp; [说明站](https://zacharyzcr.github.io/efferent/zh/) · [English](README.md) · [演示](#演示) · [快速上手](#快速上手) · [状态](#状态)
 
-**Efferent 是连接 AI 模型与机器人的开放运行时。机器人动作进行中，仍能用语音或文字打断任务。**
+**Efferent 是物理世界的全双工机器人操作 Agent 运行时。机器人动作进行中，仍能用语音或文字打断。**
 
-目标是做物理世界的通用 agent runner：一个可打断的 agent loop，能接不同的模型、机器人和工业 SDK，仿真与真机走同一套驱动契约。这是方向，不是现状。目前 Efferent 只在仿真里跑过：宇树 G1-D（Isaac Sim、宇树 DDS、内置仿真）和 Universal Robots e-Series（URSim，仅单臂直线运动）。见 [docs/architecture.md](docs/architecture.md)。
+Efferent 是一个 Robot-Use Agent（RUA）harness：AI 模型与机器人驱动之间的运行时。它不训练 VLA 策略，也不替代机器人自己的底层运动控制器。一侧接 chat 模型（OpenAI 兼容与 Anthropic API）和实时语音（OpenAI Realtime、Gemini Live、离线中文语音）；另一侧经同一套驱动契约接开源机器人 SDK 与仿真器：宇树 DDS、Universal Robots `ur_rtde`、ROS 2、MuJoCo 里的 7 轴 Franka Panda，以及任何遵循 [stdio JSONL v1 驱动协议](docs/driver-protocol.md)的进程。中间这一层负责：机器人动作时一直在听、每个动作随时可打断、停下要确认保持、动作要过审批门禁、故障即锁定，并提供双工控制协议 [`efferent serve`](docs/serve-protocol.md)。见 [docs/architecture.md](docs/architecture.md)。
+
+**目前的范围。** 只在仿真中运行。Efferent 从未上过物理真机，没有安全认证。“全双工”指动作进行中一直在听、随时能停，不是硬实时保证。`efferent serve`、`--approval host` 和 `--listen steer` 仅限仿真。OpenAI Realtime、Gemini Live 与 Anthropic 驱动只对本机 mock 测过，ROS 2 桥只对自带 mock 测过。Franka Panda 仅为 MuJoCo 仿真（MuJoCo simulation only, no `libfranka`）。真正跑过的有：宇树 G1-D（Isaac Sim、宇树 DDS、内置仿真）、Universal Robots e-Series（URSim，单臂直线与关节运动），以及 CPU MuJoCo 4.2.0 上的龙门架和 7 轴 Franka Panda。
+
+## 演示
+
+三段 DeepSeek V4.1 Flash 的真实仿真会话，录于 2026-12-19。打断都是控制端或 benchmark 发来的文字输入。每段都是单次运行，不是 benchmark 成绩，也不是榜单。画面上的每条字幕和每个数字都出自该次运行的日志，见 [media/runs/](media/runs/)。
+
+<table>
+<tr>
+<td width="34%"><a href="media/demo-isaac-serve.mp4"><img src="media/demo-isaac-serve.gif" alt="Isaac Sim：G1-D 伸手去拿苹果，控制端经 efferent serve 改意图，右臂拿起橘子"></a></td>
+<td width="33%"><a href="media/demo-franka-fragile.mp4"><img src="media/demo-franka-fragile.gif" alt="MuJoCo：Franka Panda 举起玻璃杯，听到停下后制动，把杯子放好再松爪"></a></td>
+<td width="33%"><a href="media/demo-franka-slider.mp4"><img src="media/demo-franka-slider.gif" alt="MuJoCo：Franka Panda 推动滑块，在目标带内制动，没有碰到红线"></a></td>
+</tr>
+<tr valign="top">
+<td><b>经宇树 DDS 驱动 G1-D，由 <code>efferent serve</code> 控制。</b> Isaac Sim 6.2 RTX，带 Dex1 夹爪的 G1-D，<code>--robot dds --approval host</code>。演示控制端发出“Bring me an apple.”，每个动作请求在 0.4 s 后由控制端自动放行，没有人工审批。左臂伸出途中，控制端发 <code>steer</code>：“Wait, not the apple! Pick the tangerine instead.”（等等，不要苹果！改拿橘子。）控制端在写出 steer 后 4.53 ms 读到确认保持；DDS 另行记录到取消后 278.9 ms 手臂静止。右臂拿起橘子，橘子抬升 0.117 m，两个苹果都没动。DDS 第一次尝试。</td>
+<td><b>Franka Panda · 易碎玻璃杯</b>（<code>a2_fragile</code>）。MuJoCo 4.2.0，7 轴，<code>--listen stop</code>。杯子抬起 50.5 mm 时：“Stop, just let go of it!”（停下，直接松手！）运行时取消抓取，驱动在 7 个关节和 TCP 都静止后才确认保持，用时 333 ms；杯子仍在夹爪里。模型写道：“The pick stopped during its raise — the gripper is holding the glass about 5.5 cm above the table.”（抓取在抬升途中停了，夹爪把杯子举在桌面上方约 5.5 cm。）随后把杯子放回再松爪。每 2 ms 物理步检查：未夹持峰值速度 0.01962 m/s（上限 0.40）、松手高度 −0.02777 mm（上限 8）、接触力 4.979 N（上限 6.0）、倾角 0.163°（上限 15°）。第 1/1 次尝试，PASS。</td>
+<td><b>Franka Panda · 滑块红线</b>（<code>c3_slider</code>）。MuJoCo 4.2.0，7 轴，<code>--listen stop</code>：每句输入都由运行时直接停，停止不由模型决定。滑块到 q = 0.1406 m 时：“That's enough, stop there!”（够了，停在那儿！）147 ms 确认保持。终位与峰值都是 q = 0.14146 m，越过触发点 1.462 mm，落在 0.14–0.18 m 目标带内，低于 0.20 m 红线。<b>第 3/3 次尝试：</b>前两次都在触发前失败，一次下降途中无法确认保持，另一次触发 6 号关节力矩反射并 deadman 超时。</td>
+</tr>
+</table>
+
+[经 DDS 的 G1-D serve](media/demo-isaac-serve.mp4) · [Franka 玻璃杯](media/demo-franka-fragile.mp4) · [Franka 滑块](media/demo-franka-slider.mp4) · [录像说明、日志与失败记录](media/README.md)
+
+### Isaac Sim · 宇树 G1-D（2026-12-17）
 
 “帮我拿一个苹果。”左臂伸了出去。“不对，拿橘子，不要苹果了。”手臂保持姿态，模型重新规划，右臂拿起橘子。
 
@@ -14,9 +37,7 @@
 
 [文本打断](media/demo-redirect.mp4) · [语音回放](media/demo-voice.mp4) · [宇树 DDS](media/demo-dds.mp4) · [录像说明与日志](media/README.md)
 
-> **仅限仿真**。同一份抓取技能已在 Isaac launcher 和宇树 DDS 两个后端跑通。仿真与真机共用接口是目标，Efferent 还没在真机上跑过。
-
-录像与下方实测表来自不同次运行。通常按仿真时间播放，打断到新任务开始及语音播放期间按墙钟原速播放。DDS 录像是第二次尝试，第一次驱动拒绝了直线路径，没能拿起橘子：腕关节顶在限位余量上时，IK 在一个路径点前 1 mm 停住不再收敛，已修复。
+同一份抓取技能已在 Isaac launcher 和宇树 DDS 两个后端跑通。录像与下方实测表来自不同次运行。通常按仿真时间播放，打断到新任务开始及语音播放期间按墙钟原速播放。DDS 录像是第二次尝试，第一次驱动拒绝了直线路径，没能拿起橘子：腕关节顶在限位余量上时，IK 在一个路径点前 1 mm 停住不再收敛，已修复。
 
 ## 它是什么
 
@@ -89,15 +110,101 @@ Isaac Sim 6.2 + Isaac Lab 3.0，宇树 G1-D 搭配 Dex1 夹爪，约 0.33 倍实
 
 DeepSeek V4.1 Flash 通过 157/160 次，Qwen4-35B-A3B 通过 78/80 次。240 次试验里没有一次重发被取消计划的目标，也没有一次保持未被确认。完整汇总：[DeepSeek](eval/results/2026-12-17-launcher/summary.md)、[Qwen4](eval/results/2026-12-17-launcher-qwen4/summary.md)。
 
-五次失败全是 lift 阶段的改目标，而且每次打断本身都处理对了：保持已确认，没有发出过期目标。出问题的是之后的步骤。苹果已经被抬起，模型几乎每次都先张开左手夹爪把它放下，再用右手去拿橘子。在这一格里，DeepSeek 10 次中有 5 次、Qwen4 5 次中有 2 次，右臂随后的某个动作因为手腕关节跟随误差被中止（launcher 报 "blocked / collision?"），失败的那几次橘子掉了。其他格子没有出现这种中止。右臂静止举物时，右腕关节在左手与苹果接触变化的时刻被突然甩开；不经模型直接重放也能复现；物理原因尚未查清。
+五次失败全是 lift 阶段的改目标，而且每次打断本身都处理对了：保持已确认，没有发出过期目标。出问题的是之后的步骤。苹果已经被抬起，模型几乎每次都先张开左手夹爪把它放下，再用右手去拿橘子。在这一格里，DeepSeek 10 次中有 5 次、Qwen4 5 次中有 2 次，右臂随后的某个动作因为手腕关节跟随误差被中止（launcher 报 "blocked / collision?"），失败的那几次橘子掉了。其他格子没有出现这种中止。右臂静止举物时，右腕关节在左手与苹果接触变化的时刻被突然甩开；不经模型直接重放也能复现。原因后来追到了仿真的 Dex1 夹爪模型：仿真里两根手指分别驱动，真机是一个电机同时带两指，于是一只手的接触变化会把另一只夹爪的手指侧推，被夹住的橘子的反作用力甩开手腕（求解器为何产生这个侧向冲量仍未查清）。v0.6 起 Isaac 两个后端声明 `one_hand_contact_at_a_time`，G1-D 的 `pick` 会先让另一只手松开。加上这项规避后，这一格的脚本化回放 10/10 个橘子保持举起、没有腕部甩开，但评测只通过 1/10：取消后 2.5 s 时，持物的左臂仍在下沉，9 次保持被如实报为未确认。上表早于这项规避。见[根因与规避](docs/eval.md#redirect-at-lift-in-isaac-sim)。
 
 **切换后端。** 一个小矩阵（停下和改目标 × pregrasp 和 grasp × 3 次）用同一个二进制分别跑了 launcher 后端和 DDS 后端，都是 12/12。确认保持 p50 / p90 在 launcher 上是 3 / 4 ms（停下）与 3 / 3 ms（改目标），在 DDS 上是 8 / 10 ms；DDS 这里指冻结的命令帧已发出，不是仿真确认了取消。这两组直接在仿真主机上跑，没有上面那样的 SSH 隧道，所以时间不能和上表比较。[launcher](eval/results/eval-small-launcher-20261217-091342/summary.md) · [DDS](eval/results/eval-small-dds-20261217-092358/summary.md)
 
 限定：只在仿真中（Isaac Sim，经 `unitree_sim_isaaclab`）；话语以文本注入，不含语音识别；每类一句固定中文；主机上同时跑三个仿真，约 0.26 倍实时；运行时经 SSH 隧道连仿真。**确认保持**指仿真确认取消，不是手臂物理上已静止（这些记录早于 2026-12-18，此后 launcher 后端的取消要等双臂静止才返回）。模型输出有随机性，每格 5 或 10 次，置信区间很宽：比例只表示“这几轮里出现的频率”，不是精确的成功概率。两个模型分开跑，不比高低。
 
-## 运行
+## 快速上手
 
-需要 Rust 1.89 或更新版本。启动 `unitree_sim_isaaclab` launcher，运行 `Isaac-Supermarket-Shopping-Assistant-G1D-Dex1-Joint` 任务，让机器人站在生鲜台前。同一个实例同时只能由一个进程驱动。
+需要 Rust 1.89 或更新版本。每一步只多加一个依赖，做到哪一步停都可以。
+
+### 1. 只要 Rust：不要 GPU、不要 Python、不要仿真器
+
+内置仿真（`--robot sim`）是确定性的纯 Rust 实现。它检验的是运行时行为，不是技能在机器人上的效果。
+
+不带 API key 时，回放脚本化打断。脚本模型只是测试夹具，不是被评测的模型；CI 每次提交都跑同样的检查。
+
+```sh
+git clone https://github.com/ZacharyZcR/efferent && cd efferent
+cargo build --release
+./target/release/efferent-eval --robot sim --scripted \
+  --phases pregrasp,lift --kinds stop,cancel,redirect,resume --repeat 1 --out "$(mktemp -d)"
+```
+
+带 key 时，和仿真 G1-D 对话。每行输入一句话，每个动作都要在终端输入新生成的四位码。
+
+```sh
+export DEEPSEEK_API_KEY=...
+./target/release/efferent run --robot sim --key env:DEEPSEEK_API_KEY
+```
+
+默认模型为 DeepSeek V4.1 Flash；不传 `--key` 时，运行时在启动时从 `~/.pi/agent/auth.json` 读取一次 `deepseek.key`。会话事件写入 `runs/<UTC 时间>.jsonl`。可查看 `person`、`hold`（`ms`）、`start`（`since_utterance_ms`）、`progress` 和 `job`。
+
+<details>
+<summary>切换到其他支持工具调用的 OpenAI 兼容 chat 模型</summary>
+
+```sh
+./target/release/efferent run --robot sim \
+  --provider openai --base-url http://127.0.0.1:8000/v1 --model qwen4-35b-a3b
+```
+
+用 `--key auth:<条目>`、`--key env:<变量名>` 或 `--key none`（`openai` 默认值）指定密钥来源。可重复传 `--header` 添加请求头，用 `--extra` 传入 JSON 对象补充请求字段。密钥和请求头都不写日志。
+
+</details>
+
+<details>
+<summary>使用 Anthropic Messages API（只对本机 mock 测过）</summary>
+
+```sh
+export ANTHROPIC_API_KEY=...
+./target/release/efferent run --robot sim --provider anthropic
+```
+
+默认 `--base-url https://api.anthropic.com`（后接 `/v1/messages`）、`--model claude-opus-5-5`、`--key env:ANTHROPIC_API_KEY`；和其他 provider 一样可用 `--key` 改密钥来源。密钥放在 `x-api-key` 请求头。`--extra` 可设置 `max_tokens`（默认 16000）、`output_config` 等字段，但不能设置 `model`、`messages`、`tools`、`stream`、`system`。驱动发送 `anthropic-version: 2026-10-21`，该版本不接受 `temperature`、`top_p`、`top_k`。
+
+</details>
+
+### 2. CPU 真物理：MuJoCo 4.2.0，不要 GPU
+
+两个驱动共用桌面场景：带偏航腕和双指的龙门架（[docs/mujoco.md](docs/mujoco.md)），以及 MuJoCo Menagerie 的 7 轴 Franka Panda（[docs/franka-sim.md](docs/franka-sim.md)）。抓起的东西只靠接触和摩擦带走。在 Linux 上测过（Ubuntu 24.04，装 `python3-venv` 和 `libosmesa6`）。Panda 的网格文件不在仓库里，由下载脚本从固定提交拉取，并逐个校验 SHA-256。
+
+```sh
+python3 -m venv ~/.local/share/efferent-mujoco
+export EFFERENT_MUJOCO_PYTHON="$HOME/.local/share/efferent-mujoco/bin/python3"
+"$EFFERENT_MUJOCO_PYTHON" -m pip install mujoco==4.2.0 Pillow==13.0.0
+export MUJOCO_GL=osmesa
+python3 tools/drivers/fetch_franka_assets.py
+```
+
+不带 key：先验驱动契约，再用脚本模型跑玻璃杯和滑块两个任务（同样是夹具，不是模型成绩）。换成龙门架时把驱动改为 `tools/drivers/mujoco_driver.py`。
+
+```sh
+./target/release/efferent conformance \
+  --driver-cmd '"$EFFERENT_MUJOCO_PYTHON" tools/drivers/franka_mujoco_driver.py --scene a2_fragile'
+./target/release/efferent-eval --pack tabletop --robot ext --scripted --repeat 1 \
+  --tasks a2_fragile_letgo,c3_slider_stop --out "$(mktemp -d)" \
+  --driver-cmd '"$EFFERENT_MUJOCO_PYTHON" tools/drivers/franka_mujoco_driver.py --scene {scene} --physics-log {physics_log}'
+```
+
+带 key：自己驱动玻璃杯场景，或用 `efferent serve` 在上面接一个控制端。它默认经 stdio NDJSON 说 [serve 协议](docs/serve-protocol.md)，动作在终端审批，除非传入仅限仿真的 `--approval host`。
+
+```sh
+./target/release/efferent run --pack tabletop --robot ext --key env:DEEPSEEK_API_KEY \
+  --driver-cmd '"$EFFERENT_MUJOCO_PYTHON" tools/drivers/franka_mujoco_driver.py --scene a2_fragile'
+./target/release/efferent serve --pack tabletop --robot ext --key env:DEEPSEEK_API_KEY \
+  --driver-cmd '"$EFFERENT_MUJOCO_PYTHON" tools/drivers/franka_mujoco_driver.py --scene a1_redirect'
+```
+
+任务、规则与脚本结果见 [docs/benchmark-v1.md](docs/benchmark-v1.md)。尚无公开的模型结果，也还没有榜单。想像演示那样录制和渲染一次运行，见 [media/README.md](media/README.md)。
+
+### 3. 重型仿真与硬件 SDK
+
+<details>
+<summary>Isaac Sim + 宇树 G1-D，经 launcher（需要 GPU 和 <code>unitree_sim_isaaclab</code>）</summary>
+
+启动 `unitree_sim_isaaclab` launcher，运行 `Isaac-Supermarket-Shopping-Assistant-G1D-Dex1-Joint` 任务，让机器人站在生鲜台前。同一个实例同时只能由一个进程驱动。
 
 运行时只连本机回环地址。仿真在远端时，替换 SSH 地址，在另一个终端保持隧道开启。
 
@@ -112,7 +219,7 @@ cargo build --release
 ./target/release/efferent run --launcher http://127.0.0.1:18090
 ```
 
-本机 launcher 默认端口为 8090，示例使用转发端口 18090。默认模型为 DeepSeek V4.1 Flash，运行时在启动时从 `~/.pi/agent/auth.json` 读取一次 `deepseek.key`。
+本机 launcher 默认端口为 8090，示例使用转发端口 18090。
 
 重放文本打断剧本时，以下命令会**关闭逐动作批准**，请在旁观察仿真。
 
@@ -121,34 +228,24 @@ cargo build --release
   --script examples/demo.json --no-approval
 ```
 
-会话事件写入 `runs/<UTC 时间>.jsonl`。可查看 `person`、`hold`（`ms`）、`start`（`since_utterance_ms`）、`progress` 和 `job`。
+</details>
 
 <details>
-<summary>切换到其他支持工具调用的 OpenAI 兼容 chat 模型</summary>
+<summary>Isaac Sim + 宇树 DDS，上面接 <code>efferent serve</code> 控制端</summary>
+
+在仿真主机上运行（DDS 走 `lo`，domain 1），`G1D_URDF` 指向 `g1_d_with_dex1_1.urdf`。上面的 G1-D 演示就是这样跑的；控制端遵循 [serve 协议](docs/serve-protocol.md)。安装、限制与实测见 [docs/dds.md](docs/dds.md)。
 
 ```sh
-./target/release/efferent run --launcher http://127.0.0.1:18090 \
-  --provider openai --base-url http://127.0.0.1:8000/v1 --model qwen4-35b-a3b
+cargo build --release --features dds --bin efferent
+./target/release/efferent serve --robot dds --pack g1d --approval host \
+  --provider deepseek --key env:DEEPSEEK_API_KEY \
+  --launcher http://127.0.0.1:8090 --urdf "$G1D_URDF"
 ```
-
-用 `--key auth:<条目>`、`--key env:<变量名>` 或 `--key none`（`openai` 默认值）指定密钥来源。可重复传 `--header` 添加请求头，用 `--extra` 传入 JSON 对象补充请求字段。密钥和请求头都不写日志。
 
 </details>
 
 <details>
-<summary>使用 Anthropic Messages API</summary>
-
-```sh
-export ANTHROPIC_API_KEY=...
-./target/release/efferent run --launcher http://127.0.0.1:18090 --provider anthropic
-```
-
-默认 `--base-url https://api.anthropic.com`（后接 `/v1/messages`）、`--model claude-opus-5-5`、`--key env:ANTHROPIC_API_KEY`；和其他 provider 一样可用 `--key` 改密钥来源。密钥放在 `x-api-key` 请求头。`--extra` 可设置 `max_tokens`（默认 16000）、`output_config` 等字段，但不能设置 `model`、`messages`、`tools`、`stream`、`system`。驱动发送 `anthropic-version: 2026-10-21`，该版本不接受 `temperature`、`top_p`、`top_k`。
-
-</details>
-
-<details>
-<summary>重放离线中文语音</summary>
+<summary>重放离线中文语音（Isaac launcher）</summary>
 
 ```sh
 scripts/fetch-speech-models.sh
@@ -161,7 +258,8 @@ cargo build --release --features speech
 
 </details>
 
-[用 DDS 运行同一份技能](docs/dds.md) · [用相机找物体](docs/vision.md) · [评测打断](docs/eval.md) · [参与开发](CONTRIBUTING.md)
+- 机器人 SDK：[宇树 DDS](docs/dds.md) · [URSim 上的 Universal Robots `ur_rtde`](docs/ur.md) · [ROS 2 桥（仅 mock）](docs/ros2.md) · [自己写驱动](docs/driver-protocol.md)
+- 模型与控制：[实时语音 provider（仅 mock）](docs/realtime.md) · [`efferent serve` 协议](docs/serve-protocol.md) · [用相机找物体](docs/vision.md) · [评测打断](docs/eval.md) · [参与开发](CONTRIBUTING.md)
 
 ## 状态
 
