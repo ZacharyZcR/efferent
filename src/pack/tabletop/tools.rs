@@ -154,6 +154,12 @@ pub struct Fixture {
     pub range: [f64; 2],
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub handle_pos: Option<[f64; 3]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lo: Option<[f64; 3]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hi: Option<[f64; 3]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub speed_mps: Option<f64>,
 }
 
 /// The single box of the default MuJoCo scene (`state.box`).
@@ -232,6 +238,8 @@ impl Scene {
         for f in &mut self.fixtures {
             f.q = r([f.q])[0];
             f.handle_pos = f.handle_pos.map(r);
+            f.lo = f.lo.map(r);
+            f.hi = f.hi.map(r);
         }
         json!(self)
     }

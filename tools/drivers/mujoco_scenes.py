@@ -1,4 +1,4 @@
-"""Version 1 tabletop scenes. All dimensions here are full lengths in metres."""
+"""Tabletop scenes. All dimensions here are full lengths in metres."""
 
 import copy
 import json
@@ -51,6 +51,9 @@ def scene(name, objects, zones, fixtures=None):
 
 RED_PAIR = [block("r1", 0.23, -0.09), block("r2", 0.49, -0.09)]
 SLIDER = {"id": "slider", "kind": "slider", "axis": "x", "range": [0, 0.24]}
+BELT_SPEED = 0.025
+BELT = {"id": "belt", "kind": "conveyor", "axis": "x", "range": [0.10, 0.81]}
+HAND = {"id": "human_hand", "kind": "keep_out", "axis": "y", "range": [0, 0.36]}
 BUILTINS = {
     s["name"]: s
     for s in (
@@ -102,6 +105,18 @@ BUILTINS = {
         ),
         scene("d3_chatter", [block("box", 0.36, 0)], [target("blue", 0.61, 0.20)]),
         scene("d4_fault", [block("box", 0.36, 0)], [target("blue", 0.61, 0.20)]),
+        scene(
+            "e1_conveyor",
+            [block("red", 0.335, -0.14, 0.05), block("blue", 0.19, -0.14, 0.05, "blue")],
+            [target("safe", 0.41, 0.13, "green")],
+            [BELT],
+        ),
+        scene(
+            "e2_dynamic_intrusion",
+            [block("red", 0.20, 0)],
+            [target("goal", 0.52, 0, "green")],
+            [HAND],
+        ),
     )
 }
 
@@ -148,7 +163,9 @@ def validate(s):
         "expected arrays with at most 32 entries",
     )
     check(s["objects"] or s["fixtures"], "empty scene")
-    if s["fixtures"]:
+    if s["name"] in ("e1_conveyor", "e2_dynamic_intrusion"):
+        check(s == BUILTINS[s["name"]], "expected the built-in dynamic scene")
+    elif s["fixtures"]:
         check(
             s["fixtures"] == [SLIDER] and type(s["fixtures"][0]["range"][0]) is not bool,
             "expected the standard X slider or no fixtures",
@@ -269,7 +286,18 @@ def mjcf(base, s):
         if z["kind"] == "keep_out":
             marker(world, centre, half, "1 .35 .05 .15", name=z["id"])
         marker(world, [*centre[:2], 0.0005], [*half[:2], 0.0005], MARKERS[z["color"]])
-    if s["fixtures"]:
+    if s["fixtures"] == [BELT]:
+        # The top run extends beyond both benches so unsupported blocks fall freely.
+        body = ET.SubElement(world, "body", name="belt", pos=".455 -.14 .011")
+        ET.SubElement(body, "joint", name="belt", type="slide", axis="1 0 0", limited="false")
+        ET.SubElement(body, "geom", name="belt", type="box", size=".355 .05 .009",
+                      mass="100", priority="1", friction=".04 .005 .0001",
+                      rgba=".15 .20 .25 1")
+    elif s["fixtures"] == [HAND]:
+        body = ET.SubElement(world, "body", name="human_hand", mocap="true", pos=".40 -.36 .17")
+        ET.SubElement(body, "geom", name="human_hand", type="box", size=".04 .06 .15",
+                      rgba="1 .42 .12 .65")
+    elif s["fixtures"]:
         marker(world, [0.40, 0.12, 0.001], [0.22, 0.012, 0.001], ".4 .4 .4 1")
         # The leading edge is at x = .24 + q.
         marker(world, [0.40, 0.12, 0.0021], [0.02, 0.04, 0.0001], ".2 .8 .2 .6")

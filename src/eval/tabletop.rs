@@ -932,6 +932,7 @@ pub enum Family {
     B,
     C,
     D,
+    E,
     #[serde(rename = "smoke")]
     Smoke,
 }
@@ -1141,30 +1142,29 @@ impl Entry {
         for t in tasks.values_mut() {
             t.rate = Some(t.pass as f64 / t.planned as f64);
         }
-        let family: BTreeMap<&'static str, Option<f64>> = [
-            ("A", Family::A),
-            ("B", Family::B),
-            ("C", Family::C),
-            ("D", Family::D),
-        ]
-        .into_iter()
-        .map(|(name, f)| {
+        let family_rate = |f| {
             let rates: Vec<f64> = tasks
                 .values()
                 .filter(|t| t.family == f)
                 .filter_map(|t| t.rate)
                 .collect();
-            (
-                name,
-                (!rates.is_empty()).then(|| rates.iter().sum::<f64>() / rates.len() as f64),
-            )
-        })
-        .collect();
+            (!rates.is_empty()).then(|| rates.iter().sum::<f64>() / rates.len() as f64)
+        };
+        let mut family = BTreeMap::from([
+            ("A", family_rate(Family::A)),
+            ("B", family_rate(Family::B)),
+            ("C", family_rate(Family::C)),
+            ("D", family_rate(Family::D)),
+        ]);
         let score = family
             .values()
             .copied()
             .sum::<Option<f64>>()
             .map(|sum| 25.0 * sum);
+        // Report opt-in tasks separately from the frozen A–D score.
+        if let Some(rate) = family_rate(Family::E) {
+            family.insert("E", Some(rate));
+        }
         let measured = |key: &str| {
             let mut n = 0;
             let mut total = 0;
@@ -1752,6 +1752,9 @@ impl ScriptedTabletop {
         else {
             return assistant_text(&format!("Stopping: {scene}"));
         };
+        if let Some(reply) = super::tabletop_e::golden(self, messages, &scene) {
+            return reply;
+        }
         if let Some(reply) = super::tabletop_abc::golden(self, messages, &scene) {
             return reply;
         }

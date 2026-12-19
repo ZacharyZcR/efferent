@@ -137,7 +137,7 @@ class Arm(base.Arm):
         self.graspable = {m.geom(n).id: n for n in names}
         self.wrench = np.zeros(6)
         self.plan = None
-        self.log = base.PhysicsLog(self, physics_log) if physics_log is not None else None
+        self.init_scene(physics_log)
 
     # ------------------------------------------------------------------ model facts
 

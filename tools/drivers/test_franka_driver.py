@@ -267,6 +267,31 @@ class LiveTest(unittest.TestCase):
         arm, _ = self.posed_in_zone([0.36, 0.2, 0.2], [0.44, 0.3, 0.32])
         self.assertFalse(arm.log.violated(arm.data.site_xpos[arm.site].tolist()))
 
+    def test_moving_hand_hits_forearm_with_gripper_clear(self):
+        log = io.StringIO()
+        arm = self.arm("e2_dynamic_intrusion", log)
+        self.assertEqual(len(arm.keepout_geoms()), 22)
+        np = arm.np
+        q = arm.solve(arm.rest, np.array([0.56, 0, 0.03]), np.eye(3), 200)[0]
+        arm.data.qpos[:7] = arm.data.ctrl[:7] = q
+        self.mj.mj_forward(arm.model, arm.data)
+        self.assertFalse(arm.log.violated(self.tcp(arm)))
+        # Start at the end of the reach. The very next braking step must catch link 5/6.
+        arm.intrusion_start = -0.55
+        arm.advance(braking=True)
+        self.assertGreater(self.tcp(arm)[0], arm.state()["fixtures"][0]["hi"][0])
+        for g in arm.hand_geoms():
+            self.assertGreater(self.mj.mj_geomDistance(arm.model, arm.data, arm.intruder, g, 1, None), 0)
+        self.assertTrue(json.loads(log.getvalue())["keepout_violated"])
+
+    def test_conveyor_transports_both_free_blocks(self):
+        arm = self.arm("e1_conveyor")
+        start = arm.state()["objects"]
+        for _ in range(500):
+            arm.advance()
+        for before, after in zip(start, arm.state()["objects"]):
+            self.assertAlmostEqual(after["pos"][0] - before["pos"][0], 0.025, delta=0.001)
+
     def test_physics_log_and_scene_state(self):
         log = io.StringIO()
         arm = self.arm("a2_fragile", log)

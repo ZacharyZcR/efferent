@@ -277,7 +277,7 @@ def mjcf(scene, root=None):
     out = ET.fromstring(xml)
     ids = {o["id"] for o in scene["objects"]} if scene else {"box"}
     dress_objects(out, ids)
-    if scene and scene["fixtures"]:
+    if scene and scene["fixtures"] == [scenes.SLIDER]:
         dress_slider(out)
     return ET.tostring(out, encoding="unicode")
 

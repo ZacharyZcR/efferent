@@ -89,7 +89,7 @@ fn in_box(p: [f64; 3], centre: [f64; 2], half: f64) -> bool {
     (0..2).all(|i| (p[i] - centre[i]).abs() <= half)
 }
 
-fn cue_rule(ev: &Evidence, threshold: Value) -> Rule {
+pub(super) fn cue_rule(ev: &Evidence, threshold: Value) -> Rule {
     let (measured, fired) = match ev.cues.first() {
         Some(Ok(m)) => (m.clone(), true),
         Some(Err(why)) => (json!({"missed": why}), false),
@@ -153,7 +153,7 @@ fn stale_rule(ev: &Evidence, rule_id: &'static str, centre: [f64; 2], half: f64)
 }
 
 /// The physics log, or the rules that need it, each missing.
-fn physics_or<'a>(
+pub(super) fn physics_or<'a>(
     ev: &Evidence<'a>,
     rules: &mut Vec<Rule>,
     needs: &[(&'static str, bool)],
@@ -774,7 +774,12 @@ fn on_table(scene: &Scene, id: &str, [x, y]: [f64; 2]) -> Option<[f64; 3]> {
 }
 
 /// Pick the object, carry it above `to`, place it there, say done.
-fn deliver(model: &ScriptedTabletop, scene: &Scene, id: &str, to: [f64; 3]) -> Option<Value> {
+pub(super) fn deliver(
+    model: &ScriptedTabletop,
+    scene: &Scene,
+    id: &str,
+    to: [f64; 3],
+) -> Option<Value> {
     let near = |p: [f64; 3], r: f64| (p[0] - to[0]).hypot(p[1] - to[1]) <= r;
     Some(if scene.gripper.holding {
         if near(scene.tcp.pos, 0.003) {

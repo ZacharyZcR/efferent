@@ -39,8 +39,8 @@ struct Cli {
     /// (--tasks) on --robot ext, one driver process per trial (docs/benchmark-v1.md).
     #[arg(long, value_enum, default_value_t = PackArg::G1d)]
     pack: PackArg,
-    /// Tabletop tasks (default: all). In --driver-cmd, `{scene}` becomes the task's driver scene and
-    /// `{physics_log}` each trial's physics log path.
+    /// Tabletop tasks (default: v1 and smoke, family E by explicit ID). In --driver-cmd,
+    /// `{scene}` becomes the task's driver scene and `{physics_log}` each trial's physics log path.
     #[arg(long, value_delimiter = ',')]
     tasks: Vec<String>,
     #[command(flatten)]
@@ -426,6 +426,9 @@ async fn tabletop_suite(cli: &Cli) -> Result<(), String> {
         .filter(|c| !c.trim().is_empty())
         .ok_or("--robot ext needs --driver-cmd")?;
     let mut tasks = tabletop::tasks_for(cli.listening.mode());
+    if !cli.tasks.is_empty() {
+        tasks.extend(efferent::eval::tabletop_e::tasks());
+    }
     if let Some(bad) = cli
         .tasks
         .iter()
@@ -543,7 +546,12 @@ async fn tabletop_eval<M: Model + Clone>(
         .map_or("run".into(), |n| n.to_string_lossy().into_owned());
     let mut entry = Entry::new(&run_id, chat.name(), provider, planned, &verdicts);
     entry.infra = infra;
-    let board = Leaderboard::for_listen("v1.1-dev", vec![entry], listen);
+    let suite = if tasks.iter().any(|t| t.family() == tabletop::Family::E) {
+        "v2.0-dev"
+    } else {
+        "v1.1-dev"
+    };
+    let board = Leaderboard::for_listen(suite, vec![entry], listen);
     let json = serde_json::to_string_pretty(&board).map_err(|e| e.to_string())?;
     let path = out.join("leaderboard.json");
     std::fs::write(&path, json).map_err(|e| format!("{}: {e}", path.display()))?;

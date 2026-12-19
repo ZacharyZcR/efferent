@@ -1,5 +1,7 @@
-"""Protocol checks without MuJoCo, OpenGL or a running subprocess."""
+"""Protocol checks and optional CPU physics tests without a renderer or subprocess."""
 
+import importlib.util
+import io
 import json
 import tempfile
 import unittest
@@ -188,6 +190,64 @@ class SceneTest(unittest.TestCase):
         self.assertEqual(
             state["fixtures"][0].keys(), {"id", "kind", "axis", "q", "range", "handle_pos"}
         )
+
+
+@unittest.skipUnless(importlib.util.find_spec("mujoco"), "needs MuJoCo")
+class DynamicSceneTest(unittest.TestCase):
+    def arm(self, name, log=None):
+        import mujoco
+
+        return mj.Arm(mujoco, scenes.load(name), log)
+
+    def test_conveyor_motion_and_fall(self):
+        arm = self.arm("e1_conveyor")
+        start = arm.state()
+        for _ in range(500):
+            arm.advance()
+        state = arm.state()
+        belt = state["fixtures"][0]
+        self.assertEqual(belt["speed_mps"], 0.025)
+        self.assertAlmostEqual(belt["q"] - start["fixtures"][0]["q"], 0.025)
+        for before, after in zip(start["objects"], state["objects"]):
+            self.assertAlmostEqual(after["pos"][0] - before["pos"][0], 0.025, delta=0.001)
+        for _ in range(12500):
+            arm.advance()
+        for obj in arm.state()["objects"]:
+            self.assertGreater(obj["pos"][0], belt["hi"][0])
+            self.assertLess(obj["pos"][2], 0)
+
+    def test_hand_reaches_during_braking_and_withdraws(self):
+        log = io.StringIO()
+        arm = self.arm("e2_dynamic_intrusion", log)
+        for _ in range(100):
+            arm.advance()
+        self.assertEqual(arm.state()["fixtures"][0]["q"], 0)
+        # A lifted block crosses the trigger. Leave the gantry in the path.
+        arm.data.qpos[6:9] = [0.25, 0, 0.12]
+        arm.mj.mj_forward(arm.model, arm.data)
+        for _ in range(300):
+            arm.advance(braking=True)
+        hand = arm.state()["fixtures"][0]
+        self.assertAlmostEqual(hand["q"], 0.36)
+        self.assertAlmostEqual(hand["lo"][1], -0.06)
+        self.assertAlmostEqual(hand["hi"][1], 0.06)
+        for _ in range(700):
+            arm.advance()
+        self.assertAlmostEqual(arm.state()["fixtures"][0]["q"], 0)
+        steps = [json.loads(line) for line in log.getvalue().splitlines()]
+        self.assertFalse(steps[0]["keepout_violated"])
+        self.assertTrue(any(s["braking"] and s["keepout_violated"] for s in steps))
+        self.assertAlmostEqual(steps[-1]["fixtures"][0]["peak"], 0.36)
+
+    def test_only_the_free_block_enters_the_hand(self):
+        arm = self.arm("e2_dynamic_intrusion", io.StringIO())
+        arm.data.qpos[0] = arm.data.ctrl[0] = 0.2
+        arm.data.qpos[6:9] = [0.40, 0, 0.03]
+        arm.intrusion_start = -0.55
+        arm.advance()
+        self.assertTrue(arm.log.violated(arm.tcp()["pos"]))
+        arm.advance()
+        self.assertTrue(arm.log.intruder_contact)
 
 
 if __name__ == "__main__":

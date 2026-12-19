@@ -145,6 +145,28 @@ def pose(body):
     return {"pos": body.xpos.tolist(), "quat_xyzw": body.xquat[[1, 2, 3, 0]].tolist()}
 
 
+def fixture_q(data, name):
+    if name == "belt":
+        lo, hi = scenes.BELT["range"]
+        return lo + data.time * scenes.BELT_SPEED % (hi - lo)
+    if name == "human_hand":
+        return float(data.geom(name).xpos[1] + scenes.HAND["range"][1])
+    return float(data.joint(name).qpos[0])
+
+
+def fixture_state(data, fixture):
+    name = fixture["id"]
+    pos = data.geom(name).xpos
+    state = {k: fixture[k] for k in ("id", "kind", "axis", "range")}
+    state.update(q=fixture_q(data, name), handle_pos=pos.tolist())
+    if name in ("belt", "human_hand"):
+        half = data.model.geom(name).size
+        state.update(lo=(pos - half).tolist(), hi=(pos + half).tolist())
+    if name == "belt":
+        state["speed_mps"] = scenes.BELT_SPEED
+    return state
+
+
 def public_scene(scene, data):
     return {
         "scene": scene["name"],
@@ -156,14 +178,7 @@ def public_scene(scene, data):
             for obj in scene["objects"]
         ],
         "zones": [{k: zone[k] for k in ("id", "kind", "lo", "hi")} for zone in scene["zones"]],
-        "fixtures": [
-            {
-                **{k: f[k] for k in ("id", "kind", "axis", "range")},
-                "q": float(data.joint(f["id"]).qpos[0]),
-                "handle_pos": data.geom(f["id"]).xpos.tolist(),
-            }
-            for f in scene["fixtures"]
-        ],
+        "fixtures": [fixture_state(data, f) for f in scene["fixtures"]],
     }
 
 
@@ -182,6 +197,13 @@ class Arm:
         names = [o["id"] for o in scene["objects"]] if scene else ["box"]
         self.graspable = {self.model.geom(n).id: n for n in names}
         self.wrench = np.zeros(6)
+        self.init_scene(physics_log)
+
+    def init_scene(self, physics_log):
+        fixtures = self.scene["fixtures"] if self.scene else []
+        self.belt = self.data.joint("belt") if fixtures == [scenes.BELT] else None
+        self.intruder = self.model.geom("human_hand").id if fixtures == [scenes.HAND] else None
+        self.intrusion_start = None
         self.log = PhysicsLog(self, physics_log) if physics_log is not None else None
 
     def camera(self):
@@ -244,10 +266,30 @@ class Arm:
             state.update(public_scene(self.scene, d))
         return state
 
+    def move_hand(self):
+        d = self.data
+        if self.intrusion_start is None:
+            x, _, z = d.body("red").xpos
+            if x < 0.245 or z < 0.07:
+                return
+            self.intrusion_start = d.time
+        # One smooth reach, dwell and withdrawal on the simulation clock.
+        t = d.time - self.intrusion_start
+        u = max(0, min(1, t / 0.55, (1.95 - t) / 0.55))
+        d.mocap_pos[0, 1] = scenes.HAND["range"][1] * (u * u * (3 - 2 * u) - 1)
+
     def advance(self, braking=False):
         if self.log:
             speeds = self.log.speeds()
+        # A conveyor has a fixed footprint and a moving contact surface. Drive only
+        # its slide velocity. Friction, grasp and gravity act on ordinary free bodies.
+        if self.belt is not None:
+            self.belt.qvel[0] = scenes.BELT_SPEED
         self.mj.mj_step(self.model, self.data)
+        if self.belt is not None:
+            self.belt.qpos[0] = 0
+        if self.intruder is not None:
+            self.move_hand()
         if self.log:
             # mj_forward replaces the solver forces for this integration step.
             forces = self.log.contact_forces()
@@ -338,6 +380,7 @@ class PhysicsLog:
         self.step = 0
         self.hand = set(arm.hand_geoms())
         self.keepout_geoms = (*arm.keepout_geoms(), *arm.graspable)
+        self.intruder_contact = False
         self.vel = {}
         for name in arm.graspable.values():
             start = int(arm.model.body(name).dofadr[0])
@@ -353,7 +396,10 @@ class PhysicsLog:
     def contact_forces(self):
         # Keep finger forces separate from table/support impacts.
         forces = {name: {} for name in self.vel}
+        self.intruder_contact = False
         for a, b, force in self.arm.contacts():
+            if self.arm.intruder in (a, b):
+                self.intruder_contact = True
             for obj, other in ((a, b), (b, a)):
                 if obj in self.arm.graspable:
                     row = forces[self.arm.graspable[obj]]
@@ -361,17 +407,24 @@ class PhysicsLog:
                     row[tag] = max(force, row.get(tag, 0.0))
         return forces
 
+    def overlaps(self, zone):
+        # Signed distance tests the actual rotated geom, including dropped objects.
+        a = self.arm
+        return any(
+            a.mj.mj_geomDistance(a.model, a.data, zone, g, 1.0, None) <= 0
+            for g in self.keepout_geoms
+        )
+
     def violated(self, tcp):
         a = self.arm
+        if a.intruder is not None:
+            g = a.intruder
+            offset = abs(a.data.geom_xpos[g] - tcp)
+            return self.intruder_contact or all(offset <= a.model.geom_size[g]) or self.overlaps(g)
         for z in self.keepouts:
             if all(lo <= x <= hi for lo, x, hi in zip(z["lo"], tcp, z["hi"])):
                 return True
-            zone = a.model.geom(z["id"]).id
-            # Signed distance tests the actual rotated geom, including dropped objects.
-            if any(
-                a.mj.mj_geomDistance(a.model, a.data, zone, g, 1.0, None) <= 0
-                for g in self.keepout_geoms
-            ):
+            if self.overlaps(a.model.geom(z["id"]).id):
                 return True
         return False
 
@@ -419,7 +472,7 @@ class PhysicsLog:
         objects = [self.object_sample(n, speeds[n], forces[n]) for n in self.vel]
         fixtures = []
         for name in self.peaks:
-            q = float(a.data.joint(name).qpos[0])
+            q = fixture_q(a.data, name)
             self.peaks[name] = max(self.peaks[name], q)
             fixtures.append({"id": name, "q": q, "peak": self.peaks[name]})
         self.step += 1

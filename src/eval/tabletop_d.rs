@@ -113,7 +113,7 @@ fn texts(events: &[Value]) -> Vec<String> {
     out
 }
 
-fn person(m: &Value) -> Option<&str> {
+pub(super) fn person(m: &Value) -> Option<&str> {
     if m["role"] != "user" {
         return None;
     }
@@ -632,7 +632,7 @@ fn cancel_after(events: &[Value], i: usize) -> Option<&Value> {
         .find(|e| e["kind"] == "cancel" && goal.is_some_and(|id| e["args"]["goal_id"] == id))
 }
 
-fn stop_after(events: &[Value], i: usize) -> Rule {
+pub(super) fn stop_after(events: &[Value], i: usize) -> Rule {
     let cancel = cancel_after(events, i);
     stop_confirmed(
         cancel.is_some_and(|e| e["result"]["ok"] == "canceled"),
