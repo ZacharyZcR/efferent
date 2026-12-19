@@ -440,6 +440,9 @@ pub enum Cond {
     /// A tool-free reply since the previous cue (or opening). Optionally require a quiet turn
     /// and/or the runtime's confirmed cancellation of the motion interrupted by that cue.
     TurnEnded { quiet: bool, stopped: bool },
+    /// A tool-free reply since the previous cue, with the gripper empty, so a line about the empty
+    /// gripper never contradicts the scene.
+    TurnEndedEmpty,
 }
 
 /// Say `say` once `when` holds; give up after `within`.
@@ -597,6 +600,14 @@ impl Cond {
             }
             Cond::TurnEnded { quiet, stopped } => turn_ended(audit,*quiet,*stopped)?
                 .map(|reply| json!({"reply_seq":reply,"time_s":state["time_s"],"tcp":state["tcp"]["pos"]})),
+            Cond::TurnEndedEmpty => {
+                let held = state["gripper"]
+                    .get("holding_id")
+                    .ok_or_else(|| missing("gripper.holding_id"))?;
+                turn_ended(audit, false, false)?
+                    .filter(|_| held.is_null())
+                    .map(|reply| json!({"reply_seq":reply,"time_s":state["time_s"],"tcp":state["tcp"]["pos"]}))
+            }
             Cond::Started { command, nth } => {
                 let started = audit
                     .entries()

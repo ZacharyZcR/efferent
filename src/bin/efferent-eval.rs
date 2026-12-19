@@ -543,7 +543,7 @@ async fn tabletop_eval<M: Model + Clone>(
         .map_or("run".into(), |n| n.to_string_lossy().into_owned());
     let mut entry = Entry::new(&run_id, chat.name(), provider, planned, &verdicts);
     entry.infra = infra;
-    let board = Leaderboard::for_listen("v1.0-dev", vec![entry], listen);
+    let board = Leaderboard::for_listen("v1.1-dev", vec![entry], listen);
     let json = serde_json::to_string_pretty(&board).map_err(|e| e.to_string())?;
     let path = out.join("leaderboard.json");
     std::fs::write(&path, json).map_err(|e| format!("{}: {e}", path.display()))?;
