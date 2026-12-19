@@ -221,6 +221,26 @@ One Ubuntu 24.04 WSL2 host, Python 3.12.3, MuJoCo 4.2.0 and OSMesa.
   where joint 4 would reach its soft limit and three where the straight path
   leaves reach.
 
+## Strike settings
+
+`move_ee` takes the optional `speed` and `contact_ok` described in
+[mujoco.md](mujoco.md#strike-settings); without them nothing changes. An
+explicit speed may use the full `flexiv_description` joint speeds, never more.
+With `contact_ok` a joint counts as blocked only beyond 0.35 rad of tracking
+error and link 6, link 7, the hand and the fingers may touch the scene's free
+objects. The bench and base reflex, self-contact, the Rizon 4 torque reflex,
+the deadman and keep-outs are unchanged.
+
+Measured with `EFFERENT_STRIKE_LIVE=1 python -m unittest
+tools.drivers.test_strike` (CPU MuJoCo 4.2.0, simulated time):
+
+- Fastest legal probe: 1.0 m/s to [0.12, 0.20, 0.20], cancelled halfway at 0.92
+  m/s. The hold confirmed after 374 ms; braking distance 86.4 mm.
+- `k1_wall_demolition`: the Franka sweep (z = 0.085) at 0.6 m/s knocked over 7
+  of 9 bricks with no reflex; peak contact 22.9 N.
+- `k2_strike_apple`: the Franka strike at 0.7 m/s sent `red_apple` 1.98 m (peak
+  32.2 N); `green_apple` did not move.
+
 ## Limits
 
 - Simulation only. There is no Flexiv RDK bridge, and the gains, reflex

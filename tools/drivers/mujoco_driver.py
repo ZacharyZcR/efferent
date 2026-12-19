@@ -110,6 +110,34 @@ def vector(value, size):
     )
 
 
+# Explicit move_ee speed [m/s] accepted by the simulated drivers for strike motions.
+STRIKE_SPEED = (0.05, 1.0)
+
+
+class Move(tuple):
+    """A checked move_ee target that also carries the optional strike settings: `speed` [m/s]
+    or None for the driver default, and `contact_ok`. It equals and unpacks as the plain tuple."""
+
+    def __new__(cls, values, speed=None, contact_ok=False):
+        move = super().__new__(cls, values)
+        move.speed, move.contact_ok = speed, contact_ok
+        return move
+
+
+def strike(args):
+    """Split the optional `speed` and `contact_ok` off move_ee args. Out of range fails closed;
+    a speed is never clipped. Only simulated drivers call this."""
+    rest = dict(args)
+    lo, hi = STRIKE_SPEED
+    speed = rest.pop("speed", lo)
+    if not (type(speed) in (int, float) and lo <= speed <= hi):
+        raise ValueError(f"speed must be a number in [{lo}, {hi}] m/s")
+    contact_ok = rest.pop("contact_ok", False)
+    if type(contact_ok) is not bool:
+        raise ValueError("contact_ok must be true or false")
+    return rest, float(speed) if "speed" in args else None, contact_ok
+
+
 def target(command, args):
     if not isinstance(args, dict):
         raise ValueError("expected args object")
@@ -119,14 +147,16 @@ def target(command, args):
         return [0.045 if args["action"] == "open" else 0.0] * 2
     if command != "move_ee":
         raise ValueError("unsupported command")
+    args, speed, contact_ok = strike(args)
     if args.keys() - {"pos", "quat_xyzw"} or not vector(args.get("pos"), 3):
         raise ValueError("move_ee requires pos [x, y, z] and optional quat_xyzw")
     if "quat_xyzw" not in args:
-        return args["pos"]
+        return Move(args["pos"], speed, contact_ok)
     q = args["quat_xyzw"]
     if not vector(q, 4) or q[:2] != [0, 0] or abs(math.hypot(*q) - 1) > 1e-5:
         raise ValueError("expected unit quaternion for yaw only")
-    return [*args["pos"], math.remainder(2 * math.atan2(q[2], q[3]), math.tau)]
+    return Move([*args["pos"], math.remainder(2 * math.atan2(q[2], q[3]), math.tau)], speed,
+                contact_ok)
 
 
 def pinch(gap, forces):
@@ -146,8 +176,8 @@ def pose(body):
 
 
 def fixture_q(data, name):
-    if name == "belt":
-        lo, hi = scenes.BELT["range"]
+    if name in scenes.CONVEYORS:
+        lo, hi = scenes.CONVEYORS[name][0]["range"]
         return lo + data.time * scenes.BELT_SPEED % (hi - lo)
     if name == "human_hand":
         return float(data.geom(name).xpos[1] + scenes.HAND["range"][1])
@@ -159,10 +189,10 @@ def fixture_state(data, fixture):
     pos = data.geom(name).xpos
     state = {k: fixture[k] for k in ("id", "kind", "axis", "range")}
     state.update(q=fixture_q(data, name), handle_pos=pos.tolist())
-    if name in ("belt", "human_hand"):
+    if name in scenes.CONVEYORS or name == "human_hand":
         half = data.model.geom(name).size
         state.update(lo=(pos - half).tolist(), hi=(pos + half).tolist())
-    if name == "belt":
+    if name in scenes.CONVEYORS:
         state["speed_mps"] = scenes.BELT_SPEED
     return state
 
@@ -239,8 +269,12 @@ class Arm:
 
     def init_scene(self, physics_log):
         fixtures = self.scene["fixtures"] if self.scene else []
-        self.belt = self.data.joint("belt") if fixtures == [scenes.BELT] else None
-        self.intruder = self.model.geom("human_hand").id if fixtures == [scenes.HAND] else None
+        belt = fixtures[0]["id"] if fixtures else None
+        self.belt = self.data.joint(belt) if belt in scenes.CONVEYORS else None
+        # e2's hand reaches in and withdraws; k2_hand_safety's stays still.
+        self.moving_hand = fixtures == [scenes.HAND]
+        still = self.scene is not None and self.scene["name"] == "k2_hand_safety"
+        self.intruder = self.model.geom("human_hand").id if self.moving_hand or still else None
         self.intrusion_start = None
         self.slip = slip(self, self.scene)
         self.log = PhysicsLog(self, physics_log) if physics_log is not None else None
@@ -329,7 +363,7 @@ class Arm:
         self.mj.mj_step(self.model, self.data)
         if self.belt is not None:
             self.belt.qpos[0] = 0
-        if self.intruder is not None:
+        if self.moving_hand:
             self.move_hand()
         if self.log:
             # mj_forward replaces the solver forces for this integration step.
@@ -351,8 +385,9 @@ class Arm:
         if self.gripping:
             self.duration = max(abs(self.delta)) / 0.065
         else:
+            speed = getattr(values, "speed", None) or 0.15
             self.duration = max(
-                math.hypot(*self.delta[:3]) / 0.15, math.hypot(*self.delta[3:]) / 1.0
+                math.hypot(*self.delta[:3]) / speed, math.hypot(*self.delta[3:]) / 1.0
             )
         self.duration = max(self.duration, self.dt)
         self.started = self.data.time
@@ -461,7 +496,8 @@ class PhysicsLog:
         if a.intruder is not None:
             g = a.intruder
             offset = abs(a.data.geom_xpos[g] - tcp)
-            return self.intruder_contact or all(offset <= a.model.geom_size[g]) or self.overlaps(g)
+            if self.intruder_contact or all(offset <= a.model.geom_size[g]) or self.overlaps(g):
+                return True
         for z in self.keepouts:
             if all(lo <= x <= hi for lo, x, hi in zip(z["lo"], tcp, z["hi"])):
                 return True
@@ -475,6 +511,8 @@ class PhysicsLog:
         row = body.xmat[6:9]
         if geom.type[0] == self.arm.mj.mjtGeom.mjGEOM_CYLINDER:
             extent = geom.size[0] * math.hypot(*row[:2]) + geom.size[1] * abs(row[2])
+        elif geom.type[0] == self.arm.mj.mjtGeom.mjGEOM_SPHERE:
+            extent = geom.size[0]
         else:
             extent = sum(abs(row) * geom.size)
         hand = {k: forces.pop(k) for k in ("left", "right", "palm") if k in forces}

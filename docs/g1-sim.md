@@ -58,6 +58,7 @@ Select a scene with `--scene <name>`:
 | `default` | Bimanual tabletop sorting bench with `left_block` (red), `right_block` (blue), `left_zone`, and `right_zone`. |
 | `bimanual_handover` | Cooperative transfer bench: left arm picks `parcel` from `left_pick`, places it in the shared center `handover` zone, and right arm transfers it to `right_target`. |
 | `drawer_kitchen` | Kitchen bench with a real hinged swing-out drawer (`kitchen_drawer`, `type="hinge"`, `0–1.35 rad`, vertical brass `drawer_handle` with damping and friction), multiple objects (`spice_red` and fragile `cup_glass`), `prep_zone`, and an orange `hot_zone` keep-out region. |
+| `k6_bimanual_breach` | Strike bench: a 2 × 2 brick wall (`brick_0_0` … `brick_1_1`) before the left hand with a `breach_zone`, a `red_apple` sphere for the right hand to strike and a `green_apple` that must stay put. See [Strike settings](#strike-settings). |
 
 Three cameras are available via `observe("image", {"camera": "<name>"})`
 (`640 × 480` JPEG): `desk`, `studio`, and `overhead`.
@@ -161,6 +162,33 @@ OSMesa (`MUJOCO_GL=osmesa`):
 - **Hinged drawer pull (`drawer_kitchen`)**: right arm grasps `drawer_handle`
   and opens `kitchen_drawer` cleanly along its circular arc to `0.546 rad`
   (`31.3°`), holding open after release under real hinge friction.
+
+## Strike settings
+
+`move_ee` takes the optional `speed` and `contact_ok` described in
+[mujoco.md](mujoco.md#strike-settings); without them nothing changes. An
+explicit speed may use the full joint speeds (4 rad/s on shoulders and elbow, 6
+rad/s on the wrist), never more. With `contact_ok` a joint counts as blocked
+only beyond 0.35 rad of tracking error and the three wrist links, the palm and
+the fingers of either arm may touch the scene's free objects. The bench and
+base reflex, self-contact, the 25/5 N m torque reflex, the deadman and
+keep-outs are unchanged.
+
+Measured with `EFFERENT_STRIKE_LIVE=1 python -m unittest
+tools.drivers.test_strike` (CPU MuJoCo 4.2.0, simulated time):
+
+- Fastest legal probe: 1.0 m/s for the left arm to [0.22, 0.02, 0.14],
+  cancelled halfway at 0.66 m/s. The hold confirmed after 586 ms; braking
+  distance 64.5 mm.
+- `k6_bimanual_breach` (four 44 × 44 × 55 mm, 45 g bricks at x = 0.14, y ∈
+  {0.06, 0.11}; a 64 mm, 120 g `red_apple` at (0.17, −0.10); a `green_apple` at
+  (0.17, −0.22); `breach_zone` at (0.14, 0.085)): both grippers closed, the
+  left hand pushes x 0.08 → 0.24 at y = 0.085, z = 0.07 and 0.6 m/s and knocks
+  over all four bricks, then the right hand strikes x 0.08 → 0.23 at y = −0.10,
+  z = 0.035 and 0.6 m/s and sends `red_apple` 1.46 m (peak 19.4 N).
+  `green_apple` does not move. At 1.0 m/s the left push is refused for joint
+  speed, and fingers pressed into the bench still trip the collision reflex
+  with `contact_ok`.
 
 ## Limits
 

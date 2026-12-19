@@ -229,6 +229,9 @@ def dress_objects(root, ids):
         rgba = geom.get("rgba")
         visual = dict(contype="0", conaffinity="0", mass="0", group="1")
         half = [float(v) for v in geom.get("size").split()]
+        if geom.get("type") == "sphere":
+            ET.SubElement(body, "geom", type="sphere", size=geom.get("size"), rgba=rgba, **visual)
+            continue
         if geom.get("type") == "cylinder":
             r, h = half
             ET.SubElement(body, "geom", type="cylinder", size=f"{r} {h}", material="glass", **visual)

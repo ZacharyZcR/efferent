@@ -92,6 +92,7 @@ class Arm(tabletop.Arm):
         self.lo = m.jnt_range[:N_ARM, 0] + tabletop.LIMIT_MARGIN
         self.hi = m.jnt_range[:N_ARM, 1] - tabletop.LIMIT_MARGIN
         self.qd_max = np.array(QD_MAX) * SPEED
+        self.qd_limit = np.array(QD_MAX)
         self.qdd_max = np.array(QDD_MAX) * SPEED
         self.qdd_stop = np.array(QDD_MAX)
         self.lead = -m.actuator_biasprm[:N_ARM, 2] / m.actuator_gainprm[:N_ARM, 0]
@@ -180,9 +181,10 @@ class Arm(tabletop.Arm):
         self.mj.mju_mulQuat(q_rel, q_rel, b)
         self.mj.mju_quat2Vel(omega, q_rel, 1.0)
         dist, turn = float(np.linalg.norm(pos - p0)), float(np.linalg.norm(omega))
+        speed, accel = self.pace(EE_SPEED, EE_ACCEL)
         duration = max(
-            tabletop.PEAK_VEL * dist / EE_SPEED,
-            math.sqrt(tabletop.PEAK_ACC * dist / EE_ACCEL),
+            tabletop.PEAK_VEL * dist / speed,
+            math.sqrt(tabletop.PEAK_ACC * dist / accel),
             tabletop.PEAK_VEL * turn / tabletop.EE_TURN,
             0.05,
         )
@@ -191,6 +193,7 @@ class Arm(tabletop.Arm):
             slow = self.too_fast(path, duration)
             if slow <= 1:
                 return path, duration
+            self.refuse_strike(slow)
             duration *= slow * 1.05
             if duration > tabletop.MAX_MOVE_S:
                 break
@@ -222,6 +225,7 @@ class Arm(tabletop.Arm):
     def start(self, command, values):
         if command != "grip":
             return super().start(command, values)
+        self.strike(values)
         self.command = command
         self.origin = float(self.data.ctrl[6])
         self.target = 0.0 if values else piper_scene.GRIP_OPEN_M
@@ -282,7 +286,7 @@ class Arm(tabletop.Arm):
             )
             return
         lag = self.np.abs(d.ctrl[:N_ARM] - d.qpos[:N_ARM])
-        if self.command != "grip" and lag.max() > tabletop.LAG_RAD:
+        if self.command != "grip" and lag.max() > self.lag_limit():
             goal.update(
                 status="aborted",
                 message=f"blocked: joint {int(lag.argmax()) + 1} lags",

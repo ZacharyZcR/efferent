@@ -9,6 +9,7 @@ squares IK with a posture null space for move_ee.
 """
 
 import argparse
+import functools
 import math
 import sys
 import time
@@ -61,6 +62,8 @@ SAMPLE_S = 0.02  # path sample interval
 LIMIT_MARGIN = 0.01  # rad kept from every joint limit
 MIN_SIGMA = 0.02  # smallest singular value of the 6x7 Jacobian along a path
 LAG_RAD = 0.1  # tracking error that counts as blocked
+CONTACT_LAG_RAD = 0.35  # the same for a move_ee with contact_ok, which may strike objects
+STRIKE_ACCEL = 4.0  # peak TCP acceleration of an explicit move_ee speed [m/s^2]
 HOLD_S = 1.0  # simulated time allowed to confirm a stop
 STILL = 1e-4  # joint [rad/s] and TCP [m/s] speed that confirms a stop
 SETTLED = 1e-3  # the same for a finished motion, which may rest on a contact
@@ -89,6 +92,7 @@ def parse(command, args):
         return [float(v) for v in args["q"]]
     if command != "move_ee":
         raise ValueError("unsupported command")
+    args, speed, contact_ok = base.strike(args)
     if args.keys() - {"pos", "quat_xyzw"} or not base.vector(args.get("pos"), 3):
         raise ValueError("move_ee requires pos [x, y, z] and optional quat_xyzw")
     pos = [float(v) for v in args["pos"]]
@@ -96,16 +100,19 @@ def parse(command, args):
         if not lo <= v <= hi:
             raise ValueError(f"{axis}={v} outside the safety box [{lo}, {hi}] m")
     if "quat_xyzw" not in args:
-        return pos, None
+        return base.Move((pos, None), speed, contact_ok)
     q = args["quat_xyzw"]
     if not base.vector(q, 4) or abs(math.hypot(*q) - 1) > 1e-5:
         raise ValueError("quat_xyzw must be a unit quaternion")
-    return pos, [q[3], q[0], q[1], q[2]]
+    return base.Move((pos, [q[3], q[0], q[1], q[2]]), speed, contact_ok)
 
 
 class Arm(base.Arm):
     cameras = ("desk", "studio")
     grip_actuators = (7,)
+    # The move_ee strike settings of the current goal (see strike()).
+    speed = None
+    contact_ok = False
 
     def __init__(self, mj, scene=None, physics_log=None):
         import numpy as np
@@ -122,6 +129,7 @@ class Arm(base.Arm):
         self.lo = m.jnt_range[:7, 0] + LIMIT_MARGIN
         self.hi = m.jnt_range[:7, 1] - LIMIT_MARGIN
         self.qd_max = np.array(QD_MAX) * SPEED
+        self.qd_limit = np.array(QD_MAX)
         self.qdd_max = np.array(QDD_MAX) * SPEED
         self.qdd_stop = np.array(QDD_MAX)
         self.lead = -m.actuator_biasprm[:7, 2] / m.actuator_gainprm[:7, 0]
@@ -156,6 +164,21 @@ class Arm(base.Arm):
         self.palm = m.geom("palm").id
         self.wrist = [m.body(n).id for n in ("link5", "link7", "hand")]
         self.static = {g for g in range(m.ngeom) if m.geom_bodyid[g] == 0}
+
+    @functools.cached_property
+    def strikers(self):
+        """Hand and wrist: the arm geoms on the TCP body, its two parents and their children."""
+        m = self.model
+        top = int(m.site_bodyid[self.site])
+        for _ in range(2):
+            top = int(m.body_parentid[top])
+
+        def below(b):
+            while b and b != top:
+                b = int(m.body_parentid[b])
+            return b == top
+
+        return {g for g in self.robot if below(int(m.geom_bodyid[g]))}
 
     def tag(self, geom):
         if geom in self.finger:
@@ -255,9 +278,10 @@ class Arm(base.Arm):
         omega = np.zeros(3)
         self.mj.mju_quat2Vel(omega, q_rel, 1.0)
         dist, turn = float(np.linalg.norm(pos - p0)), float(np.linalg.norm(omega))
+        speed, accel = self.pace(EE_SPEED, EE_ACCEL)
         duration = max(
-            PEAK_VEL * dist / EE_SPEED,
-            math.sqrt(PEAK_ACC * dist / EE_ACCEL),
+            PEAK_VEL * dist / speed,
+            math.sqrt(PEAK_ACC * dist / accel),
             PEAK_VEL * turn / EE_TURN,
             0.05,
         )
@@ -266,10 +290,32 @@ class Arm(base.Arm):
             slow = self.too_fast(path, duration)
             if slow <= 1:
                 return path, duration
+            self.refuse_strike(slow)
             duration *= slow * 1.05
             if duration > MAX_MOVE_S:
                 break
         raise ValueError("move_ee: the path needs joint speeds beyond the limits")
+
+    def strike(self, values):
+        """Take the strike settings of a move_ee target; every other command clears them."""
+        self.speed = getattr(values, "speed", None)
+        self.contact_ok = getattr(values, "contact_ok", False)
+
+    def pace(self, ee_speed, ee_accel):
+        """Peak TCP speed and acceleration: the driver's defaults, or an explicit speed with
+        the acceleration scaled alike up to STRIKE_ACCEL."""
+        if self.speed is None:
+            return ee_speed, ee_accel
+        return self.speed, min(ee_accel * self.speed / ee_speed, STRIKE_ACCEL)
+
+    def refuse_strike(self, slow):
+        """An explicit speed is never stretched: over the arm's joint speed limits it fails."""
+        if self.speed is not None:
+            raise ValueError(f"move_ee: speed {self.speed:g} m/s needs joint speeds "
+                             f"{slow:.2f} times this arm's limits")
+
+    def lag_limit(self, default=LAG_RAD):
+        return CONTACT_LAG_RAD if self.contact_ok else default
 
     def ee_path(self, q0, p0, a, omega, pos, duration):
         np = self.np
@@ -303,7 +349,9 @@ class Arm(base.Arm):
         np = self.np
         dt = duration / (len(path) - 1)
         speed = np.abs(np.diff(path, axis=0)).max(axis=0) / dt
-        return float((speed / self.qd_max).max())
+        # An explicit speed may use the arm's full datasheet joint speeds, never more.
+        limit = self.qd_max if self.speed is None else self.qd_limit
+        return float((speed / limit).max())
 
     def plan_j(self, goal):
         np = self.np
@@ -335,6 +383,7 @@ class Arm(base.Arm):
     def start(self, command, values):
         d = self.data
         self.command = command
+        self.strike(values)
         if command == "grip":
             self.origin = float(d.ctrl[7])
             self.target = 0.0 if values else 0.04
@@ -363,7 +412,7 @@ class Arm(base.Arm):
 
     def collision(self):
         """Franka-style reflex: any arm or palm contact outside the hand's grasp, or a finger
-        on the bench."""
+        on the bench. With contact_ok the hand and wrist may also strike free objects."""
         for c in self.data.contact:
             a, b = int(c.geom1), int(c.geom2)
             for mine, other in ((a, b), (b, a)):
@@ -373,9 +422,15 @@ class Arm(base.Arm):
                 if mine in self.finger or mine == self.palm:
                     if other not in self.static:
                         continue
+                if self.struck(mine, other):
+                    continue
                 what = self.robot.get(other) or self.model.geom(other).name or "the bench"
                 return f"{part} hit {what}"
         return None
+
+    def struck(self, mine, other):
+        """A contact_ok strike: the hand or wrist on a free scene object."""
+        return self.contact_ok and mine in self.strikers and other in self.graspable
 
     def still(self, tol=STILL):
         """Every arm and finger joint under tol rad/s (m/s) and the TCP under tol m/s."""
@@ -420,7 +475,7 @@ class Arm(base.Arm):
             goal.update(status="aborted", message=f"torque reflex: joint {j + 1} over {TAU_MAX[j]:g} N m")
             return
         lag = self.np.abs(d.ctrl[:7] - d.qpos[:7])
-        if self.command != "grip" and lag.max() > LAG_RAD:
+        if self.command != "grip" and lag.max() > self.lag_limit():
             goal.update(status="aborted", message=f"blocked: joint {int(lag.argmax()) + 1} lags")
             return
         if elapsed < self.duration:

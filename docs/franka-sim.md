@@ -191,6 +191,36 @@ OSMesa. The driver sent `hello` about 0.8 s after launch.
   straight path leaves reach so close to the base. (0.08, −0.24, 0.05) and the
   far top corners (0.64, ±0.24, 0.32) were refused as near-singular.
 
+## Strike settings
+
+`move_ee` takes the optional `speed` and `contact_ok` described in
+[mujoco.md](mujoco.md#strike-settings); without them nothing changes. An
+explicit speed may use the full datasheet joint speeds (2.175 rad/s on joints
+1–4, 2.61 rad/s on 5–7), never more. With `contact_ok` a joint counts as
+blocked only beyond 0.35 rad of tracking error and link 6, link 7, the hand and
+the fingers may touch the scene's free objects. The bench and base reflex,
+self-contact, the 87/12 N m torque reflex, the deadman and keep-outs are
+unchanged.
+
+Measured with `EFFERENT_STRIKE_LIVE=1 python -m unittest
+tools.drivers.test_strike` (CPU MuJoCo 4.2.0, simulated time):
+
+- Fastest legal probe: 1.0 m/s to [0.12, 0.20, 0.20], cancelled halfway at 0.87
+  m/s TCP speed. The hold confirmed after 268 ms; the TCP travelled 87.4 mm
+  while braking.
+- `k1_wall_demolition`: open-gripper sweep from y = −0.20 to 0.20 at x = 0.38,
+  z = 0.085 and 0.9 m/s knocked over 8 of 9 bricks with no reflex; peak
+  hand–brick contact 43.3 N.
+- `k2_strike_apple`: fingers closed, x 0.20 → 0.50 at z = 0.035 and 0.6 m/s
+  sent `red_apple` 1.69 m (peak contact 72.1 N); `green_apple` did not move.
+  The same path at 1.0 m/s is refused for joint speed.
+- Counterexamples, all with `contact_ok`: the wall sweep at z = 0.06 ends in a
+  joint 6 torque reflex; a 45° tilted tool driven to z = 0.03 ends in
+  `collision reflex: left_finger hit table`; a sweep toward the
+  `k2_hand_safety` hand ends in `collision reflex: hand hit human_hand` with
+  `keepout_violated` logged. Without `contact_ok` the 0.9 m/s wall sweep stops
+  as `blocked: joint 7 lags`.
+
 ## Limits
 
 - Simulation only. There is no `libfranka` or franka_ros bridge, and the

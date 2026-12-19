@@ -68,6 +68,7 @@ class Arm(tabletop.Arm):
         self.lo = m.jnt_range[:7, 0] + LIMIT_MARGIN
         self.hi = m.jnt_range[:7, 1] - LIMIT_MARGIN
         self.qd_max = np.array(QD_MAX) * tabletop.SPEED
+        self.qd_limit = np.array(QD_MAX)
         self.qdd_max = np.array(QDD_MAX) * tabletop.SPEED
         self.qdd_stop = np.array(QDD_MAX)
         self.lead = -m.actuator_biasprm[:7, 2] / m.actuator_gainprm[:7, 0]
@@ -134,7 +135,7 @@ class Arm(tabletop.Arm):
             message = f"collision reflex: {hit}"
         elif over.any():
             message = f"torque reflex: joint {int(over.argmax()) + 1} over {TAU_MAX[over.argmax()]:g} N m"
-        elif self.command != "grip" and lag.max() > tabletop.LAG_RAD:
+        elif self.command != "grip" and lag.max() > self.lag_limit():
             message = f"blocked: joint {int(lag.argmax()) + 1} lags"
         elif elapsed < self.duration:
             return

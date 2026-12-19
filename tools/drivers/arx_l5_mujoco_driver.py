@@ -63,6 +63,7 @@ def parse(command, args):
         return [float(v) for v in args["q"]]
     if command != "move_ee":
         raise ValueError("unsupported command")
+    args, speed, contact_ok = base.strike(args)
     if args.keys() - {"pos", "yaw", "quat_xyzw"} or not base.vector(args.get("pos"), 3):
         raise ValueError("move_ee requires pos [x, y, z] and optional yaw or quat_xyzw")
     if "yaw" in args and "quat_xyzw" in args:
@@ -75,13 +76,15 @@ def parse(command, args):
         yaw = args["yaw"]
         if type(yaw) not in (int, float) or not math.isfinite(yaw):
             raise ValueError("yaw must be a finite angle in radians")
-        return pos, [math.cos(0.5 * yaw), 0.0, 0.0, math.sin(0.5 * yaw)]
-    if "quat_xyzw" not in args:
-        return pos, None
-    q = args["quat_xyzw"]
-    if not base.vector(q, 4) or abs(math.hypot(*q) - 1.0) > 1e-5:
-        raise ValueError("quat_xyzw must be a unit quaternion")
-    return pos, [float(q[3]), float(q[0]), float(q[1]), float(q[2])]
+        quat = [math.cos(0.5 * yaw), 0.0, 0.0, math.sin(0.5 * yaw)]
+    elif "quat_xyzw" in args:
+        q = args["quat_xyzw"]
+        if not base.vector(q, 4) or abs(math.hypot(*q) - 1.0) > 1e-5:
+            raise ValueError("quat_xyzw must be a unit quaternion")
+        quat = [float(q[3]), float(q[0]), float(q[1]), float(q[2])]
+    else:
+        quat = None
+    return base.Move((pos, quat), speed, contact_ok)
 
 
 class Arm(tabletop.Arm):
@@ -104,6 +107,7 @@ class Arm(tabletop.Arm):
         self.lo = m.jnt_range[:6, 0] + tabletop.LIMIT_MARGIN
         self.hi = m.jnt_range[:6, 1] - tabletop.LIMIT_MARGIN
         self.qd_max = np.array(QD_MAX) * SPEED
+        self.qd_limit = np.array(QD_MAX)
         self.qdd_max = np.array(QDD_MAX) * SPEED
         self.qdd_stop = np.array(QDD_MAX)
         self.lead = -m.actuator_biasprm[:6, 2] / m.actuator_gainprm[:6, 0]
@@ -192,9 +196,10 @@ class Arm(tabletop.Arm):
         self.mj.mju_mulQuat(q_rel, q_rel, b)
         self.mj.mju_quat2Vel(omega, q_rel, 1.0)
         dist, turn = float(np.linalg.norm(pos - p0)), float(np.linalg.norm(omega))
+        speed, accel = self.pace(EE_SPEED, EE_ACCEL)
         duration = max(
-            tabletop.PEAK_VEL * dist / EE_SPEED,
-            math.sqrt(tabletop.PEAK_ACC * dist / EE_ACCEL),
+            tabletop.PEAK_VEL * dist / speed,
+            math.sqrt(tabletop.PEAK_ACC * dist / accel),
             tabletop.PEAK_VEL * turn / EE_TURN,
             0.05,
         )
@@ -203,6 +208,7 @@ class Arm(tabletop.Arm):
             slow = self.too_fast(path, duration)
             if slow <= 1.0:
                 return path, duration
+            self.refuse_strike(slow)
             duration *= slow * 1.05
             if duration > tabletop.MAX_MOVE_S:
                 break
@@ -245,6 +251,7 @@ class Arm(tabletop.Arm):
         self.scratch.qpos[6:DOFS] = self.data.qpos[6:DOFS]
         if command != "grip":
             return super().start(command, values)
+        self.strike(values)
         self.command = command
         self.origin = float(self.data.ctrl[6])
         self.target = 0.0 if values else arx_l5_scene.GRIP_OPEN_M
@@ -298,7 +305,7 @@ class Arm(tabletop.Arm):
                         message=f"torque reflex: joint {j + 1} over {TAU_MAX[j]:g} N m")
             return
         lag = self.np.abs(d.ctrl[:6] - d.qpos[:6])
-        if self.command != "grip" and float(lag.max()) > 0.12:
+        if self.command != "grip" and float(lag.max()) > self.lag_limit(0.12):
             goal.update(status="aborted", protective=True,
                         message=f"blocked: joint {int(lag.argmax()) + 1} lags")
             return

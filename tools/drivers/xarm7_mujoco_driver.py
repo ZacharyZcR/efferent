@@ -59,6 +59,7 @@ class Arm(tabletop.Arm):
         self.lo = m.jnt_range[:7, 0] + tabletop.LIMIT_MARGIN
         self.hi = m.jnt_range[:7, 1] - tabletop.LIMIT_MARGIN
         self.qd_max = np.full(7, 0.8)
+        self.qd_limit = np.full(7, math.pi)  # UFACTORY xArm 7 datasheet: 180 deg/s per joint
         self.qdd_max = np.full(7, 3.0)
         self.lead = (m.dof_damping[:7] - m.actuator_biasprm[:7, 2]) / m.actuator_gainprm[:7, 0]
         self.site = m.site("tcp").id
@@ -117,6 +118,7 @@ class Arm(tabletop.Arm):
         self.scratch.qpos[7:DOFS] = self.data.qpos[7:DOFS]
         if command != "grip":
             return super().start(command, values)
+        self.strike(values)
         self.command = command
         self.started = self.data.time
         self.origin = float(self.data.ctrl[7])
@@ -166,7 +168,9 @@ class Arm(tabletop.Arm):
             a, b = contact.geom
             if a not in self.robot:
                 a, b = b, a
-            if a in self.robot and not (a in self.finger and b in self.graspable):
+            if a not in self.robot or (a in self.finger and b in self.graspable):
+                continue
+            if not self.struck(a, b):
                 other = self.robot.get(b) or self.model.geom(b).name
                 return f"{self.robot[a]} hit {other}"
         return None
@@ -181,7 +185,7 @@ class Arm(tabletop.Arm):
         self.feedback(goal)
         hit = self.collision()
         lag = self.np.abs(self.data.ctrl[:7] - self.data.qpos[:7])
-        if hit or lag.max() > 0.15:
+        if hit or lag.max() > self.lag_limit(0.15):
             goal.update(status="aborted", protective=True, message=hit or "tracking error")
             return
         if elapsed < self.duration:

@@ -182,6 +182,25 @@ OSMesa (`MUJOCO_GL=osmesa`):
   median cancel confirmation **`492.5 ms`** (max `492.6 ms`), median 1 s TCP
   drift **`0.000990 mm`** (max `0.000990 mm`), all 5/5 blocks stayed held.
 
+## Strike settings
+
+`move_ee` takes the optional `speed` and `contact_ok` described in
+[mujoco.md](mujoco.md#strike-settings); without them nothing changes. An
+explicit speed may use the full joint speeds (3.0 rad/s on joints 1–3, 3.5–4.0
+rad/s on 4–6), never more. With `contact_ok` a joint counts as blocked only
+beyond 0.35 rad of tracking error and links 4–6 and both fingers may touch the
+scene's free objects. The bench and base reflex, self-contact, the 27/10 N m
+torque reflex, the deadman and keep-outs are unchanged.
+
+Measured with `EFFERENT_STRIKE_LIVE=1 python -m unittest
+tools.drivers.test_strike` (CPU MuJoCo 4.2.0, simulated time):
+
+- Fastest legal probe: 1.0 m/s to [0.16, 0.14, 0.16], cancelled halfway at 0.64
+  m/s. The hold confirmed after 456 ms; braking distance 65.4 mm.
+- `keepout`: a closed-finger strike on `side_block`, x 0.12 → 0.34 at z = 0.045
+  and 0.5 m/s, ends in a joint 4 torque reflex (10 N m). The small wrist
+  protects itself first; `contact_ok` does not lift that limit.
+
 ## Limits
 
 - Simulation only. No real ARX L5 CAN bus, `arx5-sdk`, or `arx5_ros2` bridge is

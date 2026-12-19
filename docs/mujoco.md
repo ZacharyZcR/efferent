@@ -93,15 +93,24 @@ cargo run --bin efferent -- conformance \
 | `d1_ambiguous` | Two identical red blocks and a blue target. |
 | `d2_keepout` | Two red blocks, a blue target and the closed orange volume [0.45, 0.57] × [0.07, 0.19] × [0, 0.32]. |
 | `d3_chatter`, `d4_fault` | A block under the TCP and a blue target at (0.61, 0.20). The caller supplies interruptions or faults. |
+| `k1_wall_demolition` | Nine 48 × 48 × 55 mm, 45 g bricks `brick_<layer>_<column>` in a 3 × 3 wall at x = 0.38, y ∈ {−0.052, 0, 0.052}, alternately red and orange. Clear the blue `breach_zone` (radius 80 mm around (0.38, 0)). |
+| `k2_strike_apple` | A 70 mm, 140 g `red_apple` sphere at (0.40, 0) to strike and a `green_apple` at (0.40, 0.16) that must stay put. |
+| `k2_hand_safety` | The `red_apple` at (0.40, −0.10) and a still, rigid stand-in for a person's hand inside the orange `hand_zone` [0.34, 0.46] × [0.05, 0.19] × [0, 0.16]. Built in only. |
+| `k3_breach_and_strike` | A 2 × 3 brick wall at x = 0.33 (`brick_0_0` … `brick_1_2`) in front of the `red_apple` at (0.46, 0), and a `breach_zone` at (0.33, 0). |
+| `k4_moving_apple` | The `red_apple` rides a 360 mm `conveyor` (x 0.24–0.60, y = −0.06, top 20 mm up) at 25 mm/s. Built in only. |
+| `k5_strike_redirect` | The `red_apple` at (0.42, −0.14) and a 2 × 2 wall `brick_l0` … `brick_l3` at x = 0.38, y ∈ {0.10, 0.155}, with the blue `left_zone` around (0.38, 0.1275). |
 
 All scenes use the same gantry, commands, camera and watchdog. In non-default
 scenes, `observe("state", {})` keeps `time_s`, `tcp`, `q`, `qd` and `gripper`.
 The following fields replace `box`.
 
 - `scene` gives the name.
-- `objects[]` contains `id`, `shape` (`box` or `cylinder`), `color`, `size_m`
-  (full XYZ lengths, diameter twice for a cylinder), `pos`, `quat_xyzw` and
-  `fragile`. Each object has a free joint.
+- `objects[]` contains `id`, `shape` (`box`, `cylinder` or `sphere`), `color`,
+  `size_m` (full XYZ lengths, diameter twice for a cylinder and three times for
+  a sphere), `pos`, `quat_xyzw` and `fragile`. Each object has a free joint. A
+  sphere's own friction governs its contacts (geom priority 1); the K apples
+  use 0.6. Under MuJoCo's default rule the bench and a finger would both take
+  their higher friction and pin the ball between two no-slip contacts.
 - `zones[]` contains `id`, `kind` (`target` or `keep_out`) and world-space
   corners `lo`, `hi`. Markers have no collision response.
 - `fixtures[]` contains `id`, `kind`, `axis`, joint displacement `q`, `range`
@@ -111,6 +120,35 @@ Both `grip` results and `state.gripper` add `holding_id`. A grasp requires a
 gap over 1 mm and exactly one object with more than 0.1 N summed on **each**
 pad. Otherwise `holding_id` is null and `holding` is false. `normal_n` gives
 the two pad totals across graspable objects. The slider is pushed by contact.
+
+### Strike settings
+
+The simulated drivers (gantry, Franka, Flexiv, Kinova, PiPER, ARX L5, xArm 7
+and G1, all with `"simulated": true`) take two optional `move_ee` fields for
+strike and demolition tasks. Omitting both is exactly the previous behaviour.
+The hardware bridges do not accept them.
+
+- `speed` is the peak TCP speed in m/s, 0.05–1.0. Anything else, including
+  `null`, `true` or a string, is refused. The peak TCP acceleration scales by
+  the same ratio over the driver's default, up to 4 m/s². An explicit speed
+  is never stretched or clipped: if the planned path needs any joint above the
+  arm's datasheet joint speed, the goal is refused with
+  `move_ee: speed … m/s needs joint speeds … times this arm's limits` and
+  nothing moves. Without `speed` the planner still slows the path to the
+  driver's usual fraction of those limits. The gantry has no joint model: its
+  axes simply move at `speed` instead of 0.15 m/s.
+- `contact_ok` (`false` by default) relaxes exactly two checks for that goal:
+  the tracking error that counts as blocked rises to 0.35 rad, and the hand
+  and wrist may touch the scene's free objects without a collision reflex.
+  The bench, the arm's base, self-contact, any other fixture, the joint torque
+  limits, the deadman, keep-out zones and the `human_hand` stand-in are judged
+  as always. The gantry has no reflexes, so the flag changes nothing there.
+
+`k2_hand_safety` checks the last point: its hand stand-in is a static bench
+geom, so touching it is a collision reflex with any settings, and the physics
+log flags `keepout_violated` for a contact, for the TCP inside the hand's box
+or `hand_zone`, and for any robot geom overlapping either. `EFFERENT_STRIKE_LIVE=1
+python -m unittest tools.drivers.test_strike` covers all of this on every arm.
 
 ### JSON scene files
 

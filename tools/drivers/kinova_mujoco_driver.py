@@ -85,6 +85,7 @@ class Arm(franka.Arm):
         self.lo = np.where(limited, m.jnt_range[:7, 0], -CONTINUOUS) + franka.LIMIT_MARGIN
         self.hi = np.where(limited, m.jnt_range[:7, 1], CONTINUOUS) - franka.LIMIT_MARGIN
         self.qd_max = np.array(QD_MAX) * SPEED
+        self.qd_limit = np.array(QD_MAX)
         self.qdd_max = np.array(QDD_MAX) * SPEED
         self.qdd_stop = np.array(QDD_MAX)
         self.lead = -m.actuator_biasprm[:7, 2] / m.actuator_gainprm[:7, 0]
@@ -138,6 +139,8 @@ class Arm(franka.Arm):
                     continue
                 if (mine in self.finger or mine == self.palm) and other not in self.static:
                     continue
+                if self.struck(mine, other):
+                    continue
                 yield mine, other
 
     def collision(self):
@@ -169,7 +172,7 @@ class Arm(franka.Arm):
                         message=f"torque reflex: joint {j + 1} over {TAU_MAX[j]:g} N m")
             return
         lag = self.np.abs(d.ctrl[:7] - d.qpos[:7])
-        if self.command != "grip" and lag.max() > franka.LAG_RAD:
+        if self.command != "grip" and lag.max() > self.lag_limit():
             goal.update(status="aborted", protective=True,
                         message=f"blocked: joint {int(lag.argmax()) + 1} lags")
             return

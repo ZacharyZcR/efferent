@@ -252,6 +252,28 @@ One Ubuntu 24.04 WSL2 host, Python 3.12.3, MuJoCo 4.2.0, NumPy 2.5.5, Pillow
   stretched: 22 on the far x = 0.64 m row (mostly z ≥ 0.15 m or |y| = 0.24 m)
   and (0.56, ±0.24, 0.32).
 
+## Strike settings
+
+`move_ee` takes the optional `speed` and `contact_ok` described in
+[mujoco.md](mujoco.md#strike-settings); without them nothing changes. An
+explicit speed may use the full simulator joint speeds (1.39 rad/s on joints
+1–4, 1.22 rad/s on 5–7), never more, so this arm refuses most paths above about
+0.4 m/s. With `contact_ok` a joint counts as blocked only beyond 0.35 rad of
+tracking error and the second spherical wrist link, the bracelet, the gripper
+and its fingers may touch the scene's free objects. The bench and base reflex,
+self-contact, the 105/52 N m torque reflex, the deadman and keep-outs are
+unchanged.
+
+Measured with `EFFERENT_STRIKE_LIVE=1 python -m unittest
+tools.drivers.test_strike` (CPU MuJoCo 4.2.0, simulated time):
+
+- Fastest legal probe: 0.35 m/s to [0.12, 0.20, 0.20], cancelled halfway at
+  0.35 m/s. The hold confirmed after 218 ms; braking distance 26.0 mm.
+- `k2_strike_apple`: fingers closed, x 0.24 → 0.46 at z = 0.035 and 0.4 m/s
+  sent `red_apple` 1.31 m (peak 19.5 N); `green_apple` did not move.
+- `k1_wall_demolition`: the Franka sweep at 0.4 m/s knocked over 6 of 9 bricks;
+  at 0.6 m/s it is refused for joint speed.
+
 ## Limits
 
 - Simulation only. There is no Kortex bridge. The gains, reflex thresholds,

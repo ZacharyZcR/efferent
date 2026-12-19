@@ -75,7 +75,7 @@ class ParseTest(unittest.TestCase):
             ("move_ee", {"arm": "left", "pos": [0.16, 0.0, 0.004]}),  # below floor
             ("move_ee", {"arm": "left", "pos": [0.35, 0.0, 0.12]}),  # beyond x hi
             ("move_ee", {"arm": "right", "pos": [0.16, -0.35, 0.12]}),  # beyond y lo
-            ("move_ee", {"arm": "left", "pos": [0.16, 0.0, 0.12], "speed": 1}),
+            ("move_ee", {"arm": "left", "pos": [0.16, 0.0, 0.12], "speed": 1.2}),
             ("move_j", {"q": [0] * 7}),  # missing arm
             ("move_j", {"arm": "left", "q": [0] * 6}),
             ("move_j", {"arm": "both", "q": [0] * 7}),
@@ -246,7 +246,10 @@ class AssetAndSceneTest(unittest.TestCase):
         self.assertLessEqual({f"assets/{f}" for f in files}, set(fetch.FILES))
 
     def test_three_scenes_and_cameras_are_valid(self):
-        self.assertEqual(set(g1_scene.SCENES), {"default", "bimanual_handover", "drawer_kitchen"})
+        self.assertEqual(
+            set(g1_scene.SCENES),
+            {"default", "bimanual_handover", "drawer_kitchen", "k6_bimanual_breach"},
+        )
         with self.assertRaises(ValueError):
             g1_scene.load_scene("nonexistent")
         for cam in g1_scene.CAMERAS.values():

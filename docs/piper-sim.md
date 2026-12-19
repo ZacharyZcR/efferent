@@ -183,6 +183,25 @@ OSMesa (`MUJOCO_GL=osmesa`):
   `550.5`, `544.4 ms`), maximum 1 s TCP drift **`0.0022 mm`**
   (`0.0022 mm` across all 5 runs), with **5/5** blocks held cleanly throughout.
 
+## Strike settings
+
+`move_ee` takes the optional `speed` and `contact_ok` described in
+[mujoco.md](mujoco.md#strike-settings); without them nothing changes. An
+explicit speed may use the full joint speeds (3.14 rad/s on joints 1–3, 3.92
+rad/s on 4–6), never more. With `contact_ok` a joint counts as blocked only
+beyond 0.35 rad of tracking error and links 4–6 and both fingers may touch the
+scene's free objects. The bench and base reflex, self-contact, the 30/10 N m
+torque reflex, the deadman and keep-outs are unchanged.
+
+Measured with `EFFERENT_STRIKE_LIVE=1 python -m unittest
+tools.drivers.test_strike` (CPU MuJoCo 4.2.0, simulated time):
+
+- Fastest legal probe: 1.0 m/s to [0.22, 0.18, 0.18], cancelled halfway at 0.67
+  m/s. The hold confirmed after 464 ms; braking distance 79.5 mm.
+- `k2_strike_apple`: fingers closed, x 0.24 → 0.46 at z = 0.045 and 0.5 m/s
+  sent `red_apple` 1.52 m (peak 24.5 N); `green_apple` did not move. At 0.7 m/s
+  the path is refused for joint speed.
+
 ## Limits
 
 - **Simulation only**: no `piper_sdk`, SocketCAN, or physical AgileX PiPER

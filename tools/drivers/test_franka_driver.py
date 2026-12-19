@@ -48,7 +48,7 @@ class ParseTest(unittest.TestCase):
             ("move_ee", {"pos": [0.3, 0.0]}),
             ("move_ee", {"pos": [True, 0, 0.1]}),
             ("move_ee", {"pos": [0.3, 0, float("nan")]}),
-            ("move_ee", {"pos": [0.3, 0, 0.1], "speed": 1}),
+            ("move_ee", {"pos": [0.3, 0, 0.1], "speed": 1.2}),
             ("move_ee", {"pos": [0.3, 0, 0.1], "quat_xyzw": [0, 0, 0, 2]}),
             ("move_ee", {"pos": [0.3, 0, 0.004]}),
             ("move_ee", {"pos": [0.7, 0, 0.1]}),

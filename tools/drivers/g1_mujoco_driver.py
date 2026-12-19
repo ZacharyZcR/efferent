@@ -11,6 +11,7 @@ joint-space motions over the stdio JSONL v1 protocol.
 import argparse
 import base64
 import ctypes.util
+import functools
 import io
 import json
 import math
@@ -78,6 +79,8 @@ LIMIT_MARGIN = 0.01  # rad kept from every joint limit
 MIN_SIGMA = 0.02  # smallest singular value of the 6x7 arm Jacobian along a path
 SELF_CLEAR_M = 0.002  # minimum clearance between non-adjacent robot bodies during planning
 LAG_RAD = 0.12  # tracking error that triggers a blocked protective stop
+CONTACT_LAG_RAD = 0.35  # the same for a move_ee with contact_ok, which may strike objects
+STRIKE_ACCEL = 4.0  # peak TCP acceleration of an explicit move_ee speed [m/s^2]
 HOLD_S = 1.0  # simulated time allowed to confirm a stop
 STILL = 1e-4  # joint [rad/s or m/s] and TCP [m/s] speed confirming a stop
 SETTLED = 1e-3  # speed tolerance for a finished motion resting on contact
@@ -132,6 +135,7 @@ def parse(command, args):
     if command != "move_ee":
         raise ValueError("unsupported command")
 
+    args, speed, contact_ok = base.strike(args)
     allowed = {"arm", "pos", "yaw", "quat_xyzw"}
     if args.keys() - allowed or "arm" not in args or not base.vector(args.get("pos"), 3):
         raise ValueError(
@@ -152,15 +156,16 @@ def parse(command, args):
         yaw = args["yaw"]
         if not _finite_number(yaw):
             raise ValueError("yaw must be a finite angle in radians")
-        return arm, pos, yaw_to_quat_wxyz(float(yaw))
+        return base.Move((arm, pos, yaw_to_quat_wxyz(float(yaw))), speed, contact_ok)
 
     if "quat_xyzw" in args:
         q = args["quat_xyzw"]
         if not base.vector(q, 4) or abs(math.hypot(*q) - 1.0) > 1e-5:
             raise ValueError("quat_xyzw must be a unit quaternion")
-        return arm, pos, [float(q[3]), float(q[0]), float(q[1]), float(q[2])]
+        quat = [float(q[3]), float(q[0]), float(q[1]), float(q[2])]
+        return base.Move((arm, pos, quat), speed, contact_ok)
 
-    return arm, pos, None
+    return base.Move((arm, pos, None), speed, contact_ok)
 
 
 class G1PhysicsLog:
@@ -216,6 +221,8 @@ class G1PhysicsLog:
         row = body.xmat[6:9]
         if geom.type[0] == self.robot.mj.mjtGeom.mjGEOM_CYLINDER:
             extent = geom.size[0] * math.hypot(*row[:2]) + geom.size[1] * abs(row[2])
+        elif geom.type[0] == self.robot.mj.mjtGeom.mjGEOM_SPHERE:
+            extent = geom.size[0]
         else:
             extent = sum(abs(row) * geom.size)
         hand_tags = ("left_a", "left_b", "left_palm", "right_a", "right_b", "right_palm")
@@ -281,6 +288,9 @@ class G1Robot:
     """29-DOF Unitree G1 tabletop simulation with bimanual DLS IK and full-arm safety."""
 
     cameras = ("desk", "studio", "overhead")
+    # The move_ee strike settings of the current goal.
+    speed = None
+    contact_ok = False
 
     def __init__(self, mj, scene=None, physics_log=None):
         import numpy as np
@@ -299,6 +309,7 @@ class G1Robot:
         self.lower_act = [int(m.actuator(n).id) for n in g1_scene.LOWER_BODY_JOINTS]
 
         self.qd_max = np.array(QD_MAX) * SPEED
+        self.qd_limit = np.array(QD_MAX)
         self.qdd_max = np.array(QDD_MAX) * SPEED
         self.qdd_stop = np.array(QDD_MAX)
         self.tau_max = np.array(TAU_MAX)
@@ -456,6 +467,15 @@ class G1Robot:
             ]
         self.static_geoms = {g for g in range(m.ngeom) if m.geom_bodyid[g] == 0}
 
+    @functools.cached_property
+    def strikers(self):
+        """Hand and wrist geoms of both arms: fingers, palms and the three wrist links."""
+        wrist = tuple(s for s in g1_scene.ARM_BODY_SUFFIXES if s.startswith("wrist"))
+        return {
+            g for g, (_, part) in self.bimanual_geoms.items()
+            if part.endswith(wrist) or g in self.finger_geoms or g in self.palm_geoms
+        }
+
     def tag(self, geom):
         if geom in self.finger_geoms:
             side, idx = self.finger_geoms[geom]
@@ -574,7 +594,9 @@ class G1Robot:
         np = self.np
         dt = duration / (len(path) - 1)
         speed = np.abs(np.diff(path, axis=0)).max(axis=0) / dt
-        return float((speed / self.qd_max).max())
+        # An explicit speed may use the arm's full datasheet joint speeds, never more.
+        limit = self.qd_max if self.speed is None else self.qd_limit
+        return float((speed / limit).max())
 
     def plan_ee(self, side, pos, quat):
         self._sync_scratch()
@@ -602,9 +624,12 @@ class G1Robot:
         omega = np.zeros(3)
         self.mj.mju_quat2Vel(omega, q_rel, 1.0)
         dist, turn = float(np.linalg.norm(pos - p0)), float(np.linalg.norm(omega))
+        speed, accel = EE_SPEED, EE_ACCEL
+        if self.speed is not None:
+            speed, accel = self.speed, min(EE_ACCEL * self.speed / EE_SPEED, STRIKE_ACCEL)
         duration = max(
-            PEAK_VEL * dist / EE_SPEED,
-            math.sqrt(PEAK_ACC * dist / EE_ACCEL),
+            PEAK_VEL * dist / speed,
+            math.sqrt(PEAK_ACC * dist / accel),
             PEAK_VEL * turn / EE_TURN,
             0.05,
         )
@@ -613,6 +638,10 @@ class G1Robot:
             slow = self._too_fast(path, duration)
             if slow <= 1.0:
                 return path, duration
+            if self.speed is not None:
+                # An explicit speed is never stretched: over the joint speed limits it fails.
+                raise ValueError(f"move_ee: speed {self.speed:g} m/s needs joint speeds "
+                                 f"{slow:.2f} times this arm's limits")
             duration *= slow * 1.05
             if duration > MAX_MOVE_S:
                 break
@@ -697,6 +726,9 @@ class G1Robot:
     def start(self, command, values):
         d = self.data
         self.command = command
+        # The strike settings of a move_ee target; every other command clears them.
+        self.speed = getattr(values, "speed", None)
+        self.contact_ok = getattr(values, "contact_ok", False)
         if command == "grip":
             side, close = values
             self.active_arm = side
@@ -746,6 +778,9 @@ class G1Robot:
                 # Fingers and palm may contact graspable objects and drawer handles.
                 is_hand = mine in self.finger_geoms or mine in self.palm_geoms
                 if is_hand and (other in self.graspable or other in self.handles):
+                    continue
+                # With contact_ok the wrist may also strike free objects.
+                if self.contact_ok and mine in self.strikers and other in self.graspable:
                     continue
                 # Ignore same-arm contacts between adjacent finger/wrist bodies already excluded.
                 if other in self.bimanual_geoms and self.bimanual_geoms[other][0] == side:
@@ -840,7 +875,7 @@ class G1Robot:
 
         if self.command != "grip":
             lag = self.np.abs(d.ctrl[self.all_arm_act] - d.qpos[self.all_arm_qadr])
-            if float(lag.max()) > LAG_RAD:
+            if float(lag.max()) > (CONTACT_LAG_RAD if self.contact_ok else LAG_RAD):
                 idx = int(lag.argmax())
                 side = "left" if idx < 7 else "right"
                 goal.update(

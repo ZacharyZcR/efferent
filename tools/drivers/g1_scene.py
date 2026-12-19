@@ -10,6 +10,8 @@ both wrists, named collision geoms, and three tabletop scenes:
 - bimanual_handover: left pick -> center handover zone -> right target zone.
 - drawer_kitchen: kitchen bench with a real hinged pull-out drawer, multiple
   objects, and a keep-out hot zone.
+- k6_bimanual_breach: a brick wall for one hand to knock over and a red apple for
+  the other to strike, next to a green apple that must stay put.
 """
 
 import copy
@@ -19,9 +21,11 @@ import xml.etree.ElementTree as ET
 if __package__:
     from . import fetch_g1_assets as assets
     from . import franka_scene
+    from . import mujoco_scenes as scenes
 else:
     import fetch_g1_assets as assets
     import franka_scene
+    import mujoco_scenes as scenes
 
 # Pelvis placed so the feet rest on the floor (z = -0.812 m) and the table top
 # sits at z = 0.0 m (0.812 m bench height, natural waist/elbow height for G1).
@@ -113,6 +117,19 @@ def _block(name, x, y, z=0.03, color="red", width=0.044, height=0.06, mass=0.05)
     }
 
 
+def _apple(name, x, y, color):
+    return {
+        "id": name,
+        "shape": "sphere",
+        "color": color,
+        "pos": [x, y, 0.032],
+        "mass_kg": 0.12,
+        "size_m": [0.064, 0.064, 0.064],
+        "friction": 0.6,
+        "fragile": False,
+    }
+
+
 def _zone(name, kind, x, y, dx, dy, color, z_hi=0.10):
     return {
         "id": name,
@@ -185,6 +202,22 @@ SCENES = {
                 "handle_geom": "drawer_handle",
             }
         ],
+    },
+    "k6_bimanual_breach": {
+        "version": 1,
+        "name": "k6_bimanual_breach",
+        "objects": [
+            *(
+                _block(f"brick_{i}_{j}", 0.14, y, 0.0275 + 0.055 * i,
+                       ("red", "orange")[(i + j) % 2], height=0.055, mass=0.045)
+                for i in range(2)
+                for j, y in enumerate((0.06, 0.11))
+            ),
+            _apple("red_apple", 0.17, -0.10, "red"),
+            _apple("green_apple", 0.17, -0.22, "green"),
+        ],
+        "zones": [_zone("breach_zone", "target", 0.14, 0.085, 0.06, 0.06, "yellow")],
+        "fixtures": [],
     },
 }
 
@@ -591,6 +624,8 @@ def _add_scene_entities(world, asset, contact, scene):
         half = [v / 2.0 for v in obj["size_m"]]
         if obj["shape"] == "cylinder":
             half = half[::2]
+        elif obj["shape"] == "sphere":
+            half = half[:1]
         ET.SubElement(
             body,
             "geom",
@@ -600,6 +635,7 @@ def _add_scene_entities(world, asset, contact, scene):
             mass=str(obj["mass_kg"]),
             rgba=COLORS[obj["color"]],
             friction=f"{obj.get('friction', 1.2)} .005 .0001",
+            **scenes.SPHERE_CONTACT if obj["shape"] == "sphere" else {},
         )
 
     for z in scene["zones"]:

@@ -131,3 +131,22 @@ immediately after confirmation and one wall-clock second later.
 | 3 | 278.51 | 0.00329941 |
 | 4 | 262.58 | 0.00326222 |
 | 5 | 288.55 | 0.00331642 |
+
+## Strike settings
+
+`move_ee` takes the optional `speed` and `contact_ok` described in
+[mujoco.md](mujoco.md#strike-settings); without them nothing changes. An
+explicit speed may use the datasheet joint speed of 180°/s (π rad/s), never
+more; the default planner keeps 0.8 rad/s. With `contact_ok` a joint counts as
+blocked only beyond 0.35 rad of tracking error and link 6, link 7, the gripper
+and its finger linkages may touch the scene's free objects. The bench and base
+reflex, self-contact, the deadman and keep-outs are unchanged.
+
+Measured with `EFFERENT_STRIKE_LIVE=1 python -m unittest
+tools.drivers.test_strike` (CPU MuJoCo 4.2.0, simulated time):
+
+- Fastest legal probe: 1.0 m/s to [0.36, 0.18, 0.20], cancelled halfway at 0.69
+  m/s. The hold confirmed after 370 ms; braking distance 54.7 mm.
+- `keepout`: fingers closed, x 0.22 → 0.48 at z = 0.035 and 0.8 m/s knocked
+  `part` 0.37 m (peak 62.9 N). Without `contact_ok` the same strike stops as
+  `tracking error`.
