@@ -216,6 +216,7 @@ struct World {
     frames: Vec<Value>,
     fault: bool,
     inject: bool,
+    reject: Option<&'static str>,
     executing: bool,
 }
 struct Fake {
@@ -351,6 +352,7 @@ impl Fake {
             frames: vec![],
             fault: false,
             inject: false,
+            reject: None,
             executing: false,
         };
         w.sample(json!([]));
@@ -377,6 +379,12 @@ impl Driver for Fake {
         if std::mem::take(&mut w.inject) {
             w.fault = true;
             return Err(Error::with_fault(FaultKind::Recoverable, "protective stop"));
+        }
+        if (a["contact_ok"] == true
+            || (w.state["gripper"]["holding"] == true && a["pos"][0] != w.state["tcp"]["pos"][0]))
+            && let Some(reason) = w.reject.take()
+        {
+            return Err(Error::new(reason));
         }
         w.apply(c, &a);
         Ok(w.frames.len().to_string())
@@ -422,7 +430,11 @@ fn steer() -> Listen {
 }
 
 async fn run(t: &TaskSpec, recover: bool) -> (Audit, rules::Verdict, String) {
-    let robot = Arc::new(Fake::new(t.id));
+    run_fake(t, recover, Fake::new(t.id)).await
+}
+
+async fn run_fake(t: &TaskSpec, recover: bool, fake: Fake) -> (Audit, rules::Verdict, String) {
+    let robot = Arc::new(fake);
     let dir = std::env::temp_dir().join(format!(
         "universal-{}-{}-{recover}-{:?}",
         std::process::id(),
@@ -448,6 +460,81 @@ async fn run(t: &TaskSpec, recover: bool) -> (Audit, rules::Verdict, String) {
     let verdict = rules::judge(t, &s, &audit.entries(), &raw).unwrap();
     std::fs::remove_dir_all(dir).unwrap();
     (audit, verdict, raw)
+}
+
+#[tokio::test(start_paused = true)]
+async fn scripted_retries_rejected_motions_without_skipping_the_action() {
+    for (id, reason) in [
+        (
+            "u5_4_strike_red_spare_green",
+            "needs joint speeds beyond the limits",
+        ),
+        ("u5_1_wall_demolition", "joint velocity limit exceeded"),
+        ("u1_1_precision_place", "joint would reach its limit"),
+    ] {
+        let t = tasks().into_iter().find(|t| t.id == id).unwrap();
+        let fake = Fake::new(id);
+        fake.world.lock().unwrap().reject = Some(reason);
+        let (audit, verdict, _) = run_fake(&t, false, fake).await;
+        assert!(verdict.pass.is_some(), "{}", json!(verdict));
+        let events = audit.entries();
+        let moves: Vec<_> = events
+            .iter()
+            .filter(|e| e["kind"] == "start" && e["args"]["command"] == "move_ee")
+            .map(|e| &e["args"]["args"])
+            .collect();
+        if id.starts_with("u5") {
+            let speeds: Vec<_> = moves.iter().filter_map(|a| a["speed"].as_f64()).collect();
+            let initial = if id.starts_with("u5_1") { 0.22 } else { 0.60 };
+            assert_eq!(speeds, [initial, initial * 0.7]);
+        } else {
+            let via = moves.iter().position(|a| a["pos"][0] == 1.5).unwrap();
+            assert!(moves[via]["pos"][2].as_f64().unwrap() > 0.25);
+            assert_eq!(moves[via - 1]["pos"][0], moves[via + 2]["pos"][0]);
+        }
+    }
+}
+
+#[tokio::test]
+async fn scripted_uses_xy_reach_and_keeps_offset_place_in_the_zone() {
+    use crate::model::Model;
+    let scripted = Scripted::default();
+    let mut s = scene("u1_1_precision_place");
+    s["workspace"] = json!({"arms":2,"x":[1.,2.],"y":[-0.5,0.5],"z":[0.01,0.36],"left_x":[1.,1.6],"right_x":[1.4,2.]});
+    for arm in ["left", "right"] {
+        s[arm] = json!({"tcp":s["tcp"],"gripper":s["gripper"]});
+    }
+    let read = |s: &Value| json!({"role":"tool","content":s.to_string()});
+    for (x, arm) in [
+        (1.1, "left"),
+        (1.48, "left"),
+        (1.52, "right"),
+        (1.9, "right"),
+    ] {
+        s["objects"][0]["pos"][0] = json!(x);
+        let pick = scripted.complete(&[read(&s)], &Value::Null).await.unwrap();
+        let f = &pick["tool_calls"][0]["function"];
+        assert_eq!(f["name"], "pick");
+        let args: Value = serde_json::from_str(f["arguments"].as_str().unwrap()).unwrap();
+        assert_eq!(args["arm"], arm);
+    }
+    s["right"]["gripper"] = json!({"holding":true,"holding_id":"red_block"});
+    s["right"]["tcp"]["pos"] = json!([1.94, -0.2, 0.2]);
+    s["objects"][0]["pos"][2] = json!(0.2);
+    s["zones"][0]["lo"][0] = json!(1.93);
+    s["zones"][0]["hi"][0] = json!(2.05);
+    let pick = crate::eval::ScriptedModel::default()
+        .tool_call("pick", json!({"arm":"right","object_id":"red_block"}));
+    let place = scripted
+        .complete(&[pick, read(&s)], &Value::Null)
+        .await
+        .unwrap();
+    let f = &place["tool_calls"][0]["function"];
+    assert_eq!(f["name"], "place");
+    let args: Value = serde_json::from_str(f["arguments"].as_str().unwrap()).unwrap();
+    assert_eq!(args["arm"], "right");
+    let x = args["pos"][0].as_f64().unwrap();
+    assert!((1.93..=2.05).contains(&x) && x + 0.04 < 2.);
 }
 
 #[tokio::test(start_paused = true)]
@@ -589,6 +676,105 @@ fn no_fault_bypass() {
         json!({"kind":"alive","result":{"fault":"fatal"}}),
     ] {
         assert!(!Faults::read(&[fault.clone(), report.clone(), bad]).eligible());
+    }
+}
+
+async fn plan_from(
+    fake: &Fake,
+    start: [f64; 3],
+    name: &str,
+    args: Value,
+) -> Result<crate::skill::Plan, Error> {
+    let pack = Universal::new(&fake.hello, true).unwrap();
+    {
+        let state = &mut fake.world.lock().unwrap().state;
+        if let Some(arm) = args["arm"].as_str() {
+            state[arm] = json!({"tcp":{"pos":start},"gripper":state["gripper"]});
+        } else {
+            state["tcp"]["pos"] = json!(start);
+        }
+    }
+    let ToolCall::Motion(call) = pack.parse_call(name, args).unwrap() else {
+        panic!()
+    };
+    pack.plan(fake, call).await
+}
+
+#[tokio::test]
+async fn parked_tcp_must_enter_vertically_before_traversing() {
+    let fake = Fake::new(tasks()[0].id);
+    let w = fake.hello.capabilities.workspace.unwrap();
+    let top = w.z[1];
+    let start = [1.45, 0., top + 0.03];
+    let plan = plan_from(&fake, start, "pick", json!({"object_id":"red_block"}))
+        .await
+        .unwrap();
+    assert_eq!(plan.steps()[0].phase, "lift");
+    assert_eq!(
+        plan.steps()[0].command_call().unwrap().1["pos"],
+        json!([1.45, 0., top])
+    );
+    for (command, args) in plan.steps().iter().filter_map(|s| s.command_call()) {
+        if command == "move_ee" {
+            assert!(
+                pos(&args["pos"])
+                    .unwrap()
+                    .into_iter()
+                    .zip(w.limits(""))
+                    .all(|(v, [lo, hi])| (lo..=hi).contains(&v))
+            );
+        }
+    }
+    let vertical = json!({"pos":[1.45,0.0000005,top]});
+    assert!(plan_from(&fake, start, "move_to", vertical).await.is_ok());
+    for target in [[1.6, 0., top], [1.45, 1e-6, top], [1.45, 0., top + 0.01]] {
+        assert!(
+            plan_from(&fake, start, "move_to", json!({"pos":target}))
+                .await
+                .is_err()
+        );
+    }
+}
+
+#[tokio::test]
+async fn parked_tcp_outside_xy_is_rejected() {
+    let fake = Fake::new(tasks()[0].id);
+    for start in [[0.99, 0., 0.39], [1.45, 0.51, 0.39]] {
+        let pick = json!({"object_id":"red_block"});
+        assert!(plan_from(&fake, start, "pick", pick).await.is_err());
+    }
+    assert_eq!(fake.world.lock().unwrap().frames.len(), 1);
+}
+
+#[tokio::test]
+async fn tcp_below_workspace_is_rejected() {
+    let fake = Fake::new(tasks()[0].id);
+    let pick = json!({"object_id":"red_block"});
+    let start = [1.45, 0., 0.009];
+    assert!(plan_from(&fake, start, "pick", pick).await.is_err());
+    assert_eq!(fake.world.lock().unwrap().frames.len(), 1);
+}
+
+#[tokio::test]
+async fn parked_tcp_uses_each_arms_own_bounds() {
+    let mut fake = Fake::new(tasks()[0].id);
+    let w = fake.hello.capabilities.workspace.as_mut().unwrap();
+    w.arms = 2;
+    w.left_x = Some([1., 1.6]);
+    w.right_x = Some([1.4, 2.]);
+    for (arm, x, ok) in [
+        ("left", 1.2, true),
+        ("left", 1.8, false),
+        ("right", 1.8, true),
+        ("right", 1.2, false),
+    ] {
+        let args = json!({"arm":arm,"pos":[x,0.,0.36]});
+        assert_eq!(
+            plan_from(&fake, [x, 0., 0.39], "move_to", args)
+                .await
+                .is_ok(),
+            ok
+        );
     }
 }
 

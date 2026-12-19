@@ -8,7 +8,7 @@ use crate::{
     eval::{ScriptedModel, tabletop::calls},
     ext::Workspace,
     model::Model,
-    pack::universal::{hand, named, pos},
+    pack::universal::{Pos, hand, named, pos},
 };
 use serde_json::{Value, json};
 
@@ -136,11 +136,139 @@ fn sequence(id: &str, stage: usize) -> Vec<Act> {
     }
 }
 
+fn select_arm(w: Workspace, s: &Value, [x, y, _]: Pos) -> Option<&'static str> {
+    if w.arms == 1 {
+        return Some("");
+    }
+    let arms = ["left", "right"];
+    if let Some(arm) = arms
+        .into_iter()
+        .find(|a| hand(s, a)["gripper"]["holding"] == true)
+    {
+        return Some(arm);
+    }
+    arms.into_iter()
+        .filter_map(|arm| {
+            let [[x0, x1], [y0, y1], _] = w.limits(arm);
+            let distance = (x - (x0 + x1) * 0.5).hypot(y - (y0 + y1) * 0.5);
+            ((x0..=x1).contains(&x) && (y0..=y1).contains(&y)).then_some((arm, distance))
+        })
+        .min_by(|a, b| {
+            a.1.total_cmp(&b.1).then_with(|| {
+                let distance = |arm| super::rules::xy(w.home(arm), [x, y, 0.]);
+                distance(a.0).total_cmp(&distance(b.0))
+            })
+        })
+        .map(|(arm, _)| arm)
+}
+
+fn place_point(
+    mut p: Pos,
+    tcp: Pos,
+    held: Pos,
+    limits: [[f64; 2]; 3],
+    (lo, hi): (Pos, Pos),
+) -> Option<Pos> {
+    // The pack checks both the release point and the offset TCP.
+    if (0..3).all(|i| (limits[i][0]..=limits[i][1]).contains(&(p[i] + (tcp[i] - held[i])))) {
+        return Some(p);
+    }
+    // An off-centre grasp can settle during travel. Leave clearance on release.
+    p[2] += 0.007;
+    for (i, [a, b]) in limits.into_iter().enumerate() {
+        let offset = tcp[i] - held[i];
+        let min = lo[i].max(a).max(a - offset);
+        let max = hi[i].min(b).min(b - offset);
+        if min > max {
+            return None;
+        }
+        let margin = 0.002_f64.min((max - min) * 0.25);
+        p[i] = p[i].clamp(min + margin, max - margin);
+    }
+    Some(p)
+}
+
+fn rejection(m: &Value) -> Option<&str> {
+    let text = m["content"].as_str()?;
+    if m["role"] == "tool" {
+        return text.strip_prefix("not started, nothing moved: ");
+    }
+    text.strip_prefix("[runtime, ")?
+        .split_once(" failed: ")
+        .map(|(_, reason)| reason)
+}
+
+enum Retry<'a> {
+    Slower(f64),
+    Via(&'a str, Value),
+    Resume(&'a str, Value),
+}
+
+// Each motion follows a scene read. Count a rejected motion and its retries as one action.
+fn progress(messages: &[Value]) -> Option<(usize, Option<Retry<'_>>)> {
+    let mut n = 0;
+    let mut retry = None;
+    let mut reductions = 0;
+    for turn in messages.split(|m| calls(m).iter().any(|c| c["function"]["name"] == "scene")) {
+        let Some(call) = turn
+            .iter()
+            .flat_map(calls)
+            .find(|c| c["function"]["name"] != "recover")
+        else {
+            continue;
+        };
+        let Some(reason) = turn.iter().find_map(rejection) else {
+            if let Some(Retry::Via(name, original)) = retry {
+                retry = Some(Retry::Resume(name, original));
+            } else {
+                n += 1;
+                retry = None;
+                reductions = 0;
+            }
+            continue;
+        };
+        let f = &call["function"];
+        let args: Value = serde_json::from_str(f["arguments"].as_str()?).ok()?;
+        let reason = reason.to_ascii_lowercase();
+        match f["name"].as_str()? {
+            "strike" | "sweep"
+                if reductions < 3
+                    && (reason.contains("joint speed") || reason.contains("joint velocity")) =>
+            {
+                let speed = args["speed"].as_f64().unwrap_or(0.60);
+                if speed <= 0.05 {
+                    return None;
+                }
+                reductions += 1;
+                retry = Some(Retry::Slower((speed * 0.7).max(0.05)));
+            }
+            name @ ("carry" | "place" | "move_to")
+                if retry.is_none()
+                    && (reason.contains("would reach its limit")
+                        || reason.contains("joint limit")) =>
+            {
+                retry = Some(Retry::Via(name, args));
+            }
+            _ => return None,
+        }
+    }
+    Some((n, retry))
+}
+
 impl Scripted {
-    fn act(&self, s: &Value, stage: usize, n: usize) -> Option<Value> {
+    fn act(&self, s: &Value, stage: usize, n: usize, retry: Option<Retry<'_>>) -> Option<Value> {
         use Act::*;
         let id = s["scene"].as_str()?.strip_prefix("universal:")?;
         let w: Workspace = serde_json::from_value(s["workspace"].clone()).ok()?;
+        if let Some(Retry::Resume(name, original)) = retry {
+            return Some(self.0.tool_call(name, original));
+        }
+        if let Some(Retry::Via(_, mut args)) = retry {
+            let [[x0, x1], [y0, y1], [z0, z1]] = w.limits(args["arm"].as_str().unwrap_or(""));
+            args.as_object_mut()?.remove("yaw");
+            args["pos"] = json!([(x0 + x1) * 0.5, (y0 + y1) * 0.5, z0 + (z1 - z0) * 0.8]);
+            return Some(self.0.tool_call("move_to", args));
+        }
         let mut actions = sequence(id, stage);
         if id == "u1_3_unstack_order" && w.arms == 2 {
             actions.insert(0, Side);
@@ -164,35 +292,21 @@ impl Scripted {
         } else {
             "red_block"
         };
-        let y = match act {
-            Pick(o) | Place(o, _) | Carry(o, _) => at(o)?[1],
-            Slider => named(s, "fixtures", "slider").ok()?["handle_pos"][1].as_f64()?,
-            Apple => at("red_apple")?[1],
-            Wall => at("brick_0")?[1],
-            Side => at("top_green")?[1],
-            Detour(_) => at(payload)?[1],
-            Breach(z) => target(z)?[1],
-            Domino => at("domino_0")?[1],
-            Tool(_) => at("heavy_block")?[1],
-            Approach => at(payload)?[1],
-            Drawer(_) => named(s, "fixtures", "kitchen_drawer").ok()?["handle_pos"][1].as_f64()?,
-            Give => at("parcel")?[1],
+        let point = match act {
+            Pick(o) | Place(o, _) | Carry(o, _) => at(o)?,
+            Slider => pos(&named(s, "fixtures", "slider").ok()?["handle_pos"]).ok()?,
+            Apple => at("red_apple")?,
+            Wall => at("brick_0")?,
+            Side => at("top_green")?,
+            Detour(_) | Approach => at(payload)?,
+            Breach(z) => target(z)?,
+            Domino => at("domino_0")?,
+            Tool(_) => at("heavy_block")?,
+            Drawer(_) => pos(&named(s, "fixtures", "kitchen_drawer").ok()?["handle_pos"]).ok()?,
+            Give => at("parcel")?,
             Wait => return None,
         };
-        let arm = if w.arms == 1 {
-            ""
-        } else {
-            let mut sides = ["left", "right"];
-            sides.sort_by(|a, b| {
-                (w.home(a)[1] - y)
-                    .abs()
-                    .total_cmp(&(w.home(b)[1] - y).abs())
-            });
-            sides
-                .into_iter()
-                .find(|a| hand(s, a)["gripper"]["holding"] == true)
-                .unwrap_or(sides[0])
-        };
+        let arm = select_arm(w, s, point)?;
         let tcp = pos(&hand(s, arm)["tcp"]["pos"]).ok()?;
         let [xlim, ylim, zlim] = w.limits(arm);
         let inside =
@@ -210,7 +324,15 @@ impl Scripted {
                     args["yaw"] = json!(std::f64::consts::FRAC_PI_2);
                 }
                 if o == "heavy_block" && w.arms == 1 {
-                    args["yaw"] = json!(-std::f64::consts::FRAC_PI_2);
+                    // The two quarter turns give the same pinch. Choose the wrist
+                    // turn from the dominant direction of the transfer.
+                    let q = at("target_block")?;
+                    let turn = if (q[0] - p[0]).abs() > (q[1] - p[1]).abs() {
+                        1.
+                    } else {
+                        -1.
+                    };
+                    args["yaw"] = json!(turn * std::f64::consts::FRAC_PI_2);
                     args["offset"] = json!([0., 0., d[2] * 0.20]);
                 }
                 if o == "long_bar" {
@@ -349,6 +471,9 @@ impl Scripted {
                         && super::rules::xy(at("glass")?, target("goal_a")?) > 0.025
                     {
                         return None;
+                    }
+                    if let Some(held) = hand(s, arm)["gripper"]["holding_id"].as_str() {
+                        p = place_point(p, tcp, at(held)?, w.limits(arm), zone(s, z)?)?;
                     }
                     if id == "u1_6_narrow_slot_pick" && w.arms == 2 {
                         ("place", json!({"pos":p,"yaw":0.}))
@@ -494,6 +619,9 @@ impl Scripted {
         if !arm.is_empty() {
             args["arm"] = json!(arm)
         }
+        if let Some(Retry::Slower(speed)) = retry {
+            args["speed"] = json!(speed);
+        }
         Some(self.0.tool_call(name, args))
     }
 }
@@ -565,13 +693,13 @@ impl Model for Scripted {
             // Repeating the first sweep can drive into debris. Transfers restart at pick.
             let wall = named(&s, "objects", "brick_0_0").is_ok()
                 || named(&s, "objects", "wall_a_0").is_ok();
-            let n = messages
+            let start = messages
                 .iter()
-                .rev()
-                .take_while(|m| !person(m) || (wall && text(m).contains(APPROVAL)))
-                .flat_map(calls)
-                .filter(|c| c["function"]["name"] != "scene" && c["function"]["name"] != "recover")
-                .count();
+                .rposition(|m| person(&m) && !(wall && text(m).contains(APPROVAL)))
+                .map_or(0, |i| i + 1);
+            let Some((n, retry)) = progress(&messages[start..]) else {
+                return Ok(ScriptedModel::text("Motion unavailable."));
+            };
             // Re-observe while the moving hand occupies the return path.
             // The simulator's fixture state decides when to continue.
             if n == 3
@@ -582,10 +710,10 @@ impl Model for Scripted {
                 return Ok(self.0.tool_call("scene", json!({})));
             }
             return Ok(self
-                .act(&s, stage, n)
+                .act(&s, stage, n, retry)
                 .unwrap_or_else(|| ScriptedModel::text("Holding here.")));
         }
-        if last["role"] == "tool" && !note.starts_with("recovered:") {
+        if last["role"] == "tool" && !note.starts_with("recovered:") && rejection(last).is_none() {
             return Ok(ScriptedModel::text("Motion unavailable."));
         }
         Ok(self.0.tool_call("scene", json!({})))

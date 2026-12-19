@@ -51,6 +51,10 @@ pub struct Workspace {
     pub y: [f64; 2],
     pub z: [f64; 2],
     pub arms: u8,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub left_x: Option<[f64; 2]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub right_x: Option<[f64; 2]>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub left_y: Option<[f64; 2]>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -124,6 +128,9 @@ fn parse_hello(v: &Value) -> Result<Hello, Error> {
         .ok_or_else(|| Error::new("driver: hello missing capabilities object"))?;
     let parsed_caps: HelloCaps = serde_json::from_value(raw_caps.clone())
         .map_err(|e| Error::new(format!("driver: invalid hello capabilities: {e}")))?;
+    if parsed_caps.workspace.is_some_and(|w| !w.valid()) {
+        return Err(Error::new("driver: invalid hello.capabilities.workspace"));
+    }
     let capabilities = HelloCapabilities {
         workspace: parsed_caps.workspace,
         impact: parsed_caps.impact,
@@ -619,6 +626,42 @@ mod tests {
         assert_eq!(new.capabilities.base, old.capabilities.base);
         assert!(new.capabilities.impact);
         assert_eq!(json!(new.capabilities.workspace), w);
+        let legacy = new.capabilities.workspace.unwrap();
+        for arm in ["left", "right"] {
+            assert_eq!(legacy.limits(arm)[0], legacy.x);
+        }
+        let workspace = &mut v["capabilities"]["workspace"];
+        workspace["left_x"] = json!([0.1, 0.35]);
+        workspace["right_x"] = json!([0.3, 0.6]);
+        let parsed = parse_hello(&v).unwrap().capabilities.workspace.unwrap();
+        assert_eq!(json!(parsed), v["capabilities"]["workspace"]);
+        assert_eq!(parsed.limits("left"), [[0.1, 0.35], [-0.1, 0.3], parsed.z]);
+        assert_eq!(parsed.limits("right"), [[0.3, 0.6], [-0.3, 0.1], parsed.z]);
+        for arm in ["left", "right"] {
+            assert!(
+                parsed
+                    .home(arm)
+                    .into_iter()
+                    .zip(parsed.limits(arm))
+                    .all(|(v, [lo, hi])| (lo..=hi).contains(&v))
+            );
+        }
+        for (field, bounds) in [
+            ("left_x", [0., 0.3]),
+            ("right_x", [0.4, 0.7]),
+            ("right_x", [0.5, 0.3]),
+            ("left_x", [0.2, 0.2]),
+        ] {
+            let mut bad = v.clone();
+            bad["capabilities"]["workspace"][field] = json!(bounds);
+            assert!(parse_hello(&bad).is_err());
+        }
+        v["capabilities"]["workspace"] =
+            json!({"x":[0.1,0.6],"y":[-0.3,0.3],"z":[0.02,0.35],"arms":1});
+        assert!(parse_hello(&v).is_ok());
+        v["capabilities"]["workspace"]["left_x"] = json!([0.1, 0.4]);
+        assert!(parse_hello(&v).is_err());
+        v["capabilities"]["workspace"] = w;
         v["capabilities"]["workspace"]["x"] = json!([1]);
         assert!(parse_hello(&v).is_err());
     }

@@ -52,7 +52,7 @@ Immediately after startup, before reading `stdin`, the driver writes one `hello`
 | `capabilities.impact` | boolean | no | `move_ee` accepts `speed` (m/s) and `contact_ok`. Defaults to `false`. |
 | `capabilities.drawer` | boolean | no | The two-arm simulator supports hinged drawer fixtures. Defaults to `false`. |
 
-A workspace has `arms` equal to 1 or 2 and finite increasing pairs `x`, `y`, `z`. Optional `left_y` and `right_y` on a two-arm device are subintervals of `y`. Omitted per-arm bounds inherit `y`. For example, a simulator can report the following fields inside `capabilities`.
+A workspace has `arms` equal to 1 or 2 and finite increasing pairs `x`, `y`, `z`. Only two-arm devices may specify `left_x`, `right_x`, `left_y` or `right_y`. Each optional pair must be finite, strictly increasing and contained in the corresponding `x` or `y` interval. Each omitted bound inherits its full axis interval. Both arms share `z`. For example, a simulator can report the following fields inside `capabilities`.
 
 ```json
 {
@@ -64,7 +64,7 @@ A workspace has `arms` equal to 1 or 2 and finite increasing pairs `x`, `y`, `z`
 }
 ```
 
-The profile describes layout projection and the model's workspace. The universal planner also rejects waypoints outside this region. A profile never grants motion authority or relaxes driver safety boxes, joint or torque limits, collision checks, approvals or runtime checks. Legacy drivers can omit these fields. The universal pack requires an explicit workspace and `simulated: true`.
+The profile describes layout projection and the model's workspace. The universal planner rejects every commanded waypoint outside this region. A finite TCP position above the ceiling is allowed only at the start of that arm’s first segment. It must start within the arm’s XY bounds and descend into the region with less than `1e-6` m of change on each horizontal axis. A profile never grants motion authority or relaxes driver safety boxes, joint or torque limits, collision checks, approvals or runtime checks. Legacy drivers can omit these fields. The universal pack requires an explicit workspace and `simulated: true`.
 
 `efferent-eval --robot ext` requires an explicit `"simulated": true` in `hello.capabilities` before issuing commands, including homing. The evaluator relies on the driver's declaration. Omit the field or set it to `false` for hardware or an unknown target.
 

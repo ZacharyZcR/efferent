@@ -18,22 +18,30 @@ pub struct Universal {
 }
 
 impl Workspace {
-    fn valid(self) -> bool {
+    pub(crate) fn valid(self) -> bool {
         let range = |[a, b]: [f64; 2]| a.is_finite() && b.is_finite() && a < b;
         matches!(self.arms, 1 | 2)
             && [self.x, self.y, self.z].into_iter().all(range)
-            && [self.left_y, self.right_y]
-                .into_iter()
-                .flatten()
-                .all(|r| self.arms == 2 && range(r) && r[0] >= self.y[0] && r[1] <= self.y[1])
+            && [
+                (self.left_x, self.x),
+                (self.right_x, self.x),
+                (self.left_y, self.y),
+                (self.right_y, self.y),
+            ]
+            .into_iter()
+            .all(|(bounds, axis)| {
+                bounds.is_none_or(|r| {
+                    self.arms == 2 && range(r) && r[0] >= axis[0] && r[1] <= axis[1]
+                })
+            })
     }
     pub fn limits(self, arm: &str) -> [[f64; 2]; 3] {
-        let y = match arm {
-            "left" => self.left_y,
-            "right" => self.right_y,
-            _ => None,
+        let (x, y) = match arm {
+            "left" => (self.left_x, self.left_y),
+            "right" => (self.right_x, self.right_y),
+            _ => (None, None),
         };
-        [self.x, y.unwrap_or(self.y), self.z]
+        [x.unwrap_or(self.x), y.unwrap_or(self.y), self.z]
     }
     pub fn home(self, arm: &str) -> Pos {
         let [x, y, z] = self.limits(arm);
@@ -366,13 +374,12 @@ impl Universal {
         let w = self.workspace;
         let h = hand(s, arm);
         let tcp = pos(&h["tcp"]["pos"])?;
-        w.check(arm, tcp)?;
         let g = &h["gripper"];
         let held = g["holding"]
             .as_bool()
             .ok_or_else(|| Error::new("missing holding"))?;
         let home = w.home(arm);
-        let via = home[2].max(tcp[2]);
+        let via = home[2].max(tcp[2]).min(w.z[1]);
         let above = |p: Pos| at_z(p, via.max(p[2]));
         let approach = |p: Pos, yaw: Option<f64>| {
             let z = via.max(p[2]);
@@ -532,7 +539,18 @@ impl Universal {
             let i = usize::from(a == "right");
             let prev = last[i].unwrap_or(pos(&hand(s, a)["tcp"]["pos"])?);
             let to = pos(&args["pos"])?;
-            w.check(a, prev)?;
+            // A parked arm may enter vertically from above. Keep the actual
+            // start for the keep-out segment test below.
+            if last[i].is_none()
+                && prev.into_iter().all(f64::is_finite)
+                && prev[2] > w.z[1]
+                && (to[0] - prev[0]).abs() < 1e-6
+                && (to[1] - prev[1]).abs() < 1e-6
+            {
+                w.check(a, at_z(prev, w.z[1]))?;
+            } else {
+                w.check(a, prev)?;
+            }
             w.check(a, to)?;
             for zone in s["zones"]
                 .as_array()
