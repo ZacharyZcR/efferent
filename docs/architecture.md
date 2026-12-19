@@ -79,7 +79,8 @@ The tabletop pack watches only `carry` and the `raise` phase of `pick` in this l
 It samples the driver's `state.gripper.holding` at 50 ms intervals plus read time.
 Only an observed boolean `true` followed by `false` during the same guarded job
 triggers `grasp lost`. Missing readings, an empty approach and intentional releases
-do not trigger it. Sampling can miss brief losses. This is a software stop without
+do not trigger it. Sampling can miss brief losses. The grasp watch runs in
+`efferent run` only; sessions under `efferent serve` do not sample it. This is a software stop without
 tactile force feedback and has not been tested on physical hardware.
 
 ### Preemption, hold and failure lockout (Implemented)
