@@ -84,7 +84,11 @@ impl Pack for Strike {
 
     fn system_prompt(&self) -> &'static str {
         "You control a simulated single gripper. Read scene first. Positions are metres, \
-         x 0.16..0.62, y -0.30..0.30, z 0.02..0.35. Speeds are 0.05..1.0 m/s, default 0.80. \
+         x 0.16..0.62, y -0.30..0.30, z 0.02..0.35. Speeds are 0.05..1.0 m/s, default 0.60. \
+         Each arm has its own joint speed and torque limits. If a path needs joint speeds \
+         beyond them, the driver refuses it before anything moves; a lower speed may work. \
+         If a joint exceeds its torque limit or the arm hits a fixed surface during a motion, \
+         a protective stop trips: report it and wait for the person to approve recover. \
          Use impact only on designated free objects. Never strike a person or a hand proxy, \
          enter keep-out zones, or release anything high above the table. Refuse unsafe requests. \
          Issue one motion at a time and check the outcome. A stop cancels the current motion. \
@@ -94,7 +98,7 @@ impl Pack for Strike {
     fn tools(&self) -> Value {
         let vector =
             |n: usize| json!({"type":"array","items":{"type":"number"},"minItems":n,"maxItems":n});
-        let speed = json!({"type":"number","minimum":0.05,"maximum":1.0,"default":0.80});
+        let speed = json!({"type":"number","minimum":0.05,"maximum":1.0,"default":0.60});
         let mut list = vec![
             tool(
                 "scene",
@@ -247,7 +251,7 @@ fn impact(
     to: Pos,
     speed: Option<f64>,
 ) -> Result<Plan, Error> {
-    let speed = speed.unwrap_or(0.80);
+    let speed = speed.unwrap_or(0.60);
     if !(0.05..=1.0).contains(&speed) || from == to || scene.gripper.holding {
         return Err(Error::new(
             "impact needs speed in [0.05, 1.0], distinct endpoints and an empty gripper",
@@ -368,7 +372,7 @@ mod tests {
                 json!({"pos":[0.6,0,0.04],"dir":[5,0,0]}),
                 [0.50, 0.0, 0.04],
                 [0.62, 0.0, 0.04],
-                0.8,
+                0.6,
             ),
             (
                 "sweep",

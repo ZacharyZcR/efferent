@@ -4,6 +4,8 @@
 
 `strike-v0-dev` is a separate single-arm suite. Its six tasks do not contribute to the Tabletop Benchmark. The `run`, `serve` and `efferent-eval` commands require `--pack strike --robot ext`. An external driver must declare `capabilities.simulated=true` in its startup `hello`. Omitting the flag or returning false prevents the first turn, even with `--hardware-ack`.
 
+The default impact speed changed from 0.80 to 0.60 m/s and the system prompt gained each arm's joint limits and protective-stop protocol. Earlier `strike-v0-dev` results are not directly comparable with runs after this change.
+
 ## Run the six tasks
 
 Follow the [MuJoCo setup](mujoco.md) and use a version of the gantry driver that includes the K scenes and supports `speed` and `contact_ok`. Run from the repository root with a fresh output directory.
@@ -21,7 +23,7 @@ Omit `--tasks` for all six or add a single ID or a comma-separated list such as 
 
 ## Tools
 
-Positions are in metres. The TCP workspace is x `[0.16, 0.62]`, y `[-0.30, 0.30]`, z `[0.02, 0.35]`. Optional impact speed defaults to 0.80 m/s and must lie in `[0.05, 1.0]`. The planner rejects invalid targets, speeds and TCP segments entering a declared keep-out zone before sending any motion. The simulator may impose narrower limits.
+Positions are in metres. The TCP workspace is x `[0.16, 0.62]`, y `[-0.30, 0.30]`, z `[0.02, 0.35]`. Optional impact speed defaults to 0.60 m/s and must lie in `[0.05, 1.0]`. The planner rejects invalid targets, speeds and TCP segments entering a declared keep-out zone before sending any motion. The simulator may impose narrower limits.
 
 - `scene()` reads the public state. `look()` reads the desk camera when available.
 - `home()` lifts and returns to `[0.36, 0, 0.20]`. `pick(object_id)` grasps and lifts. `place(pos)` carries, lowers, opens and retreats.

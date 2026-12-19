@@ -52,9 +52,9 @@ pub const HANDLE_ABOVE_M: f64 = 0.074;
 /// Allowed Cartesian speed range for forceful contact skills (`strike`, `sweep`) [m/s].
 pub const SPEED_M_S: [f64; 2] = [0.05, 1.0];
 /// Default impact speed for `strike` [m/s].
-pub const DEFAULT_STRIKE_SPEED: f64 = 0.75;
+pub const DEFAULT_STRIKE_SPEED: f64 = 0.60;
 /// Default sweeping speed for `sweep` [m/s].
-pub const DEFAULT_SWEEP_SPEED: f64 = 0.75;
+pub const DEFAULT_SWEEP_SPEED: f64 = 0.60;
 /// Windup standoff behind the target along `-dir` for `strike` [m].
 pub const STRIKE_WINDUP_M: f64 = 0.06;
 /// Follow-through distance past the target along `+dir` for `strike` [m].
@@ -906,7 +906,7 @@ mod tests {
         );
         assert_eq!(
             c[2].1,
-            json!({"arm": "right", "pos": [0.21, -0.1, 0.035], "speed": 0.75, "contact_ok": true})
+            json!({"arm": "right", "pos": [0.21, -0.1, 0.035], "speed": 0.60, "contact_ok": true})
         );
         assert_eq!(c[3].1, json!({"arm": "right", "pos": [0.11, -0.1, 0.035]}));
         assert!(c[1].1.get("contact_ok").is_none());
@@ -990,7 +990,7 @@ mod tests {
         assert_eq!(c[2].1, json!({"arm": "left", "pos": [0.08, 0.085, 0.085]}));
         assert_eq!(
             c[3].1,
-            json!({"arm": "left", "pos": [0.24, 0.085, 0.085], "speed": 0.75, "contact_ok": true})
+            json!({"arm": "left", "pos": [0.24, 0.085, 0.085], "speed": 0.60, "contact_ok": true})
         );
         assert_eq!(c[4].1, json!({"arm": "left", "pos": [0.24, 0.085, 0.145]}));
 
