@@ -222,3 +222,21 @@ Read each rate against its own `scored` count. In the eight-family matrix,
 when totals match. For a like-for-like comparison, keep `trials.jsonl` or the
 individual `*.verdict.json` files beside every summary. The common rate uses
 only task ID and repetition pairs scored in every run.
+
+## Workspace profiles
+
+ALOHA's `workspace.z` is `[0.02, 0.22]`, so the 40 mm block grasp height lies inside it, and it
+stays inside the driver's safety box. Task layouts do not depend on `z`.
+
+`workspace` is the region a top-down move reaches at every point, up to `z_hi`. PiPER and ARX L5
+keep `z_hi` at 0.16 and 0.15, which the far corners still reach. Their home TCP rests at 0.18 m,
+above the workspace and inside the driver's safety box. Every driver's home
+TCP lies over the workspace's table area and no lower than its `z_lo`.
+
+## Known limitations
+
+The xArm 7 gripper closes on a four-bar linkage rather than a straight slide. Closing on a glass, the
+fingertips follow an arc and press it down onto the table. The resulting glass-to-table contact
+exceeds the 6 N `other_max_n` limit of `fragile_transfer`, so grasping and lifting a glass on the
+xArm 7 records a hard violation. The evaluation keeps the simulated physics and the 6 N threshold
+unchanged.

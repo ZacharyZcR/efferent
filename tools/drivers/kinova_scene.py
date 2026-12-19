@@ -115,7 +115,7 @@ def load_scene(name):
     return scenes.load(name)
 
 
-def arm_xml(root):
+def arm_xml(root, base):
     """The Menagerie gen3 with absolute paths, gravity compensation and the gripper."""
     tree = ET.parse(root / "gen3.xml").getroot()
     tree.find("compiler").set("meshdir", str((root / "assets").resolve()))
@@ -124,7 +124,7 @@ def arm_xml(root):
     bodies["base_link"].set("pos", bench.numbers(BASE_POS))
     bodies["bracelet_link"].append(ET.fromstring(GRIPPER))
     next(g for g in bodies["base_link"].findall("geom") if g.get("class") == "collision").set(
-        "name", "base")
+        "name", base)
     for b in tree.iter("body"):
         if b.get("name") != "base_link":
             b.set("gravcomp", "1")
@@ -160,9 +160,10 @@ def mjcf(scene, root=None):
     for name, cam in bench.CAMERAS.items():
         ET.SubElement(world.find("worldbody"), "camera", name=name, pos=bench.numbers(cam["eye"]),
                       xyaxes=bench.lookat(cam["eye"], cam["target"]), fovy=str(cam["fovy"]))
-    bench.merge(world, arm_xml(root))
-    out = ET.fromstring(scenes.mjcf(ET.tostring(world, encoding="unicode"), scene))
     ids = {o["id"] for o in scene["objects"]} if scene else {"box"}
+    # f2_tower owns "base". A colon keeps the robot geom outside the scene ID namespace.
+    bench.merge(world, arm_xml(root, "kinova:base" if "base" in ids else "base"))
+    out = ET.fromstring(scenes.mjcf(ET.tostring(world, encoding="unicode"), scene))
     bench.dress_objects(out, ids)
     if scene and scene["fixtures"] == [scenes.SLIDER]:
         bench.dress_slider(out)

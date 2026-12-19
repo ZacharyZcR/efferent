@@ -15,6 +15,7 @@ import math
 import os
 import tempfile
 import unittest
+import xml.etree.ElementTree as ET
 from pathlib import Path
 
 from tools.drivers import aloha_mujoco_driver as aloha
@@ -36,6 +37,12 @@ DRIVERS = dict(gantry=gantry, franka=franka, flexiv=flexiv, kinova=kinova, xarm7
 BOXES = dict(gantry=((0.08, 0.64), (-0.24, 0.24), (0.005, 0.32)), franka=franka.BOX,
              flexiv=franka.BOX, kinova=franka.BOX, xarm7=franka.BOX, piper=piper.BOX,
              arx_l5=arx_l5.BOX, g1=g1.BOX, aloha=aloha.BOX)
+# Where each arm's TCP rests: the gantry's joint refs, the arm drivers' IK home targets.
+GANTRY_HOME = {j.get("name"): float(j.get("ref", 0)) for j in ET.fromstring(gantry.SCENE).iter("joint")}
+HOMES = dict(gantry={"arm": [GANTRY_HOME[k] for k in "xyz"]}, franka={"arm": franka.HOME_TCP},
+             flexiv={"arm": franka.HOME_TCP}, kinova={"arm": kinova.HOME_TCP},
+             xarm7={"arm": franka.HOME_TCP}, piper={"arm": piper.HOME_TCP},
+             arx_l5={"arm": arx_l5.HOME_TCP}, g1=g1.HOME_TCP, aloha=aloha.HOME_TCP)
 # docs/universal-bench.md: objects, zones and fixtures of every task.
 CONTRACT = {
     "u1_1_precision_place": (["red_block"], ["goal_a"], []),
@@ -305,6 +312,20 @@ class ProfileTest(unittest.TestCase):
             limits = [*box, *([box[1]] * (len(spans) - 3))]
             for (lo, hi), (blo, bhi) in zip(spans, limits):
                 self.assertTrue(blo <= lo < hi <= bhi, (name, lo, hi, blo, bhi))
+
+    def test_home_tcp_inside_the_safety_box_above_the_workspace(self):
+        """Each arm rests inside its safety box, over the inside of its workspace's table area and
+        no lower than its floor. A light arm may rest above z_hi, which stays the reachable top."""
+        self.assertEqual(set(HOMES), set(DRIVERS))
+        for name, homes in HOMES.items():
+            space = DRIVERS[name].HELLO["capabilities"]["workspace"]
+            self.assertEqual(len(homes), space["arms"], name)
+            for side, (x, y, z) in homes.items():
+                (xlo, xhi), (ylo, yhi) = space["x"], space.get(f"{side}_y", space["y"])
+                for v, (lo, hi) in zip((x, y, z), BOXES[name]):
+                    self.assertTrue(lo <= v <= hi, (name, side, v, lo, hi))
+                self.assertTrue(xlo < x < xhi and ylo < y < yhi, (name, side, x, y))
+                self.assertGreaterEqual(z, space["z"][0], (name, side))
 
     def test_impact_matches_the_parser(self):
         for name, module in DRIVERS.items():
