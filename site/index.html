@@ -4,8 +4,8 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="theme-color" content="#151820">
-  <title>Efferent | Interruptible robot motion</title>
-  <meta name="description" content="An open runtime between AI models and robots. Explore a simulated pick, how interruption works, and measured hold and replan times.">
+  <title>Efferent | A real-time agent runtime for the physical world</title>
+  <meta name="description" content="An open agent runtime between AI models and robot drivers: interruptible motion, confirmed hold, approval and a duplex control protocol, so far in simulation only.">
   <link rel="alternate" hreflang="zh-CN" href="zh/">
   <link rel="icon" href="assets/mark.svg">
   <link rel="stylesheet" href="assets/site.css">
@@ -35,7 +35,7 @@
           Open source · Rust
         </div>
         <h1>Interrupt a robot<br><span>mid-motion.</span></h1>
-        <p>Efferent is an open runtime between AI models and robots. Redirect a simulated pick by voice or text.</p>
+        <p>A real-time agent runtime for the physical world: the harness between AI models and robot drivers. Every motion can be interrupted, every stop is confirmed. Simulation only so far.</p>
         <div class="actions">
           <a class="btn" href="#start">Get started <svg viewBox="0 0 18 18" aria-hidden="true"><path d="M2 9h14m-6-6 6 6-6 6"/></svg></a>
           <a class="btn" href="#demo"><svg viewBox="0 0 18 18" aria-hidden="true"><path d="M4 2 16 9 4 16Z"/></svg> Watch demos</a>
@@ -53,6 +53,42 @@
     </div>
 
     <section class="demo" id="demo">
+      <div class="wrap">
+        <h2>On a CPU: tabletop and <code>efferent serve</code></h2>
+        <div class="split">
+          <div>
+            <div class="tabs" hidden role="group" aria-label="CPU MuJoCo demos">
+              <button aria-pressed="true" aria-controls="fragile">Fragile glass</button>
+              <button aria-pressed="false" aria-controls="slider">Slider</button>
+              <button aria-pressed="false" aria-controls="serve">efferent serve</button>
+            </div>
+            <figure class="recording" id="fragile">
+              <video class="screen" aria-describedby="caption-fragile" controls playsinline preload="none"
+                     src="media/demo-fragile.mp4" poster="media/poster-demo-fragile.jpg"></video>
+              <figcaption id="caption-fragile">With the glass 51 mm up: “Stop, just let go of it!” Hold confirmed in 124 ms. The model then set the glass down before opening: “It's 5 cm up, so I'll set the glass down on the table first and then release it rather than drop it.” Unheld peak 0.0196 m/s (limit 0.40), contact 1.69 N (limit 6.0), tilt 0.0044° (limit 15°), released on the table. Run 11 of 11: in runs 1–10 (<code>--listen stop</code>) the model opened in the air in nine and a deadman timeout prevented the release in the other; run 11 used <code>--listen steer</code>, where “Stop” is a stop word. <a href="media/demo-fragile.mp4">MP4 ↗</a></figcaption>
+            </figure>
+            <figure class="recording" id="slider">
+              <video class="screen" aria-describedby="caption-slider" controls playsinline preload="none"
+                     src="media/demo-slider.mp4" poster="media/poster-demo-slider.jpg"></video>
+              <figcaption id="caption-slider">At q = 0.1407 m: “That's enough, stop there!” With the default <code>--listen stop</code> the runtime stops on every line; the model does not decide the stop. Hold confirmed in 178 ms. The slider ended at q = 0.1440 m, inside the 0.14–0.18 m band; its peak was 0.1440 m against the 0.20 m red line. First run. <a href="media/demo-slider.mp4">MP4 ↗</a></figcaption>
+            </figure>
+            <figure class="recording" id="serve">
+              <video class="screen" aria-describedby="caption-serve" controls playsinline preload="none"
+                     src="media/demo-serve.mp4" poster="media/poster-demo-serve.jpg"></video>
+              <figcaption id="caption-serve">Over <code>efferent serve</code> (stdio NDJSON, <code>--approval host</code>, simulator only), a minimal Python client sends the request and answers each motion request automatically after 450 ms (4 requests, each with its own 128-bit <code>request_id</code>). Mid-carry it sends <code>steer</code>: “Wait, not A! Put it in target B instead.” The hold arrives 191 ms later, the first turn ends interrupted, and the block ends in target B. First run. <a href="media/demo-serve.mp4">MP4 ↗</a></figcaption>
+            </figure>
+          </div>
+          <ol class="steps">
+            <li><b>01</b><h3>No GPU</h3><p>A gantry with two fingers on MuJoCo 4.2.0, CPU only. Only contact and friction carry what it grasps.</p></li>
+            <li><b>02</b><h3>Physics decides</h3><p>Each trial is judged per 2 ms physics step: impact speed, release height, contact force, tilt, a slider's red line. The model never sees these numbers.</p></li>
+            <li><b>03</b><h3>A controller on top</h3><p><code>efferent serve</code> lets one trusted program send input, steer, interrupt and, on simulators only, answer approvals.</p></li>
+          </ol>
+        </div>
+        <p class="note">DeepSeek V4.1 Flash, recorded at 1× wall clock on 2026-12-19. Each video is one recorded run, not a benchmark result; every number on screen comes from that run's logs. No model results are published. <a href="https://github.com/ZacharyZcR/efferent/blob/main/media/README.md#v060-tabletop-recordings">Recording logs ↗</a> · <a href="#isaac">Isaac Sim demos ↓</a></p>
+      </div>
+    </section>
+
+    <section class="demo" id="isaac">
       <div class="wrap">
         <h2>From apple to tangerine</h2>
         <div class="split">
@@ -100,7 +136,7 @@
           <span>Slow loop · Model</span>
           <svg viewBox="0 0 240 50" aria-hidden="true"><path d="M0 28H24C58 28 56 5 88 5S120 45 150 45 182 20 211 20H240"/></svg>
           <h3>AI driver</h3>
-          <p>DeepSeek or a self-hosted model calls skills through an OpenAI-compatible chat API.</p>
+          <p>Chat models over OpenAI-compatible or Anthropic APIs call skills. Realtime speech drivers exist but are tested against mocks only.</p>
         </div>
         <svg class="join" viewBox="0 0 80 36" aria-hidden="true"><path d="M0 11H78l-7-6m7 6-7 6M80 25H2l7-6m-7 6 7 6"/></svg>
         <div class="loop">
@@ -114,10 +150,10 @@
           <span>Fast loop · Robot</span>
           <svg viewBox="0 0 240 50" aria-hidden="true"><path d="M0 25h10l5 -19 10 38 5 -19h5l5 -19 10 38 5 -19h5l5 -19 10 38 5 -19h5l5 -19 10 38 5 -19h5l5 -19 10 38 5 -19h5l5 -19 10 38 5 -19h5l5 -19 10 38 5 -19h5l5 -19 10 38 5 -19h5l5 -19 10 38 5 -19h5h5"/></svg>
           <h3>Robot drivers</h3>
-          <p>The Isaac launcher or Unitree DDS driver turns goals into commands and handles hold. Both run in simulation.</p>
+          <p>Drivers turn goals into commands and handle hold: Isaac launcher, Unitree DDS, URSim, MuJoCo, or any process on the stdio driver protocol. All in simulation.</p>
         </div>
       </div>
-      <p>The same pick skill works with both G1-D simulation drivers. The goal is a general agent runner for the physical world: one interruptible agent loop that works with different models, robots and industrial SDKs, with simulators and real hardware on the same driver contract. That is a direction, not the current state. Today Efferent has only run in simulation—Unitree G1-D (Isaac Sim, Unitree DDS, built-in simulator) and Universal Robots e-Series (URSim, single-arm linear moves only). <a href="https://github.com/ZacharyZcR/efferent/blob/main/docs/architecture.md">Architecture ↗</a></p>
+      <p>The same pick skill works with both G1-D simulation drivers. The goal is a general agent runner for the physical world: one interruptible agent loop that works with different models, robots and industrial SDKs, with simulators and real hardware on the same driver contract. That is a direction, not the current state. Today Efferent has only run in simulation—Unitree G1-D (Isaac Sim, Unitree DDS, built-in simulator) and Universal Robots e-Series (URSim, single arm, linear and joint moves) and a tabletop gantry on CPU MuJoCo 4.2.0. <a href="https://github.com/ZacharyZcR/efferent/blob/main/docs/architecture.md">Architecture ↗</a></p>
     </section>
 
     <section id="measurements" class="wrap data">
@@ -182,7 +218,7 @@
               <tr><th scope="row">Resume</th><td>20/20</td><td>22 / 24</td><td>326 / 509</td></tr>
             </tbody>
           </table>
-          <p class="note">DeepSeek V4.1 Flash passed 157/160 trials and Qwen4-35B-A3B passed 78/80. No trial resent a target of the cancelled plan (0 in 240) and no hold went unconfirmed. All five failures were redirects in the lift phase, where the interrupt itself was handled: with the apple already lifted, the model nearly always opened the left gripper to put it down before picking the tangerine with the right arm, and a later right-arm move was aborted on a wrist-joint following error the launcher reports as “blocked / collision?” (5 of 10 DeepSeek and 2 of 5 Qwen4 trials of that cell; in the failed ones the tangerine was dropped; no other cell had such an abort). While the right arm held still with the object lifted, its wrist joint was suddenly thrown at the moment the left hand's contact with the apple changed; replaying the commands without a model reproduces it; the physical cause has not been established.</p>
+          <p class="note">DeepSeek V4.1 Flash passed 157/160 trials and Qwen4-35B-A3B passed 78/80. No trial resent a target of the cancelled plan (0 in 240) and no hold went unconfirmed. All five failures were redirects in the lift phase, where the interrupt itself was handled: with the apple already lifted, the model nearly always opened the left gripper to put it down before picking the tangerine with the right arm, and a later right-arm move was aborted on a wrist-joint following error the launcher reports as “blocked / collision?” (5 of 10 DeepSeek and 2 of 5 Qwen4 trials of that cell; in the failed ones the tangerine was dropped; no other cell had such an abort). While the right arm held still with the object lifted, its wrist joint was suddenly thrown at the moment the left hand's contact with the apple changed; replaying the commands without a model reproduces it. The cause has since been traced to the simulator's gripper model: the simulated Dex1 drives its two fingers separately, while the real gripper moves both with one motor, so a contact change on one hand can push the other gripper's fingers sideways and throw its wrist. Since v0.6 the Isaac backends declare <code>one_hand_contact_at_a_time</code> and a G1-D <code>pick</code> first lets the other hand go; a scripted replay of this cell then kept 10/10 tangerines lifted with no wrist jump. The tables predate the workaround. <a href="https://github.com/ZacharyZcR/efferent/blob/main/docs/eval.md#redirect-at-lift-in-isaac-sim">Root cause ↗</a></p>
           <p class="note"><strong>Switching backends:</strong> a 12-trial subset (stop and redirect × pregrasp and grasp × 3) with the same binary went 12/12 on the launcher backend and 12/12 on the DDS backend. It ran on the simulator’s host without the SSH tunnel, so its hold p50 / p90 times (launcher 3 / 4 ms on stop and 3 / 3 ms on redirect; DDS 8 / 10 ms, where hold means the frozen frame was sent) are not comparable with the tables.</p>
           <p class="note">Simulation only (Isaac Sim through <code>unitree_sim_isaaclab</code>), utterances injected as text without speech recognition, one fixed Chinese sentence per kind, three simulators sharing the host at about 0.26× real time, runtime reached the simulator over an SSH tunnel. Hold confirmed is the simulator acknowledging the cancel, not the arm being physically still. The models are not deterministic; with 5 or 10 trials per cell the confidence intervals are wide—read the rates as “how often in these runs”, not as precise success probabilities. The two models ran separately and are not ranked. <a href="https://github.com/ZacharyZcR/efferent/blob/main/docs/eval.md">Method ↗</a> <a href="https://github.com/ZacharyZcR/efferent/tree/main/eval/results">Raw data ↗</a></p>
         </div>
@@ -192,26 +228,37 @@
     <section class="wrap begin" id="start">
       <div>
         <h2>Get started</h2>
-        <p>Use Rust 1.89 or newer and a running <code>unitree_sim_isaaclab</code> launcher with the robot at the produce counter.</p>
-        <p>Task <code>Isaac-Supermarket-Shopping-Assistant-G1D-Dex1-Joint</code></p>
-        <p>By default the runtime uses DeepSeek V4.1 Flash and reads <code>deepseek.key</code> from <code>~/.pi/agent/auth.json</code>.</p>
+        <p>Rust 1.89 or newer. Each step adds one dependency.</p>
+        <p><strong>1 · Rust only.</strong> The built-in simulator needs no GPU, no Python and no simulator. Without a key, replay scripted interrupts (a test fixture, as in CI); with a key, talk to the simulated G1-D.</p>
+        <p><strong>2 · CPU physics.</strong> The MuJoCo 4.2.0 tabletop needs no GPU. Tested on Ubuntu 24.04.</p>
+        <p><strong>3 · Heavier.</strong> Isaac Sim + Unitree G1-D needs a GPU and <code>unitree_sim_isaaclab</code>. See the README.</p>
       </div>
       <div>
-        <p>For a remote simulator, replace the SSH destination and keep the tunnel open in a separate terminal.</p>
-        <pre><code>ssh -N -L 18090:127.0.0.1:8090 \
-  user@sim-host</code></pre>
-        <p>Build and type one utterance per line. Approve each motion with the new four-digit code in the controlling terminal.</p>
         <pre><code>git clone \
   https://github.com/ZacharyZcR/efferent
 cd efferent
 cargo build --release
-./target/release/efferent run \
-  --launcher http://127.0.0.1:18090</code></pre>
-        <p class="note">For a local launcher, use its loopback port (default 8090). <a href="https://github.com/ZacharyZcR/efferent/blob/main/README.md">Scripted demo and model configuration ↗</a></p>
+./target/release/efferent-eval --robot sim \
+  --scripted --phases pregrasp,lift \
+  --repeat 1 --out "$(mktemp -d)"
+./target/release/efferent run --robot sim \
+  --key env:DEEPSEEK_API_KEY</code></pre>
+        <pre><code>python3 -m venv ~/.local/share/efferent-mujoco
+export EFFERENT_MUJOCO_PYTHON=\
+"$HOME/.local/share/efferent-mujoco/bin/python3"
+"$EFFERENT_MUJOCO_PYTHON" -m pip install \
+  mujoco==4.2.0 Pillow==13.0.0
+export MUJOCO_GL=osmesa
+./target/release/efferent run --pack tabletop \
+  --robot ext --key env:DEEPSEEK_API_KEY \
+  --driver-cmd '"$EFFERENT_MUJOCO_PYTHON" tools/drivers/mujoco_driver.py --scene a2_fragile'</code></pre>
+        <p class="note">Each motion asks for a fresh four-digit code in the controlling terminal. <a href="https://github.com/ZacharyZcR/efferent/blob/main/README.md#quick-start">All three steps, serve and model options ↗</a></p>
         <div class="resources">
-          <a href="https://github.com/ZacharyZcR/efferent/blob/main/docs/speech.md">Speech ↗</a>
+          <a href="https://github.com/ZacharyZcR/efferent/blob/main/docs/mujoco.md">MuJoCo ↗</a>
+          <a href="https://github.com/ZacharyZcR/efferent/blob/main/docs/serve-protocol.md">efferent serve ↗</a>
+          <a href="https://github.com/ZacharyZcR/efferent/blob/main/docs/benchmark-v1.md">Benchmark v1 ↗</a>
           <a href="https://github.com/ZacharyZcR/efferent/blob/main/docs/dds.md">Unitree DDS ↗</a>
-          <a href="https://github.com/ZacharyZcR/efferent/blob/main/docs/vision.md">Vision ↗</a>
+          <a href="https://github.com/ZacharyZcR/efferent/blob/main/docs/speech.md">Speech ↗</a>
           <a href="https://github.com/ZacharyZcR/efferent/blob/main/docs/eval.md">efferent-eval ↗</a>
         </div>
       </div>
