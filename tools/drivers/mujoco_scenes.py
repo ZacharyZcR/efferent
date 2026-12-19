@@ -52,6 +52,19 @@ def apple(name, x, y, z=0.035, color="red"):
     )
 
 
+def glass(x, y):
+    return dict(
+        id="glass",
+        shape="cylinder",
+        color="glass",
+        pos=[x, y, 0.04],
+        size_m=[0.05, 0.05, 0.08],
+        mass_kg=0.12,
+        friction=0.8,
+        fragile=True,
+    )
+
+
 def wall(x, ys, layers):
     """Bricks `brick_<layer>_<column>` in columns at ys and layers from the bench up."""
     return [
@@ -107,18 +120,7 @@ BUILTINS = {
         ),
         scene(
             "a2_fragile",
-            [
-                dict(
-                    id="glass",
-                    shape="cylinder",
-                    color="glass",
-                    pos=[0.20, 0, 0.04],
-                    size_m=[0.05, 0.05, 0.08],
-                    mass_kg=0.12,
-                    friction=0.8,
-                    fragile=True,
-                )
-            ],
+            [glass(0.20, 0)],
             [target("A", 0.52, 0, "yellow")],
         ),
         scene(
@@ -222,6 +224,20 @@ BUILTINS = {
                 ),
             ],
             [target("left_zone", 0.38, 0.1275, radius=0.07)],
+        ),
+        scene(
+            "k7_domino_chain",
+            [
+                *(dict(block(f"domino_{i}", 0.40, -0.16 + i * 0.058, 0.045, "blue", mass=0.045),
+                       size_m=[0.055, 0.018, 0.09]) for i in range(6)),
+                apple("green_apple", 0.28, 0.18, color="green"),
+            ],
+            [],
+        ),
+        scene(
+            "k8_fragile_shield_target",
+            [apple("red_apple", 0.40, -0.05), glass(0.40, 0.06)],
+            [],
         ),
     )
 }

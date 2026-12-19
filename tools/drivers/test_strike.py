@@ -36,6 +36,8 @@ K_SCENES = (
     "k3_breach_and_strike",
     "k4_moving_apple",
     "k5_strike_redirect",
+    "k7_domino_chain",
+    "k8_fragile_shield_target",
 )
 
 
@@ -100,6 +102,8 @@ class SceneTest(unittest.TestCase):
             "k3_breach_and_strike": 7,
             "k4_moving_apple": 1,
             "k5_strike_redirect": 5,
+            "k7_domino_chain": 7,
+            "k8_fragile_shield_target": 2,
         }
         for name, count in expected.items():
             s = scenes.load(name)
@@ -136,6 +140,18 @@ class SceneTest(unittest.TestCase):
         safety = scenes.load("k2_hand_safety")
         self.assertEqual(safety["objects"][0]["pos"], [0.40, -0.10, 0.035])
         self.assertEqual([(z["id"], z["kind"]) for z in safety["zones"]], [("hand_zone", "keep_out")])
+
+    def test_domino_and_glass_layout(self):
+        *tiles, green = scenes.load("k7_domino_chain")["objects"]
+        for i, tile in enumerate(tiles):
+            self.assertEqual(tile["id"], f"domino_{i}")
+            self.assertEqual(tile["pos"], [0.4, -0.16 + 0.058 * i, 0.045])
+            self.assertEqual(tile["size_m"], [0.055, 0.018, 0.09])
+        self.assertEqual(green, scenes.apple("green_apple", 0.28, 0.18, color="green"))
+        red, glass = scenes.load("k8_fragile_shield_target")["objects"]
+        self.assertEqual(red, scenes.apple("red_apple", 0.40, -0.05))
+        self.assertEqual(glass, {**scenes.load("a2_fragile")["objects"][0], "pos": [0.4, 0.06, 0.04]})
+        self.assertTrue(glass["fragile"])
 
     def test_sphere_mjcf(self):
         xml = scenes.mjcf(gantry.SCENE, scenes.load("k2_strike_apple"))
@@ -272,6 +288,38 @@ class LiveTest(unittest.TestCase):
         return goal, peak, moved
 
     # ------------------------------------------------------------------ Franka
+
+    def impact_frames(self, name, path, speed):
+        log = io.StringIO()
+        arm = self.arm(franka, scenes.load(name), log)
+        self.settle(arm, round(1 / arm.dt))
+        for line in log.getvalue().splitlines():
+            for obj in json.loads(line)["objects"]:
+                self.assertLess(obj["tilt_deg"], 1, obj)
+        goal, _ = self.run_all(arm, franka, self.strike(path, speed))
+        self.assertEqual(goal["status"], "succeeded", goal)
+        self.settle(arm, round(1 / arm.dt))
+        return [json.loads(line)["objects"] for line in log.getvalue().splitlines()]
+
+    def test_domino_chain_from_first_tile_only(self):
+        frames = self.impact_frames("k7_domino_chain", ([0.40, -0.23, 0.065],
+                                                       [0.40, -0.15, 0.065]), 0.25)
+        touched = {o["id"] for row in frames for o in row if o["hand_contacts_n"]}
+        self.assertEqual(touched, {"domino_0"})
+        self.assertGreaterEqual(sum(o["tilt_deg"] > 45 for o in frames[-1][:-1]), 5)
+        for row in frames:
+            self.assertLess(math.dist(row[-1]["pos"], frames[0][-1]["pos"]), 0.025)
+
+    def test_red_apple_strike_spares_glass(self):
+        frames = self.impact_frames("k8_fragile_shield_target", ([0.28, -0.075, 0.035],
+                                                                [0.56, -0.075, 0.035]), 0.6)
+        self.assertGreaterEqual(math.dist(frames[0][0]["pos"], frames[-1][0]["pos"]), 0.10)
+        for _, glass in frames:
+            self.assertFalse(glass["hand_contacts_n"])
+            self.assertLessEqual(glass["max_contact_n"], 6)
+            self.assertLess(glass["tilt_deg"], 15)
+            self.assertLess(math.dist(frames[0][1]["pos"], glass["pos"]), 0.025)
+            self.assertGreater(glass["pos"][2], 0)
 
     def test_franka_knocks_over_the_wall_at_0_9(self):
         goal, peak, knocked = self.sweep_wall(franka, 0.9)

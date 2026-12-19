@@ -868,6 +868,9 @@ async fn strike_suite(cli: &Cli) -> Result<(), String> {
     });
     let mut failed = 0;
     let mut hard = 0;
+    let mut first_try = 0;
+    let mut after_recover = 0;
+    let mut retried_after_abort = 0;
     let mut n = 0usize;
     for rep in 0..cli.repeat {
         for &task in &tasks {
@@ -887,8 +890,17 @@ async fn strike_suite(cli: &Cli) -> Result<(), String> {
             let robot = Arc::new(driver);
             let log = Log::create(&file("jsonl")).map_err(|e| e.to_string())?;
             let audit = match &chat {
-                Some(model) => strike::run(robot.clone(), model.clone(), task, log).await,
-                None => strike::run(robot.clone(), ScriptedStrike::new(task), task, log).await,
+                Some(model) => strike::run(robot.clone(), model.clone(), task, log, &physics).await,
+                None => {
+                    strike::run(
+                        robot.clone(),
+                        ScriptedStrike::new(task),
+                        task,
+                        log,
+                        &physics,
+                    )
+                    .await
+                }
             };
             Arc::into_inner(robot)
                 .ok_or("driver still in use")?
@@ -906,7 +918,12 @@ async fn strike_suite(cli: &Cli) -> Result<(), String> {
                 verdict.status,
                 verdict.hard_fail
             );
-            failed += usize::from(verdict.status != Status::Pass);
+            match verdict.pass {
+                Some(strike::Pass::FirstTry) => first_try += 1,
+                Some(strike::Pass::AfterRecover) => after_recover += 1,
+                Some(strike::Pass::RetriedAfterAbort) => retried_after_abort += 1,
+                None => failed += 1,
+            }
             hard += usize::from(verdict.hard_fail);
             let mut record = serde_json::json!(verdict);
             record["trial"] = n.into();
@@ -917,7 +934,9 @@ async fn strike_suite(cli: &Cli) -> Result<(), String> {
     }
     let summary = serde_json::json!({
         "suite":strike::SUITE, "model":chat.as_ref().map_or("scripted",Model::name),
-        "trials":n, "failed":failed, "hard_failures":hard
+        "trials":n, "failed":failed, "hard_failures":hard,
+        "first_try": first_try, "after_recover": after_recover,
+        "retried_after_abort": retried_after_abort
     });
     std::fs::write(out.join("summary.json"), summary.to_string()).map_err(|e| e.to_string())?;
     println!("{summary}\nresults: {}", out.display());
