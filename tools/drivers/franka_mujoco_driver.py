@@ -105,6 +105,7 @@ def parse(command, args):
 
 class Arm(base.Arm):
     cameras = ("desk", "studio")
+    grip_actuators = (7,)
 
     def __init__(self, mj, scene=None, physics_log=None):
         import numpy as np

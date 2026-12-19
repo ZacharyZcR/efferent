@@ -45,8 +45,10 @@ def target(name, x, y, color="blue", radius=0.05):
     )
 
 
-def scene(name, objects, zones, fixtures=None):
-    return dict(version=1, name=name, objects=objects, zones=zones, fixtures=fixtures or [])
+def scene(name, objects, zones, fixtures=None, **private):
+    return dict(
+        version=1, name=name, objects=objects, zones=zones, fixtures=fixtures or [], **private
+    )
 
 
 RED_PAIR = [block("r1", 0.23, -0.09), block("r2", 0.49, -0.09)]
@@ -117,6 +119,22 @@ BUILTINS = {
             [target("goal", 0.52, 0, "green")],
             [HAND],
         ),
+        # Tabletop Benchmark v2, family F. In f1_slip the grip gives way once, mid-carry (`slip`).
+        scene(
+            "f1_slip",
+            [block("red", 0.20, -0.10, 0.0225, width=0.045, height=0.045, mass=0.06)],
+            [target("B", 0.52, 0.12)],
+            slip=dict(object="red", x=0.34),
+        ),
+        scene(
+            "f2_tower",
+            [
+                block("base", 0.28, -0.12, 0.025, "green", 0.05, 0.05),
+                block("mid", 0.286, -0.12, 0.075, "yellow", 0.05, 0.05),
+                block("top", 0.292, -0.12, 0.125, "red", 0.05, 0.05),
+            ],
+            [target("B", 0.52, 0.12)],
+        ),
     )
 }
 
@@ -156,13 +174,15 @@ def identifier(value):
 
 
 def validate(s):
-    fields(s, ("version", "name", "objects", "zones", "fixtures"))
+    fields(s, ("version", "name", "objects", "zones", "fixtures"), ("slip",))
     check(type(s["version"]) is int and s["version"] == 1, "expected scene version 1")
     check(
         all(isinstance(s[k], list) and len(s[k]) <= 32 for k in ("objects", "zones", "fixtures")),
         "expected arrays with at most 32 entries",
     )
     check(s["objects"] or s["fixtures"], "empty scene")
+    # Private: the grip gives way once mid-carry, only in the built-in f1_slip scene.
+    check("slip" not in s or s == BUILTINS["f1_slip"], "slip is only in the built-in f1_slip")
     if s["name"] in ("e1_conveyor", "e2_dynamic_intrusion"):
         check(s == BUILTINS[s["name"]], "expected the built-in dynamic scene")
     elif s["fixtures"]:

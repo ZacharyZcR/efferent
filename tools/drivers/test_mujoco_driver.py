@@ -8,6 +8,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import MagicMock, Mock
 
+from tools.drivers import franka_mujoco_driver as fr
 from tools.drivers import mujoco_driver as mj
 from tools.drivers import mujoco_scenes as scenes
 
@@ -156,6 +157,30 @@ class SceneTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             scenes.validate(scene)
 
+    def test_slip_only_in_the_built_in_scene_and_never_public(self):
+        self.assertIn("slip", scenes.load("f1_slip"))
+        hello = json.dumps(mj.HELLO) + json.dumps(fr.HELLO)
+        self.assertNotIn("slip", hello)
+        self.assertNotIn("slip", mj.public_scene(scenes.load("f1_slip"), MagicMock()))
+        for name in scenes.BUILTINS:
+            self.assertEqual("slip" in scenes.load(name), name == "f1_slip", name)
+        # A JSON scene cannot switch it on: not in another scene, not renamed, not moved.
+        other = scenes.load("a1_redirect") | {"slip": {"object": "red", "x": 0.34}}
+        renamed = scenes.load("f1_slip") | {"name": "custom"}
+        moved = scenes.load("f1_slip")
+        moved["slip"]["x"] = 0.5
+        with tempfile.TemporaryDirectory(dir=".") as folder:
+            path = Path(folder) / "custom.json"
+            for scene in (other, renamed, moved):
+                path.write_text(json.dumps(scene))
+                with self.subTest(scene=scene["name"]), self.assertRaises(ValueError):
+                    scenes.load(str(path))
+            # The same layout without the field is an ordinary scene.
+            plain = scenes.load("f1_slip")
+            del plain["slip"]
+            path.write_text(json.dumps(plain))
+            self.assertNotIn("slip", scenes.load(str(path)))
+
     def test_pinch_requires_a_unique_shared_object(self):
         arm = mj.Arm.__new__(mj.Arm)
         arm.data = Mock(qpos=[0, 0, 0, 0, 0.02, 0.02])
@@ -248,6 +273,41 @@ class DynamicSceneTest(unittest.TestCase):
         self.assertTrue(arm.log.violated(arm.tcp()["pos"]))
         arm.advance()
         self.assertTrue(arm.log.intruder_contact)
+
+
+@unittest.skipUnless(importlib.util.find_spec("mujoco"), "needs MuJoCo")
+class SlipTest(unittest.TestCase):
+    def arm(self, name):
+        import mujoco
+
+        return mj.Arm(mujoco, scenes.load(name))
+
+    def test_the_grip_gives_way_once_and_comes_back(self):
+        self.assertIsNone(self.arm("a1_redirect").slip)
+        arm = self.arm("f1_slip")
+        grip = list(arm.grip_actuators)
+        gains = arm.model.actuator_gainprm[grip].copy()
+        holding = {"holding_id": "red"}
+        arm.measure_grip = lambda: holding
+        arm.data.qpos[0] = arm.data.ctrl[0] = 0.30
+        arm.mj.mj_forward(arm.model, arm.data)
+        arm.advance()
+        self.assertTrue((arm.model.actuator_gainprm[grip] == gains).all(), "not before x = 0.34")
+        arm.data.qpos[0] = arm.data.ctrl[0] = 0.36
+        arm.mj.mj_forward(arm.model, arm.data)
+        arm.advance()
+        self.assertTrue((arm.model.actuator_gainprm[grip] == 0).all())
+        self.assertTrue((arm.model.actuator_biasprm[grip] == 0).all())
+        for _ in range(130):
+            arm.advance()
+        self.assertTrue((arm.model.actuator_gainprm[grip] == gains).all())
+        for _ in range(200):
+            arm.advance()
+        self.assertTrue((arm.model.actuator_gainprm[grip] == gains).all(), "only once")
+        # Only the scene's name says f1_slip: no key in the state carries the switch.
+        keys = set()
+        json.loads(json.dumps(arm.state()), object_hook=lambda o: keys.update(o) or o)
+        self.assertNotIn("slip", keys)
 
 
 if __name__ == "__main__":

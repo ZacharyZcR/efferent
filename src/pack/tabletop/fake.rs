@@ -156,6 +156,16 @@ impl FakeTable {
         assert!(self.advance().holding.take().is_some());
     }
 
+    /// The grip gives way: the held object drops straight onto the table, logged as a release where it was.
+    pub fn slip(&self) {
+        let mut inner = self.advance();
+        let h = inner.holding.take().expect("the gripper holds something");
+        let o = &mut inner.objects[h];
+        let release = json!({"id": o.id, "bottom_z_m": o.pos[2] - o.size[2] / 2.0});
+        o.pos[2] = o.size[2] / 2.0;
+        inner.releases.push(release);
+    }
+
     pub fn goal_statuses(&self) -> Vec<&'static str> {
         self.advance().goals.iter().map(|g| g.status).collect()
     }

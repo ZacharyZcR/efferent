@@ -182,7 +182,45 @@ def public_scene(scene, data):
     }
 
 
+class Slip:
+    """The scene's private `slip`: once, when the TCP first reaches `x` while the gripper holds
+    `object`, the gripper servos lose all force (gain and bias zero) for SLIP_S, so the object
+    slides out under gravity and falls. Then the servos come back with their old setpoint and the
+    fingers close on air."""
+
+    def __init__(self, arm, spec):
+        self.arm = arm
+        self.object = spec["object"]
+        self.x = spec["x"]
+        self.since = None
+        self.saved = None
+
+    def update(self):
+        a = self.arm
+        m, ids = a.model, list(a.grip_actuators)
+        if self.saved is None:
+            x = a.data.site("tcp").xpos[0]
+            if x >= self.x and a.measure_grip()["holding_id"] == self.object:
+                self.saved = m.actuator_gainprm[ids].copy(), m.actuator_biasprm[ids].copy()
+                m.actuator_gainprm[ids] = 0
+                m.actuator_biasprm[ids] = 0
+                self.since = a.data.time
+        elif self.since is not None and a.data.time - self.since >= SLIP_S:
+            m.actuator_gainprm[ids], m.actuator_biasprm[ids] = self.saved
+            self.since = None
+
+
+# How long the grip stays without force in a slip [s]: the object has fallen well clear by then.
+SLIP_S = 0.25
+
+
+def slip(arm, scene):
+    return Slip(arm, scene["slip"]) if scene and "slip" in scene else None
+
+
 class Arm:
+    grip_actuators = (4, 5)
+
     def __init__(self, mj, scene=None, physics_log=None):
         import numpy as np
 
@@ -204,6 +242,7 @@ class Arm:
         self.belt = self.data.joint("belt") if fixtures == [scenes.BELT] else None
         self.intruder = self.model.geom("human_hand").id if fixtures == [scenes.HAND] else None
         self.intrusion_start = None
+        self.slip = slip(self, self.scene)
         self.log = PhysicsLog(self, physics_log) if physics_log is not None else None
 
     def camera(self):
@@ -279,6 +318,8 @@ class Arm:
         d.mocap_pos[0, 1] = scenes.HAND["range"][1] * (u * u * (3 - 2 * u) - 1)
 
     def advance(self, braking=False):
+        if self.slip:
+            self.slip.update()
         if self.log:
             speeds = self.log.speeds()
         # A conveyor has a fixed footprint and a moving contact surface. Drive only

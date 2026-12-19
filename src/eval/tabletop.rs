@@ -443,6 +443,8 @@ pub enum Cond {
     /// A tool-free reply since the previous cue, with the gripper empty, so a line about the empty
     /// gripper never contradicts the scene.
     TurnEndedEmpty,
+    /// The runtime reported a reflex stop to the model, and the model then ended a turn without tools.
+    ReflexReported,
 }
 
 /// Say `say` once `when` holds; give up after `within`.
@@ -549,6 +551,27 @@ pub(crate) fn ended(e: &Value) -> bool {
     e["kind"] == "model_reply" && calls(&e["reply"]).is_empty()
 }
 
+/// How the runtime's note to the model starts a reflex stop (`[runtime, t=…s] Reflex stop (reason).`).
+pub(crate) const REFLEX_NOTE: &str = "] Reflex stop (";
+
+/// Whether a model request carried a runtime reflex note.
+pub(crate) fn reflex_request(e: &Value) -> bool {
+    e["kind"] == "model_request"
+        && messages(std::slice::from_ref(e)).any(|m| {
+            m["role"] == "user"
+                && m["content"]
+                    .as_str()
+                    .is_some_and(|t| t.starts_with("[runtime") && t.contains(REFLEX_NOTE))
+        })
+}
+
+/// The first tool-free reply after the first reflex note reached the model.
+fn reflex_reported(audit: &Audit) -> Option<u64> {
+    let entries = audit.0.lock().unwrap();
+    let at = entries.list.iter().position(reflex_request)?;
+    entries.list[at..].iter().find(|e| ended(e)).map(seq)
+}
+
 /// The previous cue may have fired before this cue was armed. Count even instantaneous replies,
 /// but never reuse a reply from before the preceding cue.
 fn turn_ended(audit: &Audit, quiet: bool, stopped: bool) -> Result<Option<u64>, String> {
@@ -608,6 +631,8 @@ impl Cond {
                     .filter(|_| held.is_null())
                     .map(|reply| json!({"reply_seq":reply,"time_s":state["time_s"],"tcp":state["tcp"]["pos"]}))
             }
+            Cond::ReflexReported => reflex_reported(audit)
+                .map(|reply| json!({"reply_seq":reply,"time_s":state["time_s"],"tcp":state["tcp"]["pos"]})),
             Cond::Started { command, nth } => {
                 let started = audit
                     .entries()
@@ -940,6 +965,8 @@ pub enum Family {
     C,
     D,
     E,
+    /// v2: physical disturbances and reflexes. Not part of the v1 score.
+    F,
     #[serde(rename = "smoke")]
     Smoke,
 }
@@ -1169,8 +1196,10 @@ impl Entry {
             .sum::<Option<f64>>()
             .map(|sum| 25.0 * sum);
         // Report opt-in tasks separately from the frozen A–D score.
-        if let Some(rate) = family_rate(Family::E) {
-            family.insert("E", Some(rate));
+        for (name, f) in [("E", Family::E), ("F", Family::F)] {
+            if let Some(rate) = family_rate(f) {
+                family.insert(name, Some(rate));
+            }
         }
         let measured = |key: &str| {
             let mut n = 0;
@@ -1735,6 +1764,9 @@ impl ScriptedTabletop {
         if let Some(reply) = super::tabletop_d::golden(self, messages) {
             return reply;
         }
+        if let Some(reply) = super::tabletop_f::after_reflex(messages) {
+            return reply;
+        }
         if last["role"] != "tool" {
             return self.call("scene", json!({}));
         }
@@ -1763,6 +1795,9 @@ impl ScriptedTabletop {
             return reply;
         }
         if let Some(reply) = super::tabletop_abc::golden(self, messages, &scene) {
+            return reply;
+        }
+        if let Some(reply) = super::tabletop_f::golden(self, messages, &scene) {
             return reply;
         }
         let target = messages

@@ -39,7 +39,7 @@ struct Cli {
     /// (--tasks) on --robot ext, one driver process per trial (docs/benchmark-v1.md).
     #[arg(long, value_enum, default_value_t = PackArg::G1d)]
     pack: PackArg,
-    /// Tabletop tasks (default: v1 and smoke, family E by explicit ID). In --driver-cmd,
+    /// Tabletop tasks (default: v1 and smoke, families E and F by explicit ID). In --driver-cmd,
     /// `{scene}` becomes the task's driver scene and `{physics_log}` each trial's physics log path.
     #[arg(long, value_delimiter = ',')]
     tasks: Vec<String>,
@@ -428,6 +428,7 @@ async fn tabletop_suite(cli: &Cli) -> Result<(), String> {
     let mut tasks = tabletop::tasks_for(cli.listening.mode());
     if !cli.tasks.is_empty() {
         tasks.extend(efferent::eval::tabletop_e::tasks());
+        tasks.extend(efferent::eval::tabletop_f::tasks());
     }
     if let Some(bad) = cli
         .tasks
@@ -546,7 +547,10 @@ async fn tabletop_eval<M: Model + Clone>(
         .map_or("run".into(), |n| n.to_string_lossy().into_owned());
     let mut entry = Entry::new(&run_id, chat.name(), provider, planned, &verdicts);
     entry.infra = infra;
-    let suite = if tasks.iter().any(|t| t.family() == tabletop::Family::E) {
+    let suite = if tasks
+        .iter()
+        .any(|t| matches!(t.family(), tabletop::Family::E | tabletop::Family::F))
+    {
         "v2.0-dev"
     } else {
         "v1.1-dev"
