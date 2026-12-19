@@ -83,6 +83,7 @@ PROFILES = {
     ),
     "aloha": dict(
         workspace=box((-0.32, 0.32), (-0.20, 0.28), (0.02, 0.22),
+                      left_x=(-0.32, -0.04), right_x=(0.04, 0.32),
                       left_y=(-0.20, 0.28), right_y=(-0.20, 0.28)),
         region=dict(x=(-0.32, -0.04), y=(-0.20, 0.28)), impact=False,
         bench=((-0.61, 0.61), (-0.37, 0.37)), swap=True,

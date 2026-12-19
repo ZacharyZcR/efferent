@@ -232,6 +232,9 @@ stays inside the driver's safety box. Task layouts do not depend on `z`.
 keep `z_hi` at 0.16 and 0.15, which the far corners still reach. Their home TCP rests at 0.18 m,
 above the workspace and inside the driver's safety box. Every driver's home
 TCP lies over the workspace's table area and no lower than its `z_lo`.
+ALOHA declares `left_x` and `right_x`, which split its two arms along the horizontal X axis: the
+left arm works `[-0.32, -0.04]` and the right arm `[0.04, 0.32]`, the span its reachability grid
+covers on each side.
 When the home TCP starts above `workspace.z[1]`, the first motion must descend vertically into
 the workspace, and every commanded waypoint must stay within the arm's bounds.
 

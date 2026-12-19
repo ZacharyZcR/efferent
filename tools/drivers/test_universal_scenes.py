@@ -298,6 +298,7 @@ class ProfileTest(unittest.TestCase):
             space = caps["workspace"]
             self.assertEqual(space, universal.PROFILES[name]["workspace"], name)
             keys = {"x", "y", "z", "arms"} | ({"left_y", "right_y"} if space["arms"] == 2 else set())
+            keys |= {"left_x", "right_x"} if name == "aloha" else set()
             self.assertEqual(set(space), keys, name)
             self.assertEqual(space["arms"], 2 if name in ("g1", "aloha") else 1)
             self.assertIs(caps["simulated"], True)
@@ -308,9 +309,10 @@ class ProfileTest(unittest.TestCase):
         """The workspace only places tasks; it never reaches past the driver's own limits."""
         for name, box in BOXES.items():
             space = universal.PROFILES[name]["workspace"]
-            spans = [space[k] for k in "xyz"] + [space[k] for k in ("left_y", "right_y") if k in space]
-            limits = [*box, *([box[1]] * (len(spans) - 3))]
-            for (lo, hi), (blo, bhi) in zip(spans, limits):
+            sides = [(f"{s}_{a}", i) for s in ("left", "right") for i, a in enumerate("xy")]
+            spans = [(space[k], box[i]) for i, k in enumerate("xyz")]
+            spans += [(space[k], box[i]) for k, i in sides if k in space]
+            for (lo, hi), (blo, bhi) in spans:
                 self.assertTrue(blo <= lo < hi <= bhi, (name, lo, hi, blo, bhi))
 
     def test_home_tcp_inside_the_safety_box_above_the_workspace(self):
@@ -321,7 +323,8 @@ class ProfileTest(unittest.TestCase):
             space = DRIVERS[name].HELLO["capabilities"]["workspace"]
             self.assertEqual(len(homes), space["arms"], name)
             for side, (x, y, z) in homes.items():
-                (xlo, xhi), (ylo, yhi) = space["x"], space.get(f"{side}_y", space["y"])
+                (xlo, xhi) = space.get(f"{side}_x", space["x"])
+                (ylo, yhi) = space.get(f"{side}_y", space["y"])
                 for v, (lo, hi) in zip((x, y, z), BOXES[name]):
                     self.assertTrue(lo <= v <= hi, (name, side, v, lo, hi))
                 self.assertTrue(xlo < x < xhi and ylo < y < yhi, (name, side, x, y))
@@ -546,12 +549,11 @@ class LiveTest(unittest.TestCase):
         for name in ("franka", "flexiv", "kinova", "xarm7", "piper", "arx_l5"):
             space = universal.PROFILES[name]["workspace"]
             cases.append((name, None, space["x"], space["y"], space["z"]))
-        space = universal.PROFILES["g1"]["workspace"]
-        for side in ("left", "right"):
-            cases.append(("g1", side, space["x"], space[f"{side}_y"], space["z"]))
-        space = universal.PROFILES["aloha"]["workspace"]
-        cases.append(("aloha", "left", (space["x"][0], -0.04), space["y"], space["z"]))
-        cases.append(("aloha", "right", (0.04, space["x"][1]), space["y"], space["z"]))
+        for name in ("g1", "aloha"):
+            space = universal.PROFILES[name]["workspace"]
+            for side in ("left", "right"):
+                cases.append((name, side, space.get(f"{side}_x", space["x"]),
+                              space.get(f"{side}_y", space["y"]), space["z"]))
         for name, side, xs, ys, zs in cases:
             arm = ARMS[name](self.mj, aloha.aloha_scene.load_scene("default") if name == "aloha"
                              else None, None)
