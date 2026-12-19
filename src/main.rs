@@ -328,6 +328,19 @@ async fn main() {
     }
 }
 
+fn check_pack_robot(pack: PackKind, robot: RobotKind) -> Result<(), String> {
+    if pack == PackKind::Tabletop && robot != RobotKind::Ext {
+        return Err("--pack tabletop needs --robot ext and a tabletop driver".into());
+    }
+    if pack == PackKind::G1dDrawer && robot != RobotKind::Sim {
+        return Err(
+            "--pack g1d-drawer runs only on --robot sim; no other backend exposes the drawer yet"
+                .into(),
+        );
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run(
     script: Option<PathBuf>,
@@ -343,9 +356,7 @@ async fn run(
     if sim_scene.is_some() && robot.robot != RobotKind::Sim {
         return Err("--sim-scene needs --robot sim".into());
     }
-    if pack == PackKind::Tabletop && robot.robot != RobotKind::Ext {
-        return Err("--pack tabletop needs --robot ext and a tabletop driver".into());
-    }
+    check_pack_robot(pack, robot.robot)?;
     let teleimager = robot.teleimager()?;
     if matches!(robot.robot, RobotKind::Sim | RobotKind::Ext) && see.objects == Objects::Vision {
         return Err(format!(
@@ -768,11 +779,41 @@ fn realtime_steer_is_opt_in_on_a_simulator() {
 }
 
 #[test]
-fn cli_accepts_g1d_drawer_pack() {
-    let cli = Cli::parse_from(["efferent", "run", "--pack", "g1d-drawer", "--robot", "sim"]);
-    let Command::Run { common, .. } = cli.command else {
+fn cli_g1d_drawer_accepts_only_sim_and_rejects_other_backends() {
+    for (robot_args, ok) in [
+        (&["--robot", "sim"][..], true),
+        (&["--robot", "launcher"][..], false),
+        (&["--robot", "dds"][..], false),
+        (&["--robot", "ext", "--driver-cmd", "true"][..], false),
+    ] {
+        let mut args = vec!["efferent", "run", "--pack", "g1d-drawer"];
+        args.extend_from_slice(robot_args);
+        let cli = Cli::parse_from(args);
+        let Command::Run { common, .. } = cli.command else {
+            unreachable!()
+        };
+        assert!(common.pack == PackKind::G1dDrawer);
+        assert_eq!(common.pack.name(), "g1d-drawer");
+        let res = check_pack_robot(common.pack, common.robot.robot);
+        assert_eq!(res.is_ok(), ok, "{robot_args:?}: {res:?}");
+        if !ok {
+            assert!(
+                res.unwrap_err()
+                    .contains("--pack g1d-drawer runs only on --robot sim"),
+                "{robot_args:?}"
+            );
+        }
+    }
+    let serve = Cli::parse_from([
+        "efferent",
+        "serve",
+        "--pack",
+        "g1d-drawer",
+        "--robot",
+        "launcher",
+    ]);
+    let Command::Serve { common, .. } = serve.command else {
         unreachable!()
     };
-    assert!(common.pack == PackKind::G1dDrawer);
-    assert_eq!(common.pack.name(), "g1d-drawer");
+    assert!(check_pack_robot(common.pack, common.robot.robot).is_err());
 }

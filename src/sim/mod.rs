@@ -1093,22 +1093,22 @@ impl SimRobot {
                 "ang": (w.odom.ang * 1e4).round() / 1e4,
             });
         }
-        if config.grippers {
-            let grip = |idx: usize| {
-                let holding_object = w.held[idx].map(|(i, _)| w.objects[i].name.clone());
-                let holding = holding_object.is_some() || w.holds_drawer(idx);
-                json!({
-                    "width_m": (w.grip_width[idx] * 1e4).round() / 1e4,
-                    "holding": holding,
-                    "holding_object": holding_object,
-                })
-            };
-            state["grippers"] = json!({
-                "left": grip(0),
-                "right": grip(1),
-            });
-        }
         if let Some(drawer) = &w.drawer {
+            if config.grippers {
+                let grip = |idx: usize| {
+                    let holding_object = w.held[idx].map(|(i, _)| w.objects[i].name.clone());
+                    let holding = holding_object.is_some() || w.holds_drawer(idx);
+                    json!({
+                        "width_m": (w.grip_width[idx] * 1e4).round() / 1e4,
+                        "holding": holding,
+                        "holding_object": holding_object,
+                    })
+                };
+                state["grippers"] = json!({
+                    "left": grip(0),
+                    "right": grip(1),
+                });
+            }
             let round4 = |p: [f64; 3]| p.map(|v| (v * 1e4).round() / 1e4);
             state["drawer"] = json!({
                 "name": drawer.cfg.name,
@@ -1760,6 +1760,25 @@ mod tests {
             sim.find("red_block").await.unwrap()[0].pos_base,
             block0[0].pos_base
         );
+    }
+
+    #[tokio::test]
+    async fn supermarket_state_omits_drawer_and_grippers_keys() {
+        let super_sim = SimRobot::with_scene(Clock::manual(), SimScene::supermarket());
+        let st = super_sim.state().await.unwrap();
+        assert!(
+            st.get("drawer").is_none(),
+            "supermarket state must not include `drawer`: {st}"
+        );
+        assert!(
+            st.get("grippers").is_none(),
+            "supermarket state must not include `grippers`: {st}"
+        );
+
+        let drawer_sim = SimRobot::with_scene(Clock::manual(), SimScene::g1d_drawer());
+        let dst = drawer_sim.state().await.unwrap();
+        assert!(dst.get("drawer").is_some());
+        assert!(dst.get("grippers").is_some());
     }
 
     #[test]

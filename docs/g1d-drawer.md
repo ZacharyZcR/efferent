@@ -19,11 +19,13 @@ The pack and its built-in scene preset are derived from inspecting the upstream 
 
 ### Backend Requirements
 
+The CLI currently restricts `--pack g1d-drawer` to `--robot sim` only: `launcher`, `dds` and `ext` are rejected before connecting to any driver because no other backend exposes drawer state yet.
+
 `G1dDrawer::check_driver` requires:
 - **Commands:** `move_ee`, `grip`
 - **Observations:** `state`, `find`
 
-`SimScene::g1d_drawer()` reports `state["drawer"]` (`name`, `open_m`, `max_open_m`, `handle_pos`, `interior_pos`, `interior_half_xy`, `gripped_by`) and `state["grippers"]` (`width_m`, `holding`, `holding_object`) in addition to the standard G1-D arm poses. Any future Isaac Sim or external driver backend that exposes these fields through `observe("state", {})` and `observe("find", {"query": "red_block"})` can run the same pack unchanged; backends missing `state["drawer"]` fail closed before any motion starts.
+`SimScene::g1d_drawer()` reports `state["drawer"]` (`name`, `open_m`, `max_open_m`, `handle_pos`, `interior_pos`, `interior_half_xy`, `gripped_by`) and `state["grippers"]` (`width_m`, `holding`, `holding_object`) in addition to the standard G1-D arm poses. Scenes without a drawer (including `SimScene::supermarket()`) omit both fields. Backends missing `state["drawer"]` fail closed before any motion starts.
 
 ---
 
