@@ -246,6 +246,27 @@ class LiveTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "joint limits"):
             arm.start("move_j", [0, 0, 0, 0.5, 0, 1.5, 0.8])
 
+    def posed_in_zone(self, lo, hi):
+        zone = {"id": "wall", "kind": "keep_out", "color": "orange", "lo": lo, "hi": hi}
+        arm = fd.Arm(self.mj, scenes.scene("keepout_link", [], [zone]), io.StringIO())
+        np = arm.np
+        q = arm.solve(arm.data.qpos[:7].copy(), np.array([0.52, 0, 0.03]), np.eye(3), 200, 0)[0]
+        arm.data.qpos[:7] = q
+        self.mj.mj_forward(arm.model, arm.data)
+        return arm, arm.model.geom("wall").id
+
+    def test_keepout_counts_every_arm_link(self):
+        # Reaching low and far drops the forearm into the zone; the hand stays clear.
+        arm, wall = self.posed_in_zone([0.36, -0.06, 0.2], [0.44, 0.06, 0.32])
+        tcp = arm.data.site_xpos[arm.site].tolist()
+        self.assertGreater(tcp[0], 0.44)
+        for g in arm.hand_geoms():
+            self.assertGreater(self.mj.mj_geomDistance(arm.model, arm.data, wall, g, 1, None), 0)
+        self.assertTrue(arm.log.violated(tcp))
+
+        arm, _ = self.posed_in_zone([0.36, 0.2, 0.2], [0.44, 0.3, 0.32])
+        self.assertFalse(arm.log.violated(arm.data.site_xpos[arm.site].tolist()))
+
     def test_physics_log_and_scene_state(self):
         log = io.StringIO()
         arm = self.arm("a2_fragile", log)

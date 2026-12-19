@@ -164,6 +164,10 @@ class Arm(base.Arm):
     def hand_geoms(self):
         return (*self.finger, self.palm)
 
+    def keepout_geoms(self):
+        # A long arm can sweep a link through a zone while the hand stays outside.
+        return tuple(self.robot)
+
     def joint_speeds(self):
         return self.data.qvel[:9].tolist()
 

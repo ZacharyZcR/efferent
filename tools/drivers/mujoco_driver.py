@@ -197,6 +197,9 @@ class Arm:
     def hand_geoms(self):
         return (*self.pads, self.model.geom("palm").id)
 
+    def keepout_geoms(self):
+        return self.hand_geoms()
+
     def joint_speeds(self):
         return self.data.qvel[:6].tolist()
 
@@ -334,7 +337,7 @@ class PhysicsLog:
         self.stream = stream
         self.step = 0
         self.hand = set(arm.hand_geoms())
-        self.keepout_geoms = (*self.hand, *arm.graspable)
+        self.keepout_geoms = (*arm.keepout_geoms(), *arm.graspable)
         self.vel = {}
         for name in arm.graspable.values():
             start = int(arm.model.body(name).dofadr[0])

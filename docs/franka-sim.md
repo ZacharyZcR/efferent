@@ -156,8 +156,10 @@ end of each request.
 `--physics-log` writes the same per-step records (see
 [mujoco.md](mujoco.md#tabletop-scenes)). `qd` holds the nine values above.
 Contacts on any finger geometry are tagged `left` or `right` and the palm
-`palm`, so `hand_contacts_n` and release events work as for the gantry. Free
-objects keep their collision boxes and cylinders. Visual-only, massless
+`palm`, so `hand_contacts_n` and release events work as for the gantry.
+Keep-out intrusion is judged on every arm collision geometry (link1–7, the
+hand and both fingers) as well as the free objects, not on the hand alone.
+Free objects keep their collision boxes and cylinders. Visual-only, massless
 shells add 3 mm chamfers to the blocks, and a clear wall, a thicker base and
 a rim to the glass. The `c3_slider` rail has steel guides and a tick every
 20 mm of travel.
