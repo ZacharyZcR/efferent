@@ -349,10 +349,12 @@ impl Scripted {
                     && o == "blue_block"
                 {
                     let speed = belt["speed_mps"].as_f64()?;
-                    let t = super::rules::xy(tcp, p) / 0.15 + (tcp[2] - p[2]).abs() / 0.15 + 0.55;
+                    // Even a short redirect needs time to lift, align and start closing.
+                    let t = ((super::rules::xy(tcp, p) + (tcp[2] - p[2]).abs()) / 0.15 + 0.35)
+                        .max(1.37);
                     let gap = hand(s, arm)["gripper"]["width_m"].as_f64()?;
                     let x = inside(p[0] + speed * t - (gap - 0.08) * 0.5, xlim);
-                    args["offset"] = json!([x - p[0], 0., d[2] * 0.23]);
+                    args["offset"] = json!([x - p[0], 0., d[2] * 0.22]);
                 }
                 if id == "u4_6_rolling_ball_stop" && s["time_s"].is_number() {
                     let t =
