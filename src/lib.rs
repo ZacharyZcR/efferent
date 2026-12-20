@@ -1,7 +1,7 @@
 //! Efferent: a runtime between AI models and robots where every motion can be
 //! interrupted.
 //!
-//! v0.10 (simulation only; not run on real hardware):
+//! v0.11 (simulation only; not run on real hardware):
 //! - Capability-driven [`driver::Driver`] contract decoupled from robot-specific
 //!   types, with a backend-independent [`conformance`] suite (`efferent
 //!   conformance` CLI plus starter drivers), core-owned `resume`/`hold`/`say`/
@@ -13,8 +13,10 @@
 //!   two-arm Unitree G1 [`pack::g1_bimanual`], the single-arm impact tasks
 //!   [`pack::strike`] and the hardware-agnostic [`pack::universal`], which
 //!   adapts its prompt and tools to the driver's declared workspace, arms,
-//!   impact and drawer capabilities (all three for simulated external
-//!   drivers only) selected via `--pack`).
+//!   impact and drawer capabilities, with an optional image-based `vision`
+//!   perception mode ([`pack::universal::Perception`]) that hides object
+//!   truth from the model through [`pack::Pack::redact_for_model`] (all
+//!   three for simulated external drivers only) selected via `--pack`).
 //! - Two model drivers: OpenAI-compatible chat completions ([`model::Chat`])
 //!   and the Anthropic Messages API ([`model::Messages`], tested against a
 //!   loopback mock), plus realtime speech models over the OpenAI Realtime and
@@ -55,7 +57,11 @@
 //!   all nine compile the 50 built-in `universal:<task_id>` scenes through one
 //!   shared parser and may declare the optional [`ext::HelloCapabilities`]
 //!   `workspace`, `impact` and `drawer`, which only place tasks and never
-//!   relax a driver's own safety checks);
+//!   relax a driver's own safety checks; all nine report RGB-D wrist cameras
+//!   and `camera_info`, and accept seeded `--perturb nominal|mild|harsh`
+//!   profiles whose parameters are uncalibrated assumptions);
+//!   on an Isaac Sim 6.2 / PhysX 5 Franka Emika Panda driver for the
+//!   Universal tasks (single arm, Isaac Sim simulation only);
 //!   on a ROS 2 bridge checked only
 //!   against its local mock, never against ROS 2; and on an SO-101 mock and
 //!   a LeRobot bridge mock with no serial port code, never run on a physical
@@ -79,8 +85,9 @@
 //!   reported protective stop (scripted runs only, no published model results
 //!   or leaderboard), and the MuJoCo-only `universal-v0-dev` suite
 //!   ([`eval::universal`]): 50 declarative tasks in eight families, with
-//!   unsupported tasks recorded apart from the scored denominator (scripted
-//!   runs only, no published model results or leaderboard).
+//!   unsupported tasks recorded apart from the scored denominator and
+//!   `oracle` and `vision` runs kept apart ([`eval::universal::runner::Mode`];
+//!   scripted `oracle` runs only, no published model results or leaderboard).
 
 pub mod aec;
 pub mod approval;
