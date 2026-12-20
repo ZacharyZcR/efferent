@@ -70,6 +70,37 @@ def trial_rows(directory):
         return [json.loads(path.read_text(encoding="utf-8")) for path in files]
 
 
+def clutter_tier(data, directory, rows):
+    """Rust summaries can omit driver metadata. Read just the first physics sample."""
+    tiers = set()
+
+    def collect(source):
+        if "clutter" in source:
+            value = source["clutter"]
+            tier = value.get("tier") if isinstance(value, dict) else value
+            require(tier in ("none", "light", "dense"), "invalid clutter tier")
+            tiers.add(tier)
+        for key in ("metadata", "meta", "hello", "capabilities"):
+            if isinstance(source.get(key), dict):
+                collect(source[key])
+
+    collect(data)
+    metadata = directory / "metadata.json"
+    if metadata.is_file():
+        collect(json.loads(metadata.read_text(encoding="utf-8")))
+    for row in rows or ():
+        collect(row)
+        collect(row.get("verdict", {}))
+    for path in directory.glob("*.physics.jsonl"):
+        with path.open(encoding="utf-8") as stream:
+            line = stream.readline()
+        if line.strip():
+            sample = json.loads(line)
+            collect({"clutter": sample.get("clutter", "none")})
+    require(len(tiers) <= 1, "inconsistent clutter tiers within run")
+    return next(iter(tiers), "none")
+
+
 def scored_trials(rows, run, skipped):
     if rows is None:
         return None
@@ -105,8 +136,11 @@ def compare(paths):
     for path in paths:
         path = path / "summary.json" if path.is_dir() else path
         try:
-            run, skipped = summary(json.loads(path.read_text(encoding="utf-8")))
-            trials.append(scored_trials(trial_rows(path.parent), run, skipped))
+            data = json.loads(path.read_text(encoding="utf-8"))
+            run, skipped = summary(data)
+            rows = trial_rows(path.parent)
+            run["clutter"] = clutter_tier(data, path.parent, rows)
+            trials.append(scored_trials(rows, run, skipped))
         except (ValueError, KeyError, TypeError, AttributeError, OSError) as exc:
             raise ValueError(f"{path}: {exc}") from exc
         coverage.add((run["scored"], frozenset(skipped)))
@@ -117,12 +151,16 @@ def compare(paths):
     if len({r["perception"] for r in runs}) > 1:
         warnings.append("Mixed perception modes (oracle and vision). Results are not comparable. "
                         "Common scored intersection disabled. Compare each mode separately.")
+    if len({r["clutter"] for r in runs}) > 1:
+        warnings.append("Mixed clutter tiers. Common scored intersection disabled. "
+                        "Compare each tier separately.")
+    if warnings:
         return dict(suite=SUITE, runs=runs, warnings=warnings)
     available = [set(t) for t in trials if t is not None]
     if len(coverage) > 1 or any(keys != available[0] for keys in available):
         warnings.append("Coverage differs (scored totals, skipped_unsupported or scored trials). "
-                        "Use each run's own scored denominator. Do not rank partial against full "
-                        "runs by overall rate. Compare only the common scored intersection.")
+                        "Use each run's own scored denominator. "
+                        "Compare only the common scored intersection.")
     if len(available) == len(runs):
         common = set.intersection(*available)
         for run, scores in zip(runs, trials):
@@ -155,7 +193,7 @@ def table(headers, rows):
 
 def markdown(report):
     runs = report["runs"]
-    fields = (*LABELS, "perception", "arms", "scored", "skipped_unsupported", "infra")
+    fields = (*LABELS, "perception", "clutter", "arms", "scored", "skipped_unsupported", "infra")
     headers = ["Run", *fields, "passed / scored (%)", *TIERS, "hard_violations"]
     rows = [[i, *(r[k] for k in fields), rate(r), *(r[k] for k in TIERS), r["hard_violations"]]
             for i, r in enumerate(runs, 1)]

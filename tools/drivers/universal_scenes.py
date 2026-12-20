@@ -336,14 +336,22 @@ TASKS = {
 # ---------------------------------------------------------------------------------- compile
 
 
-def load(arg, profile, fallback, mirror_y=False):
+def load(arg, profile, fallback, mirror_y=False, *, options=None):
     """The --scene argument of every MuJoCo driver: `universal:<task_id>` compiles that built-in
     task for the driver's profile; anything else goes to the driver's own scene loader."""
-    if not arg.startswith(PREFIX):
-        return fallback(arg)
-    if mirror_y:
-        raise ValueError("--mirror-y requires --scene a1_redirect")
-    return compile(arg[len(PREFIX):], profile)
+    if arg.startswith(PREFIX):
+        if mirror_y:
+            raise ValueError("--mirror-y requires --scene a1_redirect")
+        scene = compile(arg[len(PREFIX):], profile)
+    else:
+        scene = fallback(arg)
+    if options and options.clutter != "none":
+        if __package__:
+            from . import clutter
+        else:
+            import clutter
+        return clutter.generate(scene, profile, options.clutter, options.seed)
+    return scene
 
 
 def check(condition, message):

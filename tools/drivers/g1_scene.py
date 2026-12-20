@@ -641,6 +641,9 @@ def _add_drawer_kitchen_fixture(world, contact):
 
 def _add_scene_entities(world, asset, contact, scene):
     for obj in scene["objects"]:
+        if "_parts" in obj:
+            scenes.clutter.add_body(world, obj)
+            continue
         body = ET.SubElement(world, "body", name=obj["id"], pos=numbers(obj["pos"]))
         ET.SubElement(body, "freejoint")
         half = [v / 2.0 for v in obj["size_m"]]

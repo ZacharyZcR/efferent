@@ -7,8 +7,9 @@ import xml.etree.ElementTree as ET
 from pathlib import Path
 
 if __package__:
-    from . import perturb
+    from . import clutter, perturb
 else:
+    import clutter
     import perturb
 
 
@@ -397,6 +398,9 @@ def mjcf(base, s):
     world = root.find("worldbody")
     world.remove(world.find("body[@name='box']"))
     for o in s["objects"]:
+        if "_parts" in o:
+            clutter.add_body(world, o)
+            continue
         body = ET.SubElement(world, "body", name=o["id"], pos=numbers(o["pos"]))
         ET.SubElement(body, "freejoint")
         half = [v / 2 for v in o["size_m"]]

@@ -332,7 +332,42 @@ def depth_frame(arm, camera, step):
     return depth.payload(camera, z, step=step, transparent_mask=mask, **metadata)
 
 
-class Arm(perturbation.Simulation):
+class Simulation(perturbation.Simulation):
+    """Shared scene metadata and contact bookkeeping for all MuJoCo drivers."""
+
+    def configure(self, profile, seed, hello):
+        # Perturb mass and pose once per body, then map every contact back to it.
+        super().configure(profile, seed, hello)
+        objects = self.scene["objects"] if self.scene else ()
+        self.parts = {o["id"]: o["_parts"] for o in objects if "_parts" in o}
+        if not self.parts:
+            return
+        for name in self.parts:
+            body = self.model.body(name)
+            start = int(body.geomadr[0])
+            for geom in range(start, start + int(body.geomnum[0])):
+                self.graspable[geom] = name
+                self.model.geom_friction[geom] = self.model.geom_friction[start]
+        log = self.log or getattr(self, "monitor", None)
+        if log:
+            log.keepout_geoms = (*self.keepout_geoms(), *self.graspable)
+
+    def hello(self, message):
+        result = perturbation.hello(message, self)
+        if self.parts:
+            caps = dict(result["capabilities"], clutter=self.scene["_clutter"])
+            return dict(result, capabilities=caps)
+        return result
+
+    def annotate(self, record):
+        if self.effects:
+            self.effects.annotate(record)
+        if self.parts and record["step"] == 1:
+            meta = self.scene["_clutter"]
+            record.update(clutter=meta["tier"], seed=meta["seed"])
+
+
+class Arm(Simulation):
     grip_actuators = (4, 5)
 
     def __init__(self, mj, scene=None, physics_log=None, *, perturb="nominal", seed=0):
@@ -576,7 +611,7 @@ class PhysicsLog:
             for obj, other in ((a, b), (b, a)):
                 if obj in self.arm.graspable:
                     row = forces[self.arm.graspable[obj]]
-                    tag = self.arm.tag(other)
+                    tag = self.arm.graspable.get(other) or self.arm.tag(other)
                     row[tag] = max(force, row.get(tag, 0.0))
         return forces
 
@@ -606,7 +641,9 @@ class PhysicsLog:
         body = self.arm.data.body(name)
         geom = self.arm.model.geom(name)
         row = body.xmat[6:9]
-        if geom.type[0] == self.arm.mj.mjtGeom.mjGEOM_CYLINDER:
+        if name in self.arm.parts:
+            extent = scenes.clutter.extent(self.arm.parts[name], row)
+        elif geom.type[0] == self.arm.mj.mjtGeom.mjGEOM_CYLINDER:
             extent = geom.size[0] * math.hypot(*row[:2]) + geom.size[1] * abs(row[2])
         elif geom.type[0] == self.arm.mj.mjtGeom.mjGEOM_SPHERE:
             extent = geom.size[0]
@@ -668,8 +705,7 @@ class PhysicsLog:
             "keepout_violated": self.violated(tcp["pos"]),
             "release_events": self.releases(held, objects),
         }
-        if self.arm.effects:
-            self.arm.effects.annotate(record)
+        self.arm.annotate(record)
         self.stream.write(json.dumps(record, allow_nan=False, separators=(",", ":")) + "\n")
 
 
@@ -791,6 +827,11 @@ def reply(driver, line):
     return {"id": rid, **driver.handle(req)}
 
 
+def parse_args(parser):
+    parser.add_argument("--clutter", choices=("none", "light", "dense"), default="none")
+    return perturbation.parse_args(parser)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument(
@@ -799,10 +840,10 @@ def main():
     )
     parser.add_argument("--mirror-y", action="store_true", help="mirror a1_redirect across Y=0")
     parser.add_argument("--physics-log", help="private per-step JSONL file")
-    args = perturbation.parse_args(parser)
+    args = parse_args(parser)
     try:
         scene = universal.load(
-            args.scene, "gantry", lambda name: scenes.load(name, args.mirror_y), args.mirror_y
+            args.scene, "gantry", lambda name: scenes.load(name, args.mirror_y), args.mirror_y, options=args
         )
         stream = (
             nullcontext()
@@ -828,7 +869,7 @@ def serve(scene, log, arm_type=Arm, driver_type=Driver, hello=HELLO, *, perturb=
         worker = threading.Thread(target=driver.run, daemon=True)
         worker.start()
         try:
-            print(json.dumps(perturbation.hello(hello, arm)), flush=True)
+            print(json.dumps(arm.hello(hello)), flush=True)
             for line in sys.stdin.buffer:
                 print(json.dumps(reply(driver, line), allow_nan=False), flush=True)
         finally:

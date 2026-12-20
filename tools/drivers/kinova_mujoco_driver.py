@@ -212,9 +212,9 @@ def main():
         help="default, keepout, a tabletop scene name, universal:<task_id> or a .json path",
     )
     parser.add_argument("--physics-log", help="private per-step JSONL file")
-    args = base.perturbation.parse_args(parser)
+    args = base.parse_args(parser)
     try:
-        scene = universal.load(args.scene, "kinova", kinova_scene.load_scene)
+        scene = universal.load(args.scene, "kinova", kinova_scene.load_scene, options=args)
         stream = (
             nullcontext()
             if args.physics_log is None

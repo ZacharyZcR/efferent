@@ -579,10 +579,10 @@ def main():
     )
     parser.add_argument("--mirror-y", action="store_true", help="mirror a1_redirect across Y=0")
     parser.add_argument("--physics-log", help="private per-step JSONL file")
-    args = base.perturbation.parse_args(parser)
+    args = base.parse_args(parser)
     try:
         scene = universal.load(
-            args.scene, "franka", lambda name: scenes.load(name, args.mirror_y), args.mirror_y
+            args.scene, "franka", lambda name: scenes.load(name, args.mirror_y), args.mirror_y, options=args
         )
         stream = (
             nullcontext()

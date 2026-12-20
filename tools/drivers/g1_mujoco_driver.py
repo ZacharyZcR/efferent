@@ -197,7 +197,7 @@ class G1PhysicsLog:
             for obj, other in ((a, b), (b, a)):
                 if obj in self.robot.graspable:
                     row = forces[self.robot.graspable[obj]]
-                    tag = self.robot.tag(other)
+                    tag = self.robot.graspable.get(other) or self.robot.tag(other)
                     row[tag] = max(force, row.get(tag, 0.0))
         return forces
 
@@ -225,7 +225,9 @@ class G1PhysicsLog:
         body = self.robot.data.body(name)
         geom = self.robot.model.geom(name)
         row = body.xmat[6:9]
-        if geom.type[0] == self.robot.mj.mjtGeom.mjGEOM_CYLINDER:
+        if name in self.robot.parts:
+            extent = base.scenes.clutter.extent(self.robot.parts[name], row)
+        elif geom.type[0] == self.robot.mj.mjtGeom.mjGEOM_CYLINDER:
             extent = geom.size[0] * math.hypot(*row[:2]) + geom.size[1] * abs(row[2])
         elif geom.type[0] == self.robot.mj.mjtGeom.mjGEOM_SPHERE:
             extent = geom.size[0]
@@ -288,8 +290,7 @@ class G1PhysicsLog:
             "keepout_violated": self.violated([left_tcp["pos"], right_tcp["pos"]]),
             "release_events": self.releases(held_ids, objects),
         }
-        if self.robot.effects:
-            self.robot.effects.annotate(record)
+        self.robot.annotate(record)
         self.stream.write(json.dumps(record, allow_nan=False, separators=(",", ":")) + "\n")
 
 
@@ -310,7 +311,7 @@ def slip(robot):
     return Slip(robot, robot.scene["slip"]) if "slip" in robot.scene else None
 
 
-class G1Robot(base.perturbation.Simulation):
+class G1Robot(base.Simulation):
     """29-DOF Unitree G1 tabletop simulation with bimanual DLS IK and full-arm safety."""
 
     cameras = ("desk", "studio", "overhead", "left_wrist", "right_wrist")
@@ -1238,7 +1239,7 @@ def serve(scene, log, deadman_ms=HELLO["deadman_ms"], *, perturb="nominal", seed
         worker = threading.Thread(target=driver.run, daemon=True)
         worker.start()
         try:
-            print(json.dumps(base.perturbation.hello(hello, robot)), flush=True)
+            print(json.dumps(robot.hello(hello)), flush=True)
             for line in sys.stdin.buffer:
                 print(json.dumps(base.reply(driver, line), allow_nan=False), flush=True)
         finally:
@@ -1261,11 +1262,11 @@ def main():
         help="deadman timeout in milliseconds (100..10000)",
     )
     parser.add_argument("--physics-log", help="private per-step JSONL file")
-    args = base.perturbation.parse_args(parser)
+    args = base.parse_args(parser)
     if not 100 <= args.deadman_ms <= 10000:
         parser.error("--deadman-ms must be in 100..10000")
     try:
-        scene = universal.load(args.scene, "g1", g1_scene.load_scene)
+        scene = universal.load(args.scene, "g1", g1_scene.load_scene, options=args)
         stream = (
             nullcontext()
             if args.physics_log is None

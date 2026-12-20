@@ -386,9 +386,9 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("--scene", default="default", help="default, keepout or universal:<task_id>")
     parser.add_argument("--physics-log", help="private per-step JSONL file")
-    args = base.perturbation.parse_args(parser)
+    args = base.parse_args(parser)
     try:
-        scene = universal.load(args.scene, "arx_l5", arx_l5_scene.scene)
+        scene = universal.load(args.scene, "arx_l5", arx_l5_scene.scene, options=args)
     except ValueError as exc:
         parser.error(str(exc))
     try:

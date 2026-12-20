@@ -117,6 +117,35 @@ class CompareTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "verdict perception"):
             compare.compare([run])
 
+    def test_clutter_isolation(self):
+        legacy = self.fixture("legacy")
+        light = self.fixture("light", clutter="light")
+        logged = self.fixture("logs")
+        dense = self.fixture("dense", metadata={"clutter": {"tier": "dense", "seed": 0}})
+        for path in (legacy, light, logged, dense):
+            rows = [dict(id="x", rep=i, verdict=dict(status=status))
+                    for i, status in enumerate(("pass", "fail"))]
+            (path / "trials.jsonl").write_text("\n".join(map(json.dumps, rows)))
+        (logged / "x.physics.jsonl").write_text('{"clutter":"light","seed":7}\n{}\n')
+        self.assertEqual(compare.compare([light, logged])["runs"][1]["common"]["scored"], 2)
+        report = compare.compare([legacy, logged, dense])
+        self.assertEqual([r["clutter"] for r in report["runs"]], ["none", "light", "dense"])
+        self.assertIn("Mixed clutter", report["warnings"][0])
+        self.assertIn("| clutter |", compare.markdown(report))
+        self.assertTrue(all("common" not in r for r in report["runs"]))
+
+    def test_invalid_or_conflicting_clutter(self):
+        for i, bad in enumerate(("unknown", {}, None)):
+            with self.assertRaisesRegex(ValueError, "invalid clutter"):
+                compare.compare([self.fixture(str(i), clutter=bad)])
+        path = self.fixture("mixed")
+        caps = {"clutter": {"tier": "dense", "seed": 3}}
+        (path / "metadata.json").write_text(json.dumps({"hello": {"capabilities": caps}}))
+        self.assertEqual(compare.compare([path])["runs"][0]["clutter"], "dense")
+        (path / "x.physics.jsonl").write_text('{"step":1}\n')
+        with self.assertRaisesRegex(ValueError, "inconsistent clutter"):
+            compare.compare([path])
+
     def test_invalid_input(self):
         broken = self.root / "broken.json"
         broken.write_text("{")
