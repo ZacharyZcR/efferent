@@ -1,0 +1,365 @@
+"""Offline stdlib tests for the Isaac Sim protocol and Universal projection."""
+
+import ast
+import base64
+import io
+import json
+from pathlib import Path
+import sys
+from types import SimpleNamespace
+import unittest
+from unittest.mock import patch
+
+if __package__:
+    from . import isaac_universal_driver as driver
+else:
+    import isaac_universal_driver as driver
+
+universal = driver.universal
+APPLE = "universal:u5_4_strike_red_spare_green"
+PROBE = driver.HELLO["capabilities"]["probe"]["start"]
+
+
+class Scenes(unittest.TestCase):
+    def test_projection(self):
+        supported = refused = 0
+        for task, definition in universal.TASKS.items():
+            name = "universal:" + task
+            with self.subTest(task=task):
+                if definition["min_arms"] == 2:
+                    with self.assertRaisesRegex(ValueError, "needs 2 arms"):
+                        driver.compile_scene(name)
+                    refused += 1
+                    continue
+                expected = universal.compile(task, "franka")
+                with patch.object(universal, "compile", wraps=universal.compile) as compile_task:
+                    actual = driver.compile_scene(name)
+                    compile_task.assert_called_once_with(task, "franka")
+                for key, value in expected.items():
+                    self.assertEqual(actual[key], value)
+                self.assertEqual(set(actual["geometry"]), {f["id"] for f in expected["fixtures"]})
+                for f in expected["fixtures"]:
+                    g = actual["geometry"][f["id"]]
+                    self.assertEqual(len(g["size_m"]), 3)
+                    self.assertTrue(all(v > 0 for v in g["size_m"]))
+                    if f["_q"]:
+                        self.assertEqual(g["pos"], f["_q"]["origin"])
+                    else:
+                        self.assertAlmostEqual(g["size_m"][0], f["range"][1] - f["range"][0])
+                for z in expected["zones"]:
+                    if z["kind"] == "keep_out":
+                        self.assertIn(z, actual["zones"])
+                supported += 1
+        self.assertEqual((supported, refused), (43, 7))
+
+    def test_allowlist(self):
+        self.assertEqual(driver.compile_scene("default")["objects"], [])
+        for name in ("scene.json", "../outside.usda", "universal:../scene", "universal:unknown"):
+            with self.assertRaises(ValueError):
+                driver.compile_scene(name)
+
+    def test_fem_only_on_red_apple(self):
+        self.assertFalse(driver.compile_scene(APPLE)["deformable"])
+        self.assertTrue(driver.compile_scene(APPLE, True)["deformable"])
+        self.assertFalse(driver.compile_scene("universal:u5_3_domino_chain", True)["deformable"])
+
+    def test_offline_and_no_device_transport(self):
+        source = Path(driver.__file__).read_text(encoding="utf-8")
+        imports = set()
+        for node in ast.walk(ast.parse(source)):
+            if isinstance(node, ast.ImportFrom):
+                imports.add((node.module or "").split(".")[0])
+            if isinstance(node, ast.Import):
+                imports.update(x.name.split(".")[0] for x in node.names)
+        self.assertFalse(
+            imports & {"serial", "can", "socket", "requests", "urllib", "rclpy", "subprocess", "franka"}
+        )
+        self.assertNotIn("/dev/", source)
+        self.assertFalse({"isaacsim", "omni", "pxr"} & sys.modules.keys())
+
+    def test_measured_limits(self):
+        q = [0.0, 0.0, 0.0, -1.0, 0.0, 1.0, 0.0, 0.04, 0.04]
+        data = [[0.4, 0, 0.2], q, [0.0] * 9, [0.0] * 9]
+        self.assertTrue(driver.within_limits(*data))
+        for field, index, value in (
+            (0, 1, 0.241),
+            (1, 3, 0.0),
+            (1, 8, 0.05),
+            (2, 1, -2.18),
+            (2, 7, 0.2),
+            (3, 5, 12.1),
+            (3, 0, float("nan")),
+        ):
+            with self.subTest(field=field, index=index):
+                case = [x.copy() for x in data]
+                case[field][index] = value
+                self.assertFalse(driver.within_limits(*case))
+
+    def test_contact_reports(self):
+        b = driver.IsaacFrankaBackend.__new__(driver.IsaacFrankaBackend)
+        b.path = str
+        b.command = "move_ee"
+        b.args = {"contact_ok": True}
+        b.spec = driver.compile_scene(APPLE)
+        b.static = b.intrusion = False
+        b.hit = None
+        b.forces = {}
+        point = SimpleNamespace(impulse=[0.1, 2 * driver.DT, 0.0], normal=[0.0, 1.0, 0.0])
+
+        def report(a, c):
+            header = SimpleNamespace(actor0=a, actor1=c, num_contact_data=1, contact_data_offset=0)
+            b.contacts([header], [point])
+
+        report("/Panda/left", "/red_apple")
+        self.assertEqual(b.forces["red_apple"], {"left": 2.0})
+        report("/Panda/link5", "/red_apple")
+        self.assertIsNone(b.hit)
+        report("/Panda/link2", "/red_apple")
+        self.assertIsNotNone(b.hit)
+        report("/Panda/left", "/table")
+        self.assertTrue(b.static)
+        report("/gate_bar", "/Panda/right")
+        self.assertTrue(b.intrusion)
+
+    def test_hello(self):
+        h = driver.HELLO
+        self.assertEqual(
+            [h[k] for k in ("op", "version", "driver", "robot", "deadman_ms")],
+            ["hello", 1, "isaac-franka", "franka-emika-panda", 500],
+        )
+        caps = h["capabilities"]
+        self.assertIs(caps["simulated"], True)
+        self.assertIs(caps["recover"], True)
+        self.assertEqual(caps["observations"], ["state", "image"])
+        self.assertEqual([c["name"] for c in caps["commands"]], ["move_ee", "move_j", "grip"])
+        for k, v in universal.capabilities("franka").items():
+            self.assertEqual(caps[k], v)
+
+
+class MemoryBackend:
+    def __init__(self):
+        self.holds = 0
+        self.progress = 0
+        self.starts = 0
+        self.confirmed = True
+        self.protect = False
+        self.pos = [0.36, 0.0, 0.20]
+
+    def start(self, command, args):
+        self.starts += 1
+        self.progress = 0
+
+    def advance(self):
+        if self.protect:
+            raise driver.ProtectiveStop("torque")
+        self.progress += 1
+        return dict(status="executing" if self.progress == 1 else "succeeded", pos_err_mm=1.0)
+
+    def hold(self):
+        self.holds += 1
+        return self.confirmed
+
+    def safe(self):
+        return not self.protect
+
+    def state(self):
+        return {"tcp": {"pos": self.pos}}
+
+    def image(self, camera):
+        return b"\xff\xd8mock\xff\xd9"
+
+
+class Protocol(unittest.TestCase):
+    def setUp(self):
+        self.now = 0.0
+        self.backend = MemoryBackend()
+        self.driver = driver.Driver(self.backend, lambda: self.now)
+        self.n = 0
+
+    def call(self, op, **kwargs):
+        self.n += 1
+        response = self.driver.request(dict(id=self.n, op=op, **kwargs))
+        self.assertEqual(response.pop("id"), self.n)
+        return response
+
+    def start(self):
+        return self.call("start", **PROBE)["goal_id"]
+
+    def test_rejections(self):
+        for args in (
+            dict(pos=[0, 0, 0.1]),
+            dict(pos=[0.3, 0, 0.5]),
+            dict(speed=1.01),
+            dict(speed=0.049),
+            dict(speed=True),
+            dict(contact_ok=1),
+            dict(speed=float("nan")),
+            dict(extra=0),
+            dict(pos=[0.3, False, 0.1]),
+            dict(quat_xyzw=[0] * 4),
+        ):
+            with self.subTest(args=args):
+                r = self.call("start", command="move_ee", args=PROBE["args"] | args)
+                self.assertIn("error", r)
+        for command, args in (
+            ("move_j", dict(q=[0] * 7)),
+            ("grip", dict(action="close", extra=True)),
+            ("unknown", {}),
+        ):
+            self.assertIn("error", self.call("start", command=command, args=args))
+        self.assertEqual(self.backend.starts, 0)
+        for speed in (0.05, 1.0):
+            driver.validate("move_ee", dict(pos=[0.2, 0, 0.2], speed=speed, contact_ok=True))
+        driver.validate("move_j", dict(q=[0, 0, 0, -1, 0, 1, 0]))
+        driver.validate("grip", dict(action="open"))
+
+    def test_goal_and_isolation(self):
+        key = self.start()
+        self.assertIn("error", self.call("start", **PROBE))
+        self.driver.tick()
+        self.assertEqual(self.call("goal", goal_id=key, wait_ms=0)["status"], "executing")
+        self.driver.tick()
+        self.assertEqual(self.call("status", goal_id=key)["status"], "succeeded")
+        second = self.start()
+        self.assertIn("error", self.call("cancel", goal_id="unknown"))
+        self.assertEqual(self.call("cancel", goal_id=key)["status"], "succeeded")
+        self.assertEqual(self.backend.holds, 0)
+        self.assertEqual(self.call("cancel", goal_id=second)["status"], "canceled")
+        self.assertEqual(self.backend.holds, 1)
+
+    def test_unconfirmed(self):
+        key = self.start()
+        self.backend.confirmed = False
+        for _ in range(2):
+            self.assertIn("error", self.call("cancel", goal_id=key))
+        self.assertEqual(self.call("goal", goal_id=key)["status"], "aborted")
+        self.assertEqual(self.call("recover")["fault"], "fatal")
+
+    def test_protect_and_recover(self):
+        key = self.start()
+        self.backend.protect = True
+        self.driver.tick()
+        self.assertEqual(self.call("cancel", goal_id=key)["status"], "aborted")
+        self.assertEqual(self.call("recover")["fault"], "recoverable")
+        for _ in range(4):
+            self.now += 0.3
+            self.assertEqual(self.call("alive")["fault"], "recoverable")
+        self.assertIn("error", self.call("start", **PROBE))
+        self.backend.protect = False
+        self.assertTrue(self.call("recover")["ok"])
+        self.assertTrue(self.call("alive")["ok"])
+        self.assertEqual(self.backend.holds, 1)
+        self.start()
+
+    def test_deadman_latched_before_late_heartbeat(self):
+        key = self.start()
+        self.now = 0.4
+        self.assertIn("error", self.call("alive", unknown=True))
+        self.now = 0.5
+        for op in ("alive", "recover", "alive"):
+            self.assertEqual(self.call(op)["fault"], "fatal")
+        self.assertEqual(self.call("start", **PROBE)["fault"], "fatal")
+        self.assertEqual(self.call("goal", goal_id=key)["message"], "deadman timeout")
+        self.assertEqual(self.backend.holds, 1)
+
+    def test_watchdog_without_poll(self):
+        goal = self.start()
+        self.now = 0.51
+        self.driver.tick()
+        self.assertEqual(self.backend.holds, 1)
+        self.assertEqual(self.call("goal", goal_id=goal)["status"], "aborted")
+        self.assertEqual(self.call("recover")["fault"], "fatal")
+
+    def test_fault_during_hold(self):
+        key = self.start()
+        self.backend.protect = True
+        self.assertEqual(self.call("cancel", goal_id=key)["status"], "aborted")
+        self.assertEqual(self.call("alive")["fault"], "recoverable")
+        self.assertIn("error", self.call("start", **PROBE))
+
+    def test_observations(self):
+        self.assertEqual(self.call("observe", what="state")["data"], self.backend.state())
+        for camera in driver.CAMERAS:
+            info = self.call("observe", what="camera_info", args=dict(camera=camera))["data"]
+            self.assertEqual(set(info), {"camera", "width", "height", "intrinsics", "extrinsics"})
+            k = info["intrinsics"]
+            self.assertEqual(k, dict(fx=560, fy=560, cx=320, cy=240))
+            pose = info["extrinsics"]
+            r = pose["rot_world_from_cam"]
+            for i, row in enumerate(r):
+                for j, other in enumerate(r):
+                    self.assertAlmostEqual(sum(a * b for a, b in zip(row, other)), float(i == j))
+            # Project the bench centre using the shared -Z forward convention.
+            delta = [a - b for a, b in zip([0.4, 0.0, 0.0], pose["pos"])]
+            x, y, z = [sum(a * b for a, b in zip(axis, delta)) for axis in zip(*r)]
+            self.assertLess(z, 0.0)
+            self.assertTrue(0 < k["cx"] - x * k["fx"] / z < info["width"])
+            self.assertTrue(0 < k["cy"] + y * k["fy"] / z < info["height"])
+        self.assertIn("error", self.call("observe", what="camera_info", args={}))
+        encoded = self.call("observe", what="image")["data"]["image_base64"]
+        self.assertEqual(base64.b64decode(encoded, validate=True), b"\xff\xd8mock\xff\xd9")
+        self.assertIn("error", self.call("observe", what="image", args={"camera": "unknown"}))
+        self.assertIn("error", self.call("observe", what="state", args={"private": True}))
+
+    def test_torn_and_eof(self):
+        out = io.StringIO()
+        request = json.dumps(dict(id=4, op="start", **PROBE)).encode()
+        with (
+            patch.object(driver.select, "select", return_value=([0], [], [])),
+            patch.object(driver.os, "read", side_effect=[b'{"id":\n' + request + b"\n", b""]),
+        ):
+            driver.serve(self.driver, out)
+        hello, error, start = map(json.loads, out.getvalue().splitlines())
+        self.assertEqual(hello, driver.HELLO)
+        self.assertEqual(error, {"error": "invalid json"})
+        self.assertEqual(start, {"id": 4, "goal_id": "1"})
+        self.assertEqual(self.backend.holds, 1)
+
+    def test_private_frames(self):
+        out = io.StringIO()
+        log = driver.PhysicsLog(out)
+        for i in range(2):
+            grip = dict(holding_id=None if i else "block", width_m=0.03, normal_n=[1.0, 1.0])
+            state = dict(
+                time_s=i * 0.01,
+                qd=[0.0] * 9,
+                tcp=dict(pos=[0.4, 0, 0.2]),
+                gripper=grip,
+                fixtures=[dict(id="slider", q=0.2 - i * 0.1)],
+            )
+            obj = dict(
+                id="block",
+                pos=[0.4, 0, 0.1],
+                bottom_z_m=0.07,
+                pre_speed_mps=0.2,
+                tilt_deg=1.0,
+                max_contact_n=2.0,
+                hand_contacts_n={} if i else {"left": 1.0},
+            )
+            log.write(state, [obj], True, False, bool(i))
+        self.assertTrue(out.getvalue().endswith("\n"))
+        a, b = map(json.loads, out.getvalue().splitlines())
+        self.assertEqual([a["step"], b["step"]], [1, 2])
+        self.assertEqual(b["time_s"], b["sim_s"])
+        self.assertEqual(b["fixtures"][0]["peak"], 0.2)
+        self.assertEqual(b["release_events"], [dict(id="block", bottom_z_m=0.07)])
+        self.assertTrue(
+            {"tcp", "holding_id", "gripper", "keepout_violated", "static_collision", "braking"}
+            <= a.keys()
+        )
+        self.assertTrue(
+            {
+                "id",
+                "pos",
+                "tilt_deg",
+                "pre_speed_mps",
+                "max_contact_n",
+                "hand_contacts_n",
+                "hand_contact_n",
+            }
+            <= a["objects"][0].keys()
+        )
+
+
+if __name__ == "__main__":
+    unittest.main()
