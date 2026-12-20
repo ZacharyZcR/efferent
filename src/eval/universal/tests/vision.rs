@@ -67,9 +67,34 @@ fn jpeg(u: f64, v: f64) -> Vec<u8> {
     out
 }
 
+// Shared Python encoder, 1250 mm at (204, 104) and holes elsewhere.
+const DEPTH_PNG: &str = concat!(
+    "iVBORw0KGgoAAAANSUhEUgAAAQAAAAEAEAAAAAApiSv5AAAAoElEQVR4nO3OMREAAAgEoB/s",
+    "H9IkVnDxXCABCQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+    "AAAAAAAAAMCx6u8BAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+    "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAADAygBJRgDnw56LZgAAAABJRU5ErkJg",
+    "gg==",
+);
+
 // Only the simulated camera reads the private object pose.
 pub(super) fn camera(s: &Value, what: &str, args: &Value) -> Result<Observation, Error> {
     let name = args["camera"].as_str().unwrap();
+    if matches!(name, "wrist" | "left_wrist" | "right_wrist") {
+        return Ok(match what {
+            "image" => Observation::Bytes(jpeg(204., 104.)),
+            "camera_info" => Observation::Json(json!({
+                "camera":name, "width":256, "height":256,
+                "intrinsics":{"fx":800,"fy":400,"cx":124,"cy":124},
+                "extrinsics":{"pos":[1.35,-0.15,1.03],"rot_world_from_cam":[[0,-1,0],[1,0,0],[0,0,1]]},
+                "holding_id":SECRET,"objects":s["objects"]
+            })),
+            "depth" => Observation::Json(json!({
+                "camera":name, "width":256, "height":256,"encoding":"png16","scale_m":0.001,
+                "depth_png_base64":DEPTH_PNG, "objects":s["objects"], "holding_id":SECRET
+            })),
+            _ => panic!(),
+        });
+    }
     let x = match name {
         "desk" | "studio" => 1.35,
         "overhead" => 1.51,
@@ -91,6 +116,122 @@ pub(super) fn camera(s: &Value, what: &str, args: &Value) -> Result<Observation,
             Ok(Observation::Bytes(jpeg(u, v)))
         }
         _ => panic!(),
+    }
+}
+
+#[tokio::test]
+async fn wrist_camera_routing_and_depth_gates() {
+    for id in ["u1_1_precision_place", "u8_3_handover"] {
+        let mut robot = fake(id);
+        let dual = id.starts_with("u8");
+        let camera = if dual { "left_wrist" } else { "wrist" };
+        let args = json!({"camera":camera, "pixels":[[204,104],[0,0]]});
+        let rgb = Universal::with_perception(&robot.hello, true, Perception::Vision).unwrap();
+        robot
+            .hello
+            .capabilities
+            .base
+            .observations
+            .push("depth".into());
+        let oracle = Universal::new(&robot.hello, true).unwrap();
+        for pack in [rgb, oracle] {
+            assert!(!pack.tools().to_string().contains("probe_depth"));
+            assert!(pack.parse_call("probe_depth", args.clone()).is_err());
+        }
+        let pack = Universal::with_perception(&robot.hello, true, Perception::Vision).unwrap();
+        let cameras = if dual {
+            json!(["desk", "overhead", "studio", "left_wrist", "right_wrist"])
+        } else {
+            json!(["desk", "overhead", "studio", "wrist"])
+        };
+        for name in ["look", "probe_depth"] {
+            let tools = pack.tools();
+            let tool = tools
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|t| t["function"]["name"] == name)
+                .unwrap();
+            assert_eq!(
+                tool["function"]["parameters"]["properties"]["camera"]["enum"],
+                cameras
+            );
+        }
+        for wrist in ["wrist", "left_wrist", "right_wrist"] {
+            let look = pack.parse_call("look", json!({"camera":wrist}));
+            let probe = pack.parse_call(
+                "probe_depth",
+                json!({"camera":wrist,"pixels":args["pixels"]}),
+            );
+            if !cameras.as_array().unwrap().contains(&json!(wrist)) {
+                assert!(look.is_err() && probe.is_err());
+                continue;
+            }
+            let ToolCall::Read(call) = look.unwrap() else {
+                panic!()
+            };
+            let mut images = vec![];
+            let info = pack.read(&robot, call, &mut images).await;
+            clean(&info);
+            assert_eq!(
+                serde_json::from_str::<Value>(&info).unwrap()["camera"],
+                wrist
+            );
+            assert_eq!(images.len(), 1);
+            let ToolCall::Read(call) = probe.unwrap() else {
+                panic!()
+            };
+            let text = pack.read(&robot, call, &mut images).await;
+            clean(&text);
+            assert!(!text.contains("holding_id"));
+            assert_eq!(images.len(), 1);
+            let points: Value = serde_json::from_str(&text).unwrap();
+            assert_eq!(points[0]["status"], "ok");
+            assert_eq!(points[0]["pixel"], json!([204, 104]));
+            assert_eq!(points[0]["depth_m"], 1.25);
+            let xyz = pos(&points[0]["pos"]).unwrap();
+            for (a, b) in xyz.into_iter().zip([1.2875, -0.025, -0.22]) {
+                assert!((a - b).abs() < 1e-6);
+            }
+            assert_eq!(
+                points[1],
+                json!({"pixel":[0,0],"depth_m":null,"pos":null,"status":"depth_hole"})
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn probe_depth_rejects_invalid_pixels() {
+    let mut robot = fake("u1_1_precision_place");
+    robot
+        .hello
+        .capabilities
+        .base
+        .observations
+        .push("depth".into());
+    let pack = Universal::with_perception(&robot.hello, true, Perception::Vision).unwrap();
+    let parse =
+        |pixels: Value| pack.parse_call("probe_depth", json!({"camera":"wrist","pixels":pixels}));
+    for invalid in [
+        json!([]),
+        json!([[1]]),
+        json!([[1, -1]]),
+        json!([[1, 0.5]]),
+        json!([[null, 0]]),
+        json!(vec![[0, 0]; 33]),
+    ] {
+        assert!(parse(invalid).is_err());
+    }
+    assert!(parse(json!(vec![[0, 0]; 32])).is_ok());
+    for pixel in [[256, 0], [0, 256]] {
+        let ToolCall::Read(call) = parse(json!([[0, 0], pixel])).unwrap() else {
+            panic!()
+        };
+        assert_eq!(
+            pack.read(&robot, call, &mut vec![]).await,
+            "pixel outside depth image"
+        );
     }
 }
 

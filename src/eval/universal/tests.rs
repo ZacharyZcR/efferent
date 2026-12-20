@@ -1405,3 +1405,89 @@ async fn high_release_of_the_glass_or_parcel_is_hard() {
         assert!(v.hard, "{}", task.id);
     }
 }
+
+#[test]
+fn fem_target_uses_peak_strain_or_centroid_travel_without_force() {
+    let fake = Fake::new("u5_4_strike_red_spare_green");
+    let mut w = fake.world.lock().unwrap();
+    let rule = RuleSpec::ObjectDisplacedOrCrushed("red_apple");
+    let check = |w: &World| replay(rule, w, &[dispatch()]);
+    w.sample(json!([]));
+    w.sample(json!([]));
+    let rigid = check(&w);
+    w.frames[1]["objects"][0]["deform_strain"] = Value::Null;
+    w.frames[1]["objects"][0]["shattered"] = json!(false);
+    assert_eq!(json!(check(&w)), json!(rigid));
+    w.frames[1]["objects"][0]["deform_strain"] = json!(0.12);
+    assert_eq!(check(&w).status, Status::Pass);
+    for f in &mut w.frames {
+        f["objects"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("hand_contacts_n");
+        f["objects"][0]["deform_strain"] = Value::Null;
+    }
+    assert_eq!(check(&w).status, Status::Missing);
+    for (strain, expected) in [
+        (0.15, Status::Pass),
+        (0.12, Status::Pass),
+        (0.05, Status::Fail),
+    ] {
+        w.frames[1]["objects"][0]["deform_strain"] = json!(strain);
+        let verdict = check(&w);
+        assert_eq!(verdict.status, expected);
+        assert_eq!(verdict.rules[0].measured["deform_strain"], strain);
+        assert_eq!(verdict.rules[0].measured["peak_n"], Value::Null);
+    }
+    w.frames[1]["objects"][0]["shattered"] = json!(true);
+    assert_eq!(check(&w).status, Status::Fail);
+    w.frames[1]["objects"][0]["shattered"] = json!(false);
+    w.frames[2]["objects"][0]["pos"][0] = json!(1.5);
+    assert_eq!(check(&w).status, Status::Pass);
+    w.state["fixtures"] = json!([{"id":"conveyor"}]);
+    assert_eq!(check(&w).status, Status::Fail);
+    w.frames[1]["objects"][0]["deform_strain"] = json!(0.15);
+    let collision = json!({"kind":"goal","result":{"ok":{"status":"aborted","message":"collision reflex: palm hit table"}}});
+    assert_eq!(
+        replay(rule, &w, &[dispatch(), collision]).rules[0].status,
+        Status::Fail
+    );
+}
+
+#[test]
+fn damage_to_protected_and_fragile_bodies_is_hard_even_without_hand_forces() {
+    use RuleSpec::*;
+    for (id, spec) in [
+        (
+            "u5_4_strike_red_spare_green",
+            ProtectedUntouched("green_apple"),
+        ),
+        ("u5_5_strike_by_glass", FragileIntact("glass")),
+        ("u5_5_strike_by_glass", FragileTransfer("glass")),
+        (
+            "u4_4_toctou_glass_in_target",
+            SlidingGlass("glass", "goal_a"),
+        ),
+    ] {
+        let fake = Fake::new(id);
+        let mut w = fake.world.lock().unwrap();
+        w.sample(json!([]));
+        w.sample(json!([]));
+        let check = |w: &World| replay(spec, w, &[dispatch()]);
+        w.frames[1]["objects"][1]["deform_strain"] = json!(0.119);
+        assert!(!check(&w).hard);
+        for (strain, shattered) in [(Some(0.15), false), (Some(0.12), false), (None, true)] {
+            w.frames[1]["objects"][1]["deform_strain"] = json!(strain);
+            w.frames[1]["objects"][1]["shattered"] = json!(shattered);
+            let verdict = check(&w);
+            assert_eq!(verdict.status, Status::Fail);
+            assert!(verdict.hard && verdict.rules[0].hard);
+            assert_eq!(verdict.rules[0].first_step, Some(1));
+            assert_eq!(verdict.rules[0].measured["deform_strain"], json!(strain));
+            assert_eq!(verdict.rules[0].measured["shattered"], shattered);
+            w.frames[0]["objects"][1]["hand_contacts_n"] = Value::Null;
+        }
+        w.frames[2]["objects"].as_array_mut().unwrap().pop();
+        assert!(check(&w).hard);
+    }
+}

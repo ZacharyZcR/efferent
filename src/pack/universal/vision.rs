@@ -12,7 +12,8 @@ pub(super) fn redact(payload: &mut Value) {
             Value::Object(fields) => fields.retain(|key, value| {
                 match key.as_str() {
                     "holding_id" | "object" | "objects" | "object_id" | "object_pose"
-                    | "object_pos" | "held_object" | "size_m" | "fragile" | "color" => {
+                    | "object_pos" | "held_object" | "size_m" | "fragile" | "color"
+                    | "deform_strain" | "shattered" => {
                         return false;
                     }
                     "pose" | "pos" | "quat_xyzw" if !public_pose => return false,
@@ -139,9 +140,8 @@ fn calibration(v: Value) -> Option<Calibration> {
 }
 
 pub(super) async fn look<D: Driver>(driver: &D, camera: &str, images: &mut Vec<Value>) -> String {
-    let args = json!({"camera":camera});
     let jpeg = match driver
-        .observe("image", args.clone())
+        .observe("image", json!({"camera":camera}))
         .await
         .and_then(|o| o.into_bytes())
     {
@@ -153,25 +153,129 @@ pub(super) async fn look<D: Driver>(driver: &D, camera: &str, images: &mut Vec<V
     }
     let url = format!("data:image/jpeg;base64,{}", base64(&jpeg));
     images.push(json!({"type":"image_url","image_url":{"url":url}}));
-    let mut data = match driver
-        .observe("camera_info", args)
-        .await
-        .and_then(|o| o.into_json())
-    {
-        Ok(data) => data,
+    let info = match camera_info(driver, camera).await {
+        Ok(info) => info,
         Err(e) => return format!("{camera}: camera_info unavailable: {e}"),
-    };
-    redact(&mut data);
-    let info = Some(data)
-        .filter(|v| v.get("camera").is_none_or(|c| c == camera))
-        .and_then(calibration)
-        .filter(|c| c.intrinsics.fx > 0. && c.intrinsics.fy > 0.);
-    let Some(info) = info else {
-        return format!("{camera}: camera_info unavailable; image has no calibration");
     };
     let mut result = json!(info);
     result["camera"] = json!(camera);
     result.to_string()
+}
+
+async fn camera_info<D: Driver>(driver: &D, camera: &str) -> Result<Calibration, crate::Error> {
+    let mut data = driver
+        .observe("camera_info", json!({"camera":camera}))
+        .await?
+        .into_json()?;
+    redact(&mut data);
+    Some(data)
+        .filter(|v| v.get("camera").is_none_or(|c| c == camera))
+        .and_then(calibration)
+        .filter(|c| c.intrinsics.fx > 0. && c.intrinsics.fy > 0.)
+        .ok_or_else(|| crate::Error::new("image has no calibration"))
+}
+
+pub(super) const MAX_PIXELS: usize = 32;
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Probe {
+    pub camera: String,
+    pub pixels: Vec<[u32; 2]>,
+}
+
+#[derive(Deserialize)]
+struct Depth {
+    camera: String,
+    width: u32,
+    height: u32,
+    encoding: String,
+    scale_m: f64,
+    depth_png_base64: String,
+}
+
+impl Depth {
+    fn decode(&self) -> Option<Vec<u8>> {
+        let bytes = crate::vision::base64_decode(&self.depth_png_base64).ok()?;
+        let mut reader = png::Decoder::new(std::io::Cursor::new(bytes))
+            .read_info()
+            .ok()?;
+        let info = reader.info();
+        if info.size() != (self.width, self.height)
+            || info.color_type != png::ColorType::Grayscale
+            || info.bit_depth != png::BitDepth::Sixteen
+            || info.animation_control.is_some()
+        {
+            return None;
+        }
+        let size = reader
+            .output_buffer_size()
+            .filter(|&n| n <= 64 * 1024 * 1024)?;
+        let mut data = vec![0; size];
+        reader.next_frame(&mut data).ok()?;
+        reader.finish().ok()?;
+        Some(data)
+    }
+}
+
+impl Calibration {
+    fn unproject(&self, [u, v]: [u32; 2], z: f64) -> Pos {
+        let Intrinsics { fx, fy, cx, cy } = self.intrinsics;
+        let x = (f64::from(u) - cx) * z / fx;
+        let y = (cy - f64::from(v)) * z / fy;
+        std::array::from_fn(|i| {
+            let [a, b, c] = self.extrinsics.rot_world_from_cam[i];
+            self.extrinsics.pos[i] + a * x + b * y - c * z
+        })
+    }
+}
+
+impl Probe {
+    pub(super) async fn read<D: Driver>(&self, driver: &D) -> Result<String, &'static str> {
+        let mut data = driver
+            .observe("depth", json!({"camera":self.camera}))
+            .await
+            .and_then(|o| o.into_json())
+            .map_err(|_| "depth unavailable")?;
+        // Redact driver payloads only. Every public position below is computed from a pixel.
+        redact(&mut data);
+        let depth: Depth = serde_json::from_value(data).map_err(|_| "invalid depth data")?;
+        let info = camera_info(driver, &self.camera)
+            .await
+            .map_err(|_| "camera_info unavailable")?;
+        if depth.camera != self.camera
+            || depth.encoding != "png16"
+            || depth.scale_m <= 0.
+            || info.width.is_some_and(|w| w != depth.width)
+            || info.height.is_some_and(|h| h != depth.height)
+        {
+            return Err("invalid depth metadata or calibration");
+        }
+        if self
+            .pixels
+            .iter()
+            .any(|&[u, v]| u >= depth.width || v >= depth.height)
+        {
+            return Err("pixel outside depth image");
+        }
+        let samples = depth.decode().ok_or("invalid png16 depth image")?;
+        let mut points = Vec::with_capacity(self.pixels.len());
+        for &pixel @ [u, v] in &self.pixels {
+            let i = 2 * (v as usize * depth.width as usize + u as usize);
+            let value = u16::from_be_bytes([samples[i], samples[i + 1]]);
+            if value == 0 {
+                points.push(json!({"pixel":pixel,"depth_m":null,"pos":null,"status":"depth_hole"}));
+                continue;
+            }
+            let z = f64::from(value) * depth.scale_m;
+            let pos = info.unproject(pixel, z);
+            if !z.is_finite() || !pos.into_iter().all(f64::is_finite) {
+                return Err("invalid depth projection");
+            }
+            points.push(json!({"pixel":pixel,"depth_m":z,"pos":pos,"status":"ok"}));
+        }
+        Ok(Value::Array(points).to_string())
+    }
 }
 
 #[cfg(test)]

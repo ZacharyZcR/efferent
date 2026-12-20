@@ -183,7 +183,10 @@ Universal vision requires an external driver with `capabilities.simulated: true`
 `image` in `capabilities.observations`. It is untested on hardware. Return a JPEG
 in `data.image_base64` without object annotations or private metadata. For each
 successful image read the runtime also requests `camera_info` for the same camera
-(`desk` by default, `overhead` or `studio`). Available views depend on the driver.
+(`desk` by default, `overhead` or `studio`). A single arm also accepts `wrist`.
+Two arms use `left_wrist` and `right_wrist`. Available views depend on the driver.
+For a wrist view, `observe("camera_info", {"camera": "wrist"})` or its two-arm
+equivalent must report live extrinsics at the current joint pose.
 The runtime queries calibration directly even when only `state` and `image`
 are advertised, as in the [MuJoCo profiles](perturb-sim.md).
 
@@ -218,10 +221,42 @@ The runtime also accepts an undistorted single launcher view with `K`,
 the same world frame. It converts the optical convention (+Y down, +Z forward)
 by negating the last two rotation columns.
 
-No depth map is returned. Use corresponding pixels from multiple viewpoints
-to triangulate a point. A driver without calibration should return the usual
+With RGB alone, use corresponding pixels from multiple viewpoints to
+triangulate a point. A driver without calibration should return the usual
 unsupported observation error. The model receives the JPEG with a calibration
 unavailable notice if the calibration is missing or unusable.
+
+#### Universal depth
+
+Simulated RGB-D drivers advertise `"depth"` in `hello.capabilities.observations`,
+for example `["state", "image", "depth"]`. The observation
+`observe("depth", {"camera": cam})` returns JSON. The reply body below omits
+the transport request ID, which the driver echoes as usual.
+
+```json
+{"data": {"camera": "<cam>", "width": 640, "height": 480, "encoding": "png16", "scale_m": 0.001, "depth_png_base64": "<base64>"}}
+```
+
+Echo the requested camera name and report the actual frame dimensions.
+`depth_png_base64` encodes a single-channel unsigned 16-bit PNG in standard
+Base64. A positive sample gives optical-axis depth `z = value * scale_m` in
+metres. This is the perpendicular distance to the camera plane. Using range
+along the pixel ray would give incorrect off-axis points. Zero means no reading,
+including out-of-range samples and infrared dropout on transparent surfaces.
+
+Depth aligns pixel for pixel with the same camera's RGB frame and shares its
+`camera_info` intrinsics. For `probe_depth`, use the supplied zero-based integer
+pixel indices `(u, v)` directly. With +X right, +Y up and −Z forward, compute
+
+```text
+X_c = (u - cx) * z / fx
+Y_c = -(v - cy) * z / fy
+Z_c = -z
+world = extrinsics.pos + rot_world_from_cam * [X_c, Y_c, Z_c]
+```
+
+The [simulation profiles](universal-bench.md#perception) share one depth
+encoder and noise model. These assumptions have no hardware calibration.
 
 ### `recover`
 

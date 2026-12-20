@@ -590,6 +590,14 @@ mod tests {
                 .unwrap(),
             frame
         );
+        let depth = json!({"camera":"wrist","width":1,"height":1,"encoding":"png16","scale_m":0.001,"depth_png_base64":"AA=="});
+        assert_eq!(
+            decode_observation("depth", &depth)
+                .unwrap()
+                .into_json()
+                .unwrap(),
+            depth
+        );
         let metadata = json!({"width": 320});
         assert_eq!(
             decode_observation("image", &metadata)

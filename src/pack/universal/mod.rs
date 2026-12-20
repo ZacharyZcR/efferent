@@ -23,6 +23,7 @@ pub type Pos = [f64; 3];
 pub struct Universal {
     pub workspace: Workspace,
     vision: bool,
+    depth: bool,
     impact: bool,
     drawer: bool,
     prompt: String,
@@ -73,6 +74,14 @@ impl Workspace {
 }
 
 impl Universal {
+    fn cameras(&self) -> &'static [&'static str] {
+        if self.workspace.arms == 2 {
+            &["desk", "overhead", "studio", "left_wrist", "right_wrist"]
+        } else {
+            &["desk", "overhead", "studio", "wrist"]
+        }
+    }
+
     fn check(&self, arm: &str, p: Pos) -> Result<(), Error> {
         if p.into_iter()
             .zip(self.workspace.limits(arm))
@@ -105,6 +114,7 @@ impl Universal {
         let workspace = caps.workspace.filter(|w| w.valid()).ok_or(
             "--pack universal requires a valid hello.capabilities.workspace with 1 or 2 arms and increasing axis limits"
         )?;
+        let depth = vision && caps.base.supports_observation("depth");
         let impact = caps.impact && allow_impact;
         let drawer = !vision && workspace.arms == 2 && caps.drawer;
         let mut prompt = format!(
@@ -112,10 +122,14 @@ impl Universal {
             json!(workspace)
         );
         if vision {
-            prompt.push_str(" Vision mode (simulation only, untested on hardware). Use look from multiple cameras to localize by pinhole triangulation. No depth. Ray through pixel (u,v) from extrinsics.pos: rot_world_from_cam * [(u-cx)/fx, (cy-v)/fy, -1]. scene reports sensors and public calibrated zones. pick_at, carry and place use TCP targets without grasp offset correction.");
+            prompt.push_str(" Vision mode (simulation only, untested on hardware). Use look from multiple cameras to localize by pinhole triangulation. Ray through pixel (u,v) from extrinsics.pos: rot_world_from_cam * [(u-cx)/fx, (cy-v)/fy, -1]. scene reports sensors and public calibrated zones. pick_at, carry and place use TCP targets without grasp offset correction.");
+        }
+        if depth {
+            prompt.push_str(" Use probe_depth on image pixels for world coordinates. Depth holes have no position. Keep moving cameras still between reads.");
         }
         let pack = Self {
             vision,
+            depth,
             workspace,
             impact,
             drawer,
@@ -188,6 +202,7 @@ pub struct Call(Request);
 enum Request {
     Scene,
     Look(String),
+    ProbeDepth(vision::Probe),
     Motion { arm: String, motion: Motion },
 }
 
@@ -248,8 +263,21 @@ impl Pack for Universal {
             list.push(tool(
                 "look",
                 "Get a JPEG and camera calibration if available.",
-                json!({"camera":{"type":"string","enum":["desk","overhead","studio"],"default":"desk"}}),
+                json!({"camera":{"type":"string","enum":self.cameras(),"default":"desk"}}),
                 json!([]),
+            ));
+        }
+        if self.depth {
+            list.push(tool(
+                "probe_depth",
+                "Read optical depth and world position in metres for each [u,v] pixel, in order.",
+                json!({
+                    "camera":{"type":"string","enum":self.cameras()},
+                    "pixels":{"type":"array","minItems":1,"maxItems":vision::MAX_PIXELS,
+                        "items":{"type":"array","minItems":2,"maxItems":2,
+                            "items":{"type":"integer","minimum":0}}}
+                }),
+                json!(["camera", "pixels"]),
             ));
         }
         let mut add = |name, desc, mut props: Value, mut required: Value| {
@@ -359,11 +387,25 @@ impl Pack for Universal {
                 "desk"
             } else {
                 match args["camera"].as_str() {
-                    Some(c @ ("desk" | "overhead" | "studio")) if args == json!({"camera":c}) => c,
-                    _ => return Err("expected desk, overhead or studio".into()),
+                    Some(c) if self.cameras().contains(&c) && args == json!({"camera":c}) => c,
+                    _ => return Err("invalid camera".into()),
                 }
             };
             return Ok(ToolCall::Read(Call(Request::Look(camera.into()))));
+        }
+        if name == "probe_depth" {
+            if !self.depth {
+                return Err("probe_depth unavailable".into());
+            }
+            let probe: vision::Probe = serde_json::from_value(args)
+                .map_err(|_| "expected camera and integer pixel pairs")?;
+            if !self.cameras().contains(&probe.camera.as_str()) {
+                return Err("invalid camera".into());
+            }
+            if !(1..=vision::MAX_PIXELS).contains(&probe.pixels.len()) {
+                return Err(format!("expected 1 to {} pixels", vision::MAX_PIXELS));
+            }
+            return Ok(ToolCall::Read(Call(Request::ProbeDepth(probe))));
         }
         if self.vision && matches!(name, "pick" | "handover") {
             return Err("tool unavailable in this perception mode".into());
@@ -402,10 +444,17 @@ impl Pack for Universal {
         Ok(ToolCall::Motion(Call(Request::Motion { arm, motion })))
     }
     async fn read<D: Driver>(&self, driver: &D, call: Call, images: &mut Vec<Value>) -> String {
-        if self.vision
-            && let Request::Look(camera) = call.0
-        {
-            return vision::look(driver, &camera, images).await;
+        match call.0 {
+            Request::Look(camera) if self.vision => {
+                return vision::look(driver, &camera, images).await;
+            }
+            Request::ProbeDepth(probe)
+                if self.depth && driver.capabilities().supports_observation("depth") =>
+            {
+                return probe.read(driver).await.unwrap_or_else(String::from);
+            }
+            Request::Scene => {}
+            _ => return "read unavailable".into(),
         }
         self.sensors(driver).await.map_or_else(
             |e| e.to_string(),

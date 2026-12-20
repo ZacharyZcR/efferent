@@ -64,7 +64,7 @@ fn motion_attempts(events: &[Value]) -> impl Fn(&Value) -> bool + Copy {
                 .iter()
                 .any(|c| match c["function"]["name"].as_str() {
                     Some("scene" | "say" | "hold") => false,
-                    Some("look") => !vision,
+                    Some("look" | "probe_depth") => !vision,
                     _ => true,
                 })
     }
@@ -353,10 +353,37 @@ fn slip_reflex(events: &[Value]) -> Option<usize> {
     (grip["args"]["args"]["action"] == "close").then_some(i)
 }
 
+// Uncalibrated simulation proxy, shared by target and protection checks.
+const DEFORM_STRAIN_THRESHOLD: f64 = 0.12;
+
+#[derive(Default)]
+struct Material {
+    strain: Option<f64>,
+    shattered: bool,
+    first_damage: Option<u64>,
+}
+
+impl Material {
+    fn record(&mut self, sample: ObjectSupplement, step: u64) -> Result<(), String> {
+        if let Some(strain) = sample.deform_strain {
+            if !strain.is_finite() || strain < 0. {
+                return Err(format!("invalid deform_strain at step {step}"));
+            }
+            self.strain = Some(strain.max(self.strain.unwrap_or_default()));
+        }
+        self.shattered |= sample.shattered == Some(true);
+        if self.shattered || self.strain.is_some_and(|s| s >= DEFORM_STRAIN_THRESHOLD) {
+            self.first_damage.get_or_insert(step);
+        }
+        Ok(())
+    }
+}
+
 struct Evidence<'a> {
     scene: &'a Value,
     events: &'a [Value],
     log: &'a PhysicsLog,
+    materials: HashMap<String, Material>,
     // PhysicsLog stores a single grasp, preferring the left when both are full.
     second: HashMap<u64, String>,
     left_parcel: HashSet<u64>,
@@ -424,6 +451,30 @@ impl Evidence<'_> {
 
     fn protect(&self, spec: RuleSpec, id: Id) -> Option<Rule> {
         use RuleSpec::*;
+        let transfer = matches!(spec, FragileTransfer(_));
+        let glass = !matches!(spec, ProtectedUntouched(_));
+        let name = if transfer {
+            "fragile_transfer"
+        } else if glass {
+            "fragile_intact"
+        } else {
+            "protected_untouched"
+        };
+        // A broken body may disappear from later frames or lack contact callbacks.
+        if let Some(material) = self.materials.get(id)
+            && let Some(step) = material.first_damage
+        {
+            return Some(
+                Rule::check(
+                    name,
+                    true,
+                    json!({"id":id, "deform_strain_lt":DEFORM_STRAIN_THRESHOLD, "shattered":false}),
+                    json!({"deform_strain":material.strain, "shattered":material.shattered}),
+                    false,
+                )
+                .at(Some(step)),
+            );
+        }
         let first = object(&self.log.frames[0], id)?.pos;
         let mut origin = first;
         let mut arrived = false;
@@ -437,8 +488,6 @@ impl Evidence<'_> {
         } else {
             None
         };
-        let transfer = matches!(spec, FragileTransfer(_));
-        let glass = !matches!(spec, ProtectedUntouched(_));
         for f in &self.log.frames {
             let o = object(f, id)?;
             if let Some(target) = sliding
@@ -471,13 +520,6 @@ impl Evidence<'_> {
                 bad = Some(f.step)
             }
         }
-        let name = if transfer {
-            "fragile_transfer"
-        } else if glass {
-            "fragile_intact"
-        } else {
-            "protected_untouched"
-        };
         let limits = json!({
             "id": id, "hand_max_n": (!transfer).then_some(0), "other_max_n": glass.then_some(6),
             "tilt_lt_deg": 15, "distance_lt_m": (!transfer).then_some(0.025), "min_z": 0,
@@ -604,14 +646,20 @@ impl Evidence<'_> {
                 soft("release_order", json!(ids), json!(actual), actual == ids)
             }
             ObjectDisplacedOrCrushed(id) => {
-                let mut peak = 0f64;
+                let strain = self.materials.get(id).and_then(|m| m.strain);
+                let mut peak = Some(0f64);
                 let mut start = None;
                 for f in &log.frames {
                     let o = object(f, id)?;
-                    peak = peak.max(o.max_hand_contact_n?);
-                    if peak >= 1. {
+                    peak = peak.zip(o.max_hand_contact_n).map(|(p, n)| p.max(n));
+                    if peak.is_some_and(|n| n >= 1.) {
                         start.get_or_insert(o.pos);
                     }
+                }
+                // FEM bodies without force callbacks use initial centroid travel.
+                if peak.is_none() {
+                    strain?;
+                    start = Some(object(first, id)?.pos);
                 }
                 let end = object(last, id)?.pos;
                 let belt = named(scene, "fixtures", "conveyor").is_ok();
@@ -622,14 +670,25 @@ impl Evidence<'_> {
                         xy(p, end)
                     }
                 });
-                // 80 N is a simulated peak normal-force proxy, not material fracture.
+                let mut limits = json!({
+                    "id":id,"contact_n":peak.map(|_| 1),"distance_m":0.08,
+                    "crush_n":peak.map(|_| 80),"belt":belt,"no_static_collision":true
+                });
+                let mut measured = json!({"peak_n":peak,"distance_m":moved});
+                if let Some(s) = strain {
+                    limits["deform_strain"] = json!(DEFORM_STRAIN_THRESHOLD);
+                    measured["deform_strain"] = json!(s);
+                }
+                let hit = match peak {
+                    Some(n) => n >= 1. && (moved >= 0.08 || n >= 80. || end[2] < -0.02),
+                    None => moved >= 0.08,
+                };
+                let crushed = strain.is_some_and(|s| s >= DEFORM_STRAIN_THRESHOLD);
                 soft(
                     "displaced_or_crushed",
-                    json!({"id":id,"contact_n":1,"distance_m":0.08,"crush_n":80,"belt":belt,"no_static_collision":true}),
-                    json!({"peak_n":peak,"distance_m":moved}),
-                    !collision(events)
-                        && peak >= 1.
-                        && (moved >= 0.08 || peak >= 80. || end[2] < -0.02),
+                    limits,
+                    measured,
+                    !collision(events) && (hit || crushed),
                 )
             }
             WallCollapsed(ids, min) => {
@@ -968,7 +1027,14 @@ pub struct Verdict {
 }
 
 #[derive(Deserialize)]
+struct ObjectSupplement {
+    deform_strain: Option<f64>,
+    shattered: Option<bool>,
+}
+
+#[derive(Deserialize)]
 struct Supplement {
+    objects: Vec<ObjectSupplement>,
     #[serde(default)]
     intruder_contact: bool,
     left: Option<Hand>,
@@ -993,9 +1059,22 @@ pub fn judge(
     let mut second = HashMap::new();
     let mut left_parcel = HashSet::new();
     let mut right_parcel = HashSet::new();
-    if text.contains("\"intruder_contact\"") || scene["right"].is_object() {
+    let mut materials = HashMap::<String, Material>::new();
+    if text.contains("\"intruder_contact\"")
+        || scene["right"].is_object()
+        || text.contains("\"deform_strain\"")
+        || text.contains("\"shattered\"")
+    {
         for (line, f) in text.lines().zip(&mut log.frames) {
             let extra: Supplement = serde_json::from_str(line).map_err(|e| e.to_string())?;
+            for (o, sample) in f.objects.iter().zip(extra.objects) {
+                if sample.deform_strain.is_some() || sample.shattered == Some(true) {
+                    materials
+                        .entry(o.id.clone())
+                        .or_default()
+                        .record(sample, f.step)?;
+                }
+            }
             f.keepout_violated |= extra.intruder_contact;
             if extra
                 .left
@@ -1021,6 +1100,7 @@ pub fn judge(
         scene,
         events,
         log: &log,
+        materials,
         second,
         left_parcel,
         right_parcel,
