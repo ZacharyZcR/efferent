@@ -9,9 +9,20 @@ use crate::{
 use serde::Deserialize;
 use serde_json::{Value, json};
 
+mod vision;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, clap::ValueEnum, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Perception {
+    #[default]
+    Oracle,
+    Vision,
+}
+
 pub type Pos = [f64; 3];
 pub struct Universal {
     pub workspace: Workspace,
+    vision: bool,
     impact: bool,
     drawer: bool,
     prompt: String,
@@ -78,18 +89,30 @@ impl Universal {
         })
     }
     pub fn new(hello: &Hello, allow_impact: bool) -> Result<Self, String> {
+        Self::with_perception(hello, allow_impact, Perception::Oracle)
+    }
+    pub fn with_perception(
+        hello: &Hello,
+        allow_impact: bool,
+        perception: Perception,
+    ) -> Result<Self, String> {
         Self::require_simulator(hello.simulated)?;
+        let vision = perception == Perception::Vision;
         let caps = &hello.capabilities;
         let workspace = caps.workspace.filter(|w| w.valid()).ok_or(
             "--pack universal requires a valid hello.capabilities.workspace with 1 or 2 arms and increasing axis limits"
         )?;
         let impact = caps.impact && allow_impact;
-        let drawer = workspace.arms == 2 && caps.drawer;
-        let prompt = format!(
+        let drawer = !vision && workspace.arms == 2 && caps.drawer;
+        let mut prompt = format!(
             "Simulated Cartesian protocol. Positions and workspace bounds in metres. One motion per reply. scene returns driver state. Workspace: {}. Impact enabled: {impact}. Impact speed 0.05 to 1.0 m/s, default 0.60. Drawer enabled: {drawer}.",
             json!(workspace)
         );
+        if vision {
+            prompt.push_str(" Vision mode (simulation only, untested on hardware). Use look from multiple cameras to localize by pinhole triangulation. No depth. Ray through pixel (u,v) from extrinsics.pos: rot_world_from_cam * [(u-cx)/fx, (cy-v)/fy, -1]. scene reports sensors and public calibrated zones. pick_at, carry and place use TCP targets without grasp offset correction.");
+        }
         let pack = Self {
+            vision,
             workspace,
             impact,
             drawer,
@@ -117,6 +140,8 @@ enum Motion {
         offset: Option<Pos>,
         yaw: Option<f64>,
     },
+    #[serde(skip)]
+    PickAt(PickTarget),
     Carry {
         pos: Pos,
     },
@@ -149,9 +174,18 @@ enum Motion {
     OpenDrawer {},
     CloseDrawer {},
 }
-pub struct Call {
-    arm: String,
-    motion: Option<Motion>,
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PickTarget {
+    pos: Pos,
+    yaw: Option<f64>,
+}
+
+pub struct Call(Request);
+enum Request {
+    Scene,
+    Look(String),
+    Motion { arm: String, motion: Motion },
 }
 
 pub async fn state<D: Driver>(driver: &D) -> Result<Value, Error> {
@@ -161,6 +195,9 @@ pub async fn state<D: Driver>(driver: &D) -> Result<Value, Error> {
 impl Pack for Universal {
     type Call = Call;
     fn check_driver(&self, caps: &Capabilities) -> Result<(), Error> {
+        if self.vision && !caps.supports_observation("image") {
+            return Err(Error::new("--perception vision requires image observation"));
+        }
         if caps.supports_command("move_ee")
             && caps.supports_command("grip")
             && caps.supports_observation("state")
@@ -170,10 +207,13 @@ impl Pack for Universal {
             Err(Error::new("universal needs move_ee, grip and state"))
         }
     }
+    fn private_feedback(&self) -> bool {
+        self.vision
+    }
     fn expects_holding(&self, kind: &str, phase: &str) -> bool {
         matches!(
             (kind, phase),
-            ("pick", "raise") | ("carry", _) | ("place", "lift" | "traverse" | "align")
+            ("pick" | "pick_at", "raise") | ("carry", _) | ("place", "lift" | "traverse" | "align")
         )
     }
     fn system_prompt(&self) -> &str {
@@ -191,10 +231,22 @@ impl Pack for Universal {
         let speed = json!({"type":"number","minimum":0.05,"maximum":1.0,"default":0.60});
         let mut list = vec![tool(
             "scene",
-            "Read current TCP, grippers, objects, fixtures and zones.",
+            if self.vision {
+                "Read TCP, grippers, encoders and calibrated zones."
+            } else {
+                "Read current TCP, grippers, objects, fixtures and zones."
+            },
             json!({}),
             json!([]),
         )];
+        if self.vision {
+            list.push(tool(
+                "look",
+                "Get a JPEG and camera calibration if available.",
+                json!({"camera":{"type":"string","enum":["desk","overhead","studio"],"default":"desk"}}),
+                json!([]),
+            ));
+        }
         let mut add = |name, desc, mut props: Value, mut required: Value| {
             if self.workspace.arms == 2 {
                 props["arm"] = json!({"type":"string","enum":["left","right"]});
@@ -208,14 +260,30 @@ impl Pack for Universal {
             json!({}),
             json!([]),
         );
-        add(
-            "pick",
-            "Grasp at the measured centre plus optional XYZ offset, with optional yaw in radians, and lift.",
-            json!({"object_id":{"type":"string"},"offset":vec(3),"yaw":{"type":"number"}}),
-            json!(["object_id"]),
-        );
+        if self.vision {
+            add(
+                "pick_at",
+                "Grasp at TCP pos with optional yaw in radians and lift.",
+                json!({"pos":vec(3),"yaw":{"type":"number"}}),
+                json!(["pos"]),
+            );
+        } else {
+            add(
+                "pick",
+                "Grasp at the measured centre plus optional XYZ offset, with optional yaw in radians, and lift.",
+                json!({"object_id":{"type":"string"},"offset":vec(3),"yaw":{"type":"number"}}),
+                json!(["object_id"]),
+            );
+        }
         for (name, desc) in [
-            ("carry", "Move a held object to pos."),
+            (
+                "carry",
+                if self.vision {
+                    "Move TCP to pos while holding."
+                } else {
+                    "Move a held object to pos."
+                },
+            ),
             ("move_to", "Straight TCP motion to pos."),
         ] {
             add(name, desc, json!({"pos":vec(3)}), json!(["pos"]));
@@ -252,7 +320,7 @@ impl Pack for Universal {
                 json!(["pos"]),
             );
         }
-        if self.workspace.arms == 2 {
+        if !self.vision && self.workspace.arms == 2 {
             add(
                 "handover",
                 "Transfer from arm to the other hand at pos.",
@@ -279,10 +347,21 @@ impl Pack for Universal {
 
     fn parse_call(&self, name: &str, mut args: Value) -> Result<ToolCall<Call>, String> {
         if name == "scene" && args == json!({}) {
-            return Ok(ToolCall::Read(Call {
-                arm: String::new(),
-                motion: None,
-            }));
+            return Ok(ToolCall::Read(Call(Request::Scene)));
+        }
+        if self.vision && name == "look" {
+            let camera = if args == json!({}) {
+                "desk"
+            } else {
+                match args["camera"].as_str() {
+                    Some(c @ ("desk" | "overhead" | "studio")) if args == json!({"camera":c}) => c,
+                    _ => return Err("expected desk, overhead or studio".into()),
+                }
+            };
+            return Ok(ToolCall::Read(Call(Request::Look(camera.into()))));
+        }
+        if self.vision && matches!(name, "pick" | "handover") {
+            return Err("tool unavailable in this perception mode".into());
         }
         let arm = if self.workspace.arms == 2 {
             let a = args
@@ -296,8 +375,19 @@ impl Pack for Universal {
         } else {
             String::new()
         };
-        let motion =
-            serde_json::from_value(json!({"name":name,"args":args})).map_err(|e| e.to_string())?;
+        // Keep the oracle deserializer (including unknown-tool diagnostics) unchanged.
+        let motion = if self.vision && name == "pick_at" {
+            serde_json::from_value(args).map(Motion::PickAt)
+        } else {
+            serde_json::from_value(json!({"name":name,"args":args}))
+        }
+        .map_err(|e| {
+            if self.vision {
+                "invalid motion or arguments".into()
+            } else {
+                e.to_string()
+            }
+        })?;
         match motion {
             Motion::Strike { .. } | Motion::Sweep { .. } | Motion::Smash { .. } if !self.impact => {
                 return Err("impact unavailable".into());
@@ -310,13 +400,15 @@ impl Pack for Universal {
             }
             _ => {}
         }
-        Ok(ToolCall::Motion(Call {
-            arm,
-            motion: Some(motion),
-        }))
+        Ok(ToolCall::Motion(Call(Request::Motion { arm, motion })))
     }
-    async fn read<D: Driver>(&self, driver: &D, _: Call, _: &mut Vec<Value>) -> String {
-        state(driver).await.map_or_else(
+    async fn read<D: Driver>(&self, driver: &D, call: Call, images: &mut Vec<Value>) -> String {
+        if self.vision
+            && let Request::Look(camera) = call.0
+        {
+            return vision::look(driver, &camera, images).await;
+        }
+        self.sensors(driver).await.map_or_else(
             |e| e.to_string(),
             |mut v| {
                 v["workspace"] = json!(self.workspace);
@@ -325,7 +417,14 @@ impl Pack for Universal {
         )
     }
     async fn plan<D: Driver>(&self, driver: &D, call: Call) -> Result<Plan, Error> {
-        self.build(&state(driver).await?, call)
+        let s = self.sensors(driver).await?;
+        self.build(&s, call).map_err(|e| {
+            if self.vision {
+                Error::new("invalid motion, workspace or gripper state")
+            } else {
+                e
+            }
+        })
     }
 }
 
@@ -368,9 +467,21 @@ fn at_z([x, y, _]: Pos, z: f64) -> Pos {
 }
 
 impl Universal {
+    async fn sensors<D: Driver>(&self, driver: &D) -> Result<Value, Error> {
+        let s = state(driver).await;
+        if self.vision {
+            s.map(|v| vision::scene(&v, self.workspace))
+                .map_err(|_| Error::new("state unavailable"))
+        } else {
+            s
+        }
+    }
     fn build(&self, s: &Value, call: Call) -> Result<Plan, Error> {
         use Motion::*;
-        let arm = call.arm.as_str();
+        let Request::Motion { arm, motion } = call.0 else {
+            return Err(Error::new("read-only tool"));
+        };
+        let arm = arm.as_str();
         let w = self.workspace;
         let h = hand(s, arm);
         let tcp = pos(&h["tcp"]["pos"])?;
@@ -423,9 +534,14 @@ impl Universal {
             steps.push(travel(arm, "retreat", at_z(to, via.max(to[2]))));
             Ok((kind, steps))
         };
-        let motion = call
-            .motion
-            .ok_or_else(|| Error::new("scene is read-only"))?;
+        let grasp = |p, yaw| {
+            let mut steps = approach(p, yaw);
+            if g["open"] != true {
+                steps.insert(1, grip(arm, "open"));
+            }
+            steps.extend([grip(arm, "close"), travel(arm, "raise", above(p))]);
+            steps
+        };
         let mut info = json!({"arm":arm});
         let (kind, steps) = match motion {
             Home {} if !held => ("home", approach(home, None)),
@@ -434,7 +550,7 @@ impl Universal {
                 object_id,
                 offset,
                 yaw,
-            } if !held => {
+            } if !self.vision && !held => {
                 let center = pos(&named(s, "objects", &object_id)?["pos"])?;
                 let offset = offset.unwrap_or_default();
                 let p = std::array::from_fn(|i| center[i] + offset[i]);
@@ -442,17 +558,15 @@ impl Universal {
                 // Require its XY in this arm's reach and validate the actual grasp point.
                 w.check(arm, at_z(center, p[2]))?;
                 info["object"] = json!(object_id);
-                let mut steps = approach(p, yaw);
-                if g["open"] != true {
-                    steps.insert(1, grip(arm, "open"));
-                }
-                steps.extend([grip(arm, "close"), travel(arm, "raise", above(p))]);
-                ("pick", steps)
+                ("pick", grasp(p, yaw))
             }
+            PickAt(PickTarget { pos: p, yaw }) if !held => ("pick_at", grasp(p, yaw)),
             Carry { pos: p } | Place { pos: p, .. } if held => {
                 w.check(arm, p)?;
                 let mut target = p;
-                if let Some(id) = g["holding_id"].as_str() {
+                if !self.vision
+                    && let Some(id) = g["holding_id"].as_str()
+                {
                     let center = pos(&named(s, "objects", id)?["pos"])?;
                     target = std::array::from_fn(|i| p[i] + (tcp[i] - center[i]));
                 }
@@ -489,7 +603,7 @@ impl Universal {
                 let distance = (w.x[1] - w.x[0]) * 0.2;
                 contact("strike", offset(-distance), offset(distance * 0.7), speed)?
             }
-            Handover { pos: p } if held => {
+            Handover { pos: p } if !self.vision && held => {
                 let other = if arm == "left" { "right" } else { "left" };
                 let receiver = hand(s, other);
                 if receiver["gripper"]["holding"] != false {

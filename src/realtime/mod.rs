@@ -575,7 +575,7 @@ impl<D: Driver, P: Pack, W: Wire> Realtime<D, P, W> {
         let note = format!(
             "[runtime, t={}s] {}",
             self.ctx.log.t(),
-            session::stopped_note(&stopped, when)
+            session::stopped_note(&self.ctx.pack, &stopped, when)
         );
         self.send(Up::Note(note));
         true
@@ -693,9 +693,7 @@ impl<D: Driver, P: Pack, W: Wire> Realtime<D, P, W> {
         if matches!(event, Event::Ended { .. } | Event::Fault(_)) {
             self.steer_due = None;
         }
-        let (runner, log) = (&self.ctx.runner, &self.ctx.log);
-        let Some(note) = session::job_note(runner, log, &mut self.last_progress, None, event)
-        else {
+        let Some(note) = session::job_note(&self.ctx, &mut self.last_progress, None, event) else {
             return;
         };
         if self.abandon() {

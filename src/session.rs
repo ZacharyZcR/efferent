@@ -137,10 +137,22 @@ pub fn parse_batch<P: Pack>(pack: &P, calls: &[Value]) -> Result<Batch<P::Call>,
         let args: Value = if raw.trim().is_empty() {
             json!({})
         } else {
-            serde_json::from_str(raw).map_err(|_| format!("{name}: arguments are not JSON"))?
+            serde_json::from_str(raw).map_err(|_| {
+                if pack.private_feedback() {
+                    "arguments are not JSON".into()
+                } else {
+                    format!("{name}: arguments are not JSON")
+                }
+            })?
         };
         let call = match crate::pack::parse_control(name, &args) {
-            Some(control) => control?,
+            Some(control) => control.map_err(|e| {
+                if pack.private_feedback() {
+                    "invalid control arguments".into()
+                } else {
+                    e
+                }
+            })?,
             None => pack.parse_call(name, args)?,
         };
         parsed.push((id, call));
@@ -222,6 +234,14 @@ impl<D: Driver, P: Pack> Ctx<D, P> {
                 .store(true, std::sync::atomic::Ordering::Relaxed);
         }
         allowed
+    }
+
+    fn feedback(&self, e: impl std::fmt::Display) -> String {
+        if self.pack.private_feedback() {
+            "request refused".into()
+        } else {
+            e.to_string()
+        }
     }
 
     fn grasp_job(&self) -> Option<u64> {
@@ -330,7 +350,7 @@ pub(crate) async fn run_call<D: Driver, P: Pack>(
             Some(stopped) => {
                 ctx.log
                     .event("hold", json!({"by": "model", "stopped": stopped}));
-                json!(stopped).to_string()
+                stop_report(&ctx.pack, &stopped).to_string()
             }
             None => "nothing was moving".into(),
         },
@@ -367,13 +387,19 @@ async fn motion_call<D: Driver, P: Pack>(
         );
     }
     if let Err(e) = ctx.runner.confirm().await {
-        return (format!("rejected, nothing moved: {e}"), false);
+        return (
+            format!("rejected, nothing moved: {}", ctx.feedback(e)),
+            false,
+        );
     }
     let (plan, resume_job) = match call {
         Some(call) => (ctx.pack.plan(&*ctx.robot, call).await, None),
         None => {
             if let Err(e) = ctx.robot.observe("state", json!({})).await {
-                return (format!("not started, nothing moved: {e}"), false);
+                return (
+                    format!("not started, nothing moved: {}", ctx.feedback(e)),
+                    false,
+                );
             }
             match ctx.runner.resume_plan() {
                 Ok((job, plan)) => (Ok(plan), Some(job)),
@@ -383,7 +409,12 @@ async fn motion_call<D: Driver, P: Pack>(
     };
     let plan = match plan {
         Ok(plan) => plan,
-        Err(e) => return (format!("not started, nothing moved: {e}"), false),
+        Err(e) => {
+            return (
+                format!("not started, nothing moved: {}", ctx.feedback(e)),
+                false,
+            );
+        }
     };
     ctx.log.event("plan", json!({"plan": plan}));
     let action = if resume_job.is_some() {
@@ -406,7 +437,7 @@ async fn motion_call<D: Driver, P: Pack>(
     };
     match started {
         Ok(job) => (format!("started {kind} (job {job}): {info}"), true),
-        Err(e) => (e.to_string(), false),
+        Err(e) => (ctx.feedback(e), false),
     }
 }
 
@@ -423,7 +454,7 @@ async fn recover_call<D: Driver, P: Pack>(
     let (id, fault) = match ctx.runner.recovery_target() {
         Ok(target) if expected.is_none_or(|id| id == target.0) => target,
         Ok(_) => return "not recovered: the fault changed".into(),
-        Err(e) => return format!("not recovered, motions stay locked: {e}"),
+        Err(e) => return format!("not recovered, motions stay locked: {}", ctx.feedback(e)),
     };
     ctx.log.event("recover", json!({"fault": fault}));
     let what = format!("clear this robot fault and allow motions again: {fault}\n");
@@ -438,7 +469,7 @@ async fn recover_call<D: Driver, P: Pack>(
         }
         Err(e) => {
             ctx.log.event("error", json!({"error": e.to_string()}));
-            format!("not recovered, motions stay locked: {e}")
+            format!("not recovered, motions stay locked: {}", ctx.feedback(e))
         }
     }
 }
@@ -675,9 +706,9 @@ impl<D: Driver, M: Model, P: Pack> Session<D, M, P> {
         let mut note = format!("[runtime, t={}s] Reflex stop ({reason}).", log.t());
         if let Some(stopped) = stopped {
             log.event("hold", json!({"by": "reflex", "reason": reason, "from_reflex_ms": elapsed, "stopped": stopped}));
-            note += &format!(" {}", stopped_note(&stopped, "by reflex"));
+            note += &format!(" {}", stopped_note(&self.ctx.pack, &stopped, "by reflex"));
         } else if let Some(why) = self.ctx.runner.blocked() {
-            note += &format!(" Motions remain locked ({why}).");
+            note += &format!(" Motions remain locked ({}).", self.ctx.feedback(why));
         }
         note += " Tell the person and wait for a new instruction.";
         self.ctx.push(json!({"role": "user", "content": note}));
@@ -730,7 +761,7 @@ impl<D: Driver, M: Model, P: Pack> Session<D, M, P> {
         if let Some(stopped) = &hold.stopped {
             note += &format!(
                 " {} Decide whether to continue.",
-                stopped_note(stopped, "when the voice began")
+                stopped_note(&self.ctx.pack, stopped, "when the voice began")
             );
         }
         self.ctx.push(json!({"role": "user", "content": note}));
@@ -807,7 +838,7 @@ impl<D: Driver, M: Model, P: Pack> Session<D, M, P> {
         if let Some(stopped) = stopped {
             note += &format!(
                 "\n[runtime] {}",
-                stopped_note(stopped, "the moment the person spoke")
+                stopped_note(&self.ctx.pack, stopped, "the moment the person spoke")
             );
         }
         // 3. Plan again with what was said and what was cancelled.
@@ -826,7 +857,7 @@ impl<D: Driver, M: Model, P: Pack> Session<D, M, P> {
             self.ctx
                 .log
                 .event("hold", json!({"by": "steer timeout", "stopped": stopped}));
-            let note = stopped_note(&stopped, "on steer timeout");
+            let note = stopped_note(&self.ctx.pack, &stopped, "on steer timeout");
             self.ctx.push(json!({"role": "user", "content": format!("[runtime, t={}s] {note}", self.ctx.log.t())}));
             self.wake();
         }
@@ -842,7 +873,7 @@ impl<D: Driver, M: Model, P: Pack> Session<D, M, P> {
             log.event("stale", json!({"job": job, "outcome": outcome}));
             return;
         }
-        if let Some(note) = job_note(runner, log, &mut self.last_progress, self.spoke, event)
+        if let Some(note) = job_note(&self.ctx, &mut self.last_progress, self.spoke, event)
             && active
         {
             self.ctx.push(json!({"role": "user", "content": note}));
@@ -903,13 +934,13 @@ impl<D: Driver, M: Model, P: Pack> Session<D, M, P> {
 /// What both session loops do with a runner event: log it (a repeated
 /// progress only once) and return the note for the model, if it must hear it.
 /// `spoke` is when the person last finished speaking, if known.
-pub(crate) fn job_note<D: Driver>(
-    runner: &Runner<D>,
-    log: &Log,
+pub(crate) fn job_note<D: Driver, P: Pack>(
+    ctx: &Ctx<D, P>,
     last_progress: &mut Option<(u64, &'static str, String)>,
     spoke: Option<Instant>,
     event: Event,
 ) -> Option<String> {
+    let (runner, log) = (&ctx.runner, &ctx.log);
     let note = match event {
         Event::Started { job, kind } => {
             let since = spoke.map(ms);
@@ -941,10 +972,26 @@ pub(crate) fn job_note<D: Driver>(
                 return None;
             }
             log.event("job", json!({"job": job, "outcome": outcome}));
-            format!("job {job} {}", clip(&outcome_note(&outcome), 800))
+            let note = if ctx.pack.private_feedback() {
+                match outcome {
+                    Outcome::Done { .. } => "done".into(),
+                    Outcome::Failed { .. } => "failed".into(),
+                    Outcome::Aborted { fault, .. } => outcome_note(&Outcome::Aborted {
+                        error: "driver stopped".into(),
+                        fault,
+                    }),
+                    Outcome::Cancelled => outcome_note(&outcome),
+                }
+            } else {
+                outcome_note(&outcome)
+            };
+            format!("job {job} {}", clip(&note, 800))
         }
-        Event::Fault(e) => {
+        Event::Fault(mut e) => {
             log.event("fault", json!({"error": e.to_string(), "fault": e.fault()}));
+            if ctx.pack.private_feedback() {
+                e.message = "driver unavailable".into();
+            }
             clip(&fault_note(&e), 800).to_string()
         }
     };
@@ -992,9 +1039,17 @@ pub(crate) fn outcome_note(outcome: &Outcome) -> String {
 
 /// What the model is told about a stop. It hears "the arms hold" only when
 /// the robot confirmed it.
-pub(crate) fn stopped_note(stopped: &Stopped, when: &str) -> String {
+fn stop_report(pack: &impl Pack, s: &Stopped) -> Value {
+    if pack.private_feedback() {
+        json!({"job":s.job,"kind":s.kind,"phase":s.phase,"confirmed":s.confirmed,"resumable":s.resumable})
+    } else {
+        json!(s)
+    }
+}
+
+pub(crate) fn stopped_note(pack: &impl Pack, stopped: &Stopped, when: &str) -> String {
     let kind = stopped.kind;
-    let what = json!(stopped);
+    let what = stop_report(pack, stopped);
     if stopped.confirmed {
         let mut msg = format!("Your {kind} was stopped {when}; the arms hold. Cancelled: {what}.");
         if stopped.resumable && !stopped.phase.is_empty() {

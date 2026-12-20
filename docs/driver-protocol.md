@@ -177,6 +177,52 @@ A driver can return image bytes as a nonempty, standard padded Base64 string
 in `data.image_base64`. `ExtRobot` decodes this payload into `Observation::Bytes`.
 Image replies without that key and all other observations remain JSON.
 
+#### Universal camera calibration
+
+Universal vision requires an external driver with `capabilities.simulated: true` and
+`image` in `capabilities.observations`. It is untested on hardware. Return a JPEG
+in `data.image_base64` without object annotations or private metadata. For each
+successful image read the runtime also requests `camera_info` for the same camera
+(`desk` by default, `overhead` or `studio`). Available views depend on the driver.
+The runtime queries calibration directly even when only `state` and `image`
+are advertised, as in the [MuJoCo profiles](perturb-sim.md).
+
+```json
+{"id":7,"op":"observe","what":"camera_info","args":{"camera":"overhead"}}
+```
+
+Example reply for a camera looking down the world Z axis
+
+```json
+{
+  "id": 7,
+  "data": {
+    "camera": "overhead", "width": 640, "height": 480,
+    "intrinsics": {"fx": 560, "fy": 560, "cx": 320, "cy": 240},
+    "extrinsics": {
+      "pos": [0.4, 0, 1.18],
+      "rot_world_from_cam": [[1,0,0],[0,1,0],[0,0,1]]
+    }
+  }
+}
+```
+
+Use the pinhole calibration of the returned frame. The origin is the upper left
+image edge, with pixel centres at `(column + 0.5, row + 0.5)`. Hold moving
+cameras still because each request takes a separate snapshot.
+The camera origin `pos` is in world metres. The row-major rotation maps camera
+axes (+X right, +Y up, −Z forward) to world axes. The ray for pixel `(u,v)` starts
+at `pos` and has direction `rot_world_from_cam * [(u-cx)/fx, (cy-v)/fy, -1]`.
+The runtime also accepts an undistorted single launcher view with `K`,
+`pose_base.pos`, `pose_base.quat_xyzw`, `width`, `height` and `x_offset: 0` in
+the same world frame. It converts the optical convention (+Y down, +Z forward)
+by negating the last two rotation columns.
+
+No depth map is returned. Use corresponding pixels from multiple viewpoints
+to triangulate a point. A driver without calibration should return the usual
+unsupported observation error. The model receives the JPEG with a calibration
+unavailable notice if the calibration is missing or unusable.
+
 ### `recover`
 
 Clear a recoverable fault. Optional: the runtime sends it only to drivers whose `hello` declares `capabilities.recover: true`, and only after a person approved the recovery on the terminal. For any other driver, `recover` fails in the runtime without a request and the lock stays.

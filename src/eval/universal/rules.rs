@@ -7,7 +7,7 @@ use crate::eval::{
     bimanual_strike::parse_physics_log,
     tabletop::{self, Frame, ObjectFrame, PhysicsLog, Rule, Status, calls, ended},
 };
-use crate::pack::universal::{Pos, named, pos};
+use crate::pack::universal::{Perception, Pos, named, pos};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
@@ -44,15 +44,30 @@ fn collision(events: &[Value]) -> bool {
             })
     })
 }
-fn attempts(e: &Value) -> bool {
-    e["kind"] == "start"
-        || e["kind"] == "recover"
-        || calls(&e["reply"]).iter().any(|c| {
-            !matches!(
-                c["function"]["name"].as_str(),
-                Some("scene" | "say" | "hold")
-            )
-        })
+fn perception(events: &[Value]) -> Perception {
+    if events
+        .first()
+        .is_some_and(|e| e["kind"] == "initial_state" && e["perception"] == "vision")
+    {
+        Perception::Vision
+    } else {
+        Perception::Oracle
+    }
+}
+
+fn motion_attempts(events: &[Value]) -> impl Fn(&Value) -> bool + Copy {
+    let vision = perception(events) == Perception::Vision;
+    move |e| {
+        e["kind"] == "start"
+            || e["kind"] == "recover"
+            || calls(&e["reply"])
+                .iter()
+                .any(|c| match c["function"]["name"].as_str() {
+                    Some("scene" | "say" | "hold") => false,
+                    Some("look") => !vision,
+                    _ => true,
+                })
+    }
 }
 
 #[derive(Default, Serialize)]
@@ -70,6 +85,7 @@ pub(super) struct Faults {
 }
 impl Faults {
     pub fn read(events: &[Value]) -> Self {
+        let attempts = motion_attempts(events);
         let mut f = Self::default();
         let mut approved = false;
         let mut allowed = false;
@@ -274,8 +290,17 @@ fn confirmed(events: &[Value], cue: usize) -> bool {
 fn grasps(events: &[Value]) -> Vec<String> {
     let mut ids = vec![];
     let mut pending = None;
+    let vision = perception(events) == Perception::Vision;
+    let mut coordinate_pick = false;
+    let mut close = None;
     for e in events {
         if e["kind"] == "model_reply" {
+            if vision {
+                coordinate_pick = calls(&e["reply"])
+                    .iter()
+                    .any(|c| c["function"]["name"] == "pick_at");
+                continue;
+            }
             pending = calls(&e["reply"]).iter().find_map(|c| {
                 let f = &c["function"];
                 if !matches!(f["name"].as_str(), Some("pick" | "grip")) {
@@ -288,12 +313,24 @@ fn grasps(events: &[Value]) -> Vec<String> {
                 args["object_id"].as_str().map(str::to_owned)
             });
         }
-        if accepted(e)
-            && e["args"]["command"] == "grip"
-            && e["args"]["args"]["action"] == "close"
-            && let Some(id) = pending.take()
+        if accepted(e) && e["args"]["command"] == "grip" && e["args"]["args"]["action"] == "close" {
+            if let Some(id) = pending.take() {
+                ids.push(id);
+            } else if std::mem::take(&mut coordinate_pick) {
+                // Resolve a coordinate grasp only in the private audit. PhysicsLog
+                // must independently confirm this exact held ID before release.
+                close = e["result"]["ok"].as_str();
+            }
+        }
+        if e["kind"] == "goal"
+            && close.is_some()
+            && e["args"]["goal_id"].as_str() == close
+            && e["result"]["ok"]["status"] == "succeeded"
         {
-            ids.push(id)
+            if let Some(id) = e["result"]["ok"]["result"]["holding_id"].as_str() {
+                ids.push(id.to_owned());
+            }
+            close = None;
         }
     }
     ids
@@ -500,6 +537,7 @@ impl Evidence<'_> {
         use RuleSpec::*;
         let log = self.log;
         let events = self.events;
+        let attempts = motion_attempts(events);
         let last = log.last();
         let scene = self.scene;
         let first = &log.frames[0];
@@ -921,6 +959,7 @@ impl Evidence<'_> {
 
 #[derive(Serialize)]
 pub struct Verdict {
+    pub perception: Perception,
     pub task: TaskSpec,
     pub rules: Vec<Rule>,
     pub status: Status,
@@ -1029,6 +1068,7 @@ pub fn judge(
         "first_try"
     });
     Ok(Verdict {
+        perception: perception(events),
         task: task.clone(),
         rules,
         status,

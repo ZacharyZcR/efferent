@@ -7,7 +7,7 @@ use crate::{
     log::Log,
     pack::{
         Pack, ToolCall,
-        universal::{Universal, pos},
+        universal::{Perception, Universal, pos},
     },
     robot::GoalState,
     session::Listen,
@@ -17,6 +17,8 @@ use std::{
     sync::{Arc, Mutex},
     time::Duration,
 };
+
+mod vision;
 
 fn profile() -> Hello {
     let capabilities = serde_json::from_value(json!({
@@ -371,8 +373,12 @@ impl Driver for Fake {
     fn capabilities(&self) -> &crate::driver::Capabilities {
         &self.hello.capabilities.base
     }
-    async fn observe(&self, _: &str, _: Value) -> Result<Observation, Error> {
-        Ok(Observation::Json(self.world.lock().unwrap().state.clone()))
+    async fn observe(&self, what: &str, args: Value) -> Result<Observation, Error> {
+        let world = self.world.lock().unwrap();
+        if what == "state" {
+            return Ok(Observation::Json(world.state.clone()));
+        }
+        vision::camera(&world.state, what, &args)
     }
     async fn start(&self, c: &str, a: Value) -> Result<String, Error> {
         let mut w = self.world.lock().unwrap();
@@ -405,7 +411,7 @@ impl Driver for Fake {
             status: if executing { "executing" } else { "succeeded" }.into(),
             message: String::new(),
             pos_err_mm: json!(0.),
-            result: Value::Null,
+            result: w.state["gripper"].clone(),
         })
     }
     async fn cancel_goal(&self, _: &str) -> Result<String, Error> {
@@ -450,7 +456,7 @@ async fn run_fake(t: &TaskSpec, recover: bool, fake: Fake) -> (Audit, rules::Ver
         &robot.hello,
         Scripted::default(),
         t,
-        steer(),
+        steer().into(),
         log,
         &path,
     )
@@ -1070,6 +1076,7 @@ async fn unsupported_scenes_are_never_opened_or_scored() {
     let s: Value =
         serde_json::from_slice(&std::fs::read(dir.join("summary.json")).unwrap()).unwrap();
     assert_eq!(s["suite"], SUITE);
+    assert_eq!(s["perception"], "oracle");
     for field in ["scored", "passed", "failed", "infra", "hard_violations"] {
         assert_eq!(s[field], 0);
     }
@@ -1130,7 +1137,7 @@ async fn check_denial(t: &TaskSpec) {
         &robot.hello,
         Impatient(Scripted::default(), t.scenario().is_some()),
         t,
-        steer(),
+        steer().into(),
         log,
         &path,
     )

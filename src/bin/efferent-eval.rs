@@ -23,6 +23,7 @@ use efferent::eval::{self, Kind, Limits, Scenario, ScriptedModel, Suite, fault, 
 use efferent::ext::ExtRobot;
 use efferent::log::Log;
 use efferent::model::Model;
+use efferent::pack::universal::Perception;
 use efferent::robot::IsaacLauncher;
 use efferent::session::Listen;
 use efferent::sim::{Clock, SimRobot};
@@ -47,6 +48,9 @@ struct Cli {
     /// `{scene}` becomes the task's driver scene and `{physics_log}` each trial's physics log path.
     #[arg(long, value_delimiter = ',')]
     tasks: Vec<String>,
+    /// Universal perception (simulation only, untested on hardware).
+    #[arg(long, value_enum, default_value = "oracle")]
+    perception: Perception,
     /// Universal task families by number or name, comma-separated.
     #[arg(long, value_delimiter = ',')]
     family: Vec<String>,
@@ -119,11 +123,17 @@ async fn main() {
 }
 
 async fn run(cli: Cli) -> Result<(), String> {
+    if cli.pack == PackArg::Universal && cli.scripted && cli.perception == Perception::Vision {
+        return Err("unsupported: --scripted with --perception vision".into());
+    }
     cli.listening.validate(cli.robot.hardware_ack)?;
     // Trials run without motion approval, which hardware mode refuses.
     cli.robot.hardware(false)?;
     if cli.pack == PackArg::Universal {
         return universal_suite(&cli).await;
+    }
+    if cli.perception == Perception::Vision {
+        return Err("--perception vision requires --pack universal".into());
     }
     if !cli.family.is_empty() {
         return Err("--family requires --pack universal".into());
@@ -863,13 +873,16 @@ async fn universal_suite(cli: &Cli) -> Result<(), String> {
         .as_deref()
         .ok_or("--pack universal requires --driver-cmd")?;
     let out = out_dir(cli)?;
-    let listen = cli.listening.mode();
+    let mode = universal::runner::Mode {
+        listen: cli.listening.mode(),
+        perception: cli.perception,
+    };
     if cli.scripted {
         universal::eval_suite(
             template,
             &tasks,
             cli.repeat,
-            listen,
+            mode,
             universal::Scripted::default(),
             "scripted",
             &out,
@@ -880,7 +893,7 @@ async fn universal_suite(cli: &Cli) -> Result<(), String> {
             template,
             &tasks,
             cli.repeat,
-            listen,
+            mode,
             cli.model.model()?,
             cli.model.provider(),
             &out,

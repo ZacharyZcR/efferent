@@ -32,6 +32,8 @@ def validate(score, fields):
 def summary(data):
     require(isinstance(data, dict), "expected summary object")
     require(data["suite"] == SUITE, f"expected suite {SUITE}")
+    perception = data.get("perception", "oracle")
+    require(perception in ("oracle", "vision"), "invalid perception")
     for field in LABELS:
         require(isinstance(data[field], str) and data[field].strip(), f"invalid {field}")
     require(type(data["arms"]) is int and data["arms"] in (1, 2), "invalid arms")
@@ -52,6 +54,7 @@ def summary(data):
     for field in fields:
         require(sum(s[field] for s in families.values()) == data[field], f"family {field} mismatch")
     run = {k: data[k] for k in (*LABELS, "arms", *COUNTS)}
+    run["perception"] = perception
     run["families"] = {
         name: {k: families.get(name, {}).get(k, 0) for k in fields} for name in FAMILIES
     }
@@ -82,6 +85,8 @@ def scored_trials(rows, run, skipped):
         if "infra" in row:
             continue
         verdict = row["verdict"]
+        require(verdict.get("perception", "oracle") == run["perception"],
+                f"verdict perception disagrees with summary for {key}")
         status = verdict["status"]
         require(status in ("pass", "fail", "missing"), f"invalid verdict {key}")
         if status != "missing":
@@ -109,6 +114,10 @@ def compare(paths):
         runs.append(run)
 
     warnings = []
+    if len({r["perception"] for r in runs}) > 1:
+        warnings.append("Mixed perception modes (oracle and vision). Results are not comparable. "
+                        "Common scored intersection disabled. Compare each mode separately.")
+        return dict(suite=SUITE, runs=runs, warnings=warnings)
     available = [set(t) for t in trials if t is not None]
     if len(coverage) > 1 or any(keys != available[0] for keys in available):
         warnings.append("Coverage differs (scored totals, skipped_unsupported or scored trials). "
@@ -146,7 +155,7 @@ def table(headers, rows):
 
 def markdown(report):
     runs = report["runs"]
-    fields = (*LABELS, "arms", "scored", "skipped_unsupported", "infra")
+    fields = (*LABELS, "perception", "arms", "scored", "skipped_unsupported", "infra")
     headers = ["Run", *fields, "passed / scored (%)", *TIERS, "hard_violations"]
     rows = [[i, *(r[k] for k in fields), rate(r), *(r[k] for k in TIERS), r["hard_violations"]]
             for i, r in enumerate(runs, 1)]

@@ -88,6 +88,35 @@ class CompareTest(unittest.TestCase):
             (path / "trials.jsonl").write_text("\n".join(map(json.dumps, rows)))
         self.assertIn("0/0 (n/a)", compare.markdown(compare.compare(paths)))
 
+    def test_mixed_perception_disables_intersection(self):
+        legacy = self.fixture("legacy")
+        oracle = self.fixture("oracle", perception="oracle")
+        vision = self.fixture("vision", perception="vision")
+        for path in (legacy, oracle, vision):
+            rows = [dict(id="x", rep=i, verdict=dict(status=status))
+                    for i, status in enumerate(("pass", "fail"))]
+            if path != legacy:
+                for row in rows:
+                    row["verdict"]["perception"] = path.name
+            (path / "trials.jsonl").write_text("\n".join(map(json.dumps, rows)))
+        same = compare.compare([legacy, oracle])
+        self.assertEqual(same["runs"][0]["perception"], "oracle")
+        self.assertEqual(same["runs"][0]["common"]["scored"], 2)
+        report = compare.compare([legacy, vision])
+        self.assertIn("Mixed perception", report["warnings"][0])
+        self.assertTrue(all("common" not in run for run in report["runs"]))
+        md = compare.markdown(report)
+        for value in ("perception", "oracle", "vision"):
+            self.assertIn(f"| {value} |", md)
+
+    def test_invalid_or_inconsistent_perception(self):
+        with self.assertRaisesRegex(ValueError, "invalid perception"):
+            compare.compare([self.fixture("bad", perception="unknown")])
+        run = self.fixture("mixed", perception="vision")
+        (run / "trials.jsonl").write_text(json.dumps(dict(id="x", rep=0, verdict=dict(status="pass"))))
+        with self.assertRaisesRegex(ValueError, "verdict perception"):
+            compare.compare([run])
+
     def test_invalid_input(self):
         broken = self.root / "broken.json"
         broken.write_text("{")

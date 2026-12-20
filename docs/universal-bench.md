@@ -14,9 +14,52 @@ cargo run --bin efferent-eval -- --pack universal --robot ext --listen steer \
 
 Use `--family 1,3` or `--family precision,dynamic` to filter families. `--tasks` accepts comma-separated IDs and intersects with the family filter. The default listening mode is `stop`, which skips the steer-only question. Use `--listen steer` to select all 50 before capability filtering. Omit `--scripted` to use a configured chat provider.
 
-The Rust evaluator accepts any `Model + Clone`. Each provider sees the same session, system facts and tools for a given task and driver. The evaluator uses the existing model interface. Live speech transports have their own runtime entry points. The scripted control uses the same public `scene` read, workspace, object dimensions and zone bounds. No private simulator state enters the model prompt.
+The Rust evaluator accepts any `Model + Clone`. Each provider sees the same session, system facts and tools for a given task and driver. The evaluator uses the existing model interface. Live speech transports have their own runtime entry points. The oracle scripted control uses the same public `scene` read, workspace, object dimensions and zone bounds. No private simulator state enters the model prompt.
 
 `run`, `serve` and `efferent-eval` all require `--robot ext` and an explicit `capabilities.simulated=true` for this pack. Hardware acknowledgement cannot override that check. A missing or invalid workspace is an error. The pack validates the current TCP, requested positions and every intermediate waypoint before dispatch. A dual-arm motion requires `arm` and uses that arm's bounds. Handover validates both hands. Drawer motion requires the optional `drawer` flag. Only explicit impact skills on an impact-capable simulator can set `contact_ok`. Evaluation additionally requires an impact task. Impact speed defaults to 0.60 m/s and must lie in [0.05, 1.0] m/s. Out-of-range calls fail before motion.
+
+## Perception
+
+`run`, `serve` and `efferent-eval` accept `--perception oracle|vision` with
+`--pack universal --robot ext`. Both modes require `capabilities.simulated: true`
+and are untested on hardware.
+
+- **Oracle** is the default. It retains the original prompt, tools, full scene,
+  ID-based `pick` and held-object offset correction. The scripted control depends
+  on that scene. Combining `--scripted` with `--perception vision` is unsupported.
+- **Vision** requires the driver to advertise the `image` observation at startup.
+  Use an image-capable provider and a calibrated simulated driver. For example,
+  take the command above, remove `--scripted` and add `--perception vision` with
+  your provider settings. Use a separate output directory for each mode.
+
+In vision mode, call `look()` for the desk view or pass `{"camera":"overhead"}`
+or `{"camera":"studio"}`. Each successful read attaches a JPEG as an `image_url`
+and requests `camera_info` for that camera. The text result contains the public
+pinhole intrinsics and camera pose. With an older driver the image may arrive
+with a calibration unavailable notice. There is no depth map. Match a point
+across two or more views, back-project each pixel using the
+[world ray convention](driver-protocol.md#universal-camera-calibration) and
+triangulate. Sequential views of moving objects may differ in time.
+
+The task instructions retain their target names. `scene()` provides workspace
+limits, calibrated zones (`id`, `kind`, `lo`, `hi`), time, keep-out state, TCP,
+joint positions and velocities, and gripper sensors. Each gripper reports
+`holding_id: null`. Fixture fields are limited to `id`, `kind`, `axis`, `q`
+and `speed_mps`. The model receives no object list or raw driver diagnostics.
+The same filtered state feeds motion planning.
+
+Use `pick_at(pos, yaw?)` for a grasp in world metres with optional yaw in radians.
+For two arms also specify `arm`. Both `carry` and `place` target the supplied TCP
+position directly. Account for an off-centre grasp when choosing that target.
+ID-based `pick`, automatic handover and drawer skills depend on hidden geometry
+and are unavailable. Some tasks may therefore be harder or unsolvable with
+these tools. An offline test exercises `u1_1_precision_place` with two synthetic
+JPEGs, public calibration, a calibrated destination zone and a simulated gripper.
+
+Keep runtime logs, audit records, verdicts and `PhysicsLog` private from the model.
+The evaluator uses them for cues and scoring. For a coordinate grasp the private
+successful close result supplies `holding_id` for the high-release check, which
+also requires matching physics evidence.
 
 ## Evidence and scoring
 
@@ -215,6 +258,11 @@ All seven tasks require `min_arms=2`. Only the first two require `drawer=true`. 
 python3 tools/compare_universal.py run-a run-b/summary.json
 python3 tools/compare_universal.py run-a run-b --format json --out comparison.json
 ```
+
+Each summary and scored verdict records `perception`. Older files default to
+`oracle`. The table shows both modes separately. Mixing modes emits a warning
+and disables the common scored intersection. A verdict that disagrees with its
+summary is rejected.
 
 Pass run directories or summary files in column order. Markdown is the default.
 Read each rate against its own `scored` count. In the eight-family matrix,

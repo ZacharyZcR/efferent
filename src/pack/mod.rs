@@ -46,6 +46,10 @@ pub trait Pack: Send + Sync + 'static {
     fn expects_holding(&self, _kind: &str, _phase: &str) -> bool {
         false
     }
+    /// Keep driver diagnostics, goal payloads and stop details out of model messages.
+    fn private_feedback(&self) -> bool {
+        false
+    }
     fn system_prompt(&self) -> &str;
     /// Schemas of the pack's own reads and motions; [`tools`] appends the core control tools.
     fn tools(&self) -> Value;

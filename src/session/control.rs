@@ -477,7 +477,7 @@ impl<D: Driver, M: Model, P: Pack> Session<D, M, P> {
             self.ctx
                 .log
                 .event("hold", json!({"by":"controller","stopped":stopped}));
-            let note = stopped_note(&stopped, "when the controller interrupted");
+            let note = stopped_note(&self.ctx.pack, &stopped, "when the controller interrupted");
             self.ctx
                 .push(json!({"role":"user","content":format!("[runtime] {note}")}));
         }

@@ -18,7 +18,7 @@ use efferent::pack::g1d_drawer::G1dDrawer;
 use efferent::pack::g1d_supermarket::G1dSupermarket;
 use efferent::pack::strike::Strike;
 use efferent::pack::tabletop::Tabletop;
-use efferent::pack::universal::Universal;
+use efferent::pack::universal::{Perception, Universal};
 use efferent::pack::ur_arm::UrArm;
 use efferent::realtime;
 use efferent::robot::IsaacLauncher;
@@ -107,6 +107,9 @@ struct Common {
     /// tools/drivers/franka_mujoco_driver.py for the 7-axis Franka arm, see docs/benchmark-v1.md).
     #[arg(long, value_enum, default_value_t = PackKind::G1d)]
     pack: PackKind,
+    /// Universal perception (simulation only, untested on hardware).
+    #[arg(long, value_enum, default_value = "oracle")]
+    perception: Perception,
     /// JSON scene for --robot sim. Defaults to the selected pack's built-in scene.
     #[arg(long, value_name = "PATH")]
     sim_scene: Option<PathBuf>,
@@ -310,6 +313,7 @@ async fn main() {
     let Common {
         launcher,
         pack,
+        perception,
         sim_scene,
         robot,
         vision: see,
@@ -327,6 +331,7 @@ async fn main() {
         no_approval,
         &launcher,
         pack,
+        perception,
         sim_scene,
         *robot,
         see,
@@ -386,6 +391,7 @@ async fn run(
     no_approval: bool,
     launcher: &str,
     pack: PackKind,
+    perception: Perception,
     sim_scene: Option<PathBuf>,
     robot: RobotArgs,
     see: VisionArgs,
@@ -396,6 +402,9 @@ async fn run(
         return Err("--sim-scene needs --robot sim".into());
     }
     check_pack_robot(pack, robot.robot)?;
+    if perception == Perception::Vision && pack != PackKind::Universal {
+        return Err("--perception vision requires --pack universal".into());
+    }
     let teleimager = robot.teleimager()?;
     if matches!(robot.robot, RobotKind::Sim | RobotKind::Ext) && see.objects == Objects::Vision {
         return Err(format!(
@@ -529,6 +538,9 @@ async fn run(
         RobotKind::Ext => {
             let r = robot.open_ext().await?;
             check_pack_driver(pack, r.hello().simulated)?;
+            let universal = (pack == PackKind::Universal)
+                .then(|| Universal::with_perception(r.hello(), true, perception))
+                .transpose()?;
             if brain.steers() && !r.hello().simulated {
                 return Err("--listen steer requires an external driver declaring capabilities.simulated=true".into());
             }
@@ -542,8 +554,7 @@ async fn run(
                     .map_err(|e| format!("pre-flight deadman_heartbeat failed: {e}"))?;
                 eprintln!("pre-flight: {check:?}");
             }
-            if pack == PackKind::Universal {
-                let skills = Universal::new(r.hello(), true)?;
+            if let Some(skills) = universal {
                 drive_pack(
                     Arc::new(r),
                     hardware.is_some(),

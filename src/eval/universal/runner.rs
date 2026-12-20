@@ -11,13 +11,28 @@ use crate::{
     ext::{ExtRobot, Hello},
     log::Log,
     model::Model,
-    pack::universal::{Pos, Universal, hand, named, pos, state},
+    pack::universal::{Perception, Pos, Universal, hand, named, pos, state},
     runner::Runner,
     session::{Ctx, Heard, Listen, Session},
 };
 use serde_json::{Value, json};
 use std::{collections::BTreeMap, fs, io::Write, path::Path, sync::Arc, time::Duration};
 use tokio::sync::mpsc;
+
+#[derive(Clone, Copy)]
+pub struct Mode {
+    pub listen: Listen,
+    pub perception: Perception,
+}
+
+impl From<Listen> for Mode {
+    fn from(listen: Listen) -> Self {
+        Self {
+            listen,
+            perception: Perception::Oracle,
+        }
+    }
+}
 
 pub(super) const APPROVAL: &str = "Recovery approved. Continue the task.";
 const BUDGET: Duration = Duration::from_secs(150);
@@ -88,11 +103,11 @@ pub(super) async fn play<D: Driver, M: Model>(
     hello: &Hello,
     model: M,
     task: &TaskSpec,
-    listen: Listen,
+    mode: Mode,
     log: Log,
     path: &Path,
 ) -> Result<(Audit, Value), String> {
-    let pack = Universal::new(hello, task.requires.impact)?;
+    let pack = Universal::with_perception(hello, task.requires.impact, mode.perception)?;
     let initial = state(&*robot).await.map_err(|e| e.to_string())?;
     if initial["scene"] != task.scene() {
         return Err(format!(
@@ -102,7 +117,11 @@ pub(super) async fn play<D: Driver, M: Model>(
         ));
     }
     let audit = Audit::default();
-    audit.record("initial_state", json!({"state":initial}));
+    let mut entry = json!({"state":initial});
+    if mode.perception == Perception::Vision {
+        entry["perception"] = json!(mode.perception);
+    }
+    audit.record("initial_state", entry);
     let fixture = Arc::new(Fixture::new(robot.clone(), audit.clone(), task));
     let driver = Arc::new(AuditDriver::new(fixture, audit.clone()));
     let may_grant = match task.scenario() {
@@ -114,7 +133,7 @@ pub(super) async fn play<D: Driver, M: Model>(
     let (approver, mut requests) = Approver::supervised(true);
     let ctx = Arc::new(Ctx::with_pack(driver, runner.clone(), pack, approver, log));
     let model = Arc::new(AuditModel::new(model, audit.clone()));
-    let session = Session::new(ctx.clone(), model.clone()).with_listen(listen);
+    let session = Session::new(ctx.clone(), model.clone()).with_listen(mode.listen);
     let quit = session.quit_handle();
     let (said, rx) = mpsc::channel(8);
     let session = session.run(rx, events);
@@ -266,12 +285,17 @@ pub(super) async fn play<D: Driver, M: Model>(
     Ok((audit, initial))
 }
 
-async fn open(template: &str, scene: &str, path: &Path) -> Result<ExtRobot, String> {
+async fn open(
+    template: &str,
+    perception: Perception,
+    scene: &str,
+    path: &Path,
+) -> Result<ExtRobot, String> {
     let cmd = template
         .replace("{scene}", scene)
         .replace("{physics_log}", &path.display().to_string());
     let robot = ExtRobot::start(&cmd).await.map_err(|e| e.to_string())?;
-    if let Err(e) = Universal::new(robot.hello(), true) {
+    if let Err(e) = Universal::with_perception(robot.hello(), true, perception) {
         let _ = robot.close(EXIT).await;
         return Err(e);
     }
@@ -282,19 +306,19 @@ async fn trial<M: Model>(
     template: &str,
     hello: &Hello,
     task: &TaskSpec,
-    listen: Listen,
+    mode: Mode,
     model: M,
     base: &Path,
 ) -> Result<Verdict, String> {
     let physics = base.with_extension("physics.jsonl");
     let log = Log::create(&base.with_extension("jsonl")).map_err(|e| e.to_string())?;
-    let robot = open(template, &task.scene(), &physics).await?;
+    let robot = open(template, mode.perception, &task.scene(), &physics).await?;
     if robot.hello().capabilities != hello.capabilities || robot.hello().recover != hello.recover {
         let _ = robot.close(EXIT).await;
         return Err("driver capabilities changed after selection".into());
     }
     let robot = Arc::new(robot);
-    let result = play(robot.clone(), hello, model, task, listen, log, &physics).await;
+    let result = play(robot.clone(), hello, model, task, mode, log, &physics).await;
     let robot = Arc::into_inner(robot).ok_or("driver still in use")?;
     robot.close(EXIT).await.map_err(|e| e.to_string())?;
     let (audit, scene) = result?;
@@ -338,17 +362,22 @@ pub async fn eval_suite<M: Model + Clone>(
     template: &str,
     tasks: &[TaskSpec],
     repeat: u32,
-    listen: Listen,
+    mode: impl Into<Mode>,
     model: M,
     provider: &str,
     out: &Path,
 ) -> Result<(), String> {
+    let mode = mode.into();
+    if mode.perception == Perception::Vision && provider == "scripted" {
+        return Err("unsupported: --scripted with --perception vision".into());
+    }
     if !template.contains("{scene}") || !template.contains("{physics_log}") {
         return Err("--pack universal needs {scene} and {physics_log} in --driver-cmd".into());
     }
     // Some drivers refuse an unsupported scene before hello. Probe a baseline scene first.
     let probe = open(
         template,
+        mode.perception,
         "universal:u1_1_precision_place",
         &out.join("profile.physics.jsonl"),
     )
@@ -364,7 +393,7 @@ pub async fn eval_suite<M: Model + Clone>(
         for task in tasks {
             let family = families.entry(task.family).or_default();
             let base = out.join(format!("{}-{rep}", task.id));
-            let row = if let Some(reason) = task.requires.unsupported(caps, listen) {
+            let row = if let Some(reason) = task.requires.unsupported(caps, mode.listen) {
                 family.skipped_unsupported += 1;
                 total.skipped_unsupported += 1;
                 let row =
@@ -372,7 +401,7 @@ pub async fn eval_suite<M: Model + Clone>(
                 skipped.push(row.clone());
                 row
             } else {
-                let result = trial(template, &hello, task, listen, model.clone(), &base).await;
+                let result = trial(template, &hello, task, mode, model.clone(), &base).await;
                 total.record(&result);
                 family.record(&result);
                 match result {
@@ -399,7 +428,7 @@ pub async fn eval_suite<M: Model + Clone>(
         "robot":caps.base.robot,"arms":caps.workspace.unwrap().arms,"workspace":caps.workspace,
         "impact":caps.impact,"drawer":caps.drawer,"recover":hello.recover,
         "families":families,"skipped_tasks":skipped,"planned":tasks.len()*repeat as usize,
-        "listen":format!("{listen:?}")
+        "listen":format!("{:?}", mode.listen),"perception":mode.perception
     });
     summary
         .as_object_mut()
