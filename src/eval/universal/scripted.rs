@@ -349,11 +349,15 @@ impl Scripted {
                     && o == "blue_block"
                 {
                     let speed = belt["speed_mps"].as_f64()?;
-                    // Even a short redirect needs time to lift, align and start closing.
-                    let t = ((super::rules::xy(tcp, p) + (tcp[2] - p[2]).abs()) / 0.15 + 0.35)
-                        .max(1.37);
+                    // The short lift after braking is slower than the full descent.
+                    let via = w.home(arm)[2].max(tcp[2]);
+                    let lift = (via - tcp[2]) / 0.05;
+                    let descent = (via - p[2]) / 0.15;
+                    let t = (lift + descent + 0.2).max(1.37);
                     let gap = hand(s, arm)["gripper"]["width_m"].as_f64()?;
-                    let x = inside(p[0] + speed * t - (gap - 0.08) * 0.5, xlim);
+                    let intercept = p[0] + speed * t - (gap - 0.08) * 0.5;
+                    // Add lead when chasing the block, leave clearance when it approaches.
+                    let x = inside(intercept + (intercept - tcp[0]), xlim);
                     args["offset"] = json!([x - p[0], 0., d[2] * 0.22]);
                 }
                 if id == "u4_6_rolling_ball_stop" && s["time_s"].is_number() {
