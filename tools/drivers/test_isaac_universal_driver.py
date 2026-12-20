@@ -95,6 +95,19 @@ class Scenes(unittest.TestCase):
                 case[field][index] = value
                 self.assertFalse(driver.within_limits(*case))
 
+    def test_belt_rolling_resistance_requires_contact(self):
+        b = driver.IsaacFrankaBackend.__new__(driver.IsaacFrankaBackend)
+        b.spec = driver.compile_scene("universal:u4_2_conveyor_strike")
+        self.assertEqual(b.spec["geometry"]["conveyor"]["rolling"], 0.01)
+        b.time = 0.0
+        b.forces = {}
+        with patch.object(b, "rolling_resistance") as resist:
+            b.mechanisms()
+            resist.assert_not_called()
+            b.forces = {"red_apple": {"conveyor": 1.5}}
+            b.mechanisms()
+            resist.assert_called_once_with(b.spec["objects"][0], 1.5)
+
     def test_contact_reports(self):
         b = driver.IsaacFrankaBackend.__new__(driver.IsaacFrankaBackend)
         b.path = str
@@ -250,6 +263,29 @@ class Protocol(unittest.TestCase):
         self.assertTrue(self.call("alive")["ok"])
         self.assertEqual(self.backend.holds, 1)
         self.start()
+
+    def slow_hold(self):
+        self.now += 0.6
+        return True
+
+    def test_heartbeat_queued_during_hold(self):
+        with patch.object(self.backend, "hold", self.slow_hold):
+            self.assertEqual(self.call("cancel", goal_id=self.start())["status"], "canceled")
+            self.assertTrue(self.call("alive")["ok"])
+            self.start()
+            self.backend.protect = True
+            self.driver.tick()
+            self.assertEqual(self.call("alive")["fault"], "recoverable")
+
+    def test_deadman_after_slow_hold(self):
+        with patch.object(self.backend, "hold", self.slow_hold):
+            self.assertEqual(self.call("cancel", goal_id=self.start())["status"], "canceled")
+        self.now += 0.49
+        self.driver.watchdog()
+        self.assertIsNone(self.driver.fault)
+        self.now += 0.02
+        self.assertEqual(self.call("alive"), dict(error="deadman timeout", fault="fatal"))
+        self.assertEqual(self.call("recover")["fault"], "fatal")
 
     def test_deadman_latched_before_late_heartbeat(self):
         key = self.start()

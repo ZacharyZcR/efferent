@@ -53,6 +53,10 @@ LIMITS = [
     (-2.8973, 2.8973),
 ]
 VELOCITY = [2.175] * 4 + [2.61] * 3
+QDD_MAX = [15.0, 7.5, 10.0, 12.5, 15.0, 20.0, 20.0]
+LATCH_S = 0.08
+ARM_STIFFNESS = 5000.0
+ARM_DAMPING = 160.0
 TORQUE = [87.0] * 4 + [12.0] * 3
 DT = 1 / 240
 CAMERAS = {
@@ -97,6 +101,8 @@ def compile_scene(name, deformable_apple=False):
             pos=f["_q"].get("origin") or list(map(float, body.get("pos").split())),
             size_m=[2 * float(x) for x in geom.get("size").split()],
         )
+        if f["kind"] == "conveyor":
+            geometry[key]["rolling"] = float(geom.get("friction").split()[2])
     return scene | dict(
         geometry=geometry,
         deformable=deformable_apple and any(o["id"] == "red_apple" for o in scene["objects"]),
@@ -239,6 +245,7 @@ class Driver:
         except Exception as exc:
             print(f"hold failed: {exc}", file=sys.stderr)
             self.confirmed = False
+        self.last = self.clock()
         if not self.confirmed:
             self.fault, self.reason = "fatal", "hold unconfirmed"
         if self.active:
@@ -324,7 +331,8 @@ class Driver:
         now = self.clock()
         try:
             reply = self.dispatch(r)
-            self.last = now
+            # A synchronous cancel may already have refreshed the clock in stop().
+            self.last = max(self.last, now)
         except ValueError as exc:
             reply = dict(error=str(exc))
         except Exception as exc:
@@ -588,11 +596,13 @@ class IsaacFrankaBackend:
         joint.CreateLowerLimitAttr(lo)
         joint.CreateUpperLimitAttr(hi)
         api = self.X.PhysxJointAPI.Apply(joint.GetPrim())
+        # Reflected inertia limits wrist and pad chatter under sustained contact.
+        api.CreateArmatureAttr(0.25 if finger else 0.1)
         api.CreateMaxJointVelocityAttr(0.1 if finger else math.degrees(VELOCITY[i]))
         drive = self.P.DriveAPI.Apply(joint.GetPrim(), "linear" if finger else "angular")
         drive.CreateTypeAttr("force")
-        drive.CreateStiffnessAttr(1000.0 if finger else math.radians(5000.0))
-        drive.CreateDampingAttr(20.0 if finger else math.radians(160.0))
+        drive.CreateStiffnessAttr(500.0 if finger else math.radians(ARM_STIFFNESS))
+        drive.CreateDampingAttr(20.0 if finger else math.radians(ARM_DAMPING))
         drive.CreateMaxForceAttr(40.0 if finger else TORQUE[i])
         drive.CreateTargetPositionAttr(0.04 if finger else math.degrees(self.arm.home[i]))
 
@@ -924,6 +934,11 @@ class IsaacFrankaBackend:
     def mechanisms(self):
         s = self.spec["universal"]
         t = self.time
+        if "belt" in s:
+            for obj in self.spec["objects"]:
+                load = self.forces.get(obj["id"], {}).get("conveyor", 0.0)
+                if load and obj["shape"] == "sphere":
+                    self.rolling_resistance(obj, load)
         if "roll" in s and not self.rolled and t >= s["roll"]["at_s"]:
             roll = s["roll"]
             v = roll["speed_mps"]
@@ -960,6 +975,20 @@ class IsaacFrankaBackend:
                 limits = self.robot.get_dof_max_forces()
                 limits[:, 7:] = 0.0 if t - self.slipped < 0.25 else 40.0
                 self.robot.set_dof_max_forces(limits, self.index)
+
+    def rolling_resistance(self, obj, load):
+        # The belt specifies rolling friction in metres. Oppose spin at the
+        # contact without reversing it or imposing a translational velocity.
+        body = self.bodies[obj["id"]]
+        spin = body.get_velocities()[0, 3:5].cpu().numpy()
+        speed = math.hypot(*spin)
+        if speed:
+            inertia = 0.4 * obj["mass_kg"] * (obj["size_m"][0] / 2) ** 2
+            limit = self.spec["geometry"]["conveyor"]["rolling"] * load
+            torque = -spin * min(inertia / DT, limit / speed)
+            body.apply_forces_and_torques_at_position(
+                None, self.tensor([*torque, 0]), None, self.index, True
+            )
 
     def slide_glass(self, s):
         if self.trigger is None:
@@ -1046,17 +1075,29 @@ class IsaacFrankaBackend:
         return progress
 
     def hold(self):
-        target = self.q.copy()
-        if self.grip()["holding"] and self.command != "grip":
-            target[7:] = self.target[7:]
-        self.target = target
+        q0, v0 = self.q[:7].copy(), self.qd[:7].copy()
+        brake = max(DT, float((abs(v0) / QDD_MAX).max()))
+        if self.command == "grip" or not self.grip()["holding"]:
+            self.target[7:] = self.q[7:]
         self.command = None
         quiet = 0
-        for _ in range(240):
+        latched = False
+        # Follow a constant deceleration with PD lag compensation, then latch
+        # the measured pose. A payload can keep moving during pure damping.
+        for step in range(240):
+            t = (step + 1) * DT
+            if t <= brake:
+                lead = ARM_DAMPING / ARM_STIFFNESS
+                self.target[:7] = q0 + v0 * (t - t * t / (2 * brake) + lead * (1 - t / brake))
+            elif not latched:
+                self.target[:7] = self.q[:7]
+                latched = abs(self.qd[:7]).max() < 0.002 or (
+                    t > brake + LATCH_S and self.grip()["holding"]
+                )
             before = self.pos
             self.integrate(True)
             still = abs(self.qd).max() < 0.001 and math.dist(self.pos, before) < DT * 0.001
-            quiet = quiet + 1 if still else 0
+            quiet = quiet + 1 if latched and still else 0
             if quiet >= 5:
                 return True
         return False
