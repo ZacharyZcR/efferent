@@ -8,10 +8,15 @@ Use a Linux Isaac Sim 6.2 Python environment with RTX rendering, CUDA, PhysX, Re
 
 For optional Panda visuals, run `python tools/drivers/fetch_franka_assets.py` once with network access. The driver itself reads only the local cache at `~/.local/share/efferent-mujoco/menagerie/franka_emika_panda` or the directory named by `EFFERENT_FRANKA_ASSETS`. The directory must contain `panda.xml` and `assets/`. If the pinned XML or any required OBJ is missing or fails its checksum, the driver prints a warning to stderr and renders the existing primitive links.
 
-Kit can spend more than the runtime's 15-second startup window compiling shaders on first use. Warm the cache in the same environment with stdin closed. The driver initializes the scene and all four cameras, prints one JSON hello, then exits on EOF. Kit diagnostics go to stderr.
+On first use, RTX shader compilation can exceed the runtime's 15-second startup window. Run `--warmup` once with the same GPU, Kit cache and asset settings as the driver. Fetch the Panda meshes first to include them in the warmup.
 
 ```sh
-python tools/drivers/isaac_universal_driver.py --scene default </dev/null
+python tools/drivers/isaac_universal_driver.py --warmup
+```
+
+A temporary stage covers all PBR materials on the wooden bench, red and orange clay bricks, hollow glass cup, red and green apples with stems, and the Panda arm. Each camera (`desk`, `overhead`, `studio` and `wrist`) renders one RGB frame with matching depth. The driver prints a short status and exits without reading stdin or sending a protocol hello. Kit diagnostics go to stderr.
+
+```sh
 efferent conformance --driver-cmd 'python tools/drivers/isaac_universal_driver.py --scene default' --json
 ```
 
@@ -81,7 +86,13 @@ On the first violation, the intact visual disappears and eight PhysX convex bodi
 
 ## Known limits
 
-In Isaac Sim 6.2, `efferent conformance` on the default scene passed eight checks and skipped one. A scripted rigid-body run with oracle state and steering covered all 43 supported Universal tasks once. Of those, 38 passed on the first try and four passed after recovery (42/43 total), with zero hard violations and zero infrastructure errors. In `u4_6_rolling_ball_stop`, the gripper triggered a protective stop on approach. The ball stopped outside the target zone. The seven bimanual tasks are unsupported.
+Warmup does not guarantee a hello within 15 seconds. In one six-process check on an NVIDIA GPU workstation, all three wall launches met the deadline, but two of three glass launches exceeded it during first-frame rendering.
+
+In Isaac Sim 6.2, `efferent conformance` on the default scene passed eight checks and skipped one. A scripted rigid-body run with oracle state and steering covered all 43 supported Universal tasks once. Of those, 38 passed on the first try and four passed after recovery (42/43 total), with zero hard violations and zero infrastructure errors. The seven bimanual tasks are unsupported.
+
+In `u4_6_rolling_ball_stop`, the scripted pick aims 73.5 mm ahead of the ball. In a PhysX 5 replay, the right finger reached the rolling ball during descent at 1.654 s, while the ball was still 30 mm behind the TCP along x. The right finger's projected joint force reached 41.54 N, exceeding the 40 N limit and triggering a protective stop. A retry hit the same limit. The ball came to rest near x = 0.275 m, short of `catch_zone` (x = 0.530–0.620 m).
+
+In a MuJoCo comparison at 1.654 s, the ball positions differed by less than 1 mm, but the MuJoCo TCP was still 127 mm above the bench versus 53 mm in Isaac Sim. The ball reached the intended grasp point before the fingers closed in MuJoCo. The difference in approach timing determined when the gripper made contact.
 
 The [Franka Emika Panda visual meshes](https://github.com/google-deepmind/mujoco_menagerie/tree/c78175e250ba36b0c131b8886bdce64eb77bb22a/franka_emika_panda) come from Google DeepMind’s MuJoCo Menagerie under Apache-2.0. **The visual meshes and simplified collision shapes differ.** Rendered fingers, links and cup walls can appear to touch before or after a physics contact. The glass uses a fixed fracture pattern with uncalibrated separation speeds. The FEM envelope is a shape proxy and can vary with orientation.
 

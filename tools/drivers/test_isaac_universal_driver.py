@@ -2,6 +2,7 @@
 
 import ast
 import base64
+from contextlib import nullcontext
 import io
 import importlib.util
 import json
@@ -10,7 +11,7 @@ import sys
 import tempfile
 from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import call, patch
 
 if __package__:
     from . import isaac_universal_driver as driver
@@ -59,6 +60,43 @@ class Scenes(unittest.TestCase):
         for name in ("scene.json", "../outside.usda", "universal:../scene", "universal:unknown"):
             with self.assertRaises(ValueError):
                 driver.compile_scene(name)
+
+    def test_warmup(self):
+        out = io.StringIO()
+        with (
+            patch.object(sys, "argv", ["driver", "--warmup"]),
+            patch.object(driver.os, "dup"),
+            patch.object(driver.os, "dup2"),
+            patch.object(driver.os, "read") as read,
+            patch.object(driver.os, "fdopen", return_value=nullcontext(out)),
+            patch.object(driver, "IsaacFrankaBackend") as backend,
+            patch.object(driver, "serve") as serve,
+        ):
+            driver.main()
+        scene, log = backend.call_args.args
+        self.assertIsNone(log)
+        self.assertEqual(
+            {o["id"] for o in scene["objects"]},
+            {"glass", "red_apple", "green_apple", "brick_red", "brick_orange"},
+        )
+        self.assertEqual(driver.compile_scene("default")["objects"], [])
+        self.assertCountEqual(
+            backend.return_value.render.call_args_list,
+            [call(camera) for camera in ("desk", "overhead", "studio", "wrist")],
+        )
+        read.assert_not_called()
+        serve.assert_not_called()
+        backend.return_value.close.assert_called_once_with()
+        self.assertIn("warmup complete", out.getvalue())
+
+    def test_warmup_excludes_scene(self):
+        with (
+            patch.object(sys, "argv", ["driver", "--warmup", "--scene", APPLE]),
+            patch.object(sys, "stderr", io.StringIO()),
+            self.assertRaises(SystemExit) as exc,
+        ):
+            driver.main()
+        self.assertEqual(exc.exception.code, 2)
 
     def test_fem_only_on_red_apple(self):
         self.assertFalse(driver.compile_scene(APPLE)["deformable"])

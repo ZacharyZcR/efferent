@@ -71,6 +71,7 @@ CAMERAS = {
 
 
 WIDTH, HEIGHT, FOCAL_PX = 640, 480, 560
+WARMUP_S = 300.0
 
 
 def camera_info(camera, backend):
@@ -114,6 +115,20 @@ def compile_scene(name, deformable_apple=False):
         geometry=geometry,
         deformable=deformable_apple and any(o["id"] == "red_apple" for o in scene["objects"]),
     )
+
+
+def warmup_scene():
+    objects = [
+        universal.glass("glass", (0.45, -0.18)),
+        universal.apple("red_apple", (0.45, -0.09)),
+        universal.apple("green_apple", (0.45, 0.0), color="green"),
+        universal.brick("brick_red", "red", (0.45, 0.09), (0, 0), 0),
+        universal.brick("brick_orange", "orange", (0.45, 0.18), (0, 0), 0),
+    ]
+    # Use bench coordinates directly, without projecting a task or running its mechanisms.
+    for obj in objects:
+        obj["pos"] = [*obj["at"], obj["size_m"][2] / 2]
+    return dict(name="warmup", objects=objects, zones=[], fixtures=[], universal={}, deformable=False)
 
 
 def inside(values, bounds):
@@ -589,9 +604,6 @@ class IsaacFrankaBackend:
         self.step()
         if not self.safe() or self.np.max(abs(self.q - self.target)) > 0.002:
             raise RuntimeError("unexpected joint order or initial state")
-        # Build all render products before starting the 500 ms watchdog.
-        for camera in CAMERAS:
-            self.render(camera)
 
     def tensor(self, values):
         return self.torch.as_tensor(values, dtype=self.torch.float32, device=self.view.device).reshape(
@@ -1013,7 +1025,7 @@ class IsaacFrankaBackend:
         product, rgb, z, ids = self.cameras[camera]
         product.hydra_texture.set_updates_enabled(True)
         try:
-            deadline = time.monotonic() + (300.0 if warming else 0.35)
+            deadline = time.monotonic() + (WARMUP_S if warming else 0.35)
             while time.monotonic() < deadline:
                 rep.orchestrator.step(delta_time=0.0, rt_subframes=1, pause_timeline=False)
                 pixels = rgb.get_data()
@@ -1373,7 +1385,9 @@ def serve(driver, out):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
-    parser.add_argument("--scene", default="default")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--scene", default="default")
+    mode.add_argument("--warmup", action="store_true", help="warm the RTX shader cache and exit")
     parser.add_argument("--physics-log")
     parser.add_argument("--deformable-apple", action="store_true")
     parser.add_argument("--visual-dr", action="store_true")
@@ -1382,10 +1396,10 @@ def main():
     parser.add_argument("--seed", type=int, default=0)
     args = parser.parse_args()
     try:
-        scene = compile_scene(args.scene, args.deformable_apple)
+        scene = warmup_scene() if args.warmup else compile_scene(args.scene, args.deformable_apple)
         stream = (
             open(args.physics_log, "x", buffering=1, encoding="utf-8")
-            if args.physics_log
+            if args.physics_log and not args.warmup
             else nullcontext()
         )
     except (OSError, ValueError) as exc:
@@ -1396,6 +1410,9 @@ def main():
         sys.argv = sys.argv[:1]
         if root := os.environ.get("ISAAC_KIT_ROOT"):
             sys.argv.extend(["--portable-root", root])
+        if args.warmup:
+            # Cold shader compilation can outlast Replicator's asset loading window.
+            sys.argv.append(f"--/exts/omni.replicator.core/maxAssetLoadingTime={WARMUP_S}")
         backend = IsaacFrankaBackend(
             scene,
             log,
@@ -1404,7 +1421,13 @@ def main():
             perturb=args.perturb,
             shatter_glass=args.shatter_glass,
         )
+        # Build all RGB and depth products before starting the 500 ms watchdog.
+        for camera in CAMERAS:
+            backend.render(camera)
         try:
+            if args.warmup:
+                print("RTX warmup complete (RGB + depth):", ", ".join(CAMERAS), file=out, flush=True)
+                return
             serve(Driver(backend), out)
         finally:
             backend.close()
