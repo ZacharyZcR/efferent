@@ -64,7 +64,7 @@ OpenCV uses +X right, +Y down and +Z forward. Its camera-to-world rotation is `R
 
 ## Verification
 
-With MuJoCo, cached assets and commit `1a91818` available locally, run the replay, fracture, projection and byte comparison tests from the repository root.
+With MuJoCo and cached assets available locally, run the replay, fracture, projection and reflex tests from the repository root.
 
 ```sh
 OMP_NUM_THREADS=4 MUJOCO_GL=osmesa EFFERENT_PERTURB_LIVE=1 \

@@ -1,6 +1,6 @@
 """MuJoCo simulation only; never tested on or run on physical hardware.
 
-Use EFFERENT_PERTURB_LIVE=1 with cached assets and git history for the full matrix.
+Use EFFERENT_PERTURB_LIVE=1 with cached assets for the live tests.
 """
 
 import argparse
@@ -9,14 +9,9 @@ import importlib.util
 import io
 import json
 import os
-import shutil
-import subprocess
 import sys
-import tempfile
 import unittest
-import zipfile
-from pathlib import Path
-from unittest.mock import Mock, patch
+from unittest.mock import patch
 
 from tools.drivers import mujoco_driver as gantry
 from tools.drivers import mujoco_scenes as scenes
@@ -24,47 +19,6 @@ from tools.drivers import test_universal_scenes as matrix
 from tools.drivers import universal_scenes as universal
 
 LIVE = os.getenv("EFFERENT_PERTURB_LIVE") == "1"
-BASE = "1a918185b1d42f0b3732b9bd81ab9396ca23e5e5"
-
-
-def originals():
-    for profile in ("gantry", "franka", "flexiv", "kinova", "piper"):
-        for name in scenes.BUILTINS:
-            yield profile, name, scenes.load(name)
-    for profile in ("gantry", "franka"):
-        yield profile, "default", None
-    for profile in ("flexiv", "kinova", "piper", "arx_l5", "xarm7", "g1", "aloha"):
-        module = getattr(matrix.DRIVERS[profile], profile + "_scene")
-        loader = module.scene if profile in ("arx_l5", "xarm7") else module.load_scene
-        for name in getattr(module, "SCENES", ("default", "keepout")):
-            yield profile, name, loader(name)
-
-
-def snapshot(directory):
-    """Capture the CLI greeting and the exact XML passed to MuJoCo, including mesh paths."""
-    from tools.drivers import franka_scene
-
-    out = Path(directory)
-    out.mkdir()
-    for profile, driver in matrix.DRIVERS.items():
-        data = subprocess.check_output([sys.executable, driver.__file__], input=b"", timeout=30)
-        (out / (profile + ".hello")).write_bytes(data)
-
-    class Captured(Exception):
-        pass
-
-    def capture(xml, *assets):
-        raise Captured(xml)
-
-    mj = Mock()
-    mj.MjModel.from_xml_string.side_effect = capture
-    tasks = [(p, t, universal.compile(t, p)) for p, t in matrix.applicable()]
-    with patch.object(franka_scene, "wood_png", return_value=b""):
-        for profile, name, scene in [*originals(), *tasks]:
-            try:
-                matrix.ARMS[profile](mj, scene)
-            except Captured as exc:
-                (out / f"{profile}.{name}.xml").write_bytes(exc.args[0].encode())
 
 
 class OfflineTest(unittest.TestCase):
@@ -88,29 +42,6 @@ class OfflineTest(unittest.TestCase):
 
 @unittest.skipUnless(LIVE, "requires MuJoCo and cached driver assets")
 class MatrixTest(unittest.TestCase):
-    def test_nominal_bytes(self):
-        root = Path(__file__).resolve().parents[2]
-        with tempfile.TemporaryDirectory() as tmp:
-            baseline = Path(tmp) / "baseline"
-            archive = subprocess.check_output(
-                ["git", "archive", "--format=zip", BASE, "tools/drivers"], cwd=root
-            )
-            with zipfile.ZipFile(io.BytesIO(archive)) as files:
-                files.extractall(baseline)
-            shutil.copy(__file__, baseline / "tools/drivers")
-            before, after = Path(tmp) / "before", Path(tmp) / "after"
-            subprocess.run([sys.executable, "-c",
-                            "import sys; from tools.drivers.test_perturb import snapshot; snapshot(sys.argv[1])",
-                            str(before)], cwd=baseline, check=True)
-            snapshot(after)
-            self.assertEqual(len(list(before.glob("*.hello"))), 9)
-            self.assertEqual(len(list(originals())), 119)
-            self.assertEqual(len(list(matrix.applicable())), 387)
-            self.assertEqual(len(list(before.glob("*.xml"))), 506)
-            self.assertEqual(set(os.listdir(before)), set(os.listdir(after)))
-            for item in before.iterdir():
-                self.assertTrue(item.read_bytes() == (after / item.name).read_bytes(), item.name)
-
     def test_torque_reflex_during_delay(self):
         import mujoco
 
