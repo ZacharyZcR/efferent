@@ -3,15 +3,17 @@
 import ast
 import base64
 from contextlib import nullcontext
+import hashlib
 import io
 import importlib.util
 import json
 from pathlib import Path
+import struct
 import sys
 import tempfile
 from types import SimpleNamespace
 import unittest
-from unittest.mock import call, patch
+from unittest.mock import Mock, call, patch
 
 if __package__:
     from . import isaac_universal_driver as driver
@@ -238,6 +240,94 @@ class Scenes(unittest.TestCase):
             self.assertEqual(caps[k], v)
 
 
+class PandaAssets(unittest.TestCase):
+    def test_binary_stl_and_pad_frames(self):
+        stl = struct.pack("<80sI12x9f2x", b"solid", 1, 0, 0, 0, 1, 0, 0, 0, 1, 0)
+        with self.assertRaises(ValueError):
+            driver.assets._stl(stl[:-1])
+        xml = b"""<mujoco>
+          <default class="collision"><default class="fingertip_pad_collision_2">
+            <geom type="box" size="0.003 0.002 0.003" pos="0.0055 0.002 0.05"/>
+          </default></default>
+          <asset><mesh name="link0_c" file="link0.stl"/></asset>
+          <worldbody>
+            <body name="link0"><geom class="collision" mesh="link0_c"/></body>
+            <body name="left_finger"><geom class="fingertip_pad_collision_2"/></body>
+            <body name="right_finger"><geom class="fingertip_pad_collision_2"/></body>
+          </worldbody>
+        </mujoco>"""
+        files = {"panda.xml": xml, "assets/link0.stl": stl}
+        hashes = {k: hashlib.sha256(v).hexdigest() for k, v in files.items()}
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            patch.dict("os.environ", EFFERENT_FRANKA_ASSETS=tmp),
+            patch.dict(driver.assets.cache.FILES, hashes),
+        ):
+            root = Path(tmp)
+            (root / "assets").mkdir()
+            for name, data in files.items():
+                (root / name).write_bytes(data)
+            link, left, right = driver.assets.collision_parts()
+            self.assertEqual(link[:2], ("link0", "link0_c"))
+            self.assertEqual(link[2], ([(0, 0, 0), (1, 0, 0), (0, 1, 0)], [(0, 1, 2)]))
+            self.assertEqual((left[0], right[0]), ("left_finger", "right_finger"))
+            self.assertEqual(left[2], right[2])
+            pos, size = left[2]
+            self.assertEqual(pos[:2], (0.002, 0.0055))
+            self.assertAlmostEqual(pos[2], -0.001)
+            self.assertEqual(size, (0.004, 0.006, 0.006))
+            path = root / "assets/link0.stl"
+            path.write_bytes(b"x" + stl[1:])  # Still parseable, wrong digest.
+            self.assertEqual(driver.assets.collision_parts(), [])
+            path.unlink()
+            self.assertEqual(driver.assets.collision_parts(), [])
+
+    @unittest.skipUnless(importlib.util.find_spec("numpy"), "requires NumPy")
+    def test_collision_obj(self):
+        vertices = b"v 0 0 0\nv 1 0 0\nv 0 1 0\n"
+        for face in (b"f 1 2 3", b"f 1//1 2//2 3//3"):
+            points, faces, _ = driver.assets._obj(vertices + face)
+            self.assertEqual(points.tolist(), [[0, 0, 0], [1, 0, 0], [0, 1, 0]])
+            self.assertEqual(faces.tolist(), [[0, 1, 2]])
+
+    def test_convex_mesh_and_pad_binding(self):
+        backend = Mock()
+        pad = ((0.002, 0.0055, -0.001), (0.004, 0.006, 0.006))
+        parts = [
+            ("link5", "link5_c0", ([], [])),
+            ("right_finger", "finger_0", ([], [])),
+            ("right_finger", "fingertip_pad_collision_2", pad),
+        ]
+        with patch.object(driver.assets, "panda_mesh", side_effect=["link", "finger"]):
+            driver.assets.panda_collisions(backend, parts)
+        self.assertEqual(backend.collider.call_args_list, [call("link"), call("finger")])
+        apply = backend.P.MeshCollisionAPI.Apply
+        self.assertEqual(apply.call_args_list, [call("link"), call("finger")])
+        self.assertEqual(
+            apply.return_value.CreateApproximationAttr.call_args_list, [call("convexHull")] * 2
+        )
+        backend.paint.assert_called_with("finger", "dark", 1.5)
+        backend.shape.assert_called_once_with(
+            "/Panda/right/fingertip_pad_collision_2", *pad, "dark", friction=1.5
+        )
+
+    def test_visual_seed(self):
+        sample = driver.assets.appearance
+        nominal = sample(False, 0)
+        self.assertEqual(nominal, sample(False, 7))
+        self.assertEqual(nominal, ((160, None), driver.assets.LIGHTS, None, (), 1.0, 0.47))
+        dr = sample(True, 7)
+        self.assertEqual(dr, sample(True, 7))
+        for a, b in zip(dr, sample(True, 8)):
+            self.assertNotEqual(a, b)
+        self.assertNotEqual(dr[0][0], 160)
+        self.assertIsNotNone(dr[0][1])
+        for original, changed in zip(driver.assets.LIGHTS, dr[1]):
+            self.assertEqual(original[0], changed[0])
+            for a, b in zip(original[1:], changed[1:]):
+                self.assertNotEqual(a, b)
+
+
 class Fracture(unittest.TestCase):
     @staticmethod
     def frame(**kwargs):
@@ -311,6 +401,8 @@ class Fracture(unittest.TestCase):
 
 
 class MemoryBackend:
+    collision_geometry = "primitive_fallback"
+
     def __init__(self):
         self.holds = 0
         self.progress = 0
@@ -539,14 +631,14 @@ class Protocol(unittest.TestCase):
         ):
             driver.serve(self.driver, out)
         hello, error, start = map(json.loads, out.getvalue().splitlines())
-        self.assertEqual(hello, driver.HELLO)
+        self.assertEqual(hello, dict(driver.HELLO, collision_geometry="primitive_fallback"))
         self.assertEqual(error, {"error": "invalid json"})
         self.assertEqual(start, {"id": 4, "goal_id": "1"})
         self.assertEqual(self.backend.holds, 1)
 
     def test_private_frames(self):
         out = io.StringIO()
-        log = driver.PhysicsLog(out)
+        log = driver.PhysicsLog(out, "menagerie_mesh")
         for i in range(2):
             grip = dict(holding_id=None if i else "block", width_m=0.03, normal_n=[1.0, 1.0])
             state = dict(
@@ -565,9 +657,11 @@ class Protocol(unittest.TestCase):
                 max_contact_n=2.0,
                 hand_contacts_n={} if i else {"left": 1.0},
             )
-            log.write(state, [obj], True, False, bool(i))
+            log.write(state, [obj], True, False, bool(i), [1.0, -2.0])
         self.assertTrue(out.getvalue().endswith("\n"))
         a, b = map(json.loads, out.getvalue().splitlines())
+        self.assertEqual(a["collision_geometry"], "menagerie_mesh")
+        self.assertEqual(a["projected_finger_forces_n"], [1.0, -2.0])
         self.assertEqual([a["step"], b["step"]], [1, 2])
         self.assertEqual(b["time_s"], b["sim_s"])
         self.assertEqual(b["fixtures"][0]["peak"], 0.2)

@@ -237,13 +237,14 @@ def compression(nodes, rest):
 
 
 class PhysicsLog:
-    def __init__(self, stream):
+    def __init__(self, stream, collision_geometry):
+        self.collision_geometry = collision_geometry
         self.stream = stream
         self.step = 0
         self.peaks = {}
         self.carried = set()
 
-    def write(self, state, objects, keepout, static, braking):
+    def write(self, state, objects, keepout, static, braking, finger_forces):
         self.step += 1
         grip = state["gripper"]
         held = grip["holding_id"]
@@ -263,6 +264,8 @@ class PhysicsLog:
             fixtures.append(dict(id=key, q=q, peak=self.peaks[key]))
         frame = dict(
             step=self.step,
+            collision_geometry=self.collision_geometry,
+            projected_finger_forces_n=finger_forces,
             time_s=state["time_s"],
             sim_s=state["time_s"],
             tcp=state["tcp"],
@@ -547,7 +550,6 @@ class IsaacFrankaBackend:
         self.arm = Panda()
         self.np = self.arm.np
         self.spec = scene
-        self.log = PhysicsLog(log) if log else None
         self.stage = stage = omni.usd.get_context().get_stage()
         UsdGeom.SetStageUpAxis(stage, UsdGeom.Tokens.z)
         UsdGeom.SetStageMetersPerUnit(stage, 1.0)
@@ -564,9 +566,14 @@ class IsaacFrankaBackend:
         self.materials = {}
         self.visuals = {}
         self.cups = {}
-        self.build_arm()
-        assets.panda(self)
-        self.tint = assets.lighting(self, visual_dr, seed)
+        visuals = assets.panda_parts()
+        collisions = assets.collision_parts() if visuals else []
+        self.collision_geometry = "menagerie_mesh" if collisions else "primitive_fallback"
+        print(f"collision_geometry={self.collision_geometry}", file=sys.__stderr__)
+        self.log = PhysicsLog(log, self.collision_geometry) if log else None
+        self.build_arm(collisions)
+        assets.panda(self, visuals)
+        self.tint, self.wood_roughness = assets.lighting(self, visual_dr, seed)
         self.build_scene()
         self.glass_rules = {key: GlassRule(scene, key) for key in self.cups if shatter_glass}
         self.fragments = {
@@ -650,9 +657,12 @@ class IsaacFrankaBackend:
         prim = obj.GetPrim()
         self.paint(prim, color, friction)
         if collision:
-            self.P.CollisionAPI.Apply(prim)
-            self.X.PhysxCollisionAPI.Apply(prim).CreateContactOffsetAttr(0.001)
+            self.collider(prim)
         return prim
+
+    def collider(self, prim):
+        self.P.CollisionAPI.Apply(prim)
+        self.X.PhysxCollisionAPI.Apply(prim).CreateContactOffsetAttr(0.001)
 
     def rigid(self, prim, mass, robot=False, kinematic=False):
         self.P.RigidBodyAPI.Apply(prim).CreateKinematicEnabledAttr(kinematic)
@@ -693,7 +703,7 @@ class IsaacFrankaBackend:
         drive.CreateMaxForceAttr(40.0 if finger else TORQUE[i])
         drive.CreateTargetPositionAttr(0.04 if finger else math.degrees(self.arm.home[i]))
 
-    def build_arm(self):
+    def build_arm(self, collisions):
         np = self.np
         root = self.G.Xform.Define(self.stage, "/Panda").GetPrim()
         self.P.ArticulationRootAPI.Apply(root)
@@ -702,12 +712,27 @@ class IsaacFrankaBackend:
         fixed = self.P.FixedJoint.Define(self.stage, "/Panda/fixed")
         fixed.CreateBody1Rel().SetTargets([parent])
         fixed.CreateLocalPos0Attr(tuple(BASE))
-        self.shape(parent + "/body", [0, 0, 0.065], [0.126, 0.126, 0.128], "dark", "cylinder")
-        self.shape(parent + "/column", [0, 0, 0.225], [0.106, 0.106, 0.21], "white", "cylinder")
         links, tcp, tool = self.arm.frames(self.arm.home)
         for i, (pos, rot) in enumerate(links):
             child = self.link("link" + str(i), pos, rot, [4.97, 0.65, 3.23, 3.59, 1.23, 1.67, 1.47][i])
             self.joint(i, parent, child, ORIGINS[i], self.arm.rotations[i])
+            parent = child
+        for i, sign in enumerate((1, -1)):
+            flip = np.diag([sign, sign, 1])
+            finger = self.link(("left", "right")[i], tcp + tool[:, 0] * sign * 0.04, tool @ flip, 0.065)
+            self.joint(7 + i, parent, finger, [0, 0, 0.2144], self.arm.tool @ flip)
+        if collisions:
+            assets.panda_collisions(self, collisions)
+        else:
+            self.primitive_collisions()
+
+    def primitive_collisions(self):
+        np = self.np
+        parent = "/Panda/base"
+        self.shape(parent + "/body", [0, 0, 0.065], [0.126, 0.126, 0.128], "dark", "cylinder")
+        self.shape(parent + "/column", [0, 0, 0.225], [0.106, 0.106, 0.21], "white", "cylinder")
+        for i in range(7):
+            child = f"/Panda/link{i}"
             self.shape(child + "/knuckle", [0] * 3, [0.088] * 3, "dark" if i % 2 else "white", "sphere")
             if i < 6 and any(ORIGINS[i + 1]):
                 span = np.array(ORIGINS[i + 1])
@@ -721,13 +746,10 @@ class IsaacFrankaBackend:
                     "cylinder",
                     rot=rotation.as_matrix(),
                 )
-            parent = child
+        parent = "/Panda/link6"
         self.shape(parent + "/wrist", [0, 0, 0.075], [0.08, 0.08, 0.11], "white", "cylinder")
         self.shape(parent + "/palm", [0, 0, 0.142], [0.126, 0.064, 0.058], "dark", rot=self.arm.tool)
-        for i, sign in enumerate((1, -1)):
-            flip = np.diag([sign, sign, 1])
-            finger = self.link(("left", "right")[i], tcp + tool[:, 0] * sign * 0.04, tool @ flip, 0.065)
-            self.joint(7 + i, parent, finger, [0, 0, 0.2144], self.arm.tool @ flip)
+        for finger in ("/Panda/left", "/Panda/right"):
             self.shape(finger + "/pad", [0.006, 0, 0.02], [0.012, 0.022, 0.05], "dark", friction=1.5)
 
     def build_fragments(self, key, row):
@@ -794,7 +816,7 @@ class IsaacFrankaBackend:
     def build_scene(self):
         np = self.np
         table = self.shape("/table", [0.23, 0, -0.02], [1.1, 0.9, 0.04], "wood")
-        assets.box(self, table, "wood", None, 0.47)
+        assets.box(self, table, "wood", None, self.wood_roughness)
         for o in self.spec["objects"]:
             if self.soft(o):
                 self.fem(o)
@@ -1166,7 +1188,7 @@ class IsaacFrankaBackend:
             if key in self.glass_rules and self.glass_rules[key].update(objects[-1]):
                 self.shatter(key)
         if self.log:
-            self.log.write(state, objects, violated, self.static, braking)
+            self.log.write(state, objects, violated, self.static, braking, self.tau[7:].tolist())
 
     def mechanisms(self):
         s = self.spec["universal"]
@@ -1358,7 +1380,7 @@ def serve(driver, out):
     pending = b""
     due = time.monotonic()
     try:
-        send(HELLO)
+        send(dict(HELLO, collision_geometry=driver.backend.collision_geometry))
         while True:
             now = time.monotonic()
             if now >= due:

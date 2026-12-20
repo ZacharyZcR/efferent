@@ -1,8 +1,11 @@
-"""Runtime USD visuals. All coordinates are in metres unless parented to a scaled shape."""
+"""Runtime USD geometry and visuals. All coordinates are in metres unless parented to a scaled shape."""
 
+import hashlib
 import math
 from pathlib import Path
+import random
 import re
+import struct
 import sys
 import xml.etree.ElementTree as ET
 
@@ -23,29 +26,74 @@ def _obj(data):
     return rows(b"v", np.float32), rows(b"f", np.int32) - 1, rows(b"vn", np.float32)
 
 
+def _read(name):
+    expected = cache.FILES[name]
+    data = (cache.default_dir() / name).read_bytes()
+    if hashlib.sha256(data).hexdigest() != expected:
+        raise ValueError(name)
+    return data
+
+
+def _stl(data):
+    """Pinned binary STL records contain a normal, three vertices and an attribute."""
+    (count,) = struct.unpack_from("<I", data, 80)
+    if not count or len(data) != 84 + 50 * count:
+        raise ValueError("invalid triangle count")
+    points = []
+    for row in struct.iter_unpack("<12x9f2x", memoryview(data)[84:]):
+        points.extend((row[:3], row[3:6], row[6:]))
+    return points, [(i, i + 1, i + 2) for i in range(0, len(points), 3)]
+
+
 def panda_parts():
     """Read only the pinned visual subset (triangles with matching v/vn indices)."""
-    root = cache.default_dir()
     files = {}
-
-    def read(name):
-        path = root / name
-        if cache.digest(path) != cache.FILES[name]:
-            raise ValueError(name)
-        return path.read_bytes()
-
     try:
-        bodies = ET.fromstring(read("panda.xml")).findall(".//body")
+        bodies = ET.fromstring(_read("panda.xml")).findall(".//body")
         parts = []
         for body in bodies:
             for geom in body.findall("geom[@class='visual']"):
                 name = geom.get("mesh")
                 if name not in files:
-                    files[name] = _obj(read(f"assets/{name}.obj"))
+                    files[name] = _obj(_read(f"assets/{name}.obj"))
                 parts.append((body.get("name"), name, geom.get("material"), files[name]))
         return parts
     except (OSError, ValueError, KeyError, ET.ParseError):
         print("Panda mesh cache missing or incomplete. Using primitive links.", file=sys.stderr)
+        return []
+
+
+def collision_parts():
+    """Validate the whole set before authoring any colliders."""
+    try:
+        xml = ET.fromstring(_read("panda.xml"))
+        files = {
+            m.get("name", Path(m.get("file")).stem): m.get("file")
+            for m in xml.findall("asset/mesh")
+        }
+        pads = {
+            d.get("class"): d.find("geom")
+            for d in xml.findall(".//default[@class='collision']/default")
+        }
+        parts = []
+        for body in xml.findall(".//body"):
+            link = body.get("name")
+            for geom in body.findall("geom"):
+                kind = geom.get("class")
+                if kind == "collision":
+                    name = geom.get("mesh")
+                    file = files[name]
+                    data = _read("assets/" + file)
+                    geometry = _stl(data) if file.endswith(".stl") else _obj(data)[:2]
+                    parts.append((link, name, geometry))
+                elif kind in pads:
+                    pad = pads[kind]
+                    x, y, z = map(float, pad.get("pos").split())
+                    dx, dy, dz = map(float, pad.get("size").split())
+                    box = (y, x, FINGER_Z - z), (2 * dy, 2 * dx, 2 * dz)
+                    parts.append((link, kind, box))
+        return parts
+    except (OSError, ValueError, KeyError, ET.ParseError, struct.error):
         return []
 
 
@@ -67,57 +115,97 @@ def mesh(b, path, points, faces, normals=None, uv=None):
     return m
 
 
-def panda(b):
-    parts = panda_parts()
+PARENTS = {"link0": "base", "hand": "link6", "left_finger": "left", "right_finger": "right"}
+PARENTS.update({f"link{i + 1}": f"link{i}" for i in range(7)})
+# Both finger frames start at the TCP with local +X outward. XML uses +Y outward.
+FINGER_Z = 0.2144 - 0.107 - 0.0584
+
+
+def panda_mesh(b, body, name, geometry):
+    part = mesh(b, f"/Panda/{PARENTS[body]}/{name}", *geometry)
+    if body == "hand":
+        part.AddTranslateOp().Set((0, 0, 0.107))
+        part.AddRotateZOp().Set(-45)
+    if body.endswith("_finger"):
+        part.AddTranslateOp().Set((0, 0, FINGER_Z))
+        part.AddOrientOp().Set(b.quat([[0, 1, 0], [1, 0, 0], [0, 0, -1]]))
+    return part.GetPrim()
+
+
+def panda(b, parts):
     if not parts:
         return
     for link in b.stage.GetPrimAtPath("/Panda").GetChildren():
         for prim in link.GetChildren():
             if prim.HasAPI(b.P.CollisionAPI):
                 b.G.Imageable(prim).MakeInvisible()
-    parents = {"link0": "base", "hand": "link6", "left_finger": "left", "right_finger": "right"}
-    parents.update({f"link{i + 1}": f"link{i}" for i in range(7)})
     colors = {"black": "dark", "off_white": "white", "light_blue": "blue"}
     for body, name, color, geometry in parts:
-        part = mesh(b, f"/Panda/{parents[body]}/{name}", *geometry)
-        if body == "hand":
-            part.AddTranslateOp().Set((0, 0, 0.107))
-            part.AddRotateZOp().Set(-45)
-        if body.endswith("_finger"):
-            # The pad frames start at the TCP, +X outward. OBJ fingers extend along +Z.
-            part.AddTranslateOp().Set((0, 0, 0.2144 - 0.107 - 0.0584))
-            part.AddOrientOp().Set(b.quat([[0, 1, 0], [1, 0, 0], [0, 0, -1]]))
-        b.paint(part.GetPrim(), colors.get(color, color), 1.0)
+        prim = panda_mesh(b, body, name, geometry)
+        b.paint(prim, colors.get(color, color), 1.0)
+
+
+def panda_collisions(b, parts):
+    for body, name, geometry in parts:
+        if name.startswith("fingertip_pad_"):
+            path = f"/Panda/{PARENTS[body]}/{name}"
+            b.shape(path, *geometry, "dark", friction=1.5)
+            continue
+        prim = panda_mesh(b, body, "collision_" + name, geometry)
+        b.paint(prim, "dark", 1.5 if body.endswith("_finger") else 1.0)
+        b.collider(prim)
+        b.P.MeshCollisionAPI.Apply(prim).CreateApproximationAttr("convexHull")
+
+
+LIGHTS = (
+    ("Key", 1650, 38, -34, 5100),
+    ("Fill", 580, 45, 52, 6800),
+    ("Rim", 1300, -60, 15, 6400),
+)
+
+
+def appearance(randomize, seed):
+    if not randomize:
+        return (160, None), LIGHTS, None, (), 1.0, 0.47
+    sample = random.Random(seed % 2**64).uniform
+    dome = sample(90, 240), sample(4300, 7900)
+    lights = [
+        (name, power * sample(0.72, 1.28), x + sample(-14, 14), y + sample(-14, 14),
+         temp + sample(-1100, 1100))
+        for name, power, x, y, temp in LIGHTS
+    ]
+    floor = tuple(sample(38, 115) for _ in range(3)), sample(0.35, 0.88)
+    props = [sample(-0.25, 0.7) for _ in range(4)]
+    tint = tuple(sample(0.75, 1.22) for _ in range(3))
+    return dome, lights, floor, props, tint, sample(0.3, 0.7)
 
 
 def lighting(b, randomize, seed):
     from pxr import UsdLux
 
-    rng = b.np.random.default_rng(seed % 2**64)
-    UsdLux.DomeLight.Define(b.stage, "/Sky").CreateIntensityAttr(160)
-    for name, power, x, y, temp in (
-        ("Key", 1650, 38, -34, 5100),
-        ("Fill", 580, 45, 52, 6800),
-        ("Rim", 1300, -60, 15, 6400),
-    ):
+    (power, temp), lights, floor, props, tint, roughness = appearance(randomize, seed)
+    sky = UsdLux.DomeLight.Define(b.stage, "/Sky")
+    sky.CreateIntensityAttr(power)
+    if temp is not None:
+        sky.CreateEnableColorTemperatureAttr(True)
+        sky.CreateColorTemperatureAttr(temp)
+    for name, power, x, y, temp in lights:
         light = UsdLux.DistantLight.Define(b.stage, "/" + name)
-        if randomize:
-            x, y = rng.uniform(-14, 14, 2) + [x, y]
-            temp += rng.uniform(-1100, 1100)
         light.CreateIntensityAttr(power * 0.46)
         light.CreateAngleAttr(8)
         light.CreateEnableColorTemperatureAttr(True)
         light.CreateColorTemperatureAttr(temp)
         light.AddRotateXYZOp().Set((x, y, 0))
-    b.shape("/floor", [0, 0, -0.73], [20, 20, 0.1], "dark", collision=False)
+    ground = b.shape("/floor", [0, 0, -0.73], [20, 20, 0.1], "dark", collision=False)
+    if floor:
+        box(b, ground, "floor", *floor)
     for i, x in enumerate((-0.27, 0.73)):
         for j, y in enumerate((-0.4, 0.4)):
             b.shape(f"/leg{i}{j}", [x, y, -0.36], [0.05, 0.05, 0.64], "dark", collision=False)
-    if randomize:
-        for i, color in enumerate(("blue", "white", "orange", "dark")):
-            pos = [rng.uniform(-0.25, 0.7), 0.34 + 0.025 * i, 0.01]
-            b.shape(f"/prop{i}", pos, [0.08, 0.022, 0.02], color, collision=False)
-    return rng.uniform(0.75, 1.22, 3) if randomize else 1.0
+    for i, (x, color) in enumerate(zip(props, ("blue", "white", "orange", "dark"))):
+        pos = [x, 0.34 + 0.025 * i, 0.01]
+        b.shape(f"/prop{i}", pos, [0.08, 0.022, 0.02], color, collision=False)
+    return tint, roughness
 
 
 def texture(b, name, color, roughness):
