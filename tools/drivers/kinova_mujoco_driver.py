@@ -45,7 +45,7 @@ HELLO = {
             {"name": "move_j", "resumable": True},
             {"name": "grip", "resumable": False, "result_key": "gripper"},
         ],
-        "observations": ["state", "image"],
+        "observations": ["state", "image", "depth"],
         "probe": {
             "start": {"command": "move_ee", "args": {"pos": [0.12, 0.20, 0.2]}},
             "conflict": {"command": "grip", "args": {"action": "close"}},

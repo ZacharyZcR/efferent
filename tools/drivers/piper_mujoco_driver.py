@@ -37,7 +37,7 @@ HELLO = {
         "simulated": True,
         "recover": True,
         "commands": tabletop.HELLO["capabilities"]["commands"],
-        "observations": ["state", "image"],
+        "observations": ["state", "image", "depth"],
         "probe": {
             **tabletop.HELLO["capabilities"]["probe"],
             "start": {"command": "move_ee", "args": {"pos": [0.22, 0.18, 0.18]}},
@@ -78,7 +78,7 @@ def parse(command, args):
 class Arm(tabletop.Arm):
     """Share tabletop planning helpers, reflexes, and observations for 6-DOF PiPER."""
 
-    cameras = ("desk", "studio")
+    cameras = ("desk", "studio", "wrist")
     grip_actuators = (6,)
 
     def __init__(self, mj, scene=None, physics_log=None, *, perturb="nominal", seed=0):

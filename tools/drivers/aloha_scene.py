@@ -176,6 +176,8 @@ def robot_xml(root):
             size="0.004",
             rgba="0 0 0 0",
         )
+        ET.SubElement(bodies[f"{side}/gripper_link"], "camera", name=f"{side}_wrist",
+                      pos=".02 0 .10", xyaxes="0 1 0 -.6 0 -1", fovy="66")
         # Name every collision geom so contacts and keep-out reports are readable.
         for name in (*link_names(side), *finger_names(side)):
             short = name.split("/", 1)[1]

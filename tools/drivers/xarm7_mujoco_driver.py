@@ -32,7 +32,7 @@ HELLO = {
     "capabilities": {
         "simulated": True,
         "commands": tabletop.HELLO["capabilities"]["commands"],
-        "observations": ["state", "image"],
+        "observations": ["state", "image", "depth"],
         "recover": True,
         "probe": {
             **tabletop.HELLO["capabilities"]["probe"],

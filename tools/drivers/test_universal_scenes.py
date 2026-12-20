@@ -13,6 +13,7 @@ import io
 import json
 import math
 import os
+import re
 import tempfile
 import unittest
 import xml.etree.ElementTree as ET
@@ -458,8 +459,10 @@ class LoaderTest(unittest.TestCase):
                     scenes.load(str(path))
 
     def test_existing_scenes_are_unchanged(self):
+        # Preserve the original byte-level fixtures apart from the wrist camera.
+        base = re.sub(r' *<camera name="wrist" [^>]+/>\n', '', gantry.SCENE)
         for name in ["default", *scenes.BUILTINS]:
-            text = scenes.mjcf(gantry.SCENE, scenes.load(name))
+            text = scenes.mjcf(base, scenes.load(name))
             self.assertEqual(hashlib.sha256(text.encode()).hexdigest()[:16], GOLDEN[name], name)
         self.assertEqual(set(GOLDEN), {"default", *scenes.BUILTINS})
 

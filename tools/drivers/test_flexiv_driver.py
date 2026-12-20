@@ -38,7 +38,7 @@ class HelloTest(unittest.TestCase):
         self.assertIs(caps["simulated"], True)
         self.assertIs(caps["recover"], True)
         self.assertEqual([c["name"] for c in caps["commands"]], ["move_ee", "move_j", "grip"])
-        self.assertEqual(caps["observations"], ["state", "image"])
+        self.assertEqual(caps["observations"], ["state", "image", "depth"])
         self.assertEqual(caps["probe"]["hold_pos"], "/tcp/pos")
         start = caps["probe"]["start"]
         self.assertEqual(tabletop.parse(start["command"], start["args"]), ([0.12, 0.2, 0.2], None))
@@ -53,7 +53,7 @@ class HelloTest(unittest.TestCase):
         self.assertIs(fd.Driver, xarm7_mujoco_driver.Driver)
         self.assertTrue(issubclass(fd.Driver, g1_mujoco_driver.Driver))
         self.assertIs(fd.Driver.parse, tabletop.parse)
-        self.assertEqual(fd.Driver.cameras, ("desk", "studio"))
+        self.assertEqual(fd.Driver.cameras, ("desk", "studio", "wrist"))
         self.assertTrue(issubclass(fd.Arm, tabletop.Arm))
         for name in ("hold", "still", "start", "setpoint", "collision", "solve", "plan_ee"):
             self.assertNotIn(name, vars(fd.Arm), name)

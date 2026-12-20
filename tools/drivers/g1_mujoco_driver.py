@@ -49,7 +49,7 @@ HELLO = {
             {"name": "move_j", "resumable": True},
             {"name": "grip", "resumable": False, "result_key": "gripper"},
         ],
-        "observations": ["state", "image"],
+        "observations": ["state", "image", "depth"],
         "probe": {
             "start": {
                 "command": "move_ee",
@@ -313,7 +313,7 @@ def slip(robot):
 class G1Robot(base.perturbation.Simulation):
     """29-DOF Unitree G1 tabletop simulation with bimanual DLS IK and full-arm safety."""
 
-    cameras = ("desk", "studio", "overhead")
+    cameras = ("desk", "studio", "overhead", "left_wrist", "right_wrist")
     # The move_ee strike settings of the current goal.
     speed = None
     contact_ok = False
@@ -1180,17 +1180,18 @@ class Driver:
                 if self.fault[0] == "recoverable":
                     self.last_rx = now
                 return self._fault_reply()
-            if op != "observe" or req.get("what") != "image":
+            what = req.get("what")
+            if op != "observe" or what not in ("image", "depth"):
                 response = self.dispatch(op, req)
                 if "error" not in response:
                     self.last_rx = time.monotonic()
                 return response
             camera = req.get("args")
             if camera not in [{"camera": c} for c in self.cameras]:
-                return {"error": f"image requires camera {' or '.join(self.cameras)}"}
+                return {"error": f"{what} requires camera {' or '.join(self.cameras)}"}
             self.last_rx = now
-            self.arm.renderer.update_scene(self.arm.data, camera=camera["camera"])
-        return {"data": self.arm.camera()}
+            render = base.camera_snapshot(self.arm, camera["camera"], what)
+        return {"data": render()}
 
     def dispatch(self, op, req):
         if op == "alive":

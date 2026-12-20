@@ -63,6 +63,8 @@ def load(mj, spec=None, root=None):
             body.set("gravcomp", "1")
     ET.SubElement(bodies["link6"], "site", name="tcp", pos=f"{TCP_OFFSET_M} 0 0",
                   quat=TCP_QUAT_WXYZ, size=".004", rgba="0 0 0 0")
+    ET.SubElement(bodies["link6"], "camera", name="wrist",
+                  pos=".04 0 .095", xyaxes="0 1 0 -.6 0 -1", fovy="66")
     for name in ("base_link", "link1", "link2", "link3", "link4", "link5"):
         for i, g in enumerate(g for g in bodies[name].findall("geom") if g.get("class") == "collision"):
             g.set("name", f"{name}_col" if i == 0 else f"{name}_col_{i}")

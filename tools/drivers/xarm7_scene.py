@@ -40,6 +40,8 @@ def load(mj, scene, root=None):
     # Keep the native TCP origin, with z up for a top-down grasp.
     arm.find(".//site[@name='link_tcp']").attrib.update(name="tcp", quat="0 0 1 0")
     arm.find(f".//body[@name='{PALM}']/geom").set("name", "palm")
+    ET.SubElement(arm.find(f".//body[@name='{PALM}']"), "camera", name="wrist",
+                  pos=".11 0 .035", xyaxes="0 1 0 1 0 .55", fovy="66")
     # Avoid static servo error from dry friction and the gripper return springs.
     arm.find("default/default/joint").set("frictionloss", "0")
     for kind in ("follower", "spring_link"):

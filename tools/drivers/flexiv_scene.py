@@ -71,6 +71,8 @@ def add_gripper(link7, tendon, equality, actuator):
                   material="steel", contype="0", conaffinity="0", mass="0")
     ET.SubElement(hand, "site", name="tcp", pos=f"0 0 {TCP_OFFSET_M}",
                   quat="0 0.7071068 0.7071068 0", size=".004", rgba="0 0 0 0")
+    ET.SubElement(hand, "camera", name="wrist",
+                  pos=".09 0 0", xyaxes="0 1 0 1 0 .55", fovy="66")
     for name, sign in (("left_finger", 1), ("right_finger", -1)):
         finger = ET.SubElement(hand, "body", name=name, pos="0 0 .064", gravcomp="1")
         ET.SubElement(finger, "joint", name=f"{name}_joint", type="slide",

@@ -35,7 +35,7 @@ class ParseTest(unittest.TestCase):
         self.assertIs(caps["simulated"], True)
         self.assertIs(caps["recover"], True)
         self.assertEqual([c["name"] for c in caps["commands"]], ["move_ee", "move_j", "grip"])
-        self.assertEqual(caps["observations"], ["state", "image"])
+        self.assertEqual(caps["observations"], ["state", "image", "depth"])
         self.assertEqual(caps["probe"]["hold_pos"], "/left/tcp/pos")
         start = caps["probe"]["start"]
         self.assertEqual(
@@ -114,7 +114,8 @@ class ProtocolTest(unittest.TestCase):
     def test_all_cameras_and_reject_unknown(self):
         for args in ({}, {"camera": "wrist"}, {"camera": "desk", "extra": 0}):
             self.assertIn("error", self.request("observe", what="image", args=args))
-        for camera in ("desk", "studio", "overhead_cam", "worms_eye_cam", "wrist_cam_left", "wrist_cam_right"):
+        for camera in ("desk", "studio", "overhead_cam", "worms_eye_cam", "wrist_cam_left",
+                       "wrist_cam_right", "left_wrist", "right_wrist"):
             self.request("observe", what="image", args={"camera": camera})
             self.robot.renderer.update_scene.assert_called_with(self.robot.data, camera=camera)
 

@@ -40,7 +40,7 @@ HELLO = {
             {"name": "move_j", "resumable": True},
             {"name": "grip", "resumable": False, "result_key": "gripper"},
         ],
-        "observations": ["state", "image"],
+        "observations": ["state", "image", "depth"],
         "probe": {
             "start": {"command": "move_ee", "args": {"pos": [0.12, 0.20, 0.2]}},
             "conflict": {"command": "grip", "args": {"action": "close"}},
@@ -112,7 +112,7 @@ def parse(command, args):
 
 
 class Arm(base.Arm):
-    cameras = ("desk", "studio")
+    cameras = ("desk", "studio", "wrist")
     grip_actuators = (7,)
     # The move_ee strike settings of the current goal (see strike()).
     speed = None

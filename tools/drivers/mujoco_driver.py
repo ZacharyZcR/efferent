@@ -12,6 +12,7 @@ import sys
 import threading
 import time
 from contextlib import nullcontext
+from functools import partial
 
 if __package__:
     from . import mujoco_scenes as scenes
@@ -35,7 +36,7 @@ HELLO = {
             {"name": "move_ee", "resumable": True},
             {"name": "grip", "resumable": False, "result_key": "gripper"},
         ],
-        "observations": ["state", "image"],
+        "observations": ["state", "image", "depth"],
         "probe": {
             "start": {"command": "move_ee", "args": {"pos": [0.12, 0.20, 0.2]}},
             "conflict": {"command": "grip", "args": {"action": "close"}},
@@ -78,6 +79,7 @@ SCENE = """
           <geom type="cylinder" pos="0 0 .29" size=".014 .23" mass=".15"
                 contype="0" conaffinity="0" rgba=".7 .75 .8 1"/>
           <geom name="palm" pos="0 0 .055" size=".067 .025 .014" mass=".25"/>
+          <camera name="wrist" pos="0 -.09 .105" xyaxes="1 0 0 0 1 .55" fovy="66"/>
           <site name="tcp" size=".001" rgba="0 0 0 0"/>
           <body gravcomp="1" pos="-.052 0 0">
             <joint name="left" axis="-1 0 0" ref=".045" range="0 .045"/>
@@ -270,6 +272,7 @@ def camera_info(arm, cameras, args):
     if args not in [{"camera": c} for c in cameras]:
         return {"error": f"camera_info requires camera {' or '.join(cameras)}"}
     name = args["camera"]
+    arm.mj.mj_forward(arm.model, arm.data)
     idx = arm.model.camera(name).id
     width, height = 640, 480
     f = height / (2 * math.tan(math.radians(arm.model.cam_fovy[idx]) / 2))
@@ -281,6 +284,52 @@ def camera_info(arm, cameras, args):
             "rot_world_from_cam": arm.data.cam_xmat[idx].reshape(3, 3).tolist(),
         },
     }}
+
+
+def camera_snapshot(arm, camera, what):
+    """Snapshot under the physics lock, defer rendering and encoding until release."""
+    arm.mj.mj_forward(arm.model, arm.data)
+    arm.renderer.update_scene(arm.data, camera=camera)
+    if what == "image":
+        return arm.camera
+    return partial(depth_frame, arm, camera, round(arm.data.time / arm.dt))
+
+
+def glass_mask(arm):
+    import numpy as np
+
+    bodies = [arm.model.body(o["id"]).id for o in arm.scene["objects"]
+              if o.get("fragile") or o.get("color") == "glass"]
+    if not bodies:
+        return None
+    # A single glass body can have separate visual geoms for its base and rim.
+    geoms = np.flatnonzero(np.isin(arm.model.geom_bodyid, bodies))
+    arm.renderer.enable_segmentation_rendering()
+    try:
+        ids = arm.renderer.render()
+    finally:
+        arm.renderer.disable_segmentation_rendering()
+    return (ids[..., 1] == arm.mj.mjtObj.mjOBJ_GEOM) & np.isin(ids[..., 0], geoms)
+
+
+def depth_frame(arm, camera, step):
+    if __package__:
+        from . import depth
+    else:
+        import depth
+
+    renderer = arm.renderer
+    renderer.enable_depth_rendering()
+    try:
+        z = renderer.render()
+    finally:
+        renderer.disable_depth_rendering()
+    # Background pixels read back at the far clipping plane.
+    far = arm.model.vis.map.zfar * arm.model.stat.extent
+    z[z >= far * .999] = 0
+    metadata = arm.effects.metadata if arm.effects else {}
+    mask = glass_mask(arm) if metadata and arm.scene else None
+    return depth.payload(camera, z, step=step, transparent_mask=mask, **metadata)
 
 
 class Arm(perturbation.Simulation):
@@ -625,7 +674,7 @@ class PhysicsLog:
 
 
 class Driver:
-    cameras = ("desk",)
+    cameras = ("desk", "wrist")
     parse = staticmethod(target)
 
     def __init__(self, arm):
@@ -686,7 +735,8 @@ class Driver:
             op = req.get("op")
             if self.fault and op != "goal":
                 return {"error": self.fault, "fault": "fatal"}
-            if op != "observe" or req.get("what") != "image":
+            what = req.get("what")
+            if op != "observe" or what not in ("image", "depth"):
                 response = self.dispatch(op, req)
                 if "error" not in response:
                     # Physics pauses while a request holds the lock, so count from its end.
@@ -694,11 +744,10 @@ class Driver:
                 return response
             camera = req.get("args")
             if camera not in [{"camera": c} for c in self.cameras]:
-                return {"error": f"image requires camera {' or '.join(self.cameras)}"}
+                return {"error": f"{what} requires camera {' or '.join(self.cameras)}"}
             self.last_rx = now
-            self.arm.renderer.update_scene(self.arm.data, camera=camera["camera"])
-        # Only the scene snapshot needs the lock. GL and JPEG can block.
-        return {"data": self.arm.camera()}
+            render = camera_snapshot(self.arm, camera["camera"], what)
+        return {"data": render()}
 
     def dispatch(self, op, req):
         if op == "alive":

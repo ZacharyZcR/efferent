@@ -107,6 +107,8 @@ def arm_xml(root):
         size=".004",
         rgba="0 0 0 0",
     )
+    ET.SubElement(bodies["link6"], "camera", name="wrist",
+                  pos=".10 0 .01", xyaxes="0 1 0 1 0 .55", fovy="66")
     for geom in bodies["link6"].findall("geom"):
         if geom.get("class") == "collision":
             geom.set("name", "palm")

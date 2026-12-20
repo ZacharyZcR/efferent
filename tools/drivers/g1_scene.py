@@ -362,6 +362,8 @@ def _add_gripper(wrist_body, side, tendon_el, eq_el, act_el, contact_el):
         size="0.004",
         rgba="0 0 0 0",
     )
+    ET.SubElement(wrist_body, "camera", name=f"{side}_wrist",
+                  pos=".155 0 .02", xyaxes="0 1 0 -1 0 .55", fovy="66")
     for tag, axis, sign in (("a", "0 1 0", 1.0), ("b", "0 -1 0", -1.0)):
         body_name = f"{side}_finger_{tag}"
         jnt_name = f"{side}_finger_joint{'1' if tag == 'a' else '2'}"

@@ -11,6 +11,7 @@ so the table top is z = 0 and the reachable box is x 0.08..0.64, y -0.24..0.24.
 """
 
 import copy
+import math
 import xml.etree.ElementTree as ET
 
 if __package__:
@@ -178,4 +179,10 @@ def load(mj, scene, root=None):
             f"{len(missing)} Menagerie files missing or modified in {root}; "
             "run tools/drivers/fetch_kinova_assets.py"
         )
-    return mj.MjModel.from_xml_string(mjcf(scene, root), {"wood.png": bench.wood_png()})
+    model = mj.MjModel.from_xml_string(mjcf(scene, root), {"wood.png": bench.wood_png()})
+    # Aim the existing bracelet camera toward the pads of the added gripper.
+    wrist = model.camera("wrist")
+    wrist.pos[1] = -.095
+    wrist.quat[:] = [math.cos(.25), math.sin(.25), 0, 0]  # 0.5 rad about local X
+    wrist.fovy[:] = 66
+    return model

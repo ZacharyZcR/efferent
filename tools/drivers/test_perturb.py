@@ -29,7 +29,7 @@ class OfflineTest(unittest.TestCase):
         for driver in matrix.DRIVERS.values():
             caps = driver.HELLO["capabilities"]
             self.assertNotIn("perturb", caps)
-            self.assertEqual(caps["observations"], ["state", "image"])
+            self.assertEqual(caps["observations"], ["state", "image", "depth"])
 
     def test_only_face_contacts(self):
         scene = scenes.load("k1_wall_demolition")

@@ -107,7 +107,7 @@ def parse(command, args):
 class AlohaRobot(bimanual.G1Robot):
     """Two 6-DOF ViperX arms on the G1 bimanual planner, stop path and observations."""
 
-    cameras = ("desk", "studio", *aloha_scene.HARDWARE_CAMERAS)
+    cameras = ("desk", "studio", *aloha_scene.HARDWARE_CAMERAS, "left_wrist", "right_wrist")
 
     def __init__(self, mj, scene=None, physics_log=None, *, perturb="nominal", seed=0):
         import numpy as np

@@ -34,7 +34,7 @@ class HelloTest(unittest.TestCase):
         self.assertIs(caps["recover"], True)
         self.assertEqual(kd.HELLO["deadman_ms"], 500)
         self.assertEqual([c["name"] for c in caps["commands"]], ["move_ee", "move_j", "grip"])
-        self.assertEqual(caps["observations"], ["state", "image"])
+        self.assertEqual(caps["observations"], ["state", "image", "depth"])
         self.assertEqual(caps["probe"]["hold_pos"], "/tcp/pos")
         start = caps["probe"]["start"]
         self.assertEqual(kd.parse(start["command"], start["args"]), ([0.12, 0.2, 0.2], None))
@@ -69,9 +69,9 @@ class ProtocolTest(unittest.TestCase):
     def request(self, op, **fields):
         return self.driver.handle({"op": op, **fields})
 
-    def test_both_cameras_and_no_others(self):
-        self.assertIn("error", self.request("observe", what="image", args={"camera": "wrist"}))
-        for camera in ("desk", "studio"):
+    def test_all_cameras_and_no_others(self):
+        self.assertIn("error", self.request("observe", what="image", args={"camera": "unknown"}))
+        for camera in ("desk", "studio", "wrist"):
             self.request("observe", what="image", args={"camera": camera})
             self.arm.renderer.update_scene.assert_called_with(self.arm.data, camera=camera)
 

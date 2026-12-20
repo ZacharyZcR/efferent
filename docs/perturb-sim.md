@@ -23,11 +23,11 @@ python3 tools/drivers/mujoco_driver.py --scene universal:u5_1_wall_demolition \
 | Hinge angle noise σ | 0 | 0 | 1.5 mrad |
 | Brick weld break threshold | disabled | 18 N | 22 N |
 
-Nominal leaves the greeting, model XML and log schema unchanged. The other profiles add `capabilities.perturb` to the greeting, for example `{"profile":"mild","seed":7}`. Step 1 of the private physics log includes `"perturb":"mild","seed":7`.
+The nominal profile adds no perturbation metadata, welds or log fields. The other profiles add `capabilities.perturb` to the greeting, for example `{"profile":"mild","seed":7}`. Step 1 of the private physics log includes `"perturb":"mild","seed":7`.
 
 The driver draws uniform multipliers once per run, separately per object and per damping coefficient. Zero damping stays zero. The entire free-object layout shares an XY translation to preserve gaps and stack supports. The sampler bounds the shift for centres inside the declared workspace, rejects penetration and keep-out overlap, and retains the original layout if eight draws fail. Objects deliberately staged outside the workspace can stay outside it.
 
-Two local random streams separate physical parameters from Gaussian measurement errors. State samples follow simulation steps, so polling twice in one step gives the same sample. During startup the oldest available frame fills the delay. The timestamp belongs to the reported frame. Both views of a bimanual joint share its noise sample. TCP, velocities, grip readings and fixtures have the frame lag only. Images and camera geometry use the current scene.
+Two local random streams separate physical parameters from Gaussian measurement errors. State samples follow simulation steps, so polling twice in one step gives the same sample. During startup the oldest available frame fills the delay. The timestamp belongs to the reported frame. Both views of a bimanual joint share its noise sample. TCP, velocities, grip readings and fixtures have the frame lag only. RGB, depth and camera geometry use the current scene.
 
 For bitwise replay, use the same software environment, driver, scene, profile and seed, with identical commands on identical simulation steps. Wall-clock request scheduling can change the step at which a command arrives.
 
@@ -41,13 +41,26 @@ The thresholds put the weight of a few stacked 45 g bricks well below the releas
 
 ## Camera geometry
 
-Send an observation request with the same camera name used for `image`.
+All nine MuJoCo drivers advertise `["state", "image", "depth"]` in
+`hello.capabilities.observations`. Every camera accepts `image`, `depth` and the
+direct `camera_info` query. Existing camera names remain available.
+
+| Drivers | Hand-mounted cameras |
+|---|---|
+| Gantry, Franka, Flexiv, Kinova, xArm 7, PiPER, ARX L5 | `wrist` |
+| G1, ALOHA | `left_wrist`, `right_wrist` |
+
+Each wrist view uses a 66° vertical field of view aimed between the fingertips. Kinova reuses the
+bracelet camera with its pose and field of view adjusted for the gripper.
+ALOHA also retains `wrist_cam_left` and `wrist_cam_right`. The wrist views add no
+mass, collision geometry or constraints. The driver synchronizes the pose with
+`mj_forward` before reading the current camera extrinsics or taking a snapshot.
 
 ```json
 {"id":1,"op":"observe","what":"camera_info","args":{"camera":"desk"}}
 ```
 
-The response's `data` contains `camera`, `width` (640), `height` (480), `intrinsics` with `fx, fy, cx, cy` in pixels, and `extrinsics` with `pos` in world metres and a 3×3 `rot_world_from_cam` matrix. An unknown camera returns an error. This direct query preserves the advertised observations list `["state","image"]`.
+The response's `data` contains `camera`, `width` (640), `height` (480), `intrinsics` with `fx, fy, cx, cy` in pixels, and `extrinsics` with `pos` in world metres and a 3×3 `rot_world_from_cam` matrix. An unknown camera returns an error.
 
 The pinhole model uses square pixels, `fx = fy = height / (2 tan(fovy / 2))` with MuJoCo's vertical field of view converted to radians, and `(cx, cy) = (width / 2, height / 2)`. Pixel coordinates start at the upper left image edge, with pixel centres at half-integers. Image u grows right and v grows down.
 
@@ -60,7 +73,54 @@ u = cx + fx x / depth
 v = cy - fy y / depth
 ```
 
-OpenCV uses +X right, +Y down and +Z forward. Its camera-to-world rotation is `R diag(1, -1, -1)`. For moving cameras, image and geometry requests take separate snapshots. Hold the pose fixed when pairing them.
+OpenCV uses +X right, +Y down and +Z forward. Its camera-to-world rotation is `R diag(1, -1, -1)`. Each RGB, depth or geometry request takes a separate snapshot. Hold the scene still when pairing them.
+
+## RGB-D observations
+
+```json
+{"id":2,"op":"observe","what":"depth","args":{"camera":"wrist"}}
+```
+
+The reply contains the following `data` object.
+
+```json
+{"data":{"camera":"wrist","width":640,"height":480,"encoding":"png16","scale_m":0.001,"depth_png_base64":"<base64>"}}
+```
+
+Base64 decoding gives a single-channel unsigned 16-bit PNG. Zero means no
+reading (background, out of range or a sensor hole). For each valid pixel,
+`z = value * scale_m` is the positive distance in metres along the optical axis.
+An off-axis ray travels farther than z. The depth and RGB grids share the
+same intrinsics and pixel centres. To recover a world point, use
+
+```text
+X_c = (u - cx) * z / fx
+Y_c = -(v - cy) * z / fy
+Z_c = -z
+P = pos + rot_world_from_cam @ [X_c, Y_c, Z_c]
+```
+
+`tools/drivers/depth.py` provides the shared `encode_png16`, `decode_png16`,
+`degrade` and `payload` functions. The nominal profile preserves rendered z up
+to rounding to the nearest millimetre. Non-finite values, values at or below
+zero and values above 65.535 m map to zero. The driver treats the last 0.1% of the
+MuJoCo far clip distance as background to allow for readback rounding.
+These parameters are simulation assumptions without hardware system
+identification or physical testing.
+
+| Depth effect | nominal | mild | harsh |
+|---|---:|---:|---:|
+| Zero-mean Gaussian noise σ in metres, z in metres | 0 | 0.002 z² | 0.005 z² |
+| Missing pixels on each side of a depth jump | 0 | 1 | 2 |
+| Probability of infrared failure on glass | 0 | 85% | 100% |
+
+A jump is an absolute difference over 20 mm between horizontal or vertical
+neighbours in the clean map. The band extends along that row or column.
+MuJoCo uses segmentation of the same snapshot to mask visible geoms belonging
+to objects marked `fragile` or coloured `glass`, including their visual rims
+and bases. The noise and glass dropout use a local generator seeded by
+`(seed, simulation step)`. Repeated reads of the same frame are deterministic
+and leave state sampling, controls and the private physics log unchanged.
 
 ## Verification
 
@@ -68,5 +128,5 @@ With MuJoCo and cached assets available locally, run the replay, fracture, proje
 
 ```sh
 OMP_NUM_THREADS=4 MUJOCO_GL=osmesa EFFERENT_PERTURB_LIVE=1 \
-  python3 -m unittest tools.drivers.test_perturb
+  python3 -m unittest tools.drivers.test_perturb tools.drivers.test_depth
 ```
