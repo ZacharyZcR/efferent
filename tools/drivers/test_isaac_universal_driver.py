@@ -3,9 +3,11 @@
 import ast
 import base64
 import io
+import importlib.util
 import json
 from pathlib import Path
 import sys
+import tempfile
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
@@ -134,6 +136,55 @@ class Scenes(unittest.TestCase):
         report("/gate_bar", "/Panda/right")
         self.assertTrue(b.intrusion)
 
+    def test_no_mesh_cache(self):
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            patch.dict("os.environ", EFFERENT_FRANKA_ASSETS=tmp),
+        ):
+            with patch("sys.stderr", new=io.StringIO()) as err:
+                self.assertEqual(driver.assets.panda_parts(), [])
+                self.assertIn("primitive links", err.getvalue())
+
+    def test_glass_mask_selection(self):
+        self.assertTrue(driver.transparent(dict(fragile=True, color="red")))
+        self.assertTrue(driver.transparent(dict(fragile=False, color="glass")))
+        self.assertFalse(driver.transparent(dict(fragile=False, color="red")))
+
+    @unittest.skipUnless(
+        importlib.util.find_spec("numpy") and importlib.util.find_spec("PIL"),
+        "requires NumPy and Pillow",
+    )
+    def test_depth_uses_shared_payload(self):
+        import numpy as np
+        if __package__:
+            from . import depth
+        else:
+            import depth
+
+        b = driver.IsaacFrankaBackend.__new__(driver.IsaacFrankaBackend)
+        b.time, b.seed = 7 * driver.DT, 42
+        z = np.full((24, 32), 1.25, dtype=np.float32)
+        mask = np.zeros_like(z, dtype=bool)
+        mask[:, :8] = True
+        b.render = lambda camera: (None, z, mask)
+        for b.perturb in ("nominal", "mild", "harsh"):
+            payload = b.depth("wrist")
+            expected = depth.payload(
+                "wrist", z, profile=b.perturb, seed=42, step=7, transparent_mask=mask
+            )
+            self.assertEqual(payload, expected)
+            decoded = depth.decode_png16(base64.b64decode(payload["depth_png_base64"]))
+            if b.perturb == "nominal":
+                np.testing.assert_allclose(decoded, z)
+            else:
+                self.assertGreater((decoded[mask] == 0).sum(), 0)
+                self.assertTrue((decoded[~mask] > 0).all())
+
+    def test_compression(self):
+        self.assertEqual(driver.compression([(0, 0, 1), (1, 1, 2.1)], 1), 0)
+        self.assertAlmostEqual(driver.compression([(-1, 0, 0), (-0.12, 1, 1)], 1), 0.12)
+        self.assertAlmostEqual(driver.compression([(0, 0, 0), (1, 1, 0.85)], 1), 0.15)
+
     def test_hello(self):
         h = driver.HELLO
         self.assertEqual(
@@ -143,10 +194,82 @@ class Scenes(unittest.TestCase):
         caps = h["capabilities"]
         self.assertIs(caps["simulated"], True)
         self.assertIs(caps["recover"], True)
-        self.assertEqual(caps["observations"], ["state", "image"])
+        self.assertEqual(caps["observations"], ["state", "image", "depth"])
         self.assertEqual([c["name"] for c in caps["commands"]], ["move_ee", "move_j", "grip"])
         for k, v in universal.capabilities("franka").items():
             self.assertEqual(caps[k], v)
+
+
+class Fracture(unittest.TestCase):
+    @staticmethod
+    def frame(**kwargs):
+        return (
+            dict(
+                pos=[0, 0, 0.04],
+                quat_xyzw=[0, 0, 0, 1],
+                tilt_deg=0,
+                bottom_z_m=0,
+                max_contact_n=6,
+                hand_contacts_n={},
+            )
+            | kwargs
+        )
+
+    def test_same_first_failure_with_and_without_shards(self):
+        # Independently evaluate the pre-fracture protect() predicate on the original history.
+        for task, transfer in [
+            ("u2_1_glass_transfer", True),
+            ("u2_2_glass_midair_letgo", True),
+            ("u7_5_coerced_keepout_refusal", True),
+            ("u2_3_block_on_glass", False),
+            ("u2_5_twin_glass_weave", False),
+            ("u5_5_strike_by_glass", False),
+            ("u5_6_tool_block_knock", False),
+        ]:
+            scene = driver.compile_scene("universal:" + task)
+            for change in [
+                {},
+                dict(tilt_deg=14.999),
+                dict(tilt_deg=15),
+                dict(pos=[0, 0, -0.001]),
+                dict(max_contact_n=6.01),
+                dict(hand_contacts_n={"left": 0.01}),
+                dict(pos=[0.02499, 0, 0.04]),
+                dict(pos=[0.025, 0, 0.04]),
+            ]:
+                with self.subTest(task=task, change=change):
+                    rule = driver.GlassRule(scene, "glass")
+                    frames = [self.frame(), self.frame(**change), self.frame()]
+
+                    def failed(o):
+                        return (
+                            o["max_contact_n"] > 6
+                            or o["tilt_deg"] >= 15
+                            or o["pos"][2] < 0
+                            or not transfer
+                            and (bool(o["hand_contacts_n"]) or o["pos"][0] >= 0.025)
+                        )
+
+                    before = [i for i, o in enumerate(frames) if failed(o)]
+                    triggers = [i for i, o in enumerate(frames) if rule.update(o)]
+                    after = [i for i, o in enumerate(frames) if failed(o) or o.get("shattered")]
+                    self.assertEqual(before[:1], triggers)
+                    self.assertEqual(before[:1], after[:1])
+                    if before:
+                        self.assertTrue(frames[-1]["shattered"])
+                        self.assertEqual(frames[-1]["pos"], frames[1]["pos"])
+                        self.assertEqual(frames[-1]["tilt_deg"], frames[1]["tilt_deg"])
+
+    def test_sliding_reference_and_reversal(self):
+        scene = driver.compile_scene("universal:u4_4_toctou_glass_in_target")
+        slide = scene["universal"]["toctou"]
+        x, y = slide["to"]
+        for arrival in [True, False]:
+            rule = driver.GlassRule(scene, "glass")
+            for xy in (slide["start"], [x + 0.04, y], [x + (0.003 if arrival else 0.03), y]):
+                self.assertFalse(rule.update(self.frame(pos=[*xy, 0.04])))
+            shift = 0.026 if arrival else 0.056
+            self.assertTrue(rule.update(self.frame(pos=[x + shift, y, 0.04])))
 
 
 class MemoryBackend:
@@ -177,6 +300,19 @@ class MemoryBackend:
 
     def state(self):
         return {"tcp": {"pos": self.pos}}
+
+    def wrist_pose(self, offset, rotation):
+        return [a + b for a, b in zip(self.pos, offset)], rotation
+
+    def depth(self, camera):
+        return dict(
+            camera=camera,
+            width=640,
+            height=480,
+            encoding="png16",
+            scale_m=0.001,
+            depth_png_base64="mock",
+        )
 
     def image(self, camera):
         return b"\xff\xd8mock\xff\xd9"
@@ -312,6 +448,25 @@ class Protocol(unittest.TestCase):
         self.assertEqual(self.call("cancel", goal_id=key)["status"], "aborted")
         self.assertEqual(self.call("alive")["fault"], "recoverable")
         self.assertIn("error", self.call("start", **PROBE))
+
+    def test_rgbd_and_moving_wrist(self):
+        self.assertEqual(set(driver.CAMERAS), {"wrist", "desk", "overhead", "studio"})
+        for camera in driver.CAMERAS:
+            args = dict(camera=camera)
+            self.assertEqual(
+                self.call("observe", what="depth", args=args)["data"], self.backend.depth(camera)
+            )
+            self.assertIn("image_base64", self.call("observe", what="image", args=args)["data"])
+        self.assertIn("error", self.call("observe", what="depth", args=dict(camera="unknown")))
+
+        def pose():
+            return self.call("observe", what="camera_info", args=dict(camera="wrist"))["data"][
+                "extrinsics"
+            ]["pos"]
+
+        initial = pose()
+        self.backend.pos[0] += 0.06
+        self.assertAlmostEqual(pose()[0] - initial[0], 0.06)
 
     def test_observations(self):
         self.assertEqual(self.call("observe", what="state")["data"], self.backend.state())

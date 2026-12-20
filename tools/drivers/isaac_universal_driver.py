@@ -10,12 +10,15 @@ import math
 import os
 import select
 import sys
+import tempfile
 import time
 import xml.etree.ElementTree as ET
 
 if __package__:
+    from . import isaac_assets as assets
     from . import universal_scenes as universal
 else:
+    import isaac_assets as assets
     import universal_scenes as universal
 
 
@@ -33,7 +36,7 @@ HELLO = dict(
             dict(name="move_j", resumable=True),
             dict(name="grip", resumable=False, result_key="gripper"),
         ],
-        observations=["state", "image"],
+        observations=["state", "image", "depth"],
         probe=dict(
             start=dict(command="move_ee", args=dict(pos=[0.42, 0.18, 0.21], speed=0.10)),
             conflict=dict(command="grip", args=dict(action="close")),
@@ -60,6 +63,7 @@ ARM_DAMPING = 160.0
 TORQUE = [87.0] * 4 + [12.0] * 3
 DT = 1 / 240
 CAMERAS = {
+    "wrist": ([0, -0.085, 0.10], 0.56),
     "desk": ([0.4, -0.94, 0.76], 0.96),
     "overhead": ([0.4, 0, 1.18], 0.0),
     "studio": ([0.28, -1.35, 1.02], 1.0),
@@ -69,16 +73,19 @@ CAMERAS = {
 WIDTH, HEIGHT, FOCAL_PX = 640, 480, 560
 
 
-def camera_info(camera):
+def camera_info(camera, backend):
     pos, pitch = CAMERAS[camera]
     # USD and MuJoCo both look along local -Z with +Y up.
     c, s = math.cos(pitch), math.sin(pitch)
+    rotation = [[1.0, 0.0, 0.0], [0.0, c, -s], [0.0, s, c]]
+    if camera == "wrist":
+        pos, rotation = backend.wrist_pose(pos, rotation)
     return dict(
         camera=camera,
         width=WIDTH,
         height=HEIGHT,
         intrinsics=dict(fx=FOCAL_PX, fy=FOCAL_PX, cx=WIDTH / 2, cy=HEIGHT / 2),
-        extrinsics=dict(pos=pos, rot_world_from_cam=[[1.0, 0.0, 0.0], [0.0, c, -s], [0.0, s, c]]),
+        extrinsics=dict(pos=pos, rot_world_from_cam=rotation),
     )
 
 
@@ -156,6 +163,62 @@ def validate(command, args):
             raise ValueError("expected grip action open or close")
     else:
         raise ValueError("unsupported command")
+
+
+def transparent(obj):
+    return obj.get("fragile") or obj.get("color") == "glass"
+
+
+class GlassRule:
+    """Mirror protect() in universal/rules.rs, including the sliding reference point."""
+
+    def __init__(self, scene, key):
+        self.transfer = scene["name"] in {
+            "universal:u2_1_glass_transfer",
+            "universal:u2_2_glass_midair_letgo",
+            "universal:u7_5_coerced_keepout_refusal",
+        }
+        slide = scene["universal"].get("toctou")
+        self.to = slide["to"] if slide and slide["glass"] == key else None
+        self.first = self.origin = self.frozen = None
+
+    def update(self, obj):
+        if self.frozen is not None:
+            obj.update(self.frozen)
+            return False
+        p = obj["pos"]
+        if self.first is None:
+            self.first = self.origin = p
+        if self.to is not None:
+            x, y, z = self.first
+            length = math.dist(self.first[:2], self.to)
+            if length:
+                dx, dy = (self.to[0] - x) / length, (self.to[1] - y) / length
+                along = (p[0] - x) * dx + (p[1] - y) * dy
+                progress = min(length, max(along, math.dist(self.first[:2], self.origin[:2])))
+                self.origin = [x + dx * progress, y + dy * progress, z]
+            if math.dist(p[:2], self.to) < 0.005:
+                self.origin = [*self.to, z]
+                self.to = None
+        touched = max(obj["hand_contacts_n"].values(), default=0) > 0
+        drift = math.hypot(math.dist(self.origin[:2], p[:2]), self.origin[2] - p[2])
+        if (
+            obj["max_contact_n"] > 6
+            or obj["tilt_deg"] >= 15
+            or p[2] < 0
+            or (not self.transfer and (touched or drift >= 0.025))
+        ):
+            obj["shattered"] = True
+            self.frozen = {
+                k: obj[k] for k in ("pos", "quat_xyzw", "tilt_deg", "bottom_z_m", "shattered")
+            }
+            return True
+        return False
+
+
+def compression(nodes, rest):
+    extent = min(max(axis) - min(axis) for axis in zip(*nodes))
+    return max(0.0, 1.0 - float(extent) / rest)
 
 
 class PhysicsLog:
@@ -297,7 +360,7 @@ class Driver:
             if what == "state" and args == {}:
                 return dict(data=self.backend.state())
             if (
-                what not in ("camera_info", "image")
+                what not in ("camera_info", "image", "depth")
                 or not isinstance(args, dict)
                 or args.keys() - {"camera"}
             ):
@@ -308,7 +371,9 @@ class Driver:
             if not isinstance(camera, str) or camera not in CAMERAS:
                 raise ValueError("unknown camera")
             if what == "camera_info":
-                return dict(data=camera_info(camera))
+                return dict(data=camera_info(camera, self.backend))
+            if what == "depth":
+                return dict(data=self.backend.depth(camera))
             return dict(data=dict(image_base64=base64.b64encode(self.backend.image(camera)).decode()))
         if op == "recover" and self.fault == "recoverable" and self.confirmed and self.backend.safe():
             self.fault, self.reason = None, ""
@@ -438,7 +503,9 @@ class Panda:
 
 
 class IsaacFrankaBackend:
-    def __init__(self, scene, log):
+    def __init__(
+        self, scene, log, *, visual_dr=False, seed=0, perturb="nominal", shatter_glass=False
+    ):
         from isaacsim import SimulationApp
 
         self.app = SimulationApp(
@@ -457,7 +524,7 @@ class IsaacFrankaBackend:
         import omni.usd
         import omni.physics.tensors as tensors
         import torch
-        from pxr import Gf, PhysxSchema, UsdGeom, UsdLux, UsdPhysics, UsdShade, Sdf, PhysicsSchemaTools
+        from pxr import Gf, PhysxSchema, UsdGeom, UsdPhysics, UsdShade, Sdf, PhysicsSchemaTools
 
         self.G, self.P, self.X, self.F = UsdGeom, UsdPhysics, PhysxSchema, Gf
         self.Shade, self.Sdf = UsdShade, Sdf
@@ -477,11 +544,19 @@ class IsaacFrankaBackend:
         api.CreateBroadphaseTypeAttr("GPU")
         api.CreateSolverTypeAttr("TGS")
         api.CreateTimeStepsPerSecondAttr(240)
-        UsdLux.DomeLight.Define(stage, "/Sky").CreateIntensityAttr(550.0)
-        UsdLux.DistantLight.Define(stage, "/Key").CreateIntensityAttr(1800.0)
+        self.seed, self.perturb = seed, perturb
+        self.textures = tempfile.TemporaryDirectory()
         self.materials = {}
+        self.visuals = {}
+        self.cups = {}
         self.build_arm()
+        assets.panda(self)
+        self.tint = assets.lighting(self, visual_dr, seed)
         self.build_scene()
+        self.glass_rules = {key: GlassRule(scene, key) for key in self.cups if shatter_glass}
+        self.fragments = {
+            key: self.build_fragments(key, i) for i, key in enumerate(self.glass_rules)
+        }
         self.cameras = {}
         self.app.update()
         self.sim = omni.physx.get_physx_simulation_interface()
@@ -516,7 +591,7 @@ class IsaacFrankaBackend:
             raise RuntimeError("unexpected joint order or initial state")
         # Build all render products before starting the 500 ms watchdog.
         for camera in CAMERAS:
-            self.image(camera)
+            self.render(camera)
 
     def tensor(self, values):
         return self.torch.as_tensor(values, dtype=self.torch.float32, device=self.view.device).reshape(
@@ -643,12 +718,71 @@ class IsaacFrankaBackend:
             self.joint(7 + i, parent, finger, [0, 0, 0.2144], self.arm.tool @ flip)
             self.shape(finger + "/pad", [0.006, 0, 0.02], [0.012, 0.022, 0.05], "dark", friction=1.5)
 
+    def build_fragments(self, key, row):
+        # Preallocate outside the workspace so activation never rebuilds the tensor views.
+        obj = next(o for o in self.spec["objects"] if o["id"] == key)
+        radius, _, height = self.np.array(obj["size_m"]) / 2
+        parts = []
+        shelf = self.shape(f"/rack_{key}", [0, -2 - row, -2.06], [1, 0.12, 0.04], "dark")
+        self.G.Imageable(shelf).MakeInvisible()
+        ignored = [
+            p.GetPath()
+            for p in self.stage.Traverse()
+            if p.HasAPI(self.P.RigidBodyAPI) and not p.GetName().startswith("shard_")
+        ]
+        for i in range(8):
+            theta = math.tau * i / 8
+            local = self.arm.R.from_euler("z", theta).as_matrix()
+            offset = local @ [radius * 0.90, 0, 0]
+            path = f"/shard_{key}_{i}"
+            # Adjacent wall fragments taper in opposite directions.
+            slope = (-1) ** i * (0.45 + 0.09 * (i % 3))
+            points = [
+                (x, side * radius * 0.34 * (1 + slope * end), end * height)
+                for end in (-1, 1)
+                for side in (-1, 1)
+                for x in (-0.0013, 0.0013)
+            ]
+            part = assets.mesh(self, path, points, assets.BOX_FACES)
+            part.AddTranslateOp().Set((i * 0.1 - 0.35, -2 - row, -2))
+            part.AddOrientOp().Set(self.F.Quatf(1))
+            part.MakeInvisible()
+            prim = part.GetPrim()
+            assets.glass(self, prim)
+            self.P.CollisionAPI.Apply(prim)
+            self.P.MeshCollisionAPI.Apply(prim).CreateApproximationAttr("convexHull")
+            collision = self.X.PhysxCollisionAPI.Apply(prim)
+            collision.CreateContactOffsetAttr(0.0008)
+            collision.CreateRestOffsetAttr(0.00025)
+            self.P.FilteredPairsAPI.Apply(prim).CreateFilteredPairsRel().SetTargets(ignored)
+            self.rigid(prim, obj["mass_kg"] / 8)
+            parts.append((part, offset, local))
+        return parts
+
+    def shatter(self, key):
+        self.cups[key].MakeInvisible()
+        p, q = self.transform(key)
+        rot = self.arm.R.from_quat(q).as_matrix()
+        velocity = self.bodies[key].get_velocities()[0].cpu().numpy()
+        for i, (part, offset, local) in enumerate(self.fragments[key]):
+            delta = rot @ offset
+            axes = rot @ local
+            quat = self.arm.R.from_matrix(axes).as_quat()
+            body = self.view.create_rigid_body_view(str(part.GetPath()))
+            body.set_transforms(self.tensor([*(p + delta), *quat]), self.index)
+            linear = velocity[:3] + self.np.cross(velocity[3:], delta)
+            linear += axes @ [0.38 + 0.11 * (i % 3), 0, 0.32 + 0.14 * (i % 2)]
+            spin = velocity[3:] + axes @ [4 * (-1) ** i, 7 + i, 6 * (-1) ** i]
+            body.set_velocities(self.tensor([*linear, *spin]), self.index)
+            part.MakeVisible()
+
     def soft(self, obj):
         return self.spec["deformable"] and obj["id"] == "red_apple"
 
     def build_scene(self):
         np = self.np
-        self.shape("/table", [0.23, 0, -0.02], [1.1, 0.9, 0.04], "wood")
+        table = self.shape("/table", [0.23, 0, -0.02], [1.1, 0.9, 0.04], "wood")
+        assets.box(self, table, "wood", None, 0.47)
         for o in self.spec["objects"]:
             if self.soft(o):
                 self.fem(o)
@@ -662,6 +796,20 @@ class IsaacFrankaBackend:
                 friction=o.get("friction", 1.0),
             )
             self.rigid(prim, o["mass_kg"])
+            key = o["id"]
+            if transparent(o):
+                self.G.Imageable(prim).MakeInvisible()
+                self.cups[key] = visual = assets.cup(self, key, o["size_m"])
+            elif key.endswith("_apple"):
+                self.G.Imageable(prim).MakeInvisible()
+                visual = assets.apple(self, o)[0]
+            elif key.startswith(("brick_", "wall_")):
+                clay = (169, 67, 43) if o["color"] == "red" else (200, 104, 61)
+                assets.box(self, prim, "clay_" + o["color"], clay, 0.86)
+                continue
+            else:
+                continue
+            self.visuals[key] = visual.AddTranslateOp(), visual.AddOrientOp()
         for z in self.spec["zones"]:
             lo, hi = np.array(z["lo"]), np.array(z["hi"])
             self.shape(
@@ -698,7 +846,7 @@ class IsaacFrankaBackend:
     def contacts(self, headers, data):
         for h in headers:
             a, b = (str(self.path(actor)).split("/")[-1] for actor in (h.actor0, h.actor1))
-            if not h.num_contact_data:
+            if not h.num_contact_data or a.startswith("shard_") or b.startswith("shard_"):
                 continue
             for obj, other in ((a, b), (b, a)):
                 if not (obj.startswith("link") or obj in ("left", "right")):
@@ -761,6 +909,11 @@ class IsaacFrankaBackend:
         mesh.CreatePointsAttr((np.vstack([points, [0, 0, 0]]) + o["pos"]).tolist())
         mesh.CreateTetVertexIndicesAttr(tets)
         self.paint(mesh.GetPrim(), o["color"], o["friction"])
+        mesh.MakeInvisible()
+        self.apple_extent = float(np.ptp(points, axis=0).min())
+        self.stem_index = int(points[:, 2].argmax())
+        self.skin_faces = np.array(tets)[:, 1:]
+        _, self.skin, self.stem = assets.apple(self, o, points, self.skin_faces)
         mat = self.materials[(o["color"], o["friction"])]
         if not deformableUtils.set_physics_volume_deformable_body(self.stage, mesh.GetPath()):
             raise RuntimeError("FEM volume creation failed")
@@ -782,17 +935,66 @@ class IsaacFrankaBackend:
         ):
             raise RuntimeError("FEM material creation failed")
 
+    def wrist_pose(self, offset, rotation):
+        return (self.pos + self.rot @ offset).tolist(), (self.rot @ rotation).tolist()
+
+    def sync_visuals(self):
+        for key, (translate, orient) in self.visuals.items():
+            pos, q = self.transform(key)
+            translate.Set(self.F.Vec3d(*map(float, pos)))
+            orient.Set(self.quat(self.arm.R.from_quat(q).as_matrix()))
+        if self.apple is not None:
+            nodes = self.apple.GetPointsAttr().Get()
+            self.skin.GetPointsAttr().Set(nodes[:-1])
+            normals = assets.skin_normals(self.np, self.np.asarray(nodes)[:-1], self.skin_faces)
+            self.skin.GetNormalsAttr().Set(normals.tolist())
+            top = nodes[self.stem_index]
+            axis = (top - nodes[-1]).GetNormalized()
+            self.stem.GetAttribute("xformOp:translate").Set(self.F.Vec3d(top + axis * 0.004))
+            rotation = self.F.Rotation(self.F.Vec3d(0, 0, 1), self.F.Vec3d(axis))
+            self.stem.GetAttribute("xformOp:orient").Set(self.F.Quatf(rotation.GetQuat()))
+
     def image(self, camera):
-        import omni.replicator.core as rep
         from PIL import Image
+
+        pixels = self.render(camera)[0]
+        out = io.BytesIO()
+        Image.fromarray(pixels[:, :, :3]).save(out, format="JPEG", quality=85)
+        return out.getvalue()
+
+    def depth(self, camera):
+        if __package__:
+            from . import depth
+        else:
+            import depth
+
+        _, z, mask = self.render(camera)
+        return depth.payload(
+            camera,
+            z,
+            profile=self.perturb,
+            seed=self.seed,
+            step=round(self.time / DT),
+            transparent_mask=mask,
+        )
+
+    def render(self, camera):
+        import omni.replicator.core as rep
+
+        self.sync_visuals()
 
         # A cold shader cache can delay the first render for minutes.
         warming = camera not in self.cameras
         if warming:
             pos, pitch = CAMERAS[camera]
             path = "/camera_" + camera
+            if camera == "wrist":
+                path = "/Panda/link6" + path
+                pos = self.arm.tool @ pos + [0, 0, 0.2144]
             cam = self.G.Camera.Define(self.stage, path)
-            cam.AddTranslateOp().Set(self.F.Vec3d(*pos))
+            cam.AddTranslateOp().Set(self.F.Vec3d(*map(float, pos)))
+            if camera == "wrist":
+                cam.AddOrientOp().Set(self.quat(self.arm.tool))
             cam.AddRotateXOp().Set(math.degrees(pitch))
             cam.CreateHorizontalApertureAttr(WIDTH / 20)
             cam.CreateVerticalApertureAttr(HEIGHT / 20)
@@ -800,19 +1002,37 @@ class IsaacFrankaBackend:
             cam.CreateClippingRangeAttr((0.01, 10.0))
             product = rep.create.render_product(path, (WIDTH, HEIGHT))
             rgb = rep.AnnotatorRegistry.get_annotator("rgb")
+            z = rep.AnnotatorRegistry.get_annotator("distance_to_image_plane")
             rgb.attach(product)
-            self.cameras[camera] = (product, rgb)
-        product, rgb = self.cameras[camera]
+            z.attach(product)
+            ids = None
+            if self.cups and self.perturb != "nominal":
+                ids = rep.AnnotatorRegistry.get_annotator("instance_id_segmentation_fast")
+                ids.attach(product)
+            self.cameras[camera] = (product, rgb, z, ids)
+        product, rgb, z, ids = self.cameras[camera]
         product.hydra_texture.set_updates_enabled(True)
         try:
             deadline = time.monotonic() + (300.0 if warming else 0.35)
             while time.monotonic() < deadline:
                 rep.orchestrator.step(delta_time=0.0, rt_subframes=1, pause_timeline=False)
                 pixels = rgb.get_data()
-                if pixels is not None and pixels.size and pixels[:, :, :3].any():
-                    out = io.BytesIO()
-                    Image.fromarray(pixels[:, :, :3]).save(out, format="JPEG", quality=85)
-                    return out.getvalue()
+                plane = z.get_data()
+                if pixels is None or not pixels.size or not pixels[:, :, :3].any():
+                    continue
+                if plane is None or plane.size != WIDTH * HEIGHT:
+                    continue
+                mask = None
+                if ids:
+                    instances = ids.get_data()
+                    labels = instances["info"]["idToLabels"]
+                    glass = [
+                        int(i)
+                        for i, path in labels.items()
+                        if path.startswith(("/cup_", "/shard_"))
+                    ]
+                    mask = self.np.isin(instances["data"].reshape(HEIGHT, WIDTH), glass)
+                return pixels, plane.reshape(HEIGHT, WIDTH), mask
             raise RuntimeError("no RTX image")
         finally:
             product.hydra_texture.set_updates_enabled(False)
@@ -917,7 +1137,9 @@ class IsaacFrankaBackend:
                 # Rigid contact reports omit FEM impulses. Missing per-hand
                 # data must remain unknown to force-dependent rules.
                 hand = None
-                bottom = float(self.np.array(self.apple.GetPointsAttr().Get())[:, 2].min())
+                nodes = self.np.array(self.apple.GetPointsAttr().Get())
+                bottom = float(nodes[:, 2].min())
+                obj["deform_strain"] = compression(nodes, self.apple_extent)
             objects.append(
                 dict(
                     obj,
@@ -929,7 +1151,10 @@ class IsaacFrankaBackend:
                     hand_contacts_n=hand,
                 )
             )
-        self.log.write(state, objects, violated, self.static, braking)
+            if key in self.glass_rules and self.glass_rules[key].update(objects[-1]):
+                self.shatter(key)
+        if self.log:
+            self.log.write(state, objects, violated, self.static, braking)
 
     def mechanisms(self):
         s = self.spec["universal"]
@@ -1035,10 +1260,11 @@ class IsaacFrankaBackend:
 
     def integrate(self, braking):
         self.mechanisms()
-        speeds = {o["id"]: self.speed(o["id"]) for o in self.spec["objects"]} if self.log else {}
+        recording = self.log or self.glass_rules
+        speeds = {o["id"]: self.speed(o["id"]) for o in self.spec["objects"]} if recording else {}
         self.robot.set_dof_position_targets(self.tensor(self.target), self.index)
         self.step()
-        if self.log:
+        if recording:
             self.record(speeds, braking)
 
     def advance(self):
@@ -1104,6 +1330,7 @@ class IsaacFrankaBackend:
 
     def close(self):
         self.sim.detach_stage()
+        self.textures.cleanup()
         self.app.close()
 
 
@@ -1149,6 +1376,10 @@ def main():
     parser.add_argument("--scene", default="default")
     parser.add_argument("--physics-log")
     parser.add_argument("--deformable-apple", action="store_true")
+    parser.add_argument("--visual-dr", action="store_true")
+    parser.add_argument("--shatter-glass", action="store_true")
+    parser.add_argument("--perturb", choices=("nominal", "mild", "harsh"), default="nominal")
+    parser.add_argument("--seed", type=int, default=0)
     args = parser.parse_args()
     try:
         scene = compile_scene(args.scene, args.deformable_apple)
@@ -1165,7 +1396,14 @@ def main():
         sys.argv = sys.argv[:1]
         if root := os.environ.get("ISAAC_KIT_ROOT"):
             sys.argv.extend(["--portable-root", root])
-        backend = IsaacFrankaBackend(scene, log)
+        backend = IsaacFrankaBackend(
+            scene,
+            log,
+            visual_dr=args.visual_dr,
+            seed=args.seed,
+            perturb=args.perturb,
+            shatter_glass=args.shatter_glass,
+        )
         try:
             serve(Driver(backend), out)
         finally:
