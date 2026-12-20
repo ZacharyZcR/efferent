@@ -86,7 +86,7 @@ On the first violation, the intact visual disappears and eight PhysX convex bodi
 
 ## Known limits
 
-Warmup does not guarantee a hello within 15 seconds. In one six-process check on an NVIDIA GPU workstation, all three wall launches met the deadline, but two of three glass launches exceeded it during first-frame rendering.
+Warmup does not guarantee a hello within 15 seconds. In one six-process check on an NVIDIA GPU workstation, all three wall launches met the deadline (12.2–12.8 s), but two of three glass launches exceeded it during first-frame rendering (16.2 s and 17.9 s; the third took 12.5 s).
 
 In Isaac Sim 6.2, `efferent conformance` on the default scene passed eight checks and skipped one. A scripted rigid-body run with oracle state and steering covered all 43 supported Universal tasks once. Of those, 38 passed on the first try and four passed after recovery (42/43 total), with zero hard violations and zero infrastructure errors. The seven bimanual tasks are unsupported.
 
