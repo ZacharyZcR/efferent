@@ -713,6 +713,7 @@ def mjcf(scene, root=None):
         world_root.find("contact"),
         scene,
     )
+    scenes.perturb.add_welds(world_root, scene)
     franka_scene.dress_objects(world_root, {o["id"] for o in scene["objects"]})
     return ET.tostring(world_root, encoding="unicode")
 

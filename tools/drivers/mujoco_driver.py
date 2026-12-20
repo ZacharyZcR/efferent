@@ -15,9 +15,11 @@ from contextlib import nullcontext
 
 if __package__:
     from . import mujoco_scenes as scenes
+    from . import perturb as perturbation
     from . import universal_scenes as universal
 else:
     import mujoco_scenes as scenes
+    import perturb as perturbation
     import universal_scenes as universal
 
 
@@ -264,15 +266,32 @@ def slip(arm, scene):
     return Slip(arm, scene["slip"]) if scene and "slip" in scene else None
 
 
-class Arm:
+def camera_info(arm, cameras, args):
+    if args not in [{"camera": c} for c in cameras]:
+        return {"error": f"camera_info requires camera {' or '.join(cameras)}"}
+    name = args["camera"]
+    idx = arm.model.camera(name).id
+    width, height = 640, 480
+    f = height / (2 * math.tan(math.radians(arm.model.cam_fovy[idx]) / 2))
+    return {"data": {
+        "camera": name, "width": width, "height": height,
+        "intrinsics": dict(fx=f, fy=f, cx=width / 2, cy=height / 2),
+        "extrinsics": {
+            "pos": arm.data.cam_xpos[idx].tolist(),
+            "rot_world_from_cam": arm.data.cam_xmat[idx].reshape(3, 3).tolist(),
+        },
+    }}
+
+
+class Arm(perturbation.Simulation):
     grip_actuators = (4, 5)
 
-    def __init__(self, mj, scene=None, physics_log=None):
+    def __init__(self, mj, scene=None, physics_log=None, *, perturb="nominal", seed=0):
         import numpy as np
 
-        self.scene = scene
+        self.scene = self.bonded(scene, perturb)
         self.mj = mj
-        self.model = mj.MjModel.from_xml_string(scenes.mjcf(SCENE, scene))
+        self.model = mj.MjModel.from_xml_string(scenes.mjcf(SCENE, self.scene))
         self.data = mj.MjData(self.model)
         self.data.ctrl[:] = self.data.qpos[:6]
         mj.mj_forward(self.model, self.data)
@@ -282,6 +301,7 @@ class Arm:
         self.graspable = {self.model.geom(n).id: n for n in names}
         self.wrench = np.zeros(6)
         self.init_scene(physics_log)
+        self.configure(perturb, seed, HELLO)
 
     def init_scene(self, physics_log):
         fixtures = self.scene["fixtures"] if self.scene else []
@@ -343,7 +363,7 @@ class Arm:
             "quat_xyzw": self.data.body("wrist").xquat[[1, 2, 3, 0]].tolist(),
         }
 
-    def state(self):
+    def _state(self):
         d = self.data
         state = {
             "time_s": d.time,
@@ -381,7 +401,7 @@ class Arm:
             self.belt.qvel[0] = scenes.BELT_SPEED
         if self.dynamics:
             self.dynamics.before()
-        self.mj.mj_step(self.model, self.data)
+        self.integrate(braking)
         if self.belt is not None:
             self.belt.qpos[0] = 0
         if self.moving_hand:
@@ -391,10 +411,12 @@ class Arm:
         if self.log:
             # mj_forward replaces the solver forces for this integration step.
             forces = self.log.contact_forces()
-        if self.log or not braking:
+        if self.log or not braking or self.effects:
             self.mj.mj_forward(self.model, self.data)
         if self.log:
             self.log.write(speeds, forces, braking)
+        if self.effects:
+            self.effects.sample(self)
 
     def start(self, command, values):
         axes = slice(4, 6) if command == "grip" else slice(0, len(values))
@@ -446,11 +468,13 @@ class Arm:
             pos = self.data.site("tcp").xpos
             goal["pos_err_mm"] = 1000 * math.dist(self.target[:3], pos)
 
+    def setpoint(self, elapsed):
+        self.data.ctrl[self.axes] = self.origin + self.delta * min(1.0, elapsed / self.duration)
+
     def step(self, goal):
         d = self.data
         if goal is not None:
-            elapsed = d.time - self.started
-            d.ctrl[self.axes] = self.origin + self.delta * min(1.0, elapsed / self.duration)
+            elapsed = self.track(self.setpoint)
         self.advance()
         if goal is None:
             return
@@ -595,6 +619,8 @@ class PhysicsLog:
             "keepout_violated": self.violated(tcp["pos"]),
             "release_events": self.releases(held, objects),
         }
+        if self.arm.effects:
+            self.arm.effects.annotate(record)
         self.stream.write(json.dumps(record, allow_nan=False, separators=(",", ":")) + "\n")
 
 
@@ -698,6 +724,8 @@ class Driver:
                 if self.fault:
                     return {"error": self.fault, "fault": "fatal"}
             return goal.copy()
+        if op == "observe" and req.get("what") == "camera_info":
+            return camera_info(self.arm, self.cameras, req.get("args"))
         if op == "observe" and req.get("what") == "state" and req.get("args") == {}:
             return {"data": self.arm.state()}
         return {"error": "unsupported request"}
@@ -722,7 +750,7 @@ def main():
     )
     parser.add_argument("--mirror-y", action="store_true", help="mirror a1_redirect across Y=0")
     parser.add_argument("--physics-log", help="private per-step JSONL file")
-    args = parser.parse_args()
+    args = perturbation.parse_args(parser)
     try:
         scene = universal.load(
             args.scene, "gantry", lambda name: scenes.load(name, args.mirror_y), args.mirror_y
@@ -735,15 +763,15 @@ def main():
     except (ValueError, OSError, RecursionError) as exc:
         parser.error(str(exc))
     with stream as log:
-        serve(scene, log)
+        serve(scene, log, perturb=args.perturb, seed=args.seed)
 
 
-def serve(scene, log, arm_type=Arm, driver_type=Driver, hello=HELLO):
+def serve(scene, log, arm_type=Arm, driver_type=Driver, hello=HELLO, *, perturb="nominal", seed=0):
     if sys.platform.startswith("linux") and "MUJOCO_GL" not in os.environ:
         os.environ["MUJOCO_GL"] = "osmesa" if ctypes.util.find_library("OSMesa") else "egl"
     import mujoco
 
-    arm = arm_type(mujoco, scene, log)
+    arm = arm_type(mujoco, scene, log, perturb=perturb, seed=seed)
     with mujoco.Renderer(arm.model, height=480, width=640) as arm.renderer:
         arm.renderer.update_scene(arm.data, camera="desk")
         arm.camera()  # Initialise GL before the first heartbeat deadline.
@@ -751,7 +779,7 @@ def serve(scene, log, arm_type=Arm, driver_type=Driver, hello=HELLO):
         worker = threading.Thread(target=driver.run, daemon=True)
         worker.start()
         try:
-            print(json.dumps(hello), flush=True)
+            print(json.dumps(perturbation.hello(hello, arm)), flush=True)
             for line in sys.stdin.buffer:
                 print(json.dumps(reply(driver, line), allow_nan=False), flush=True)
         finally:

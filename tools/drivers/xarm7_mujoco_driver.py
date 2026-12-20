@@ -49,13 +49,13 @@ CLOSED = 0.84  # split tendon angle in radians
 class Arm(tabletop.Arm):
     """Share the tabletop DLS solver, minimum-jerk paths and servo interpolation."""
 
-    def __init__(self, mj, scene=None, physics_log=None):
+    def __init__(self, mj, scene=None, physics_log=None, *, perturb="nominal", seed=0):
         import numpy as np
 
         self.np = np
         self.mj = mj
-        self.scene = scene
-        self.model = m = xarm7_scene.load(mj, scene)
+        self.scene = self.bonded(scene, perturb)
+        self.model = m = xarm7_scene.load(mj, self.scene)
         self.data = d = mj.MjData(m)
         self.scratch = mj.MjData(m)
         self.dt = m.opt.timestep
@@ -68,8 +68,8 @@ class Arm(tabletop.Arm):
         self.site = m.site("tcp").id
         self.jac = np.zeros((6, m.nv))
         self.orient = np.eye(3)
-        seed = np.array([0, -0.247, 0, 0.909, 0, 1.15644, 0])
-        self.rest, err, turn, sigma = self.solve(seed, np.array(tabletop.HOME_TCP), self.orient, 200)
+        ik_seed = np.array([0, -0.247, 0, 0.909, 0, 1.15644, 0])
+        self.rest, err, turn, sigma = self.solve(ik_seed, np.array(tabletop.HOME_TCP), self.orient, 200)
         if err > 1e-4 or turn > 1e-3 or sigma < tabletop.MIN_SIGMA:
             raise ValueError("invalid xArm home pose")
         d.qpos[:7] = d.ctrl[:7] = self.rest
@@ -81,6 +81,7 @@ class Arm(tabletop.Arm):
         self.init_scene(physics_log)
         if scene:
             self.monitor = self.log or base.PhysicsLog(self, None)
+        self.configure(perturb, seed, HELLO)
 
     def classify(self):
         m = self.model
@@ -151,8 +152,8 @@ class Arm(tabletop.Arm):
     def joint_speeds(self):
         return self.data.qvel[:DOFS].tolist()
 
-    def state(self):
-        state = super().state()
+    def _state(self):
+        state = super()._state()
         state["q"] = self.data.qpos[:DOFS].tolist()
         if self.scene:
             state["keepout_violated"] = self.monitor.violated(state["tcp"]["pos"])
@@ -182,8 +183,7 @@ class Arm(tabletop.Arm):
         if goal is None:
             self.advance()
             return
-        elapsed = self.data.time - self.started
-        self.setpoint(elapsed)
+        elapsed = self.track(self.setpoint)
         self.advance()
         self.feedback(goal)
         hit = self.collision()
@@ -244,7 +244,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("--scene", default="default", help="default, keepout or universal:<task_id>")
     parser.add_argument("--physics-log", help="private per-step JSONL file")
-    args = parser.parse_args()
+    args = base.perturbation.parse_args(parser)
     try:
         scene = universal.load(args.scene, "xarm7", xarm7_scene.scene)
     except ValueError as exc:
@@ -255,7 +255,7 @@ def main():
             if args.physics_log else nullcontext()
         )
         with stream as log:
-            base.serve(scene, log, Arm, Driver, HELLO)
+            base.serve(scene, log, Arm, Driver, HELLO, perturb=args.perturb, seed=args.seed)
     except OSError as exc:
         sys.exit(str(exc))
 

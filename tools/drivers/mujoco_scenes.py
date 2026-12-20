@@ -6,6 +6,11 @@ import re
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
+if __package__:
+    from . import perturb
+else:
+    import perturb
+
 
 COLORS = {
     "red": ".9 .15 .1 1",
@@ -460,4 +465,5 @@ def mjcf(base, s):
             mass=".3",
             rgba=".95 .75 .1 1",
         )
+    perturb.add_welds(root, s)
     return ET.tostring(root, encoding="unicode")

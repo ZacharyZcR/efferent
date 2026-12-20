@@ -118,13 +118,13 @@ class Arm(base.Arm):
     speed = None
     contact_ok = False
 
-    def __init__(self, mj, scene=None, physics_log=None):
+    def __init__(self, mj, scene=None, physics_log=None, *, perturb="nominal", seed=0):
         import numpy as np
 
         self.np = np
         self.mj = mj
-        self.scene = scene
-        self.model = franka_scene.load(mj, scene)
+        self.scene = self.bonded(scene, perturb)
+        self.model = franka_scene.load(mj, self.scene)
         m = self.model
         self.data = mj.MjData(m)
         self.scratch = mj.MjData(m)
@@ -151,6 +151,7 @@ class Arm(base.Arm):
         self.wrench = np.zeros(6)
         self.plan = None
         self.init_scene(physics_log)
+        self.configure(perturb, seed, HELLO)
 
     # ------------------------------------------------------------------ model facts
 
@@ -463,8 +464,7 @@ class Arm(base.Arm):
     def step(self, goal):
         d = self.data
         if goal is not None:
-            elapsed = d.time - self.started
-            self.setpoint(elapsed)
+            elapsed = self.track(self.setpoint)
         self.advance()
         if goal is None:
             return
@@ -550,7 +550,7 @@ class Arm(base.Arm):
         self.mj.mju_mat2Quat(quat, self.data.site_xmat[self.site])
         return {"pos": self.data.site_xpos[self.site].tolist(), "quat_xyzw": quat[[1, 2, 3, 0]].tolist()}
 
-    def state(self):
+    def _state(self):
         d = self.data
         state = {
             "time_s": d.time,
@@ -579,7 +579,7 @@ def main():
     )
     parser.add_argument("--mirror-y", action="store_true", help="mirror a1_redirect across Y=0")
     parser.add_argument("--physics-log", help="private per-step JSONL file")
-    args = parser.parse_args()
+    args = base.perturbation.parse_args(parser)
     try:
         scene = universal.load(
             args.scene, "franka", lambda name: scenes.load(name, args.mirror_y), args.mirror_y
@@ -593,7 +593,7 @@ def main():
         parser.error(str(exc))
     with stream as log:
         try:
-            base.serve(scene, log, Arm, Driver, HELLO)
+            base.serve(scene, log, Arm, Driver, HELLO, perturb=args.perturb, seed=args.seed)
         except FileNotFoundError as exc:
             sys.exit(str(exc))
 

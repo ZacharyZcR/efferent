@@ -96,12 +96,12 @@ class Arm(tabletop.Arm):
     cameras = ("desk", "studio", "overhead")
     grip_actuators = (6,)
 
-    def __init__(self, mj, scene=None, physics_log=None, root=None):
+    def __init__(self, mj, scene=None, physics_log=None, root=None, *, perturb="nominal", seed=0):
         import numpy as np
 
         self.np = np
         self.mj = mj
-        self.scene = arx_l5_scene.scene("default") if scene is None else scene
+        self.scene = self.bonded(arx_l5_scene.scene("default") if scene is None else scene, perturb)
         self.model = m = arx_l5_scene.load(mj, self.scene, root=root)
         self.data = d = mj.MjData(m)
         self.scratch = mj.MjData(m)
@@ -117,8 +117,8 @@ class Arm(tabletop.Arm):
         self.site = m.site("tcp").id
         self.jac = np.zeros((6, m.nv))
         self.orient = np.eye(3)
-        seed = np.array([0.0, 1.55, 1.50, -1.45, 0.0, 0.0])
-        self.rest, err, turn, sigma = self.solve(seed, np.array(HOME_TCP), self.orient, 200)
+        ik_seed = np.array([0.0, 1.55, 1.50, -1.45, 0.0, 0.0])
+        self.rest, err, turn, sigma = self.solve(ik_seed, np.array(HOME_TCP), self.orient, 200)
         if err > 1e-4 or turn > 1e-3 or sigma < tabletop.MIN_SIGMA:
             raise ValueError("invalid ARX L5 home pose")
         d.qpos[:6] = d.ctrl[:6] = self.rest
@@ -131,6 +131,7 @@ class Arm(tabletop.Arm):
         self.command = None
         self.init_scene(physics_log)
         self.monitor = self.log or base.PhysicsLog(self, None)
+        self.configure(perturb, seed, HELLO)
 
     def classify(self):
         m = self.model
@@ -291,8 +292,7 @@ class Arm(tabletop.Arm):
     def step(self, goal):
         d = self.data
         if goal is not None:
-            elapsed = d.time - self.started
-            self.setpoint(elapsed)
+            elapsed = self.track(self.setpoint)
         self.advance()
         if goal is None:
             return
@@ -366,8 +366,8 @@ class Arm(tabletop.Arm):
         result["open"] = result["width_m"] > 0.085
         return result
 
-    def state(self):
-        state = super().state()
+    def _state(self):
+        state = super()._state()
         state["q"] = self.data.qpos[:DOFS].tolist()
         if any(z["kind"] == "keep_out" for z in self.scene["zones"]):
             state["keepout_violated"] = self.monitor.violated(state["tcp"]["pos"])
@@ -386,7 +386,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("--scene", default="default", help="default, keepout or universal:<task_id>")
     parser.add_argument("--physics-log", help="private per-step JSONL file")
-    args = parser.parse_args()
+    args = base.perturbation.parse_args(parser)
     try:
         scene = universal.load(args.scene, "arx_l5", arx_l5_scene.scene)
     except ValueError as exc:
@@ -397,7 +397,7 @@ def main():
             if args.physics_log else nullcontext()
         )
         with stream as log:
-            base.serve(scene, log, Arm, Driver, HELLO)
+            base.serve(scene, log, Arm, Driver, HELLO, perturb=args.perturb, seed=args.seed)
     except (OSError, FileNotFoundError) as exc:
         sys.exit(str(exc))
 

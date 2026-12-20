@@ -71,13 +71,13 @@ time = franka.time  # shared with franka.Arm.hold() so live tests can patch kd.t
 class Arm(franka.Arm):
     """The Franka arm's planner, reflexes and controlled stop on the Kinova model."""
 
-    def __init__(self, mj, scene=None, physics_log=None):
+    def __init__(self, mj, scene=None, physics_log=None, *, perturb="nominal", seed=0):
         import numpy as np
 
         self.np = np
         self.mj = mj
-        self.scene = scene
-        self.model = kinova_scene.load(mj, scene)
+        self.scene = self.bonded(scene, perturb)
+        self.model = kinova_scene.load(mj, self.scene)
         m = self.model
         self.data = mj.MjData(m)
         self.scratch = mj.MjData(m)
@@ -106,6 +106,7 @@ class Arm(franka.Arm):
         self.plan = None
         self.resting = set()
         self.init_scene(physics_log)
+        self.configure(perturb, seed, HELLO)
 
     def classify(self):
         m = self.model
@@ -157,8 +158,7 @@ class Arm(franka.Arm):
         that `recover` may clear once the arm holds."""
         d = self.data
         if goal is not None:
-            elapsed = d.time - self.started
-            self.setpoint(elapsed)
+            elapsed = self.track(self.setpoint)
         self.advance()
         if goal is None:
             return
@@ -212,7 +212,7 @@ def main():
         help="default, keepout, a tabletop scene name, universal:<task_id> or a .json path",
     )
     parser.add_argument("--physics-log", help="private per-step JSONL file")
-    args = parser.parse_args()
+    args = base.perturbation.parse_args(parser)
     try:
         scene = universal.load(args.scene, "kinova", kinova_scene.load_scene)
         stream = (
@@ -224,7 +224,7 @@ def main():
         parser.error(str(exc))
     with stream as log:
         try:
-            base.serve(scene, log, Arm, Driver, HELLO)
+            base.serve(scene, log, Arm, Driver, HELLO, perturb=args.perturb, seed=args.seed)
         except FileNotFoundError as exc:
             sys.exit(str(exc))
 

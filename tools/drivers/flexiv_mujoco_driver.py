@@ -56,13 +56,13 @@ INITIAL_Q = [0.0, -0.69813, 0.0, 1.570796, 0.0, 0.69813, 0.0]
 class Arm(tabletop.Arm):
     """The Franka tabletop arm with the Rizon 4 model, limits and reflex thresholds."""
 
-    def __init__(self, mj, scene=None, physics_log=None):
+    def __init__(self, mj, scene=None, physics_log=None, *, perturb="nominal", seed=0):
         import numpy as np
 
         self.np = np
         self.mj = mj
-        self.scene = scene
-        self.model = flexiv_scene.load(mj, scene)
+        self.scene = self.bonded(scene, perturb)
+        self.model = flexiv_scene.load(mj, self.scene)
         m = self.model
         self.data = mj.MjData(m)
         self.scratch = mj.MjData(m)
@@ -89,6 +89,7 @@ class Arm(tabletop.Arm):
         self.wrench = np.zeros(6)
         self.plan = None
         self.init_scene(physics_log)
+        self.configure(perturb, seed, HELLO)
 
     def classify(self):
         m = self.model
@@ -128,8 +129,7 @@ class Arm(tabletop.Arm):
         if goal is None:
             self.advance()
             return
-        elapsed = d.time - self.started
-        self.setpoint(elapsed)
+        elapsed = self.track(self.setpoint)
         self.advance()
         self.feedback(goal)
         over = self.np.abs(d.actuator_force[:7]) > TAU_MAX
@@ -168,7 +168,7 @@ def main():
     )
     parser.add_argument("--mirror-y", action="store_true", help="mirror a1_redirect across Y=0")
     parser.add_argument("--physics-log", help="private per-step JSONL file")
-    args = parser.parse_args()
+    args = base.perturbation.parse_args(parser)
     try:
         scene = universal.load(
             args.scene, "flexiv", lambda name: flexiv_scene.load_scene(name, args.mirror_y),
@@ -183,7 +183,7 @@ def main():
         parser.error(str(exc))
     with stream as log:
         try:
-            base.serve(scene, log, Arm, Driver, HELLO)
+            base.serve(scene, log, Arm, Driver, HELLO, perturb=args.perturb, seed=args.seed)
         except FileNotFoundError as exc:
             sys.exit(str(exc))
 

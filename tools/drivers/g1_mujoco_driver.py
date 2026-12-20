@@ -288,6 +288,8 @@ class G1PhysicsLog:
             "keepout_violated": self.violated([left_tcp["pos"], right_tcp["pos"]]),
             "release_events": self.releases(held_ids, objects),
         }
+        if self.robot.effects:
+            self.robot.effects.annotate(record)
         self.stream.write(json.dumps(record, allow_nan=False, separators=(",", ":")) + "\n")
 
 
@@ -308,7 +310,7 @@ def slip(robot):
     return Slip(robot, robot.scene["slip"]) if "slip" in robot.scene else None
 
 
-class G1Robot:
+class G1Robot(base.perturbation.Simulation):
     """29-DOF Unitree G1 tabletop simulation with bimanual DLS IK and full-arm safety."""
 
     cameras = ("desk", "studio", "overhead")
@@ -316,12 +318,12 @@ class G1Robot:
     speed = None
     contact_ok = False
 
-    def __init__(self, mj, scene=None, physics_log=None):
+    def __init__(self, mj, scene=None, physics_log=None, *, perturb="nominal", seed=0):
         import numpy as np
 
         self.np = np
         self.mj = mj
-        self.scene = g1_scene.load_scene("default") if scene is None else scene
+        self.scene = self.bonded(g1_scene.load_scene("default") if scene is None else scene, perturb)
         self.model = g1_scene.load(mj, self.scene)
         m = self.model
         self.data = mj.MjData(m)
@@ -359,7 +361,7 @@ class G1Robot:
                 int(m.body(f"{side}_{s}").id)
                 for s in ("elbow_link", "wrist_roll_link", "wrist_pitch_link", "wrist_yaw_link")
             ]
-            seed = np.array([-0.15, 0.22 * sign, 0.0, 0.20, 0.0, 0.0, 0.0])
+            ik_seed = np.array([-0.15, 0.22 * sign, 0.0, 0.20, 0.0, 0.0, 0.0])
             self.arms[side] = {
                 "jids": jids,
                 "qadr": qadr,
@@ -375,8 +377,8 @@ class G1Robot:
                 "bodies": bnames,
                 "finger_bodies": fnames,
                 "wrist_bodies": wrist_bodies,
-                "seed": seed,
-                "rest": seed.copy(),
+                "seed": ik_seed,
+                "rest": ik_seed.copy(),
                 "orient": np.eye(3),
             }
 
@@ -430,6 +432,7 @@ class G1Robot:
         self.active_arm = None
         self.plan = None
         self.log = G1PhysicsLog(self, physics_log) if physics_log is not None else None
+        self.configure(perturb, seed, HELLO)
 
     # ------------------------------------------------------------------ model facts
 
@@ -868,21 +871,22 @@ class G1Robot:
             speeds = self.log.speeds()
         if self.dynamics:
             self.dynamics.before()
-        self.mj.mj_step(self.model, self.data)
+        self.integrate(braking)
         if self.dynamics:
             self.dynamics.after()
         if self.log:
             forces = self.log.contact_forces()
-        if self.log or not braking:
+        if self.log or not braking or self.effects:
             self.mj.mj_forward(self.model, self.data)
         if self.log:
             self.log.write(speeds, forces, braking)
+        if self.effects:
+            self.effects.sample(self)
 
     def step(self, goal):
         d = self.data
         if goal is not None:
-            elapsed = d.time - self.started
-            self._setpoint(elapsed)
+            elapsed = self.track(self._setpoint)
         self.advance()
         if goal is None:
             return
@@ -1024,7 +1028,7 @@ class G1Robot:
             "gripper": self.measure_grip(side),
         }
 
-    def state(self):
+    def _state(self):
         d = self.data
         fixtures = []
         for f in self.scene["fixtures"]:
@@ -1212,18 +1216,20 @@ class Driver:
                 if self.fault and self.fault[0] == "fatal":
                     return self._fault_reply()
             return self._public_goal(goal)
+        if op == "observe" and req.get("what") == "camera_info":
+            return base.camera_info(self.arm, self.cameras, req.get("args"))
         if op == "observe" and req.get("what") == "state" and req.get("args") == {}:
             return {"data": self.arm.state()}
         return {"error": "unsupported request"}
 
 
-def serve(scene, log, deadman_ms=HELLO["deadman_ms"]):
+def serve(scene, log, deadman_ms=HELLO["deadman_ms"], *, perturb="nominal", seed=0):
     if sys.platform.startswith("linux") and "MUJOCO_GL" not in os.environ:
         os.environ["MUJOCO_GL"] = "osmesa" if ctypes.util.find_library("OSMesa") else "egl"
     import mujoco
 
     hello = dict(HELLO, deadman_ms=deadman_ms)
-    robot = G1Robot(mujoco, scene, log)
+    robot = G1Robot(mujoco, scene, log, perturb=perturb, seed=seed)
     with mujoco.Renderer(robot.model, height=480, width=640) as robot.renderer:
         robot.renderer.update_scene(robot.data, camera="desk")
         robot.camera()  # Initialize GL before the first heartbeat deadline.
@@ -1231,7 +1237,7 @@ def serve(scene, log, deadman_ms=HELLO["deadman_ms"]):
         worker = threading.Thread(target=driver.run, daemon=True)
         worker.start()
         try:
-            print(json.dumps(hello), flush=True)
+            print(json.dumps(base.perturbation.hello(hello, robot)), flush=True)
             for line in sys.stdin.buffer:
                 print(json.dumps(base.reply(driver, line), allow_nan=False), flush=True)
         finally:
@@ -1254,7 +1260,7 @@ def main():
         help="deadman timeout in milliseconds (100..10000)",
     )
     parser.add_argument("--physics-log", help="private per-step JSONL file")
-    args = parser.parse_args()
+    args = base.perturbation.parse_args(parser)
     if not 100 <= args.deadman_ms <= 10000:
         parser.error("--deadman-ms must be in 100..10000")
     try:
@@ -1268,7 +1274,7 @@ def main():
         parser.error(str(exc))
     with stream as log:
         try:
-            serve(scene, log, deadman_ms=args.deadman_ms)
+            serve(scene, log, deadman_ms=args.deadman_ms, perturb=args.perturb, seed=args.seed)
         except FileNotFoundError as exc:
             sys.exit(str(exc))
 

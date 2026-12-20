@@ -81,13 +81,13 @@ class Arm(tabletop.Arm):
     cameras = ("desk", "studio")
     grip_actuators = (6,)
 
-    def __init__(self, mj, scene=None, physics_log=None):
+    def __init__(self, mj, scene=None, physics_log=None, *, perturb="nominal", seed=0):
         import numpy as np
 
         self.np = np
         self.mj = mj
-        self.scene = scene
-        self.model = m = piper_scene.load(mj, scene)
+        self.scene = self.bonded(scene, perturb)
+        self.model = m = piper_scene.load(mj, self.scene)
         self.data = d = mj.MjData(m)
         self.scratch = mj.MjData(m)
         self.dt = m.opt.timestep
@@ -102,8 +102,8 @@ class Arm(tabletop.Arm):
         self.site = m.site("tcp").id
         self.jac = np.zeros((6, m.nv))
         self.orient = np.eye(3)
-        seed = np.array([0.0, 1.55, -1.05, 0.0, 0.90, 1.57])
-        self.rest, err, turn, sigma = self.solve(seed, np.array(HOME_TCP), self.orient, iters=200)
+        ik_seed = np.array([0.0, 1.55, -1.05, 0.0, 0.90, 1.57])
+        self.rest, err, turn, sigma = self.solve(ik_seed, np.array(HOME_TCP), self.orient, iters=200)
         if err > 1e-4 or turn > 1e-3 or sigma < tabletop.MIN_SIGMA:
             raise ValueError("invalid PiPER home pose")
         d.qpos[:N_ARM] = d.ctrl[:N_ARM] = self.rest
@@ -120,6 +120,7 @@ class Arm(tabletop.Arm):
         self.init_scene(physics_log)
         if scene:
             self.monitor = self.log or base.PhysicsLog(self, None)
+        self.configure(perturb, seed, HELLO)
 
     def classify(self):
         m = self.model
@@ -269,8 +270,7 @@ class Arm(tabletop.Arm):
     def step(self, goal):
         d = self.data
         if goal is not None:
-            elapsed = d.time - self.started
-            self.setpoint(elapsed)
+            elapsed = self.track(self.setpoint)
         self.advance()
         if goal is None:
             return
@@ -348,8 +348,8 @@ class Arm(tabletop.Arm):
         result["open"] = result["width_m"] > 0.068
         return result
 
-    def state(self):
-        state = super().state()
+    def _state(self):
+        state = super()._state()
         state["q"] = self.data.qpos[:DOFS].tolist()
         if self.scene:
             state["keepout_violated"] = self.monitor.violated(state["tcp"]["pos"])
@@ -375,7 +375,7 @@ def main():
     )
     parser.add_argument("--mirror-y", action="store_true", help="mirror a1_redirect across Y=0")
     parser.add_argument("--physics-log", help="private per-step JSONL file")
-    args = parser.parse_args()
+    args = base.perturbation.parse_args(parser)
     try:
         scene = universal.load(
             args.scene, "piper", lambda name: piper_scene.load_scene(name, args.mirror_y),
@@ -390,7 +390,7 @@ def main():
         parser.error(str(exc))
     with stream as log:
         try:
-            base.serve(scene, log, Arm, Driver, HELLO)
+            base.serve(scene, log, Arm, Driver, HELLO, perturb=args.perturb, seed=args.seed)
         except FileNotFoundError as exc:
             sys.exit(str(exc))
 

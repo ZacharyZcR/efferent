@@ -109,12 +109,12 @@ class AlohaRobot(bimanual.G1Robot):
 
     cameras = ("desk", "studio", *aloha_scene.HARDWARE_CAMERAS)
 
-    def __init__(self, mj, scene=None, physics_log=None):
+    def __init__(self, mj, scene=None, physics_log=None, *, perturb="nominal", seed=0):
         import numpy as np
 
         self.np = np
         self.mj = mj
-        self.scene = aloha_scene.load_scene("default") if scene is None else scene
+        self.scene = self.bonded(aloha_scene.load_scene("default") if scene is None else scene, perturb)
         self.model = m = aloha_scene.load(mj, self.scene)
         self.data = d = mj.MjData(m)
         self.scratch = mj.MjData(m)
@@ -167,11 +167,11 @@ class AlohaRobot(bimanual.G1Robot):
         self.robot_qadr = self.all_arm_qadr + self.arms["left"]["fqadr"] + self.arms["right"]["fqadr"]
         self.robot_dadr = self.all_arm_dadr + self.arms["left"]["fdadr"] + self.arms["right"]["fdadr"]
 
-        seed = np.array([0.0, -0.5, 0.8, 0.0, 1.2, 0.0])
+        ik_seed = np.array([0.0, -0.5, 0.8, 0.0, 1.2, 0.0])
         for side in ARMS:
             arm = self.arms[side]
             arm["rest"], err, turn, sigma = self.solve(
-                side, seed, np.array(HOME_TCP[side]), arm["orient"], iters=200
+                side, ik_seed, np.array(HOME_TCP[side]), arm["orient"], iters=200
             )
             if err > 1e-4 or turn > 1e-3 or sigma < bimanual.MIN_SIGMA:
                 raise ValueError(f"invalid ALOHA {side} home pose")
@@ -193,6 +193,7 @@ class AlohaRobot(bimanual.G1Robot):
         self.active_arm = None
         self.plan = None
         self.log = bimanual.G1PhysicsLog(self, physics_log) if physics_log is not None else None
+        self.configure(perturb, seed, HELLO)
 
     def _classify_geoms(self):
         m = self.model
@@ -332,8 +333,7 @@ class AlohaRobot(bimanual.G1Robot):
         if goal is None:
             self.advance()
             return
-        elapsed = d.time - self.started
-        self._setpoint(elapsed)
+        elapsed = self.track(self._setpoint)
         self.advance()
         self.feedback(goal)
         hit = self.collision()
@@ -406,7 +406,7 @@ def main():
         help=f"{', '.join(aloha_scene.SCENES)} or universal:<task_id>",
     )
     parser.add_argument("--physics-log", help="private per-step JSONL file")
-    args = parser.parse_args()
+    args = base.perturbation.parse_args(parser)
     try:
         scene = universal.load(args.scene, "aloha", aloha_scene.load_scene)
     except ValueError as exc:
@@ -418,7 +418,7 @@ def main():
             else nullcontext()
         )
         with stream as log:
-            base.serve(scene, log, AlohaRobot, Driver, HELLO)
+            base.serve(scene, log, AlohaRobot, Driver, HELLO, perturb=args.perturb, seed=args.seed)
     except OSError as exc:  # includes missing or modified Menagerie assets
         sys.exit(str(exc))
 
