@@ -4,6 +4,32 @@ use crate::{driver::Driver, session::base64};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+// Keep diagnostics intact. Only TCP and calibration carry public positions.
+pub(super) fn redact(payload: &mut Value) {
+    fn visit(v: &mut Value, public_pose: bool) {
+        match v {
+            Value::Array(items) => items.iter_mut().for_each(|item| visit(item, false)),
+            Value::Object(fields) => fields.retain(|key, value| {
+                match key.as_str() {
+                    "holding_id" | "object" | "objects" | "object_id" | "object_pose"
+                    | "object_pos" | "held_object" | "size_m" | "fragile" | "color" => {
+                        return false;
+                    }
+                    "pose" | "pos" | "quat_xyzw" if !public_pose => return false,
+                    _ => {}
+                }
+                visit(
+                    value,
+                    matches!(key.as_str(), "tcp" | "extrinsics" | "pose_base"),
+                );
+                true
+            }),
+            _ => {}
+        }
+    }
+    visit(payload, false);
+}
+
 fn numbers(v: &Value) -> bool {
     v.as_array()
         .is_some_and(|xs| xs.iter().all(Value::is_number))
@@ -114,23 +140,29 @@ fn calibration(v: Value) -> Option<Calibration> {
 
 pub(super) async fn look<D: Driver>(driver: &D, camera: &str, images: &mut Vec<Value>) -> String {
     let args = json!({"camera":camera});
-    let Ok(jpeg) = driver
+    let jpeg = match driver
         .observe("image", args.clone())
         .await
         .and_then(|o| o.into_bytes())
-    else {
-        return "image unavailable".into();
+    {
+        Ok(jpeg) => jpeg,
+        Err(e) => return e.to_string(),
     };
     if !jpeg.starts_with(&[0xff, 0xd8]) || !jpeg.ends_with(&[0xff, 0xd9]) {
         return "invalid JPEG".into();
     }
     let url = format!("data:image/jpeg;base64,{}", base64(&jpeg));
     images.push(json!({"type":"image_url","image_url":{"url":url}}));
-    let info = driver
+    let mut data = match driver
         .observe("camera_info", args)
         .await
         .and_then(|o| o.into_json())
-        .ok()
+    {
+        Ok(data) => data,
+        Err(e) => return format!("{camera}: camera_info unavailable: {e}"),
+    };
+    redact(&mut data);
+    let info = Some(data)
         .filter(|v| v.get("camera").is_none_or(|c| c == camera))
         .and_then(calibration)
         .filter(|c| c.intrinsics.fx > 0. && c.intrinsics.fy > 0.);

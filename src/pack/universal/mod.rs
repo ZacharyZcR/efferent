@@ -70,19 +70,22 @@ impl Workspace {
             at(z, 0.54),
         ]
     }
-    fn check(self, arm: &str, p: Pos) -> Result<(), Error> {
+}
+
+impl Universal {
+    fn check(&self, arm: &str, p: Pos) -> Result<(), Error> {
         if p.into_iter()
-            .zip(self.limits(arm))
+            .zip(self.workspace.limits(arm))
             .all(|(v, [a, b])| (a..=b).contains(&v))
         {
             Ok(())
+        } else if self.vision {
+            Err(Error::new(format!("{arm} outside workspace").trim_start()))
         } else {
             Err(Error::new(format!("{arm} outside workspace: {p:?}")))
         }
     }
-}
 
-impl Universal {
     pub fn require_simulator(simulated: bool) -> Result<(), String> {
         simulated.then_some(()).ok_or_else(|| {
             "--pack universal requires --robot ext with capabilities.simulated=true".into()
@@ -207,8 +210,10 @@ impl Pack for Universal {
             Err(Error::new("universal needs move_ee, grip and state"))
         }
     }
-    fn private_feedback(&self) -> bool {
-        self.vision
+    fn redact_for_model(&self, payload: &mut Value) {
+        if self.vision {
+            vision::redact(payload);
+        }
     }
     fn expects_holding(&self, kind: &str, phase: &str) -> bool {
         matches!(
@@ -381,13 +386,7 @@ impl Pack for Universal {
         } else {
             serde_json::from_value(json!({"name":name,"args":args}))
         }
-        .map_err(|e| {
-            if self.vision {
-                "invalid motion or arguments".into()
-            } else {
-                e.to_string()
-            }
-        })?;
+        .map_err(|e| e.to_string())?;
         match motion {
             Motion::Strike { .. } | Motion::Sweep { .. } | Motion::Smash { .. } if !self.impact => {
                 return Err("impact unavailable".into());
@@ -417,14 +416,7 @@ impl Pack for Universal {
         )
     }
     async fn plan<D: Driver>(&self, driver: &D, call: Call) -> Result<Plan, Error> {
-        let s = self.sensors(driver).await?;
-        self.build(&s, call).map_err(|e| {
-            if self.vision {
-                Error::new("invalid motion, workspace or gripper state")
-            } else {
-                e
-            }
-        })
+        self.build(&self.sensors(driver).await?, call)
     }
 }
 
@@ -468,13 +460,12 @@ fn at_z([x, y, _]: Pos, z: f64) -> Pos {
 
 impl Universal {
     async fn sensors<D: Driver>(&self, driver: &D) -> Result<Value, Error> {
-        let s = state(driver).await;
+        let mut s = state(driver).await?;
         if self.vision {
-            s.map(|v| vision::scene(&v, self.workspace))
-                .map_err(|_| Error::new("state unavailable"))
-        } else {
-            s
+            vision::redact(&mut s);
+            s = vision::scene(&s, self.workspace);
         }
+        Ok(s)
     }
     fn build(&self, s: &Value, call: Call) -> Result<Plan, Error> {
         use Motion::*;
@@ -556,13 +547,13 @@ impl Universal {
                 let p = std::array::from_fn(|i| center[i] + offset[i]);
                 // A resting object's centre can sit below the lowest TCP height.
                 // Require its XY in this arm's reach and validate the actual grasp point.
-                w.check(arm, at_z(center, p[2]))?;
+                self.check(arm, at_z(center, p[2]))?;
                 info["object"] = json!(object_id);
                 ("pick", grasp(p, yaw))
             }
             PickAt(PickTarget { pos: p, yaw }) if !held => ("pick_at", grasp(p, yaw)),
             Carry { pos: p } | Place { pos: p, .. } if held => {
-                w.check(arm, p)?;
+                self.check(arm, p)?;
                 let mut target = p;
                 if !self.vision
                     && let Some(id) = g["holding_id"].as_str()
@@ -594,7 +585,7 @@ impl Universal {
                 contact("smash", at_z(p, p[2] + (w.z[1] - w.z[0]) * 0.35), p, speed)?
             }
             Strike { pos: p, dir, speed } => {
-                w.check(arm, p)?;
+                self.check(arm, p)?;
                 let n = dir[0].hypot(dir[1]).hypot(dir[2]);
                 if n == 0. || !n.is_finite() {
                     return Err(Error::new("invalid direction"));
@@ -661,11 +652,11 @@ impl Universal {
                 && (to[0] - prev[0]).abs() < 1e-6
                 && (to[1] - prev[1]).abs() < 1e-6
             {
-                w.check(a, at_z(prev, w.z[1]))?;
+                self.check(a, at_z(prev, w.z[1]))?;
             } else {
-                w.check(a, prev)?;
+                self.check(a, prev)?;
             }
-            w.check(a, to)?;
+            self.check(a, to)?;
             for zone in s["zones"]
                 .as_array()
                 .into_iter()

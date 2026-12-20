@@ -45,8 +45,11 @@ The task instructions retain their target names. `scene()` provides workspace
 limits, calibrated zones (`id`, `kind`, `lo`, `hi`), time, keep-out state, TCP,
 joint positions and velocities, and gripper sensors. Each gripper reports
 `holding_id: null`. Fixture fields are limited to `id`, `kind`, `axis`, `q`
-and `speed_mps`. The model receives no object list or raw driver diagnostics.
-The same filtered state feeds motion planning.
+and `speed_mps`. The same filtered state feeds motion planning.
+The runtime removes object data from structured observations, stop reports and
+motion results. It preserves the reasons for refusals, failures and faults so the
+model can report them accurately. Drivers must keep object IDs and poses out of
+diagnostic text.
 
 Use `pick_at(pos, yaw?)` for a grasp in world metres with optional yaw in radians.
 For two arms also specify `arm`. Both `carry` and `place` target the supplied TCP

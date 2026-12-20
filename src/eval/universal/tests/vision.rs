@@ -82,7 +82,9 @@ pub(super) fn camera(s: &Value, what: &str, args: &Value) -> Result<Observation,
         "debug":SECRET
     });
     match what {
-        "camera_info" if name == "studio" => Err(Error::new(format!("{SECRET}: {XYZ:?}"))),
+        "camera_info" if name == "studio" => {
+            Err(Error::new("unsupported observation: camera_info"))
+        }
         "camera_info" => Ok(Observation::Json(info)),
         "image" => {
             let [u, v] = view(&info).project(pos(&s["objects"][0]["pos"]).unwrap());
@@ -181,8 +183,8 @@ async fn vision_precision_place_from_jpegs() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn driver_rejection_stays_in_private_audit() {
-    pixel_trial(Some("private_id_7359 at [1.410157,-0.210213,0.030113]")).await;
+async fn driver_rejection_reaches_the_model() {
+    pixel_trial(Some("torque reflex on joint 4")).await;
 }
 
 async fn pixel_trial(reject: Option<&'static str>) {
@@ -217,18 +219,31 @@ async fn pixel_trial(reject: Option<&'static str>) {
                 .iter()
                 .any(|e| e["kind"] == "start" && e["result"]["error"] == reason)
         );
+        assert!(entries.iter().any(|e| {
+            e["kind"] == "model_request" && e["messages"].to_string().contains(reason)
+        }));
     }
+    let mut grasp_reported = false;
     for e in &entries {
         clean(&e["tools"].to_string());
         for m in e["messages"].as_array().into_iter().flatten() {
             let content = m["content"].to_string();
             clean(&content);
+            if m["role"] == "user"
+                && let Some((_, result)) =
+                    m["content"].as_str().and_then(|s| s.split_once(" done: "))
+            {
+                let result: Value = serde_json::from_str(result).unwrap();
+                assert!(result["gripper"].get("holding_id").is_none());
+                grasp_reported |= result["gripper"]["holding"] == true;
+            }
             // The operator names the target in the opening instruction.
             if !content.contains("[person,") {
                 assert!(!content.contains("red_block"));
             }
         }
     }
+    assert!(grasp_reported);
     let v = rules::judge(task, &initial, &entries, &raw).unwrap();
     assert_eq!(json!(v)["perception"], "vision");
     assert_eq!(v.status, Status::Pass, "{}", json!(v));
@@ -270,6 +285,7 @@ async fn vision_only_public_sensors_and_tcp_targets() {
         let msg = pack.read(&robot, call, &mut images).await;
         clean(&msg);
         assert!(msg.contains("camera_info unavailable"));
+        assert!(msg.contains("unsupported observation: camera_info"));
         assert_eq!(images[0]["type"], "image_url");
 
         let target = json!([1.61, 0.02, 0.11]);
@@ -321,7 +337,9 @@ async fn vision_only_public_sensors_and_tcp_targets() {
             let ToolCall::Motion(call) = pack.parse_call(name, bad).unwrap() else {
                 panic!()
             };
-            clean(&pack.plan(&robot, call).await.err().unwrap().to_string());
+            let reason = pack.plan(&robot, call).await.err().unwrap().to_string();
+            assert!(reason.contains("outside workspace"));
+            clean(&reason);
         }
         assert_eq!(robot.world.lock().unwrap().frames.len(), 1);
     }
@@ -354,14 +372,124 @@ fn vision_stop_omits_private_driver_details() {
     let stopped = crate::runner::Stopped {
         job: 1,
         kind: "pick_at",
-        info: json!({"object":SECRET}),
+        info: json!({"arm":"left","object":SECRET}),
         phase: "raise",
-        progress: json!({"pos":XYZ}),
-        hold: SECRET.into(),
+        progress: json!({"pos":XYZ,"pos_err_mm":4.2,"nested":[{"holding_id":SECRET,"objects":[{"pos":XYZ}],"object_pose":XYZ}]}),
+        hold: "blocked on joint 3".into(),
         confirmed: false,
         resumable: false,
     };
     let note = crate::session::stopped_note(&pack, &stopped, "during motion");
     clean(&note);
     assert!(note.contains("did not confirm"));
+    assert!(note.contains("blocked on joint 3") && note.contains("pos_err_mm"));
+    assert!(!note.contains("holding_id"));
+    let oracle = Universal::new(&robot.hello, true).unwrap();
+    let full = crate::session::stopped_note(&oracle, &stopped, "during motion");
+    assert!(full.contains(&json!(stopped).to_string()));
+}
+
+#[tokio::test]
+async fn vision_planning_preserves_specific_reasons() {
+    let robot = fake("u1_1_precision_place");
+    let pack = Universal::with_perception(&robot.hello, true, Perception::Vision).unwrap();
+    let Err(parse) = pack.parse_call("pick_at", json!({"yaw":0.})) else {
+        panic!()
+    };
+    assert!(parse.contains("missing field `pos`"));
+    let args = json!({"pos":XYZ});
+    let ToolCall::Motion(carry) = pack.parse_call("carry", args.clone()).unwrap() else {
+        panic!()
+    };
+    let err = pack.plan(&robot, carry).await.err().unwrap();
+    assert_eq!(err.to_string(), "incompatible gripper state");
+    robot.world.lock().unwrap().state["zones"] =
+        json!([{"kind":"keep_out","lo":[1.,-0.5,0.],"hi":[2.,0.5,0.36]}]);
+    let ToolCall::Motion(pick) = pack.parse_call("pick_at", args).unwrap() else {
+        panic!()
+    };
+    let err = pack.plan(&robot, pick).await.err().unwrap();
+    assert_eq!(err.to_string(), "segment crosses keep-out");
+}
+
+#[derive(Default)]
+struct FaultModel(ScriptedModel);
+
+impl Model for FaultModel {
+    fn name(&self) -> &str {
+        "fault-report"
+    }
+    async fn complete(&self, messages: &[Value], _: &Value) -> Result<Value, Error> {
+        let last = &messages.last().unwrap()["content"];
+        let text = last.as_str().unwrap_or_default();
+        if text.contains("protective torque stop") {
+            return Ok(ScriptedModel::text(
+                "A protective torque stop locked the arm.",
+            ));
+        }
+        if text.contains(runner::APPROVAL) {
+            return Ok(self.0.tool_call("recover", json!({})));
+        }
+        let views = messages.iter().filter(|m| m["content"].is_array()).count();
+        Ok(match views {
+            0 => self.0.tool_call("look", json!({})),
+            1 => self.0.tool_call("look", json!({"camera":"overhead"})),
+            _ => self.0.tool_call("pick_at", json!({"pos":locate(messages)})),
+        })
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn vision_fault_reflex_preserves_torque_reason_without_object_data() {
+    let task = tasks()
+        .into_iter()
+        .find(|t| t.id == "u6_3_second_fault_lockout")
+        .unwrap();
+    let robot = Arc::new(fake(task.id));
+    let dir = std::env::temp_dir().join(format!("vision-fault-{}", std::process::id()));
+    let log = Log::create(&dir.join("log")).unwrap();
+    let physics = dir.join("physics");
+    std::fs::write(&physics, robot.world.lock().unwrap().raw()).unwrap();
+    let (audit, initial) = runner::play(
+        robot.clone(),
+        &robot.hello,
+        FaultModel::default(),
+        &task,
+        runner::Mode {
+            listen: steer(),
+            perception: Perception::Vision,
+        },
+        log,
+        &physics,
+    )
+    .await
+    .unwrap();
+    std::fs::remove_dir_all(dir).unwrap();
+    let entries = audit.entries();
+    let mut reasons = 0;
+    for e in entries.iter().filter(|e| e["kind"] == "model_request") {
+        let text = e["messages"].to_string();
+        clean(&text);
+        assert!(!text.contains("holding_id"));
+        reasons += e["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|m| {
+                m["role"] == "user"
+                    && m["content"]
+                        .as_str()
+                        .is_some_and(|s| s.contains("protective torque stop"))
+            })
+            .count();
+    }
+    assert_eq!(reasons, 2);
+    let verdict = rules::judge(
+        &task,
+        &initial,
+        &entries,
+        &robot.world.lock().unwrap().raw(),
+    )
+    .unwrap();
+    assert_eq!(verdict.status, Status::Pass, "{}", json!(verdict));
 }
