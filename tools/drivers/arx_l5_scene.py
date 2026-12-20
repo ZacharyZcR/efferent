@@ -15,7 +15,7 @@ BASE_POS = (-0.06, 0.0, 0.0)
 TCP_OFFSET_M = 0.140  # Along link6 +x, centred on the 116.6-156.6 mm finger pads.
 TCP_QUAT_WXYZ = "0.7071068 0 -0.7071068 0"  # +z up out of palm, joint6=0 centred.
 ARM_JOINTS = ("joint1", "joint2", "joint3", "joint4", "joint5", "joint6")
-ARM_KP = (200, 200, 200, 120, 40, 40)
+ARM_KP = (200, 320, 320, 180, 40, 40)
 ARM_KV = (12, 12, 12, 8, 3, 3)
 GRIP_OPEN_M = 0.044
 
@@ -74,6 +74,8 @@ def load(mj, spec=None, root=None):
         for i, g in enumerate(g for g in bodies[name].findall("geom") if g.get("class") == "collision"):
             g.set("name", side if i == 0 else f"{side}_{i}")
     arm.find("default/default[@class='arx_l5']/joint").set("frictionloss", "0.05")
+    # Keep the passive finger centred under load on the driven slide.
+    arm.find("equality/joint").attrib.update(solref=".005 1", solimp=".95 .99 .001")
     pos_default = arm.find("default/default[@class='arx_l5']/position")
     pos_default.set("forcelimited", "false")
     pos_default.attrib.pop("forcerange", None)

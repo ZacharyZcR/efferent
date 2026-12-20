@@ -248,6 +248,26 @@ class LiveTest(unittest.TestCase):
             self.assertEqual((len(state["q"]), len(state["qd"])), (8, 8))
             self.assertTrue(state["gripper"]["open"])
 
+    def test_steep_descent_near_base_tracks_through_peak_wrist_speed(self):
+        arm = self.arm()
+        for z in (0.16, 0.0275, 0.16):
+            goal = self.run_goal(arm, "move_ee", {"pos": [0.205, 0.0, z]})
+            self.assertEqual(goal["status"], "succeeded", goal)
+
+    def test_payload_settles_at_extended_reach(self):
+        part = piper_scene.scenes.block("part", 0.30, -0.156, mass=0.12)
+        arm = self.arm(piper_scene.scenes.scene("bench", [part], []))
+        for cmd, args in (
+            ("move_ee", {"pos": [0.30, -0.156, 0.16]}),
+            ("move_ee", {"pos": part["pos"]}),
+            ("grip", {"action": "close"}),
+            ("move_ee", {"pos": [0.30, -0.156, 0.16]}),
+            ("move_ee", {"pos": [0.395, 0.19, 0.16]}),
+        ):
+            goal = self.run_goal(arm, cmd, args)
+            self.assertEqual(goal["status"], "succeeded", goal)
+        self.assertTrue(arm.gripper()["holding"])
+
     def test_cancel_confirms_a_still_arm_and_tcp(self):
         arm = self.arm("default")
         arm.start("move_ee", pd.parse("move_ee", {"pos": [0.22, 0.18, 0.18]}))

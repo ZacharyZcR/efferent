@@ -119,6 +119,8 @@ class LiveTest(unittest.TestCase):
         grip = self.run_goal(arm, "grip", action="close")["result"]
         self.assertTrue(grip["holding"])
         self.assertEqual(grip["holding_id"], "red_block")
+        self.assertLess(arm.data.time - arm.started, arm.duration + 0.1)
+        self.assertLess(abs(arm.data.qpos[6] + arm.data.qpos[7]), 0.001)
         arm.start("move_ee", ([0.24, -0.06, 0.18], None))
         goal = {"status": "executing"}
         for _ in range(250):

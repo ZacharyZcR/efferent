@@ -330,8 +330,7 @@ the workspace, and every commanded waypoint must stay within the arm's bounds.
 
 ## Known limitations
 
-The xArm 7 gripper closes on a four-bar linkage rather than a straight slide. Closing on a glass, the
-fingertips follow an arc and press it down onto the table. The resulting glass-to-table contact
-exceeds the 6 N `other_max_n` limit of `fragile_transfer`, so grasping and lifting a glass on the
-xArm 7 records a hard violation. The evaluation keeps the simulated physics and the 6 N threshold
-unchanged.
+The xArm 7 four-bar linkage moves the pads downward as they close. The
+[gripper settings](xarm7-sim.md#planning-and-stopping) reduce the resulting
+table impulse. The `fragile_transfer` check still applies its 6 N
+`other_max_n` limit throughout grasp, transport and release.

@@ -300,6 +300,22 @@ class LiveAlohaTest(unittest.TestCase):
         self.assertGreater(r.data.body("left_block").xpos[2], 0.05)
         self.assertEqual(r.measure_grip("left")["holding_id"], "left_block")
 
+    def test_short_move_at_measured_tcp_after_loaded_raise(self):
+        block = aloha_scene.scenes.block("part", -0.18, -0.148, 0.0275, height=0.055)
+        r = self.robot(aloha_scene.scenes.scene("bench", [block], []))
+        above = {"arm": "left", "pos": [-0.18, -0.148, 0.18]}
+        self.run_all(r, [
+            ("move_ee", above),
+            ("move_ee", {"arm": "left", "pos": block["pos"]}),
+            ("grip", {"arm": "left", "action": "close"}),
+            ("move_ee", above),
+        ])
+        for _ in range(15):
+            r.step(None)
+        pos = r.tcp("left")["pos"]
+        self.run_all(r, [("move_ee", {"arm": "left", "pos": pos})])
+        self.assertTrue(r.measure_grip("left")["holding"])
+
     def test_deadman_stops_live_motion_and_latches_fatal(self):
         r = self.robot()
         drv = ad.Driver(r, deadman_ms=200)

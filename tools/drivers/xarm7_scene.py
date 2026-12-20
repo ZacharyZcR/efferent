@@ -44,11 +44,14 @@ def load(mj, scene, root=None):
                   pos=".11 0 .035", xyaxes="0 1 0 1 0 .55", fovy="66")
     # Avoid static servo error from dry friction and the gripper return springs.
     arm.find("default/default/joint").set("frictionloss", "0")
-    for kind in ("follower", "spring_link"):
-        arm.find(f".//default[@class='{kind}']/joint").set("armature", "0.005")
+    # Limit the impact as the four-bar pads swing down and inward.
+    for kind in ("driver", "follower", "spring_link"):
+        arm.find(f".//default[@class='{kind}']/joint").set("armature", "0.0005")
+    for kind in ("pad_box1", "pad_box2"):
+        arm.find(f".//default[@class='{kind}']/geom").set("solref", ".010 1")
     arm.find(".//default[@class='spring_link']/joint").set("stiffness", "0")
     arm.find("actuator/general[@name='gripper']").attrib.update(
-        ctrlrange="0 .85", gainprm="100", biasprm="0 -100 -3", forcerange="-2 2"
+        ctrlrange="0 .85", gainprm="100", biasprm="0 -100 -3", forcerange="-1 1"
     )
 
     world = ET.fromstring(bench.WORLD)

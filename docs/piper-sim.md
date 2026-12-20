@@ -64,6 +64,14 @@ texture, and visual dressing; files on disk remain untouched:
   `10 N m` on joints 4–6. All robot links retain Menagerie's `gravcomp="1"`;
   grasped payloads remain uncompensated.
 
+The position servo adds a velocity lead of `kv / kp` seconds. Near the base,
+a steep descent can turn joint 5 at over 1 rad/s. With a 0.1 s lead, the
+command can exceed the tracking margin even while the joint follows the
+planned path. Position gains are 450 N·m/rad on joints 1–3, 270 on joint 4
+and 150 on joints 5–6. Keeping the respective damping gains at 30, 18 and
+10 N·m·s/rad gives a common 0.067 s lead and reduces static deflection under
+load. These gains are simulation tuning, not system-identified on hardware.
+
 ## Built-in scenes and tabletop compatibility
 
 Select a scene with `--scene <name>`:

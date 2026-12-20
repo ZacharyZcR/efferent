@@ -26,12 +26,12 @@ ARM_BODIES = ("link1", "link2", "link3", "link4", "link5", "link6")
 FINGERS = ("link7", "link8")
 GRIP_OPEN_M = 0.035  # half-opening per finger [m] (0..70 mm total stroke)
 ARM_GAINS = {
-    "joint1": (300, 30),
-    "joint2": (300, 30),
-    "joint3": (300, 30),
-    "joint4": (180, 18),
-    "joint5": (100, 10),
-    "joint6": (100, 10),
+    "joint1": (450, 30),
+    "joint2": (450, 30),
+    "joint3": (450, 30),
+    "joint4": (270, 18),
+    "joint5": (150, 10),
+    "joint6": (150, 10),
 }
 
 CAMERAS = {

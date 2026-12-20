@@ -53,6 +53,15 @@ memory only; files on disk remain untouched:
   a `0–88 mm` total jaw opening (`qpos[6] - qpos[7]`). Fingers exclude mutual
   contact so closing on air stops cleanly at width `0`.
 
+Under load the passive slide can trail the driven one, shifting the pinch
+centre and leaving the wrist moving after closure. The finger equality uses
+`solref=".005 1"` and `solimp=".95 .99 .001"` to reduce that deflection.
+Position gains on joints 2, 3 and 4 are 320, 320 and 180 N·m/rad respectively
+to reduce vertical sag under payload. These settings are simulation tuning,
+not system-identified on hardware. The finger servo retains its gains and
+speed. A full 44 mm stroke at 50 mm/s takes 0.88 s before the existing
+0.5 s settling allowance.
+
 ## Built-in scenes
 
 Select a scene with `--scene <name>`:

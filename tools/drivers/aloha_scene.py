@@ -163,6 +163,9 @@ def robot_xml(root):
     for cam in world.findall("camera"):  # teleoperator/collaborator POVs: replaced below
         world.remove(cam)
 
+    # Shorten the dry-friction response after small reversals under load.
+    for kind in ("shoulder", "elbow"):
+        tree.find(f".//default[@class='{kind}']/joint").set("solreffriction", ".012 1")
     bodies = {b.get("name"): b for b in tree.iter("body")}
     for side in ARMS:
         for name in (*link_names(side), *finger_names(side)):

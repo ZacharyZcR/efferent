@@ -151,6 +151,28 @@ class LiveTest(unittest.TestCase):
         self.assertGreater(arm.state()["box"]["pos"][2], 0.06)
         self.assertTrue(self.run_goal(arm, "grip", action="open")["result"]["open"])
 
+    def test_linkage_closes_without_driving_load_into_table(self):
+        part = dict(id="part", shape="cylinder", color="blue", pos=[0.30, -0.18, 0.04],
+                    size_m=[0.05, 0.05, 0.08], mass_kg=0.12, friction=0.9, fragile=False)
+        arm = driver.Arm(self.mj, xarm7_scene.scenes.scene("bench", [part], []))
+        self.run_goal(arm, "move_ee", pos=[0.30, -0.18, 0.20])
+        self.run_goal(arm, "move_ee", pos=[0.30, -0.18, 0.04])
+        arm.start("grip", True)
+        goal = {"status": "executing"}
+        peak = 0.0
+        for _ in range(1000):
+            arm.step(goal)
+            for a, b, force in arm.contacts():
+                if arm.table in (a, b):
+                    peak = max(peak, force)
+            if goal["status"] != "executing":
+                break
+        self.assertEqual(goal["status"], "succeeded", goal)
+        self.assertTrue(goal["result"]["holding"])
+        self.assertLess(peak, 6.0)
+        self.run_goal(arm, "move_ee", pos=[0.30, -0.18, 0.16])
+        self.assertGreater(arm.data.body("part").xpos[2], 0.14)
+
     def test_mid_grip_cancel_and_all_velocity_channels(self):
         arm = driver.Arm(self.mj)
         ctl = driver.Driver(arm)

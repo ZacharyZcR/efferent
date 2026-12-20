@@ -72,9 +72,13 @@ the gripper down.
 
 The scene edits the native `xarm7.xml` in memory. Gravity compensation, zero
 dry friction and zero return spring stiffness reduce static tracking error.
-The follower and inner knuckle armatures match the driver at 0.005 kg·m².
-The tendon servo uses radians with gains 100 and 3 and a ±2 N·m force limit.
-Open and closed targets are 0 and 0.84 rad.
+The pads swing down as the four-bar linkage closes. To reduce the impulse
+transmitted through a resting object to the table, the driver, follower and
+inner knuckle joints use 0.0005 kg·m² of armature each. Both pad classes use
+`solref=".010 1"`. The tendon servo retains gains 100 and 3 and targets
+0 and 0.84 rad. Its ±1 N·m limit bounds sustained squeeze after contact.
+The armature, pad response and tendon limit are simulation tuning, not
+system-identified on hardware.
 
 The shared tabletop planner uses minimum-jerk timing and damped least squares
 IK with a null-space pull toward home. Cartesian targets must fit x 0.08–0.64,

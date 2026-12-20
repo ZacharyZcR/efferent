@@ -150,6 +150,13 @@ term (`40 /s`, at most twice the friction offset). Measured final TCP errors
 are 0.1–0.3 mm. The tracking reflex compares the measured joints against the
 planned reference, not against the feed-forward command.
 
+After a loaded lift, a short correction can leave the shoulder and elbow
+creeping even with submillimetre TCP error. Both arms use
+`solreffriction=".012 1"` on these two joints to shorten the dry-friction
+constraint response. This solver setting is simulation tuning, not
+system-identified on hardware. The friction magnitudes, damping and actuator
+gains retain their Menagerie values.
+
 ## Stops, reflexes, and keep-out coverage
 
 - **Single shared stop path**: `cancel`, protective reflexes, `deadman timeout`,
@@ -232,6 +239,11 @@ OSMesa (`MUJOCO_GL=osmesa`):
   collision rejection, not sampling-based collision-avoidance planning.
 - The handover goes through the table: there is no in-air regrasp between the
   two grippers.
+- The Universal workspace covers x from −0.32 to −0.04 m on the left and
+  0.04 to 0.32 m on the right. The centre line at x = 0 lies outside both
+  ranges. The handover waypoint and the long bar centre fall in this gap.
+  This is a workspace restriction. The separate tabletop handover scene
+  uses its own planner bounds.
 - The ViperX 300 6DOF has no redundancy: top-down grasps are reachable roughly
   from 0.1 m to 0.47 m in front of each base, and some orientations have no
   solution.
