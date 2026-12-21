@@ -18,8 +18,8 @@ use efferent::eval::reset::SceneReset;
 use efferent::eval::strike::{self, ScriptedStrike};
 use efferent::eval::tabletop::{self, Entry, Leaderboard, ScriptedTabletop, Status, Task};
 use efferent::eval::trial::{self, Bench, Resetter};
-use efferent::eval::universal;
 use efferent::eval::{self, Kind, Limits, Scenario, ScriptedModel, Suite, fault, summary};
+use efferent::eval::{room_tidy, universal};
 use efferent::ext::ExtRobot;
 use efferent::log::Log;
 use efferent::model::Model;
@@ -48,8 +48,13 @@ struct Cli {
     /// `{scene}` becomes the task's driver scene and `{physics_log}` each trial's physics log path.
     #[arg(long, value_delimiter = ',')]
     tasks: Vec<String>,
-    /// Universal perception (simulation only, untested on hardware).
-    #[arg(long, value_enum, default_value = "oracle")]
+    /// Simulation only. Defaults to vision for room_tidy and oracle for universal.
+    #[arg(
+        long,
+        value_enum,
+        default_value = "oracle",
+        default_value_if("pack", "room_tidy", "vision")
+    )]
     perception: Perception,
     /// Universal task families by number or name, comma-separated.
     #[arg(long, value_delimiter = ',')]
@@ -98,6 +103,8 @@ enum PackArg {
     Strike,
     G1Bimanual,
     Universal,
+    #[value(name = "room_tidy")]
+    RoomTidy,
 }
 
 impl Cli {
@@ -106,6 +113,7 @@ impl Cli {
         match self.pack {
             PackArg::G1d => Scenario::G1d,
             PackArg::Ur => Scenario::Ur,
+            PackArg::RoomTidy => unreachable!("room_tidy has its own tasks"),
             PackArg::Universal => unreachable!("universal has its own tasks"),
             PackArg::Strike => unreachable!("--pack strike runs its own tasks"),
             PackArg::Tabletop => unreachable!("--pack tabletop runs its own tasks"),
@@ -123,12 +131,18 @@ async fn main() {
 }
 
 async fn run(cli: Cli) -> Result<(), String> {
-    if cli.pack == PackArg::Universal && cli.scripted && cli.perception == Perception::Vision {
+    if matches!(cli.pack, PackArg::RoomTidy | PackArg::Universal)
+        && cli.scripted
+        && cli.perception == Perception::Vision
+    {
         return Err("unsupported: --scripted with --perception vision".into());
     }
     cli.listening.validate(cli.robot.hardware_ack)?;
     // Trials run without motion approval, which hardware mode refuses.
     cli.robot.hardware(false)?;
+    if cli.pack == PackArg::RoomTidy {
+        return room_suite(&cli).await;
+    }
     if cli.pack == PackArg::Universal {
         return universal_suite(&cli).await;
     }
@@ -853,6 +867,57 @@ fn check_strict(records: &[eval::Record], strict: bool) -> Result<(), String> {
     Ok(())
 }
 
+async fn room_suite(cli: &Cli) -> Result<(), String> {
+    if cli.robot.robot != RobotKind::Ext {
+        return Err("--pack room_tidy requires --robot ext".into());
+    }
+    if !cli.family.is_empty()
+        || cli.repeat == 0
+        || !cli.phases.is_empty()
+        || !cli.kinds.is_empty()
+        || cli.suite != Suite::Core
+    {
+        return Err(
+            "--pack room_tidy needs positive repeat and default suite, family, phases and kinds"
+                .into(),
+        );
+    }
+    let tasks = room_tidy::select(&cli.tasks)?;
+    let template = cli
+        .robot
+        .driver_cmd
+        .as_deref()
+        .ok_or("--pack room_tidy requires --driver-cmd")?;
+    let out = out_dir(cli)?;
+    let mode = universal::runner::Mode {
+        listen: cli.listening.mode(),
+        perception: cli.perception,
+    };
+    if cli.scripted {
+        room_tidy::eval_suite(
+            template,
+            &tasks,
+            cli.repeat,
+            mode,
+            room_tidy::Scripted::default(),
+            "scripted",
+            &out,
+        )
+        .await
+    } else {
+        room_tidy::eval_suite(
+            template,
+            &tasks,
+            cli.repeat,
+            mode,
+            cli.model.model()?,
+            cli.model.provider(),
+            &out,
+        )
+        .await
+    }
+}
+
 async fn universal_suite(cli: &Cli) -> Result<(), String> {
     if cli.robot.robot != RobotKind::Ext {
         return Err("--pack universal requires --robot ext".into());
@@ -1271,4 +1336,26 @@ mod tests {
         }
         std::fs::remove_dir_all(dir).unwrap();
     }
+}
+
+#[tokio::test]
+async fn room_tidy_requires_oracle_for_scripted_and_external_robot() {
+    let mut args = vec![
+        "efferent-eval",
+        "--pack",
+        "room_tidy",
+        "--scripted",
+        "--robot",
+        "sim",
+    ];
+    let cli = Cli::parse_from(&args);
+    assert_eq!(cli.perception, Perception::Vision);
+    assert!(run(cli).await.unwrap_err().contains("--perception vision"));
+    args.extend(["--perception", "oracle"]);
+    assert!(
+        run(Cli::parse_from(args))
+            .await
+            .unwrap_err()
+            .contains("--robot ext")
+    );
 }

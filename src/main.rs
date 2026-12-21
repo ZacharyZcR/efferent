@@ -16,6 +16,7 @@ use efferent::pack::Pack;
 use efferent::pack::g1_bimanual::G1Bimanual;
 use efferent::pack::g1d_drawer::G1dDrawer;
 use efferent::pack::g1d_supermarket::G1dSupermarket;
+use efferent::pack::room_tidy::RoomTidy;
 use efferent::pack::strike::Strike;
 use efferent::pack::tabletop::Tabletop;
 use efferent::pack::universal::{Perception, Universal};
@@ -102,13 +103,19 @@ struct Common {
     /// --robot ext and the simulated tools/drivers/g1_mujoco_driver.py, see docs/g1-bimanual.md), `ur`
     /// (single UR e-Series arm, with --robot sim or --robot ext and tools/drivers/ur_rtde_driver.py),
     /// `universal` (--robot ext, simulation only, see docs/universal-bench.md),
+    /// `room_tidy` (--robot ext, simulation only, see docs/room-tidy-bench.md),
     /// `strike` (--robot ext, simulation only, see docs/strike-bench.md), or
     /// `tabletop` (with --robot ext and tools/drivers/mujoco_driver.py for the gantry or
     /// tools/drivers/franka_mujoco_driver.py for the 7-axis Franka arm, see docs/benchmark-v1.md).
     #[arg(long, value_enum, default_value_t = PackKind::G1d)]
     pack: PackKind,
-    /// Universal perception (simulation only, untested on hardware).
-    #[arg(long, value_enum, default_value = "oracle")]
+    /// Simulation only. Defaults to vision for room_tidy and oracle for universal.
+    #[arg(
+        long,
+        value_enum,
+        default_value = "oracle",
+        default_value_if("pack", "room_tidy", "vision")
+    )]
     perception: Perception,
     /// JSON scene for --robot sim. Defaults to the selected pack's built-in scene.
     #[arg(long, value_name = "PATH")]
@@ -230,6 +237,8 @@ enum PackKind {
     Tabletop,
     Strike,
     Universal,
+    #[value(name = "room_tidy")]
+    RoomTidy,
 }
 
 impl PackKind {
@@ -241,6 +250,7 @@ impl PackKind {
             Self::Ur => "ur",
             Self::Tabletop => "tabletop",
             Self::Strike => "strike",
+            Self::RoomTidy => "room_tidy",
             Self::Universal => "universal",
         }
     }
@@ -346,6 +356,9 @@ async fn main() {
 }
 
 fn check_pack_robot(pack: PackKind, robot: RobotKind) -> Result<(), String> {
+    if pack == PackKind::RoomTidy && robot != RobotKind::Ext {
+        return Err("--pack room_tidy requires --robot ext".into());
+    }
     if pack == PackKind::Universal && robot != RobotKind::Ext {
         return Err("--pack universal requires --robot ext".into());
     }
@@ -373,6 +386,9 @@ fn check_pack_robot(pack: PackKind, robot: RobotKind) -> Result<(), String> {
 /// What the external driver's own `hello` declared, checked against the pack: `g1-bimanual` was validated only
 /// in simulation, so it refuses a driver that does not declare `capabilities.simulated=true`.
 fn check_pack_driver(pack: PackKind, simulated: bool) -> Result<(), String> {
+    if pack == PackKind::RoomTidy {
+        return RoomTidy::require_simulator(simulated);
+    }
     if pack == PackKind::Universal {
         return Universal::require_simulator(simulated);
     }
@@ -402,8 +418,9 @@ async fn run(
         return Err("--sim-scene needs --robot sim".into());
     }
     check_pack_robot(pack, robot.robot)?;
-    if perception == Perception::Vision && pack != PackKind::Universal {
-        return Err("--perception vision requires --pack universal".into());
+    if perception == Perception::Vision && !matches!(pack, PackKind::Universal | PackKind::RoomTidy)
+    {
+        return Err("--perception vision requires --pack universal or room_tidy".into());
     }
     let teleimager = robot.teleimager()?;
     if matches!(robot.robot, RobotKind::Sim | RobotKind::Ext) && see.objects == Objects::Vision {
@@ -538,6 +555,9 @@ async fn run(
         RobotKind::Ext => {
             let r = robot.open_ext().await?;
             check_pack_driver(pack, r.hello().simulated)?;
+            let room = (pack == PackKind::RoomTidy)
+                .then(|| RoomTidy::new(r.hello(), perception))
+                .transpose()?;
             let universal = (pack == PackKind::Universal)
                 .then(|| Universal::with_perception(r.hello(), true, perception))
                 .transpose()?;
@@ -554,7 +574,20 @@ async fn run(
                     .map_err(|e| format!("pre-flight deadman_heartbeat failed: {e}"))?;
                 eprintln!("pre-flight: {check:?}");
             }
-            if let Some(skills) = universal {
+            if let Some(skills) = room {
+                drive_pack(
+                    Arc::new(r),
+                    hardware.is_some(),
+                    skills,
+                    brain,
+                    approver,
+                    log,
+                    steps,
+                    speech,
+                    &stamp,
+                )
+                .await
+            } else if let Some(skills) = universal {
                 drive_pack(
                     Arc::new(r),
                     hardware.is_some(),
@@ -625,7 +658,7 @@ async fn drive<D: Driver>(
             )
             .await
         }
-        PackKind::Universal => unreachable!("handled with external hello"),
+        PackKind::RoomTidy | PackKind::Universal => unreachable!("handled with external hello"),
         PackKind::Strike => {
             let pack = Strike::for_driver(robot.capabilities());
             drive_pack(
@@ -994,6 +1027,29 @@ fn universal_requires_simulated_ext_on_run_and_serve_even_with_hardware_ack() {
                     .contains("simulated=true")
             );
             assert!(check_pack_driver(common.pack, true).is_ok());
+        }
+    }
+}
+
+#[test]
+fn room_tidy_defaults_to_vision_and_requires_simulated_ext() {
+    for command in ["run", "serve"] {
+        for robot in ["ext", "sim", "dds", "launcher"] {
+            let mut args = vec!["efferent", command, "--pack", "room_tidy", "--robot", robot];
+            if robot == "ext" {
+                args.extend(["--driver-cmd", "true", "--hardware-ack"]);
+            }
+            let common = match Cli::parse_from(args).command {
+                Command::Run { common, .. } | Command::Serve { common, .. } => common,
+                _ => unreachable!(),
+            };
+            assert_eq!(common.pack.name(), "room_tidy");
+            assert_eq!(common.perception, Perception::Vision);
+            assert_eq!(
+                check_pack_robot(common.pack, common.robot.robot).is_ok(),
+                robot == "ext"
+            );
+            assert!(check_pack_driver(common.pack, false).is_err());
         }
     }
 }

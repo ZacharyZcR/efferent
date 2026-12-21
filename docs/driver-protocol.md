@@ -48,7 +48,7 @@ Immediately after startup, before reading `stdin`, the driver writes one `hello`
 | `deadman_ms` | integer | yes | Deadman timeout in milliseconds (`100..=10000`). The runtime sends `alive` heartbeats at `deadman_ms / 2`. |
 | `capabilities` | object | yes | Driver capability declaration: `commands` (`[{name, resumable, result_key?}]`), `observations` (array of observation names), optional `probe` (`{start, conflict?, independent?, brakes?, hold_pos?}`) for conformance testing, and optional `recover` (boolean, default `false`): whether the driver serves the `recover` op. |
 | `capabilities.simulated` | boolean | no | Set to `true` only for a simulator. Defaults to `false`. |
-| `capabilities.workspace` | object | no | Cartesian projection bounds in metres and arm count for the [universal pack](universal-bench.md). |
+| `capabilities.workspace` | object | no | Cartesian projection bounds in metres and arm count for [Universal](universal-bench.md) and [Room Tidy](room-tidy-bench.md). |
 | `capabilities.impact` | boolean | no | `move_ee` accepts `speed` (m/s) and `contact_ok`. Defaults to `false`. |
 | `capabilities.drawer` | boolean | no | The two-arm simulator supports hinged drawer fixtures. Defaults to `false`. |
 
@@ -123,6 +123,36 @@ Start an asynchronous command declared in `capabilities.commands`. Must return a
 - Request: `{"id": 2, "op": "start", "command": "move_ee", "args": {"pos": [-0.25, -0.43, 0.22], "quat_xyzw": [0.0, 1.0, 0.0, 0.0]}}`
 - Reply: `{"id": 2, "goal_id": "<opaque string>"}` or `{"id": 2, "error": "..."}`
 
+#### Room Tidy
+
+**Simulation only, never tested on or run on physical hardware.** The
+[Room Tidy pack](room-tidy-bench.md) requires an explicit
+`capabilities.simulated: true`, `drawer: true`, a two-arm workspace and
+`state`. Presence of `drive` in `capabilities.commands` identifies the
+mobile base. Station poses come from state. The pack uses `move_ee` with
+world-frame `pos` and optional `quat_xyzw`, and `grip` with `action` set
+to `open` or `close`. Both take `arm` set to `left` or `right`. Validate
+world targets in the live body frame against each arm's workspace.
+Advertise `recover: true` for the fault scenario.
+
+* Declare `{"name":"drive","resumable":false,"result_key":"base"}`.
+  Accept finite `forward_m` and `turn_rad` with absolute limits of 0.5 m
+  and π/2 radians (angular tolerance 1e-9). Turn before translating.
+  The driver independently enforces these limits and caps linear and
+  angular speeds at 0.1 m/s and 0.3 rad/s. A collision with furniture or
+  an object triggers a recoverable protective stop. Base and arm or
+  gripper motions are mutually exclusive in both directions.
+* Protocol v1 optionally supports
+  `{"name":"look_head","resumable":true,"result_key":"head"}`.
+  Room Tidy requires this command. Both arguments must be finite, with
+  `yaw_rad` in [-1.0, 1.0] and `pitch_rad` in [-0.8, 0.35]. Return both
+  angles in the goal's `result.head`. The same cancellation, hold and
+  deadman requirements cover the base and head.
+
+```json
+{"id":9,"op":"start","command":"look_head","args":{"yaw_rad":0.2,"pitch_rad":-0.4}}
+```
+
 ### `goal`
 
 Query the status of a goal by ID.
@@ -176,6 +206,28 @@ backends. For example, [MuJoCo](mujoco.md) accepts `{"camera": "desk"}`.
 A driver can return image bytes as a nonempty, standard padded Base64 string
 in `data.image_base64`. `ExtRobot` decodes this payload into `Observation::Bytes`.
 Image replies without that key and all other observations remain JSON.
+
+#### Room Tidy state
+
+`observe("state", {})` returns the following fields, with lengths in
+metres, angles in radians and time in seconds.
+
+| Field | Contents |
+| --- | --- |
+| `scene`, `time_s` | `room:<task_id>` and the simulation clock shared with the private physics log. |
+| `base`, `head` | Odometry `{x,y,yaw,lin,ang}` and `{yaw_rad,pitch_rad}`. |
+| `left`, `right` | World-frame `tcp.{pos,quat_xyzw}` and `gripper.{open,holding,holding_id,width_m,normal_n}`. |
+| `stations` | A map from `desk`, `shelf`, `coffee_table`, `trash_bin` and `center` to world `[x,y,yaw]` poses. |
+| `zones` | Array of `{id,kind,lo,hi}` records with world XYZ corners. Kinds include `workzone`, `storage`, `trash`, `walkway` and `tray`. |
+| `fixtures` | Array of `{id,kind,axis,q,open_q,closed_q,handle_pos,lo,hi}` records. The drawer interior and handle move with the slide. |
+| `objects` | Array of `{id,category,fragile,color,pos,size_m}` records. Categories are `book`, `vessel`, `trash` and `ambiguous`. |
+
+The vision pack removes object records and masks gripper identities before
+model feedback. Keep diagnostic strings free of private scene truth.
+Advertise `image` and `camera_info` for vision and `depth` for pixel probes.
+Use only `head`, `left_wrist` and `right_wrist`. Calibration follows the
+camera and depth conventions below, in the world frame at the live base
+and camera pose.
 
 #### Universal camera calibration
 

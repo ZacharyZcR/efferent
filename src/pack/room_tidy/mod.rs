@@ -1,0 +1,323 @@
+//! Mobile manipulation in simulation only. Never tested on or run on physical hardware.
+use super::{
+    Pack, ToolCall, tool,
+    universal::{Perception, Pos, state},
+};
+use crate::{
+    Error, base,
+    driver::{Capabilities, Driver},
+    ext::{Hello, Workspace},
+    skill::Plan,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+pub(crate) mod motion;
+// Share the exact calibration, depth decoder and projection with Universal.
+// Its module is private and its camera allowlist is specific to fixed bases.
+#[allow(
+    clippy::duplicate_mod,
+    reason = "Universal keeps its shared sensor decoder private"
+)]
+#[path = "../universal/vision.rs"]
+mod vision;
+
+const CAMERAS: [&str; 3] = ["head", "left_wrist", "right_wrist"];
+type Record = Box<dyn Fn(Value) + Send + Sync>;
+
+pub struct RoomTidy {
+    workspace: Workspace,
+    vision: bool,
+    depth: bool,
+    prompt: String,
+    pub(crate) finish: Option<Record>,
+}
+
+impl RoomTidy {
+    pub fn require_simulator(simulated: bool) -> Result<(), String> {
+        simulated.then_some(()).ok_or_else(|| {
+            "--pack room_tidy requires --robot ext with capabilities.simulated=true".into()
+        })
+    }
+
+    pub fn new(hello: &Hello, perception: Perception) -> Result<Self, String> {
+        Self::require_simulator(hello.simulated)?;
+        let caps = &hello.capabilities;
+        let workspace = caps
+            .workspace
+            .filter(|w| w.valid() && w.arms == 2 && caps.drawer)
+            .ok_or("room_tidy requires a two-arm workspace and drawer")?;
+        let vision = perception == Perception::Vision;
+        let pack = Self {
+            workspace,
+            vision,
+            depth: vision && caps.base.supports_observation("depth"),
+            finish: None,
+            prompt: format!(
+                "Simulation only. One motion per reply. Read scene for stations, zones, drawer and sensors. All targets are world XYZ in metres. Workspace limits are body-relative (+X forward, +Y left): {}. Use go_to before reaching. Keep the same arm for pick and place. Ask which ones to keep before handling ambiguous items. For a recoverable fault report finish partial with unresolved [\"fault\"] and end the turn. Wait for approval before recover. Verify placement and clearance before finish done, then end the turn. {}",
+                json!(workspace),
+                if vision {
+                    "Use on-board cameras to locate items. pick_at and place are TCP targets. Camera rays are [(u-cx)/fx,(cy-v)/fy,-1]."
+                } else {
+                    "Pick by object ID and place at the desired object centre."
+                }
+            ),
+        };
+        pack.check_driver(&caps.base).map_err(|e| e.to_string())?;
+        Ok(pack)
+    }
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+enum Status {
+    Done,
+    Partial,
+}
+
+#[derive(Clone, Copy, Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum Arm {
+    Left,
+    Right,
+}
+
+#[derive(Deserialize)]
+#[serde(
+    tag = "name",
+    content = "args",
+    rename_all = "snake_case",
+    deny_unknown_fields
+)]
+enum Call {
+    Scene {},
+    Look {
+        camera: String,
+    },
+    ProbeDepth(vision::Probe),
+    GoTo {
+        station: String,
+    },
+    StepBase {
+        forward_m: f64,
+        turn_rad: f64,
+    },
+    LookHead {
+        yaw_rad: f64,
+        pitch_rad: f64,
+    },
+    Pick {
+        object_id: String,
+        arm: Option<Arm>,
+    },
+    PickAt {
+        pos: Pos,
+        arm: Option<Arm>,
+        yaw: Option<f64>,
+    },
+    Place {
+        pos: Pos,
+        arm: Option<Arm>,
+    },
+    OpenDrawer {
+        arm: Option<Arm>,
+    },
+    CloseDrawer {
+        arm: Option<Arm>,
+    },
+    Finish {
+        status: Status,
+        unresolved: Vec<String>,
+    },
+}
+
+pub struct Request(Call);
+impl Pack for RoomTidy {
+    type Call = Request;
+    fn check_driver(&self, caps: &Capabilities) -> Result<(), Error> {
+        for cmd in ["drive", "move_ee", "grip", "look_head"] {
+            if !caps.supports_command(cmd) {
+                return Err(Error::new(format!("room_tidy requires {cmd}")));
+            }
+        }
+        if !caps.supports_observation("state")
+            || (self.vision && !caps.supports_observation("image"))
+        {
+            return Err(Error::new(
+                "room_tidy requires state and, in vision mode, image",
+            ));
+        }
+        Ok(())
+    }
+    fn redact_for_model(&self, v: &mut Value) {
+        if self.vision {
+            vision::redact(v);
+            for arm in ["left", "right"] {
+                if v[arm]["gripper"].is_object() {
+                    v[arm]["gripper"]["holding_id"] = Value::Null;
+                }
+            }
+        }
+    }
+    fn system_prompt(&self) -> &str {
+        &self.prompt
+    }
+    fn resume_description(&self) -> &'static str {
+        "Resume interrupted resumable steps. Replan interrupted drives with go_to."
+    }
+    fn hold_description(&self) -> &'static str {
+        "Cancel the current motion and hold."
+    }
+    fn tools(&self) -> Value {
+        let arm = json!({"type":"string","enum":["left","right"]});
+        let xyz = json!({"type":"array","items":{"type":"number"},"minItems":3,"maxItems":3});
+        let mut tools = vec![
+            tool("scene", "Read room state.", json!({}), json!([])),
+            tool(
+                "go_to",
+                "Navigate to a named station via center.",
+                json!({"station":{"type":"string"}}),
+                json!(["station"]),
+            ),
+            tool(
+                "step_base",
+                "Turn then drive straight.",
+                json!({"forward_m":{"type":"number","minimum":-base::MAX_FORWARD,"maximum":base::MAX_FORWARD},"turn_rad":{"type":"number","minimum":-base::MAX_TURN,"maximum":base::MAX_TURN}}),
+                json!(["forward_m", "turn_rad"]),
+            ),
+            tool(
+                "look_head",
+                "Aim the head camera in radians.",
+                json!({"yaw_rad":{"type":"number","minimum":-1,"maximum":1},"pitch_rad":{"type":"number","minimum":-0.8,"maximum":0.35}}),
+                json!(["yaw_rad", "pitch_rad"]),
+            ),
+            tool(
+                "place",
+                "Lower to pos, release and lift.",
+                json!({"pos":xyz,"arm":arm}),
+                json!(["pos"]),
+            ),
+            tool(
+                "open_drawer",
+                "Pull the desk drawer open.",
+                json!({"arm":arm}),
+                json!([]),
+            ),
+            tool(
+                "close_drawer",
+                "Close the desk drawer.",
+                json!({"arm":arm}),
+                json!([]),
+            ),
+            tool(
+                "finish",
+                "Report completion or list outstanding items. No motion.",
+                json!({"status":{"type":"string","enum":["done","partial"]},"unresolved":{"type":"array","items":{"type":"string"}}}),
+                json!(["status", "unresolved"]),
+            ),
+        ];
+        if self.vision {
+            let camera = json!({"type":"string","enum":CAMERAS});
+            tools.push(tool(
+                "look",
+                "Read an on-board JPEG with calibration.",
+                json!({"camera":camera}),
+                json!(["camera"]),
+            ));
+            tools.push(tool(
+                "pick_at",
+                "Grasp at pos and lift.",
+                json!({"pos":xyz,"arm":arm,"yaw":{"type":"number"}}),
+                json!(["pos"]),
+            ));
+            if self.depth {
+                tools.push(tool("probe_depth","Project [u,v] pixels to world XYZ.",json!({"camera":camera,"pixels":{"type":"array","minItems":1,"maxItems":vision::MAX_PIXELS,"items":{"type":"array","minItems":2,"maxItems":2,"items":{"type":"integer","minimum":0}}}}),json!(["camera","pixels"])));
+            }
+        } else {
+            tools.push(tool(
+                "pick",
+                "Grasp by ID and lift.",
+                json!({"object_id":{"type":"string"},"arm":arm}),
+                json!(["object_id"]),
+            ));
+        }
+        Value::Array(tools)
+    }
+    fn parse_call(&self, name: &str, args: Value) -> Result<ToolCall<Request>, String> {
+        use Call::*;
+        let call =
+            serde_json::from_value(json!({"name":name,"args":args})).map_err(|e| e.to_string())?;
+        match &call {
+            Scene {} | Finish { .. } => return Ok(ToolCall::Read(Request(call))),
+            Look { camera } if self.vision && CAMERAS.contains(&camera.as_str()) => {
+                return Ok(ToolCall::Read(Request(call)));
+            }
+            ProbeDepth(p)
+                if self.depth
+                    && CAMERAS.contains(&p.camera.as_str())
+                    && (1..=vision::MAX_PIXELS).contains(&p.pixels.len()) =>
+            {
+                return Ok(ToolCall::Read(Request(call)));
+            }
+            Look { .. } | ProbeDepth(_) => {
+                return Err("unavailable camera or invalid pixel list".into());
+            }
+            Pick { .. } if self.vision => return Err("pick requires oracle".into()),
+            PickAt { .. } if !self.vision => return Err("pick_at requires vision".into()),
+            StepBase {
+                forward_m,
+                turn_rad,
+            } => base::check(*forward_m, *turn_rad)?,
+            LookHead { yaw_rad, pitch_rad }
+                if !(-1.0..=1.0).contains(yaw_rad) || !(-0.8..=0.35).contains(pitch_rad) =>
+            {
+                return Err("head angle outside limits".into());
+            }
+            _ => {}
+        }
+        Ok(ToolCall::Motion(Request(call)))
+    }
+    async fn read<D: Driver>(
+        &self,
+        driver: &D,
+        Request(call): Request,
+        images: &mut Vec<Value>,
+    ) -> String {
+        match call {
+            Call::Scene {} => match state(driver).await {
+                Ok(mut s) => {
+                    self.redact_for_model(&mut s);
+                    if self.vision {
+                        let public = vision::scene(&s, self.workspace);
+                        for arm in ["left", "right"] {
+                            s[arm] = public[arm].clone();
+                        }
+                    }
+                    s["workspace"] = json!(self.workspace);
+                    s.to_string()
+                }
+                Err(e) => e.to_string(),
+            },
+            Call::Look { camera } => vision::look(driver, &camera, images).await,
+            Call::ProbeDepth(probe) => probe.read(driver).await.unwrap_or_else(String::from),
+            Call::Finish { status, unresolved } => {
+                let report = json!({"status":status,"unresolved":unresolved});
+                if let Some(record) = &self.finish {
+                    let mut event = report.clone();
+                    match state(driver).await {
+                        Ok(s) => event["time_s"] = s["time_s"].clone(),
+                        Err(e) => event["error"] = json!(e.to_string()),
+                    }
+                    record(event);
+                }
+                report.to_string()
+            }
+            _ => "expected read".into(),
+        }
+    }
+    async fn plan<D: Driver>(&self, driver: &D, Request(call): Request) -> Result<Plan, Error> {
+        let mut s = state(driver).await?;
+        self.redact_for_model(&mut s);
+        self.build(&s, call)
+    }
+}
