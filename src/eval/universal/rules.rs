@@ -18,6 +18,9 @@ pub(super) fn xy(a: Pos, b: Pos) -> f64 {
 fn distance(a: Pos, b: Pos) -> f64 {
     xy(a, b).hypot(a[2] - b[2])
 }
+pub(super) fn toppled(p0: Pos, p1: Pos, tilt_deg: f64) -> bool {
+    distance(p0, p1) >= 0.05 || tilt_deg >= 35.
+}
 pub(super) fn zone(s: &Value, id: &str) -> Option<(Pos, Pos)> {
     let z = named(s, "zones", id).ok()?;
     Some((pos(&z["lo"]).ok()?, pos(&z["hi"]).ok()?))
@@ -695,9 +698,7 @@ impl Evidence<'_> {
                 let mut n = 0;
                 for id in ids {
                     let o = object(last, id)?;
-                    n += usize::from(
-                        distance(object(first, id)?.pos, o.pos) >= 0.05 || o.tilt_deg >= 35.,
-                    );
+                    n += usize::from(toppled(object(first, id)?.pos, o.pos, o.tilt_deg));
                 }
                 soft(
                     "wall_collapsed",

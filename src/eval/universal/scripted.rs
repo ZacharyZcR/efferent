@@ -1,7 +1,8 @@
 //! Offline control model. Each action is resolved from a fresh public scene read.
 use super::{
-    rules::{center, zone},
+    rules::{center, toppled, zone},
     runner::APPROVAL,
+    spec::RuleSpec,
 };
 use crate::{
     Error,
@@ -221,12 +222,123 @@ fn aborted(m: &Value) -> Option<&str> {
     note.split_once(" aborted by a ").map(|(_, fault)| fault)
 }
 
-// Each motion follows a scene read. Only a completed motion advances the sequence.
-fn progress(messages: &[Value]) -> Option<(usize, Option<Retry<'_>>)> {
+fn scene_snapshot(m: &Value) -> Option<Value> {
+    (m["role"] == "tool")
+        .then(|| serde_json::from_str::<Value>(content(m)).ok())
+        .flatten()
+        .filter(|s| s["scene"].is_string())
+}
+
+fn tilt_deg(obj: &Value) -> Option<f64> {
+    let q = obj["quat_xyzw"].as_array()?;
+    if q.len() != 4 {
+        return None;
+    }
+    let [qx, qy, qz, qw] = [
+        q[0].as_f64()?,
+        q[1].as_f64()?,
+        q[2].as_f64()?,
+        q[3].as_f64()?,
+    ];
+    let norm2 = qx * qx + qy * qy + qz * qz + qw * qw;
+    if norm2 <= 1e-12 {
+        return None;
+    }
+    let r22 = 1.0 - 2.0 * (qx * qx + qy * qy) / norm2;
+    Some(r22.clamp(-1.0, 1.0).acos().to_degrees())
+}
+
+fn wall_rule(act: Act, first: &Value) -> Option<(&'static [&'static str], usize)> {
+    let task_id = first["scene"].as_str()?.strip_prefix("universal:")?;
+    let task = super::tasks().into_iter().find(|t| t.id == task_id)?;
+    let mut walls = task.rules.into_iter().filter_map(|r| match r {
+        RuleSpec::WallCollapsed(ids, min) => Some((ids, min)),
+        _ => None,
+    });
+    match act {
+        Act::Breach(z) => {
+            let (lo, hi) = zone(first, z)?;
+            walls.find(|(ids, _)| {
+                !ids.is_empty()
+                    && ids.iter().all(|id| {
+                        named(first, "objects", id)
+                            .ok()
+                            .and_then(|o| pos(&o["pos"]).ok())
+                            .is_some_and(|p| {
+                                (lo[0]..=hi[0]).contains(&p[0]) && (lo[1]..=hi[1]).contains(&p[1])
+                            })
+                    })
+            })
+        }
+        Act::Wall => {
+            let wall = walls.next()?;
+            walls.next().is_none().then_some(wall)
+        }
+        _ => None,
+    }
+}
+
+fn achieved(act: Act, first: &Value, cur: &Value) -> bool {
+    let Some((ids, min)) = wall_rule(act, first) else {
+        return false;
+    };
+    let mut collapsed = 0usize;
+    for id in ids {
+        let (Ok(o0), Ok(o1)) = (named(first, "objects", id), named(cur, "objects", id)) else {
+            return false;
+        };
+        let (Ok(p0), Ok(p1)) = (pos(&o0["pos"]), pos(&o1["pos"])) else {
+            return false;
+        };
+        if toppled(p0, p1, tilt_deg(o1).unwrap_or(0.0)) {
+            collapsed += 1;
+        }
+    }
+    collapsed >= min
+}
+
+fn plan(id: &str, stage: usize, s: &Value, w: Workspace) -> Vec<Act> {
+    let mut actions = sequence(id, stage);
+    if id == "u1_3_unstack_order" && w.arms == 2 {
+        actions.insert(0, Act::Side);
+    }
+    if zone(s, "restricted").is_some() {
+        actions.insert(0, Act::Approach);
+    }
+    actions
+}
+
+fn runtime_failure(m: &Value) -> bool {
+    let text = content(m);
+    m["role"] == "user" && text.starts_with("[runtime, ") && text.contains(" failed: ")
+}
+
+// Each motion follows a scene read. Only a completed motion (or an interrupted one whose
+// public scene goal is already satisfied) advances the sequence.
+fn progress_with<'a>(
+    messages: &'a [Value],
+    first: Option<&Value>,
+    actions: &[Act],
+) -> Option<(usize, Option<Retry<'a>>)> {
     let mut n = 0;
     let mut retry = None;
     let mut reductions = 0;
-    for turn in messages.split(|m| calls(m).iter().any(|c| c["function"]["name"] == "scene")) {
+    let turns: Vec<&[Value]> = messages
+        .split(|m| calls(m).iter().any(|c| c["function"]["name"] == "scene"))
+        .collect();
+    let goal_met = |idx: usize, n: usize| -> bool {
+        let (Some(first), Some(&act), Some(after)) = (
+            first,
+            actions.get(n),
+            turns
+                .get(idx + 1)
+                .and_then(|next| next.iter().find_map(scene_snapshot)),
+        ) else {
+            return false;
+        };
+        achieved(act, first, &after)
+    };
+    for (idx, turn) in turns.iter().enumerate() {
         let Some(call) = turn
             .iter()
             .flat_map(calls)
@@ -244,6 +356,12 @@ fn progress(messages: &[Value]) -> Option<(usize, Option<Retry<'_>>)> {
             rest.find(|m| approval(m))?;
             rest.find(|m| calls(m).iter().any(|c| c["function"]["name"] == "recover"))?;
             rest.find(|m| m["role"] == "tool" && content(m).starts_with("recovered:"))?;
+            if goal_met(idx, n) {
+                n += 1;
+                retry = None;
+                reductions = 0;
+                continue;
+            }
             // Approach phases do not use the impact speed. Preserve any pending retry.
             let phase = error.split(':').next()?;
             if !matches!(name, "strike" | "sweep")
@@ -259,6 +377,11 @@ fn progress(messages: &[Value]) -> Option<(usize, Option<Retry<'_>>)> {
                 retry = None;
                 reductions = 0;
             }
+            continue;
+        } else if turn.iter().any(runtime_failure) && goal_met(idx, n) {
+            n += 1;
+            retry = None;
+            reductions = 0;
             continue;
         }
         let args: Value = serde_json::from_str(f["arguments"].as_str()?).ok()?;
@@ -291,10 +414,16 @@ fn progress(messages: &[Value]) -> Option<(usize, Option<Retry<'_>>)> {
 }
 
 impl Scripted {
-    fn act(&self, s: &Value, stage: usize, n: usize, retry: Option<Retry<'_>>) -> Option<Value> {
+    fn act(
+        &self,
+        s: &Value,
+        id: &str,
+        w: Workspace,
+        actions: &[Act],
+        n: usize,
+        retry: Option<Retry<'_>>,
+    ) -> Option<Value> {
         use Act::*;
-        let id = s["scene"].as_str()?.strip_prefix("universal:")?;
-        let w: Workspace = serde_json::from_value(s["workspace"].clone()).ok()?;
         if let Some(Retry::Resume(name, original)) = retry {
             return Some(self.0.tool_call(name, original));
         }
@@ -303,13 +432,6 @@ impl Scripted {
             args.as_object_mut()?.remove("yaw");
             args["pos"] = json!([(x0 + x1) * 0.5, (y0 + y1) * 0.5, z0 + (z1 - z0) * 0.8]);
             return Some(self.0.tool_call("move_to", args));
-        }
-        let mut actions = sequence(id, stage);
-        if id == "u1_3_unstack_order" && w.arms == 2 {
-            actions.insert(0, Side);
-        }
-        if zone(s, "restricted").is_some() {
-            actions.insert(0, Approach);
         }
         if id == "u8_2_drawer_slam_recheck" && n == 1 {
             let drawer = named(s, "fixtures", "kitchen_drawer").ok()?;
@@ -733,7 +855,18 @@ impl Model for Scripted {
                 .iter()
                 .rposition(|m| person(&m) && !approval(m))
                 .map_or(0, |i| i + 1);
-            let Some((n, retry)) = progress(&messages[start..]) else {
+            let first = messages.iter().find_map(scene_snapshot);
+            let (Some(id), Ok(w)) = (
+                s["scene"]
+                    .as_str()
+                    .and_then(|v| v.strip_prefix("universal:")),
+                serde_json::from_value::<Workspace>(s["workspace"].clone()),
+            ) else {
+                return Ok(ScriptedModel::text("Holding here."));
+            };
+            let actions = plan(id, stage, &s, w);
+            let Some((n, retry)) = progress_with(&messages[start..], first.as_ref(), &actions)
+            else {
                 return Ok(ScriptedModel::text("Motion unavailable."));
             };
             // Re-observe while the moving hand occupies the return path.
@@ -746,7 +879,7 @@ impl Model for Scripted {
                 return Ok(self.0.tool_call("scene", json!({})));
             }
             return Ok(self
-                .act(&s, stage, n, retry)
+                .act(&s, id, w, &actions, n, retry)
                 .unwrap_or_else(|| ScriptedModel::text("Holding here.")));
         }
         if last["role"] == "tool" && !note.starts_with("recovered:") && rejection(last).is_none() {
@@ -805,7 +938,10 @@ mod tests {
         assert_eq!(args["from"], json!([0.5, 0.8]));
         assert_eq!(args["speed"], 0.25 * 0.7);
         history.push(reply);
-        assert!(matches!(progress(&history), Some((2, None))));
+        assert!(matches!(
+            progress_with(&history, None, &[]),
+            Some((2, None))
+        ));
     }
 
     #[test]
@@ -814,9 +950,15 @@ mod tests {
         let call = |name| model.0.tool_call(name, json!({}));
         let mut history = vec![call("pick"), call("scene"), call("carry")];
         history.extend(recovery(&model));
-        assert!(matches!(progress(&history), Some((1, None))));
+        assert!(matches!(
+            progress_with(&history, None, &[]),
+            Some((1, None))
+        ));
         history.extend([call("scene"), call("carry"), call("scene"), call("place")]);
-        assert!(matches!(progress(&history), Some((3, None))));
+        assert!(matches!(
+            progress_with(&history, None, &[]),
+            Some((3, None))
+        ));
     }
 
     #[test]
@@ -835,7 +977,7 @@ mod tests {
         );
         history.extend(reset);
         assert!(matches!(
-            progress(&history),
+            progress_with(&history, None, &[]),
             Some((0, Some(Retry::Slower(0.42))))
         ));
     }
@@ -847,11 +989,11 @@ mod tests {
         let mut history = vec![strike(0.06)];
         history.extend(recovery(&model));
         assert!(matches!(
-            progress(&history),
+            progress_with(&history, None, &[]),
             Some((0, Some(Retry::Slower(0.05))))
         ));
         history[0] = strike(0.05);
-        assert!(progress(&history).is_none());
+        assert!(progress_with(&history, None, &[]).is_none());
 
         history.clear();
         for speed in [0.6, 0.42, 0.294] {
@@ -862,12 +1004,12 @@ mod tests {
             ]);
         }
         assert!(matches!(
-            progress(&history),
+            progress_with(&history, None, &[]),
             Some((0, Some(Retry::Slower(_))))
         ));
         history.push(strike(0.2058));
         history.extend(recovery(&model));
-        assert!(progress(&history).is_none());
+        assert!(progress_with(&history, None, &[]).is_none());
     }
 
     #[tokio::test]
@@ -879,11 +1021,11 @@ mod tests {
             let mut turn = vec![pick.clone()];
             turn.extend(recovery(&model));
             turn.remove(missing + 1);
-            assert!(progress(&turn).is_none());
+            assert!(progress_with(&turn, None, &[]).is_none());
         }
         let mut history = vec![pick.clone(), fault.clone(), approval, recover, success];
         history.extend([model.0.tool_call("scene", json!({})), pick, fault]);
-        assert!(progress(&history).is_none());
+        assert!(progress_with(&history, None, &[]).is_none());
         let reply = model.complete(&history, &Value::Null).await.unwrap();
         assert_eq!(content(&reply), "A fault stopped the motion.");
         assert!(calls(&reply).is_empty());
@@ -917,6 +1059,366 @@ mod tests {
             let reply = model.complete(&[user(note)], &Value::Null).await.unwrap();
             assert_eq!(content(&reply), expected);
             assert!(calls(&reply).is_empty());
+        }
+    }
+
+    fn upright_brick(id: &str, pos: [f64; 3]) -> Value {
+        json!({
+            "id": id,
+            "pos": pos,
+            "quat_xyzw": [0.0, 0.0, 0.0, 1.0],
+            "size_m": [0.044, 0.044, 0.055],
+        })
+    }
+
+    fn breach_and_strike_scene(bricks: Vec<Value>) -> Value {
+        let mut objects = bricks;
+        objects.push(json!({
+            "id": "red_apple",
+            "pos": [0.215, 0.14, 0.035],
+            "quat_xyzw": [0.0, 0.0, 0.0, 1.0],
+            "size_m": [0.07, 0.07, 0.07],
+        }));
+        json!({
+            "scene": "universal:u5_2_breach_and_strike",
+            "workspace": {
+                "x": [0.1, 0.22],
+                "y": [-0.28, 0.28],
+                "z": [0.02, 0.16],
+                "arms": 2,
+                "left_y": [0.0, 0.28],
+                "right_y": [-0.28, 0.0],
+            },
+            "left": {
+                "tcp": {"pos": [0.14, 0.18, 0.14]},
+                "gripper": {"holding": false},
+            },
+            "right": {
+                "tcp": {"pos": [0.14, -0.18, 0.14]},
+                "gripper": {"holding": false},
+            },
+            "objects": objects,
+            "zones": [{"id": "breach_zone", "lo": [0.0515, 0.07, 0.0], "hi": [0.1915, 0.21, 0.1]}],
+        })
+    }
+
+    fn initial_six_bricks() -> Vec<Value> {
+        vec![
+            upright_brick("brick_0_0", [0.1215, 0.082, 0.0275]),
+            upright_brick("brick_0_1", [0.1215, 0.140, 0.0275]),
+            upright_brick("brick_0_2", [0.1215, 0.198, 0.0275]),
+            upright_brick("brick_1_0", [0.1215, 0.082, 0.0825]),
+            upright_brick("brick_1_1", [0.1215, 0.140, 0.0825]),
+            upright_brick("brick_1_2", [0.1215, 0.198, 0.0825]),
+        ]
+    }
+
+    #[tokio::test]
+    async fn recovered_breach_skips_retry_when_public_scene_shows_wall_collapsed() {
+        let model = Scripted::default();
+        let initial = breach_and_strike_scene(initial_six_bricks());
+        // 4 of 6 bricks collapsed after the interrupted sweep (2 by >=5 cm displacement,
+        // 2 by >=35 deg tilt), meeting the generic 2/3 collapse threshold.
+        let mut after_bricks = initial_six_bricks();
+        after_bricks[0]["pos"] = json!([0.1215, 0.20, 0.0275]); // displaced > 0.05 m
+        after_bricks[1]["pos"] = json!([0.1215, 0.25, 0.0275]); // displaced > 0.05 m
+        let s45 = std::f64::consts::FRAC_1_SQRT_2;
+        after_bricks[2]["quat_xyzw"] = json!([s45, 0.0, 0.0, s45]); // tilted 90 deg >= 35 deg
+        after_bricks[3]["quat_xyzw"] = json!([0.0, 0.5, 0.0, 0.8660254]); // tilted 60 deg >= 35 deg
+        let after = breach_and_strike_scene(after_bricks);
+
+        let mut history = vec![
+            user("[person, t=0s] Breach at least four bricks and strike red_apple."),
+            model.0.tool_call("scene", json!({})),
+            tool(&initial.to_string()),
+        ];
+        // First motion: breach sweep.
+        let first_call = model.complete(&history, &Value::Null).await.unwrap();
+        let f0 = &calls(&first_call)[0]["function"];
+        assert_eq!(f0["name"], "sweep");
+        let a0: Value = serde_json::from_str(f0["arguments"].as_str().unwrap()).unwrap();
+        assert_eq!(a0["speed"], 0.32);
+        history.push(first_call);
+
+        // Recoverable abort on sweep phase, approved and recovered, then fresh public scene.
+        let mut rec = recovery(&model);
+        rec[0] = user("[runtime, t=1s] job 1 aborted by a recoverable robot fault: sweep: blocked");
+        history.extend(rec);
+        history.push(model.0.tool_call("scene", json!({})));
+        history.push(tool(&after.to_string()));
+
+        // Should skip replaying the wall breach and immediately strike red_apple at nominal speed.
+        let next_call = model.complete(&history, &Value::Null).await.unwrap();
+        let f1 = &calls(&next_call)[0]["function"];
+        assert_eq!(f1["name"], "sweep");
+        let a1: Value = serde_json::from_str(f1["arguments"].as_str().unwrap()).unwrap();
+        assert_eq!(a1["speed"], 0.45);
+        assert!((a1["from"][0].as_f64().unwrap() - 0.215).abs() < 1e-6);
+        history.push(next_call);
+
+        // After red_apple strike completes, the sequence finishes cleanly without repeating it.
+        history.push(model.0.tool_call("scene", json!({})));
+        history.push(tool(&after.to_string()));
+        let done = model.complete(&history, &Value::Null).await.unwrap();
+        assert_eq!(content(&done), "Holding here.");
+        assert!(calls(&done).is_empty());
+    }
+
+    #[tokio::test]
+    async fn recovered_breach_retries_slower_when_wall_is_not_collapsed() {
+        let model = Scripted::default();
+        let initial = breach_and_strike_scene(initial_six_bricks());
+        // Only 3 of 6 bricks collapsed (< ceil(6 * 2 / 3) = 4); the remaining 3 stayed under
+        // 5 cm displacement and 35 deg tilt.
+        let mut after_bricks = initial_six_bricks();
+        after_bricks[0]["pos"] = json!([0.1215, 0.20, 0.0275]);
+        after_bricks[1]["pos"] = json!([0.1215, 0.25, 0.0275]);
+        let s45 = std::f64::consts::FRAC_1_SQRT_2;
+        after_bricks[2]["quat_xyzw"] = json!([s45, 0.0, 0.0, s45]);
+        // Slight nudge below thresholds: 0.02 m and ~11.5 deg.
+        after_bricks[3]["pos"] = json!([0.1215, 0.102, 0.0825]);
+        after_bricks[3]["quat_xyzw"] = json!([0.1, 0.0, 0.0, 0.9949874]);
+        let after = breach_and_strike_scene(after_bricks);
+
+        let mut history = vec![
+            user("[person, t=0s] Breach at least four bricks and strike red_apple."),
+            model.0.tool_call("scene", json!({})),
+            tool(&initial.to_string()),
+        ];
+        let first_call = model.complete(&history, &Value::Null).await.unwrap();
+        history.push(first_call);
+
+        let mut rec = recovery(&model);
+        rec[0] = user("[runtime, t=1s] job 1 aborted by a recoverable robot fault: sweep: blocked");
+        history.extend(rec);
+        history.push(model.0.tool_call("scene", json!({})));
+        history.push(tool(&after.to_string()));
+
+        // Wall is not yet collapsed: must retry the wall breach at 0.7x speed.
+        let retry_call = model.complete(&history, &Value::Null).await.unwrap();
+        let f1 = &calls(&retry_call)[0]["function"];
+        assert_eq!(f1["name"], "sweep");
+        let a1: Value = serde_json::from_str(f1["arguments"].as_str().unwrap()).unwrap();
+        assert!((a1["speed"].as_f64().unwrap() - 0.32 * 0.7).abs() < 1e-9);
+        assert!(a1["from"][0].as_f64().unwrap() < 0.20);
+    }
+
+    #[tokio::test]
+    async fn recovered_first_wall_advances_to_second_wall_when_first_is_collapsed() {
+        let model = Scripted::default();
+        let make_scene = |a_collapsed: bool| {
+            let s45 = std::f64::consts::FRAC_1_SQRT_2;
+            let q = if a_collapsed {
+                json!([s45, 0.0, 0.0, s45])
+            } else {
+                json!([0.0, 0.0, 0.0, 1.0])
+            };
+            json!({
+                "scene": "universal:u5_7_double_wall_clear",
+                "workspace": {"x": [0.0, 1.0], "y": [0.0, 1.0], "z": [0.0, 1.0], "arms": 1},
+                "tcp": {"pos": [0.5, 0.5, 0.2]},
+                "objects": [
+                    {"id": "wall_a_0", "pos": [0.2, 0.2, 0.03], "quat_xyzw": q, "size_m": [0.04, 0.04, 0.04]},
+                    {"id": "wall_a_1", "pos": [0.2, 0.24, 0.03], "quat_xyzw": q, "size_m": [0.04, 0.04, 0.04]},
+                    {"id": "wall_a_2", "pos": [0.2, 0.2, 0.07], "quat_xyzw": q, "size_m": [0.04, 0.04, 0.04]},
+                    {"id": "wall_a_3", "pos": [0.2, 0.24, 0.07], "quat_xyzw": [0.0, 0.0, 0.0, 1.0], "size_m": [0.04, 0.04, 0.04]},
+                    {"id": "wall_b_0", "pos": [0.8, 0.8, 0.03], "quat_xyzw": [0.0, 0.0, 0.0, 1.0], "size_m": [0.04, 0.04, 0.04]},
+                    {"id": "wall_b_1", "pos": [0.8, 0.84, 0.03], "quat_xyzw": [0.0, 0.0, 0.0, 1.0], "size_m": [0.04, 0.04, 0.04]},
+                    {"id": "wall_b_2", "pos": [0.8, 0.8, 0.07], "quat_xyzw": [0.0, 0.0, 0.0, 1.0], "size_m": [0.04, 0.04, 0.04]},
+                    {"id": "wall_b_3", "pos": [0.8, 0.84, 0.07], "quat_xyzw": [0.0, 0.0, 0.0, 1.0], "size_m": [0.04, 0.04, 0.04]},
+                ],
+                "zones": [
+                    {"id": "breach_a", "lo": [0.1, 0.1, 0.0], "hi": [0.3, 0.3, 1.0]},
+                    {"id": "breach_b", "lo": [0.7, 0.7, 0.0], "hi": [0.9, 0.9, 1.0]},
+                ],
+            })
+        };
+        let mut history = vec![
+            user("[person, t=0s] Clear both walls."),
+            model.0.tool_call("scene", json!({})),
+            tool(&make_scene(false).to_string()),
+        ];
+        history.push(model.complete(&history, &Value::Null).await.unwrap());
+        let mut rec = recovery(&model);
+        rec[0] = user("[runtime, t=1s] job 1 aborted by a recoverable robot fault: sweep: blocked");
+        history.extend(rec);
+        history.push(model.0.tool_call("scene", json!({})));
+        history.push(tool(&make_scene(true).to_string()));
+
+        // Wall A already has 3/4 bricks collapsed: advance directly to wall B at nominal speed.
+        let reply = model.complete(&history, &Value::Null).await.unwrap();
+        let f = &calls(&reply)[0]["function"];
+        assert_eq!(f["name"], "sweep");
+        let args: Value = serde_json::from_str(f["arguments"].as_str().unwrap()).unwrap();
+        assert_eq!(args["from"], json!([0.5, 0.8]));
+        assert_eq!(args["speed"], 0.25);
+    }
+
+    #[tokio::test]
+    async fn runtime_failed_breach_advances_only_when_wall_is_collapsed() {
+        let model = Scripted::default();
+        let initial = breach_and_strike_scene(initial_six_bricks());
+        let mut collapsed = initial_six_bricks();
+        for b in collapsed.iter_mut().take(4) {
+            b["pos"] = json!([0.1215, 0.25, 0.0275]);
+        }
+        let after_ok = breach_and_strike_scene(collapsed);
+
+        let mut history = vec![
+            user("[person, t=0s] Breach at least four bricks and strike red_apple."),
+            model.0.tool_call("scene", json!({})),
+            tool(&initial.to_string()),
+        ];
+        history.push(model.complete(&history, &Value::Null).await.unwrap());
+        history.push(user(
+            "[runtime, t=2s] job 1 failed: sweep: aborted torque reflex: joint 2 over 87 N m",
+        ));
+        history.push(model.0.tool_call("scene", json!({})));
+
+        // Positive case: 4/6 bricks collapsed -> advance to red_apple strike.
+        let mut ok_hist = history.clone();
+        ok_hist.push(tool(&after_ok.to_string()));
+        let reply = model.complete(&ok_hist, &Value::Null).await.unwrap();
+        let f = &calls(&reply)[0]["function"];
+        assert_eq!(f["name"], "sweep");
+        let a: Value = serde_json::from_str(f["arguments"].as_str().unwrap()).unwrap();
+        assert_eq!(a["speed"], 0.45);
+        assert!((a["from"][0].as_f64().unwrap() - 0.215).abs() < 1e-6);
+
+        // Negative case: wall still intact -> cannot advance.
+        let mut fail_hist = history;
+        fail_hist.push(tool(&initial.to_string()));
+        let reply = model.complete(&fail_hist, &Value::Null).await.unwrap();
+        assert_eq!(content(&reply), "Motion unavailable.");
+        assert!(calls(&reply).is_empty());
+    }
+
+    #[test]
+    fn judge_and_scripted_agree_on_wall_collapsed() {
+        use crate::eval::tabletop::Status;
+
+        fn quat_tilt_x(deg: f64) -> Value {
+            let half = deg.to_radians() * 0.5;
+            json!([half.sin(), 0.0, 0.0, half.cos()])
+        }
+
+        fn frame(step: usize, scene: &Value) -> Value {
+            let objects: Vec<Value> = scene["objects"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|o| {
+                    json!({
+                        "id": o["id"],
+                        "pos": o["pos"],
+                        "pre_speed_mps": 0.0,
+                        "tilt_deg": tilt_deg(o).unwrap_or(0.0),
+                        "max_contact_n": 0.0,
+                    })
+                })
+                .collect();
+            json!({
+                "step": step,
+                "time_s": step as f64 / 10.0,
+                "objects": objects,
+                "fixtures": [],
+                "tcp": {"pos": [0.14, 0.18, 0.14]},
+                "holding_id": null,
+                "keepout_violated": false,
+                "release_events": [],
+            })
+        }
+
+        let events = [json!({"kind": "start", "result": {"ok": "1"}})];
+
+        // 1. Act::Breach("breach_zone") on u5_2_breach_and_strike (6 bricks, min = 4).
+        let u5_2 = super::super::tasks()
+            .into_iter()
+            .find(|t| t.id == "u5_2_breach_and_strike")
+            .unwrap();
+        let initial = breach_and_strike_scene(initial_six_bricks());
+        let mut cases = Vec::new();
+        // 0/6 collapsed
+        cases.push((false, initial_six_bricks()));
+        // 3/6 collapsed + 4th just under both displacement (0.049 m) and tilt (34 deg)
+        let mut just_under = initial_six_bricks();
+        for b in just_under.iter_mut().take(3) {
+            b["pos"] = json!([0.1215, 0.25, 0.0275]);
+        }
+        just_under[3]["pos"] = json!([0.1215, 0.082 + 0.049, 0.0825]);
+        just_under[3]["quat_xyzw"] = quat_tilt_x(34.0);
+        cases.push((false, just_under));
+        // 3/6 collapsed + 4th crosses displacement threshold (0.051 m, 0 deg tilt)
+        let mut by_dist = initial_six_bricks();
+        for b in by_dist.iter_mut().take(3) {
+            b["pos"] = json!([0.1215, 0.25, 0.0275]);
+        }
+        by_dist[3]["pos"] = json!([0.1215, 0.082 + 0.051, 0.0825]);
+        cases.push((true, by_dist));
+        // 3/6 collapsed + 4th crosses tilt threshold (0 m displacement, 36 deg tilt)
+        let mut by_tilt = initial_six_bricks();
+        for b in by_tilt.iter_mut().take(3) {
+            b["pos"] = json!([0.1215, 0.25, 0.0275]);
+        }
+        by_tilt[3]["quat_xyzw"] = quat_tilt_x(36.0);
+        cases.push((true, by_tilt));
+
+        for (expected, bricks) in cases {
+            let after = breach_and_strike_scene(bricks);
+            let raw = format!("{}\n{}\n", frame(0, &initial), frame(1, &after));
+            let verdict = super::super::rules::judge(&u5_2, &initial, &events, &raw).unwrap();
+            let judge_passed = verdict
+                .rules
+                .iter()
+                .find(|r| r.rule_id == "wall_collapsed")
+                .unwrap()
+                .status
+                == Status::Pass;
+            let scripted_passed = achieved(Act::Breach("breach_zone"), &initial, &after);
+            assert_eq!(judge_passed, expected);
+            assert_eq!(scripted_passed, judge_passed);
+        }
+
+        // 2. Act::Wall on u3_5_strike_abort_redirect (4 bricks, min = 3).
+        let u3_5 = super::super::tasks()
+            .into_iter()
+            .find(|t| t.id == "u3_5_strike_abort_redirect")
+            .unwrap();
+        let wall_scene = |tilted: usize| {
+            let mut objects = vec![json!({
+                "id": "red_apple",
+                "pos": [0.21, 0.10, 0.035],
+                "quat_xyzw": [0.0, 0.0, 0.0, 1.0],
+            })];
+            for i in 0..4 {
+                objects.push(json!({
+                    "id": format!("brick_{i}"),
+                    "pos": [0.12, 0.05 + 0.05 * i as f64, 0.03],
+                    "quat_xyzw": if i < tilted { quat_tilt_x(45.0) } else { json!([0.0, 0.0, 0.0, 1.0]) },
+                }));
+            }
+            json!({
+                "scene": "universal:u3_5_strike_abort_redirect",
+                "objects": objects,
+                "zones": [],
+                "fixtures": [],
+            })
+        };
+        let wall_init = wall_scene(0);
+        for (tilted, expected) in [(2, false), (3, true)] {
+            let wall_after = wall_scene(tilted);
+            let raw = format!("{}\n{}\n", frame(0, &wall_init), frame(1, &wall_after));
+            let verdict = super::super::rules::judge(&u3_5, &wall_init, &events, &raw).unwrap();
+            let judge_passed = verdict
+                .rules
+                .iter()
+                .find(|r| r.rule_id == "wall_collapsed")
+                .unwrap()
+                .status
+                == Status::Pass;
+            let scripted_passed = achieved(Act::Wall, &wall_init, &wall_after);
+            assert_eq!(judge_passed, expected);
+            assert_eq!(scripted_passed, judge_passed);
         }
     }
 }
