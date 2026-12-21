@@ -15,9 +15,11 @@ import time
 import xml.etree.ElementTree as ET
 
 if __package__:
+    from . import clutter
     from . import isaac_assets as assets
     from . import universal_scenes as universal
 else:
+    import clutter
     import isaac_assets as assets
     import universal_scenes as universal
 
@@ -90,13 +92,14 @@ def camera_info(camera, backend):
     )
 
 
-def compile_scene(name, deformable_apple=False):
-    if name == "default":
-        scene = dict(name=name, objects=[], zones=[], fixtures=[], universal=dict(mjcf="<worldbody/>"))
-    elif name.startswith(universal.PREFIX):
-        scene = universal.compile(name[len(universal.PREFIX) :], "franka")
-    else:
+def default_scene(name):
+    if name != "default":
         raise ValueError("expected default or universal:<task_id>")
+    return dict(name=name, objects=[], zones=[], fixtures=[], universal=dict(mjcf="<worldbody/>"))
+
+
+def compile_scene(name, deformable_apple=False, *, options=None):
+    scene = universal.load(name, "franka", default_scene, options=options)
     # Only the built-in compiler produces this fragment. Fixture sizes and belt
     # placement are encoded on the geom and its enclosing body, respectively.
     root = ET.fromstring(scene["universal"]["mjcf"])
@@ -117,7 +120,7 @@ def compile_scene(name, deformable_apple=False):
     )
 
 
-def warmup_scene():
+def warmup_scene(with_clutter=False):
     objects = [
         universal.glass("glass", (0.45, -0.18)),
         universal.apple("red_apple", (0.45, -0.09)),
@@ -128,7 +131,12 @@ def warmup_scene():
     # Use bench coordinates directly, without projecting a task or running its mechanisms.
     for obj in objects:
         obj["pos"] = [*obj["at"], obj["size_m"][2] / 2]
-    return dict(name="warmup", objects=objects, zones=[], fixtures=[], universal={}, deformable=False)
+    scene = dict(name="warmup", objects=objects, zones=[], fixtures=[], universal={}, deformable=False)
+    if with_clutter:
+        scene = clutter.generate(scene, "franka", "dense", 0)
+        for obj, color in zip(scene["objects"][len(objects):], clutter.COLORS):
+            obj["color"] = color
+    return scene
 
 
 def inside(values, bounds):
@@ -237,7 +245,8 @@ def compression(nodes, rest):
 
 
 class PhysicsLog:
-    def __init__(self, stream, collision_geometry):
+    def __init__(self, stream, collision_geometry, metadata=None):
+        self.metadata = metadata
         self.collision_geometry = collision_geometry
         self.stream = stream
         self.step = 0
@@ -281,6 +290,8 @@ class PhysicsLog:
             static_collision=static,
             release_events=release,
         )
+        if self.step == 1 and self.metadata:
+            frame.update(clutter=self.metadata["tier"], seed=self.metadata["seed"])
         self.stream.write(json.dumps(frame, allow_nan=False, separators=(",", ":")) + "\n")
 
 
@@ -447,6 +458,7 @@ COLORS = dict(
     yellow=(1.0, 0.74, 0.02),
     blue=(0.02, 0.17, 0.78),
     glass=(0.53, 0.83, 0.96),
+    **{name: tuple(map(float, rgba.split()[:3])) for name, rgba in clutter.COLORS.items()},
 )
 
 
@@ -570,7 +582,7 @@ class IsaacFrankaBackend:
         collisions = assets.collision_parts() if visuals else []
         self.collision_geometry = "menagerie_mesh" if collisions else "primitive_fallback"
         print(f"collision_geometry={self.collision_geometry}", file=sys.__stderr__)
-        self.log = PhysicsLog(log, self.collision_geometry) if log else None
+        self.log = PhysicsLog(log, self.collision_geometry, scene.get("_clutter")) if log else None
         self.build_arm(collisions)
         assets.panda(self, visuals)
         self.tint, self.wood_roughness = assets.lighting(self, visual_dr, seed)
@@ -666,7 +678,12 @@ class IsaacFrankaBackend:
 
     def rigid(self, prim, mass, robot=False, kinematic=False):
         self.P.RigidBodyAPI.Apply(prim).CreateKinematicEnabledAttr(kinematic)
-        self.P.MassAPI.Apply(prim).CreateMassAttr(mass)
+        api = self.P.MassAPI.Apply(prim)
+        if mass is None:
+            # PhysX integrates the child colliders for mass, centre of mass and inertia.
+            api.CreateDensityAttr(650.0)
+        else:
+            api.CreateMassAttr(mass)
         api = self.X.PhysxRigidBodyAPI.Apply(prim)
         api.CreateDisableGravityAttr(robot)
         api.CreateSleepThresholdAttr(0.0)
@@ -813,11 +830,28 @@ class IsaacFrankaBackend:
     def soft(self, obj):
         return self.spec["deformable"] and obj["id"] == "red_apple"
 
+    def compound(self, obj):
+        path = "/" + obj["id"]
+        body = self.G.Xform.Define(self.stage, path)
+        body.AddTranslateOp().Set(self.F.Vec3d(*obj["pos"]))
+        self.rigid(body.GetPrim(), mass=None)
+        for i, (offset, size) in enumerate(obj["_parts"]):
+            pos = [v / 1000 for v in offset]
+            dims = [v / 1000 for v in size]
+            kind = "box"
+            if len(dims) == 2:
+                kind = "cylinder"
+                dims = [dims[0], *dims]
+            self.shape(f"{path}/part_{i}", pos, dims, obj["color"], kind)
+
     def build_scene(self):
         np = self.np
         table = self.shape("/table", [0.23, 0, -0.02], [1.1, 0.9, 0.04], "wood")
         assets.box(self, table, "wood", None, self.wood_roughness)
         for o in self.spec["objects"]:
+            if "_parts" in o:
+                self.compound(o)
+                continue
             if self.soft(o):
                 self.fem(o)
                 continue
@@ -1154,7 +1188,7 @@ class IsaacFrankaBackend:
             for sign, q in zip((1, -1), self.q[7:]):
                 center = self.pos + self.rot @ [sign * (q + 0.006), 0, 0.02]
                 violated |= overlaps(center, abs(self.rot) @ [0.006, 0.011, 0.025])
-        for obj in state["objects"]:
+        for obj, spec in zip(state["objects"], self.spec["objects"]):
             key = obj["id"]
             forces = self.forces.get(key, {}).copy()
             hand = {k: forces.pop(k) for k in ("left", "right", "palm") if k in forces}
@@ -1167,6 +1201,8 @@ class IsaacFrankaBackend:
                 extent = np.linalg.norm(r[:, :2], axis=1) * half[0] + abs(r[:, 2]) * half[2]
             violated |= overlaps(np.array(obj["pos"]), extent)
             bottom = float(obj["pos"][2] - extent[2])
+            if "_parts" in spec:
+                bottom = float(obj["pos"][2] - clutter.extent(spec["_parts"], r[2]))
             if self.soft(obj):
                 # Rigid contact reports omit FEM impulses. Missing per-hand
                 # data must remain unknown to force-dependent rules.
@@ -1380,7 +1416,10 @@ def serve(driver, out):
     pending = b""
     due = time.monotonic()
     try:
-        send(dict(HELLO, collision_geometry=driver.backend.collision_geometry))
+        hello = dict(HELLO, collision_geometry=driver.backend.collision_geometry)
+        if meta := driver.backend.spec.get("_clutter"):
+            hello["capabilities"] = dict(hello["capabilities"], clutter=meta)
+        send(hello)
         while True:
             now = time.monotonic()
             if now >= due:
@@ -1416,9 +1455,13 @@ def main():
     parser.add_argument("--shatter-glass", action="store_true")
     parser.add_argument("--perturb", choices=("nominal", "mild", "harsh"), default="nominal")
     parser.add_argument("--seed", type=int, default=0)
+    parser.add_argument("--clutter", choices=("none", "light", "dense"), default="none")
     args = parser.parse_args()
     try:
-        scene = warmup_scene() if args.warmup else compile_scene(args.scene, args.deformable_apple)
+        if args.warmup:
+            scene = warmup_scene(args.clutter != "none")
+        else:
+            scene = compile_scene(args.scene, args.deformable_apple, options=args)
         stream = (
             open(args.physics_log, "x", buffering=1, encoding="utf-8")
             if args.physics_log and not args.warmup

@@ -33,13 +33,27 @@ efferent-eval --pack universal --robot ext --listen steer --scripted \
 
 ## Scene and control
 
-The CPU MuJoCo and Isaac Sim drivers share the [stdio JSONL v1 protocol](driver-protocol.md) and the [Universal task compiler](../tools/drivers/universal_scenes.py). Both project tasks with `compile(task_id, "franka")`. The single-arm profile accepts 43 tasks and rejects seven bimanual tasks. The driver builds the USD stage in memory. It uses Panda joint frames and limits with simplified inertias. In mesh mode, PhysX cooks a convex hull for each Menagerie collision mesh, including three separate pieces for link 5, the hand and each finger body. Each finger also uses the five boxes from `panda.xml`. The driver converts their half-extents to full dimensions and maps their centres into the corresponding sliding joint frame. Both modes use a finger friction coefficient of 1.5 and a contact offset of 1 mm per collider. PhysX runs TGS with GPU dynamics at a fixed 1/240 s step and host readback. Wall time per step depends on the system.
+The CPU MuJoCo and Isaac Sim drivers share the [stdio JSONL v1 protocol](driver-protocol.md) and the [Universal task compiler](../tools/drivers/universal_scenes.py). Both load built-in tasks through `universal_scenes.load` with the `franka` profile. The single-arm profile accepts 43 tasks and rejects seven bimanual tasks. The driver builds the USD stage in memory. It uses Panda joint frames and limits with simplified inertias. In mesh mode, PhysX cooks a convex hull for each Menagerie collision mesh, including three separate pieces for link 5, the hand and each finger body. Each finger also uses the five boxes from `panda.xml`. The driver converts their half-extents to full dimensions and maps their centres into the corresponding sliding joint frame. Both modes use a finger friction coefficient of 1.5 and a contact offset of 1 mm per collider. PhysX runs TGS with GPU dynamics at a fixed 1/240 s step and host readback. Wall time per step depends on the system.
 
 The arm and gripper share one active goal. `move_ee` accepts `pos` in metres, optional unit `quat_xyzw`, peak `speed` from 0.05 to 1.0 m/s and boolean `contact_ok`. Joint speed limits can lengthen the path. `move_j` takes seven angles in radians as `q`. `grip` takes an `action` of `open` or `close`. Cancel, protective stops, EOF during motion and the 500 ms deadman use one measured hold check. A deadman trip or unconfirmed hold requires restarting the process.
 
 The arm decelerates from measured joint velocities using the Panda acceleration limits. The controller then damps residual motion and latches the measured pose. With a payload, the damping phase is bounded at 80 ms so the servos can resist gravity. Confirmation still requires five consecutive 1/240 s steps with all seven arm joints below 1e-3 rad/s, both sliding fingers below 1 mm/s and the TCP below 1 mm/s, ten times the MuJoCo drivers' stillness threshold. The entire stop has a budget of 240 steps. The driver cannot read queued heartbeats during a synchronous stop, so the 500 ms watchdog interval restarts when the stop returns.
 
 Targets and keep-outs are visual markers. Private logs use conservative bounds for keep-out overlap and report contact impulses divided by the step duration. Contact readings and trajectories can differ between solvers.
+
+## Tabletop clutter
+
+The default bench and all single-arm Universal tasks accept [`--clutter none|light|dense`](clutter-sim.md). The default `none` leaves the stage, greeting and physics log unchanged. For the same Universal task, tier and integer `--seed` (default `0`), Isaac Sim and the MuJoCo Franka driver use the same initial layout. The two solvers can produce different trajectories.
+
+Pass the flags inside `--driver-cmd` for evaluation. Use either enabled tier during warmup to include all clutter shapes and colours.
+
+```sh
+python tools/drivers/isaac_universal_driver.py --warmup --clutter dense
+python tools/drivers/isaac_universal_driver.py --scene universal:u1_1_precision_place \
+  --clutter dense --seed 7 --physics-log trial.physics.jsonl
+```
+
+Each item has one dynamic USD Xform. Its child boxes and cylinders provide the visible surfaces and colliders, leaving the mug handle open and the tray recessed. PhysX derives mass, centre of mass and inertia from the colliders at 650 kg/m³. Contacts, grasps and log entries use the parent object ID. The logged bottom follows the lowest rotated part. Keep-out checks use the conservative bounds of the whole item.
 
 ## Rendering and observations
 

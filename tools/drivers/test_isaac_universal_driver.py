@@ -91,6 +91,74 @@ class Scenes(unittest.TestCase):
         backend.return_value.close.assert_called_once_with()
         self.assertIn("warmup complete", out.getvalue())
 
+    def test_clutter_cli(self):
+        for tier, count in [(None, 0), ("none", 0), ("light", 2), ("dense", 7)]:
+            argv = ["driver", "--scene", APPLE, "--seed", "-7"]
+            if tier:
+                argv.extend(["--clutter", tier])
+            with (
+                self.subTest(tier=tier),
+                patch.object(sys, "argv", argv),
+                patch.object(driver.os, "dup"),
+                patch.object(driver.os, "dup2"),
+                patch.object(driver.os, "fdopen", return_value=nullcontext(io.StringIO())),
+                patch.object(driver, "IsaacFrankaBackend") as backend,
+                patch.object(driver, "serve"),
+            ):
+                driver.main()
+                scene, _ = backend.call_args.args
+                expected = driver.compile_scene(APPLE)
+                if count:
+                    expected = driver.clutter.generate(expected, "franka", tier, -7)
+                self.assertEqual(scene, expected)
+                self.assertEqual(sum("_parts" in o for o in scene["objects"]), count)
+                self.assertEqual(backend.call_args.kwargs["seed"], -7)
+        with (
+            patch.object(sys, "argv", ["driver", "--clutter", "extra"]),
+            patch.object(sys, "stderr", io.StringIO()),
+            self.assertRaises(SystemExit),
+        ):
+            driver.main()
+
+    def test_clutter_warmup(self):
+        scene = driver.warmup_scene(True)
+        colors = {o["color"] for o in scene["objects"] if "_parts" in o}
+        self.assertEqual(colors, set(driver.clutter.COLORS))
+        self.assertTrue(colors <= driver.COLORS.keys())
+
+    def test_compound_bodies(self):
+        options = SimpleNamespace(clutter="dense", seed=0)
+        scene = driver.compile_scene("default", options=options)
+        self.assertEqual(len(scene["objects"]), 7)
+        b = driver.IsaacFrankaBackend.__new__(driver.IsaacFrankaBackend)
+        b.spec, b.stage, b.np, b.wood_roughness = scene, Mock(), None, 0.5
+        b.G, b.F, b.P, b.X = Mock(), Mock(), Mock(), Mock()
+        b.F.Vec3d.side_effect = lambda *v: v
+        b.shape = Mock(wraps=b.shape)
+        b.paint = Mock()
+        with patch.object(driver.assets, "box"):
+            b.build_scene()
+        self.assertEqual(b.P.RigidBodyAPI.Apply.call_count, 7)
+        self.assertEqual(
+            b.P.MassAPI.Apply.return_value.CreateDensityAttr.call_args_list, [call(650.0)] * 7
+        )
+        parts = sum(len(o["_parts"]) for o in scene["objects"])
+        self.assertEqual(b.shape.call_count, 1 + parts)
+        self.assertEqual(b.P.CollisionAPI.Apply.call_count, 1 + parts)
+        self.assertEqual(b.paint.call_count, 1 + parts)
+        for obj in scene["objects"]:
+            b.G.Xform.Define.assert_any_call(b.stage, "/" + obj["id"])
+            b.G.Xform.Define.return_value.AddTranslateOp.return_value.Set.assert_any_call(
+                tuple(obj["pos"])
+            )
+        mug = scene["objects"][0]
+        b.shape.assert_any_call(
+            "/clutter_mug/part_0", [-0.011, 0, 0], [0.044, 0.044, 0.06], mug["color"], "cylinder"
+        )
+        b.shape.assert_any_call(
+            "/clutter_mug/part_3", [0.03, 0, 0], [0.006, 0.009, 0.044], mug["color"], "box"
+        )
+
     def test_warmup_excludes_scene(self):
         with (
             patch.object(sys, "argv", ["driver", "--warmup", "--scene", APPLE]),
@@ -155,16 +223,23 @@ class Scenes(unittest.TestCase):
         b.path = str
         b.command = "move_ee"
         b.args = {"contact_ok": True}
-        b.spec = driver.compile_scene(APPLE)
         b.static = b.intrusion = False
         b.hit = None
         b.forces = {}
         point = SimpleNamespace(impulse=[0.1, 2 * driver.DT, 0.0], normal=[0.0, 1.0, 0.0])
 
-        def report(a, c):
-            header = SimpleNamespace(actor0=a, actor1=c, num_contact_data=1, contact_data_offset=0)
+        def report(a, c, collider=None):
+            header = SimpleNamespace(
+                actor0=a, actor1=c, collider1=collider, num_contact_data=1, contact_data_offset=0
+            )
             b.contacts([header], [point])
 
+        b.spec = driver.compile_scene(APPLE, options=SimpleNamespace(clutter="dense", seed=0))
+        b.q = [0] * 7 + [0.02, 0.02]
+        report("/Panda/left", "/clutter_mug", "/clutter_mug/part_0")
+        report("/Panda/right", "/clutter_mug", "/clutter_mug/part_3")
+        self.assertEqual(b.grip()["holding_id"], "clutter_mug")
+        self.assertEqual(b.grip()["normal_n"], [2.0, 2.0])
         report("/Panda/left", "/red_apple")
         self.assertEqual(b.forces["red_apple"], {"left": 2.0})
         report("/Panda/link5", "/red_apple")
@@ -404,6 +479,7 @@ class MemoryBackend:
     collision_geometry = "primitive_fallback"
 
     def __init__(self):
+        self.spec = {}
         self.holds = 0
         self.progress = 0
         self.starts = 0
@@ -635,6 +711,35 @@ class Protocol(unittest.TestCase):
         self.assertEqual(error, {"error": "invalid json"})
         self.assertEqual(start, {"id": 4, "goal_id": "1"})
         self.assertEqual(self.backend.holds, 1)
+
+    def test_clutter_metadata(self):
+        for tier in ("none", "light", "dense"):
+            options = SimpleNamespace(clutter=tier, seed=13)
+            self.backend.spec = driver.compile_scene("default", options=options)
+            out = io.StringIO()
+            with (
+                patch.object(driver.select, "select", return_value=([0], [], [])),
+                patch.object(driver.os, "read", return_value=b""),
+            ):
+                driver.serve(self.driver, out)
+            caps = json.loads(out.getvalue())["capabilities"]
+            self.assertNotIn("clutter", driver.HELLO["capabilities"])
+            stream = io.StringIO()
+            log = driver.PhysicsLog(
+                stream, self.backend.collision_geometry, self.backend.spec.get("_clutter")
+            )
+            grip = dict(holding_id=None, width_m=0.08, normal_n=[0, 0])
+            state = dict(time_s=0, tcp={}, qd=[], gripper=grip, fixtures=[])
+            for _ in range(2):
+                log.write(state, [], False, False, False, [0, 0])
+            first, second = map(json.loads, stream.getvalue().splitlines())
+            self.assertFalse({"clutter", "seed"} & second.keys())
+            if tier == "none":
+                self.assertNotIn("clutter", caps)
+                self.assertFalse({"clutter", "seed"} & first.keys())
+            else:
+                self.assertEqual(caps["clutter"], {"tier": tier, "seed": 13})
+                self.assertEqual((first["clutter"], first["seed"]), (tier, 13))
 
     def test_private_frames(self):
         out = io.StringIO()

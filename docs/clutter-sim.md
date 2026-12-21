@@ -1,6 +1,7 @@
 # Seeded tabletop clutter
 
-All nine MuJoCo drivers accept `--clutter none|light|dense` and share `--seed`
+All nine MuJoCo drivers and the [Isaac Sim driver](isaac-universal-sim.md)
+accept `--clutter none|light|dense` and share `--seed`
 (default `0`) with [perturbations](perturb-sim.md). Simulation only. The default
 `none` leaves the scene and greeting unchanged.
 
@@ -11,6 +12,9 @@ python3 tools/drivers/mujoco_driver.py --scene universal:u1_1_precision_place \
 
 For [Universal](universal-bench.md), put both flags inside `--driver-cmd`.
 The task set, capability checks and scoring rules stay the same.
+Isaac Sim and MuJoCo use the same Franka layout for a given Universal task,
+tier and seed. Isaac Sim also accepts clutter on its empty `default` bench.
+Use `--warmup --clutter dense` to warm the extra materials in Isaac Sim.
 
 - `light` adds one compound shape and one block.
 - `dense` adds a mug with a square handle, a capped bottle, a T tool, an L
