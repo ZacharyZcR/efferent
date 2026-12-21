@@ -180,7 +180,7 @@ def appearance(randomize, seed):
     return dome, lights, floor, props, tint, sample(0.3, 0.7)
 
 
-def lighting(b, randomize, seed):
+def lighting(b, randomize, seed, *, tabletop=True):
     from pxr import UsdLux
 
     (power, temp), lights, floor, props, tint, roughness = appearance(randomize, seed)
@@ -196,6 +196,8 @@ def lighting(b, randomize, seed):
         light.CreateEnableColorTemperatureAttr(True)
         light.CreateColorTemperatureAttr(temp)
         light.AddRotateXYZOp().Set((x, y, 0))
+    if not tabletop:
+        return tint, roughness
     ground = b.shape("/floor", [0, 0, -0.73], [20, 20, 0.1], "dark", collision=False)
     if floor:
         box(b, ground, "floor", *floor)

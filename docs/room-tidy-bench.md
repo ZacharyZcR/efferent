@@ -7,6 +7,8 @@ kinematic base. The walkway is represented by a reachable raised surface.
 The torso stays at a fixed height. The tasks do not exercise walking, knee
 bending, balance or floor-level grasping.
 
+The [Isaac Sim room driver](isaac-room-sim.md) accepts the same scene and physics log placeholders.
+
 ## Running a trial
 
 `efferent run`, `efferent serve` and `efferent-eval` accept

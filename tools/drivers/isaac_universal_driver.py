@@ -318,6 +318,12 @@ class Driver:
     advances the simulation on a background thread.
     """
 
+    cameras = CAMERAS
+    default_camera = "desk"
+    calibration = staticmethod(camera_info)
+    validate = staticmethod(validate)
+    hello = HELLO
+
     def __init__(self, backend, clock=time.monotonic):
         self.backend = backend
         self.clock = clock
@@ -396,11 +402,11 @@ class Driver:
                 raise ValueError("unsupported observation")
             if what == "camera_info" and "camera" not in args:
                 raise ValueError("camera_info requires a camera")
-            camera = args.get("camera", "desk")
-            if not isinstance(camera, str) or camera not in CAMERAS:
+            camera = args.get("camera", self.default_camera)
+            if not isinstance(camera, str) or camera not in self.cameras:
                 raise ValueError("unknown camera")
             if what == "camera_info":
-                return dict(data=camera_info(camera, self.backend))
+                return dict(data=self.calibration(camera, self.backend))
             if what == "depth":
                 return dict(data=self.backend.depth(camera))
             return dict(data=dict(image_base64=base64.b64encode(self.backend.image(camera)).decode()))
@@ -409,7 +415,7 @@ class Driver:
         if self.fault:
             return dict(error=self.reason, fault=self.fault)
         if op == "start":
-            validate(r.get("command"), r.get("args"))
+            self.validate(r.get("command"), r.get("args"))
             if self.active:
                 raise ValueError("busy")
             self.backend.start(r["command"], r["args"])
@@ -536,6 +542,12 @@ class IsaacFrankaBackend:
     def __init__(
         self, scene, log, *, visual_dr=False, seed=0, perturb="nominal", shatter_glass=False
     ):
+        self.open_stage(scene, seed, perturb)
+        self.build_panda(log, visual_dr, shatter_glass)
+        self.attach()
+        self.bind_panda()
+
+    def open_stage(self, scene, seed, perturb, gpu=True, **options):
         from isaacsim import SimulationApp
 
         self.app = SimulationApp(
@@ -548,19 +560,18 @@ class IsaacFrankaBackend:
                 width=WIDTH,
                 height=HEIGHT,
                 renderer="RaytracedLighting",
+                **options,
             )
         )
         import omni.physx
         import omni.usd
         import omni.physics.tensors as tensors
-        import torch
         from pxr import Gf, PhysxSchema, UsdGeom, UsdPhysics, UsdShade, Sdf, PhysicsSchemaTools
 
         self.G, self.P, self.X, self.F = UsdGeom, UsdPhysics, PhysxSchema, Gf
         self.Shade, self.Sdf = UsdShade, Sdf
         self.path = PhysicsSchemaTools.intToSdfPath
-        self.arm = Panda()
-        self.np = self.arm.np
+        self.tensors = tensors
         self.spec = scene
         self.stage = stage = omni.usd.get_context().get_stage()
         UsdGeom.SetStageUpAxis(stage, UsdGeom.Tokens.z)
@@ -569,8 +580,8 @@ class IsaacFrankaBackend:
         physics.CreateGravityDirectionAttr((0, 0, -1))
         physics.CreateGravityMagnitudeAttr(9.81)
         api = PhysxSchema.PhysxSceneAPI.Apply(physics.GetPrim())
-        api.CreateEnableGPUDynamicsAttr(True)
-        api.CreateBroadphaseTypeAttr("GPU")
+        api.CreateEnableGPUDynamicsAttr(gpu)
+        api.CreateBroadphaseTypeAttr("GPU" if gpu else "MBP")
         api.CreateSolverTypeAttr("TGS")
         api.CreateTimeStepsPerSecondAttr(240)
         self.seed, self.perturb = seed, perturb
@@ -578,6 +589,11 @@ class IsaacFrankaBackend:
         self.materials = {}
         self.visuals = {}
         self.cups = {}
+
+    def build_panda(self, log, visual_dr, shatter_glass):
+        scene = self.spec
+        self.arm = Panda()
+        self.np = self.arm.np
         visuals = assets.panda_parts()
         collisions = assets.collision_parts() if visuals else []
         self.collision_geometry = "menagerie_mesh" if collisions else "primitive_fallback"
@@ -585,19 +601,29 @@ class IsaacFrankaBackend:
         self.log = PhysicsLog(log, self.collision_geometry, scene.get("_clutter")) if log else None
         self.build_arm(collisions)
         assets.panda(self, visuals)
-        self.tint, self.wood_roughness = assets.lighting(self, visual_dr, seed)
+        self.tint, self.wood_roughness = assets.lighting(self, visual_dr, self.seed)
         self.build_scene()
         self.glass_rules = {key: GlassRule(scene, key) for key in self.cups if shatter_glass}
         self.fragments = {
             key: self.build_fragments(key, i) for i, key in enumerate(self.glass_rules)
         }
+
+    def attach(self, frontend="torch"):
+        import omni.physx
+        import omni.usd
+
         self.cameras = {}
         self.app.update()
         self.sim = omni.physx.get_physx_simulation_interface()
         self.sim.attach_stage(omni.usd.get_context().get_stage_id())
         omni.physx.get_physx_interface().force_load_physics_from_usd()
-        self.view = tensors.create_simulation_view("torch")
+        self.view = self.tensors.create_simulation_view(frontend)
+
+    def bind_panda(self):
+        import torch
+
         self.torch = torch
+        scene, stage = self.spec, self.stage
         self.index = torch.tensor([0], dtype=torch.int32, device=self.view.device)
         self.robot = self.view.create_articulation_view("/Panda")
         if self.robot.count != 1 or self.robot.max_dofs != 9:
@@ -1046,6 +1072,22 @@ class IsaacFrankaBackend:
             transparent_mask=mask,
         )
 
+    def focal_px(self, camera):
+        return FOCAL_PX
+
+    def create_camera(self, camera):
+        pos, pitch = CAMERAS[camera]
+        path = "/camera_" + camera
+        if camera == "wrist":
+            path = "/Panda/link6" + path
+            pos = self.arm.tool @ pos + [0, 0, 0.2144]
+        cam = self.G.Camera.Define(self.stage, path)
+        cam.AddTranslateOp().Set(self.F.Vec3d(*map(float, pos)))
+        if camera == "wrist":
+            cam.AddOrientOp().Set(self.quat(self.arm.tool))
+        cam.AddRotateXOp().Set(math.degrees(pitch))
+        return cam
+
     def render(self, camera):
         import omni.replicator.core as rep
 
@@ -1054,19 +1096,11 @@ class IsaacFrankaBackend:
         # A cold shader cache can delay the first render for minutes.
         warming = camera not in self.cameras
         if warming:
-            pos, pitch = CAMERAS[camera]
-            path = "/camera_" + camera
-            if camera == "wrist":
-                path = "/Panda/link6" + path
-                pos = self.arm.tool @ pos + [0, 0, 0.2144]
-            cam = self.G.Camera.Define(self.stage, path)
-            cam.AddTranslateOp().Set(self.F.Vec3d(*map(float, pos)))
-            if camera == "wrist":
-                cam.AddOrientOp().Set(self.quat(self.arm.tool))
-            cam.AddRotateXOp().Set(math.degrees(pitch))
+            cam = self.create_camera(camera)
+            path = str(cam.GetPath())
             cam.CreateHorizontalApertureAttr(WIDTH / 20)
             cam.CreateVerticalApertureAttr(HEIGHT / 20)
-            cam.CreateFocalLengthAttr(FOCAL_PX / 20)
+            cam.CreateFocalLengthAttr(self.focal_px(camera) / 20)
             cam.CreateClippingRangeAttr((0.01, 10.0))
             product = rep.create.render_product(path, (WIDTH, HEIGHT))
             rgb = rep.AnnotatorRegistry.get_annotator("rgb")
@@ -1384,7 +1418,7 @@ class IsaacFrankaBackend:
             t = (step + 1) * DT
             if t <= brake:
                 lead = ARM_DAMPING / ARM_STIFFNESS
-                self.target[:7] = q0 + v0 * (t - t * t / (2 * brake) + lead * (1 - t / brake))
+                self.target[:7] = brake_target(q0, v0, t, brake, lead)
             elif not latched:
                 self.target[:7] = self.q[:7]
                 latched = abs(self.qd[:7]).max() < 0.002 or (
@@ -1404,6 +1438,10 @@ class IsaacFrankaBackend:
         self.app.close()
 
 
+def brake_target(q0, v0, t, brake, lead=0.0):
+    return q0 + v0 * (t - t * t / (2 * brake) + lead * (1 - t / brake))
+
+
 def jerk(u):
     return u**3 * (10 + u * (6 * u - 15))
 
@@ -1416,7 +1454,7 @@ def serve(driver, out):
     pending = b""
     due = time.monotonic()
     try:
-        hello = dict(HELLO, collision_geometry=driver.backend.collision_geometry)
+        hello = dict(driver.hello, collision_geometry=driver.backend.collision_geometry)
         if meta := driver.backend.spec.get("_clutter"):
             hello["capabilities"] = dict(hello["capabilities"], clutter=meta)
         send(hello)
@@ -1469,6 +1507,10 @@ def main():
         )
     except (OSError, ValueError) as exc:
         parser.error(str(exc))
+    run(args, stream, scene, IsaacFrankaBackend, Driver, shatter_glass=args.shatter_glass)
+
+
+def run(args, stream, scene, backend_type, driver_type, **options):
     # Kit and native plugins can write directly to file descriptor 1.
     with stream as log, os.fdopen(os.dup(1), "w", encoding="utf-8") as out:
         os.dup2(2, 1)
@@ -1478,22 +1520,22 @@ def main():
         if args.warmup:
             # Cold shader compilation can outlast Replicator's asset loading window.
             sys.argv.append(f"--/exts/omni.replicator.core/maxAssetLoadingTime={WARMUP_S}")
-        backend = IsaacFrankaBackend(
+        backend = backend_type(
             scene,
             log,
             visual_dr=args.visual_dr,
             seed=args.seed,
             perturb=args.perturb,
-            shatter_glass=args.shatter_glass,
+            **options,
         )
         # Build all RGB and depth products before starting the 500 ms watchdog.
-        for camera in CAMERAS:
+        for camera in driver_type.cameras:
             backend.render(camera)
         try:
             if args.warmup:
-                print("RTX warmup complete (RGB + depth):", ", ".join(CAMERAS), file=out, flush=True)
+                print("RTX warmup complete (RGB + depth):", ", ".join(driver_type.cameras), file=out, flush=True)
                 return
-            serve(Driver(backend), out)
+            serve(driver_type(backend), out)
         finally:
             backend.close()
 

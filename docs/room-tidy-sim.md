@@ -10,6 +10,8 @@ sliding drawer use MuJoCo dynamics. The grippers use 85 mm vertical adapters
 to reach the low surfaces without bending the knees. Grasping requires
 opposing finger contacts. No attachment is created during a carry.
 
+See [Room Tidy in Isaac Sim](isaac-room-sim.md) for the RTX camera and PhysX backend with the same room protocol.
+
 ## Run
 
 Use the [G1 asset and Python setup](g1-sim.md). The driver verifies the same
