@@ -1033,7 +1033,7 @@ class RoomBackend(isaac.IsaacFrankaBackend):
                 continue
             r.base_collision = r.driving or a not in r.bimanual_geoms
             r.static_collision = b not in r.graspable
-            return f"contact with {r.model.geom(b).name}"
+            return "contact with obstacle"
 
     def check_arm_reflexes(self):
         """Evaluate joint torque saturation and tracking lag reflexes."""

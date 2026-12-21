@@ -472,3 +472,35 @@ class SceneTest(unittest.TestCase):
         self.assertEqual(protocol, driver.Driver)
         with stream as log:
             self.assertIsNone(log)
+
+    def test_collision_message_hides_object_ids(self):
+        backend = object.__new__(driver.RoomBackend)
+        geom_names = {1: "chassis_body", 2: "can_1", 3: "desk_top"}
+        r = SimpleNamespace(
+            driving=True,
+            lifting=False,
+            robot_geoms={1},
+            bimanual_geoms=set(),
+            finger_geoms=set(),
+            palm_geoms=set(),
+            supports=set(),
+            floor=0,
+            handles=set(),
+            graspable={2: "can_1"},
+            carried=set(),
+            base_collision=False,
+            static_collision=False,
+            model=SimpleNamespace(geom=lambda gid: SimpleNamespace(name=geom_names[gid])),
+        )
+        backend.arm = r
+        hit_obj = backend.collision([(1, 2)])
+        self.assertEqual(hit_obj, "contact with obstacle")
+        self.assertNotIn("can_1", hit_obj)
+        self.assertTrue(r.base_collision)
+        self.assertFalse(r.static_collision)
+
+        hit_static = backend.collision([(1, 3)])
+        self.assertEqual(hit_static, "contact with obstacle")
+        self.assertNotIn("desk_top", hit_static)
+        self.assertTrue(r.base_collision)
+        self.assertTrue(r.static_collision)
