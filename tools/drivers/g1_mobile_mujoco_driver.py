@@ -278,19 +278,16 @@ class MobileRobot(g1.G1Robot):
             hit = self.collision()
             if hit:
                 goal.update(status="aborted", message=f"collision reflex: {hit}", protective=True)
-            elif elapsed >= self.duration:
+            elif elapsed >= self.duration and not self.inject:
+                if not self.hold(None):
+                    raise RuntimeError("hold not confirmed")
+                if self.on_hold is not None:
+                    self.on_hold()
+                self.feedback(goal)
                 goal["status"] = "succeeded"
-        if goal is None:
-            return
-        if self.inject:
+        if goal is not None and self.inject:
             self.fault_once = self.inject = False
             goal.update(status="aborted", message="injected carry fault", protective=True)
-        if goal["status"] == "succeeded":
-            if not self.hold(None):
-                raise RuntimeError("hold not confirmed")
-            if self.on_hold is not None:
-                self.on_hold()
-            self.feedback(goal)
 
     def hold(self, goal):
         self.velocity.fill(0.0)

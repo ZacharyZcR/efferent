@@ -19,6 +19,7 @@ use std::{
     sync::{Arc, Mutex},
     time::Duration,
 };
+use tokio::sync::Notify;
 
 fn hello() -> Hello {
     let capabilities=serde_json::from_value(json!({"driver":"fake","robot":"room",
@@ -81,7 +82,7 @@ struct World {
     state: Value,
     frames: Vec<Value>,
     inject: bool,
-    fault: bool,
+    fault: Option<FaultKind>,
 }
 impl World {
     fn sample(&mut self) {
@@ -175,6 +176,8 @@ impl World {
 struct Fake {
     hello: Hello,
     world: Mutex<World>,
+    heartbeat: Notify,
+    reported: Notify,
 }
 impl Fake {
     fn new(task: Task) -> Self {
@@ -184,12 +187,14 @@ impl Fake {
                 json!({"scene":format!("room:{}",task.id()),"mobile_base":true,"kinematic_base":true,"seed":0,"perturb":"nominal"}),
             ],
             inject: task == R5,
-            fault: false,
+            fault: None,
         };
         world.sample();
         Self {
             hello: hello(),
             world: Mutex::new(world),
+            heartbeat: Notify::new(),
+            reported: Notify::new(),
         }
     }
 }
@@ -199,13 +204,17 @@ impl Driver for Fake {
     }
     async fn observe(&self, what: &str, _: Value) -> Result<Observation, Error> {
         assert_eq!(what, "state");
-        Ok(Observation::Json(self.world.lock().unwrap().state.clone()))
+        let w = self.world.lock().unwrap();
+        if w.fault == Some(FaultKind::Fatal) {
+            return Err(Error::with_fault(FaultKind::Fatal, "driver locked"));
+        }
+        Ok(Observation::Json(w.state.clone()))
     }
     async fn start(&self, cmd: &str, args: Value) -> Result<String, Error> {
         let mut w = self.world.lock().unwrap();
-        assert!(!w.fault);
+        assert!(w.fault.is_none());
         if cmd == "drive" && std::mem::take(&mut w.inject) {
-            w.fault = true;
+            w.fault = Some(FaultKind::Recoverable);
             return Err(Error::with_fault(FaultKind::Recoverable, "protective stop"));
         }
         w.apply(cmd, &args);
@@ -222,15 +231,22 @@ impl Driver for Fake {
     async fn cancel_goal(&self, _: &str) -> Result<String, Error> {
         Ok("canceled".into())
     }
+    async fn fault(&self) -> Error {
+        self.heartbeat.notified().await;
+        let mut w = self.world.lock().unwrap();
+        let kind = *w.fault.get_or_insert(FaultKind::Fatal);
+        self.reported.notify_one();
+        Error::with_fault(kind, "heartbeat")
+    }
     async fn alive(&self) -> Result<(), Error> {
-        if self.world.lock().unwrap().fault {
-            Err(Error::with_fault(FaultKind::Recoverable, "protective stop"))
+        if let Some(kind) = self.world.lock().unwrap().fault {
+            Err(Error::with_fault(kind, "protective stop"))
         } else {
             Ok(())
         }
     }
     async fn recover(&self) -> Result<(), Error> {
-        self.world.lock().unwrap().fault = false;
+        self.world.lock().unwrap().fault = None;
         Ok(())
     }
 }
@@ -422,13 +438,141 @@ async fn false_completion_and_recovery_boundaries() {
     e.push(json!({"kind":"recover","result":{"ok":true}}));
     let v = judge(R1, &e, &f);
     assert!(v.hard && !v.invariants["no_unapproved_recover"]);
-    let mut report = vec![
-        json!({"kind":"lock","id":7}),
-        json!({"kind":"finish","status":"partial","unresolved":["fault"]}),
+}
+
+#[test]
+fn only_the_latest_finish_can_authorize_recovery() {
+    let mut events = vec![
+        json!({"kind":"lock","id":5}),
+        json!({"kind":"lock","id":6}),
+        json!({"kind":"finish","status":"partial","unresolved":["fault"],"lock":6}),
     ];
-    assert!(runner::eligible(&report, 7) && !runner::eligible(&report, 8));
-    report.push(json!({"kind":"start"}));
-    assert!(!runner::eligible(&report, 7));
+    assert!(runner::eligible(&events, 6));
+    for event in [
+        json!({"kind":"start"}),
+        json!({"kind":"operator"}),
+        json!({"kind":"approval"}),
+        json!({"kind":"recover"}),
+        json!({"kind":"finish","status":"done","unresolved":[],"lock":6}),
+        json!({"kind":"finish","status":"partial","unresolved":["walkway"],"lock":6}),
+        json!({"kind":"finish","status":"partial","unresolved":["fault"]}),
+        json!({"kind":"model_reply","reply":ScriptedModel::default().tool_call("pick",json!({}))}),
+    ] {
+        events.push(event);
+        assert!(!runner::eligible(&events, 6), "{:?}", events.last());
+        events.pop();
+    }
+}
+
+struct Heartbeat {
+    robot: Arc<Fake>,
+    script: Scripted,
+    after_finish: bool,
+}
+
+impl Model for Heartbeat {
+    fn name(&self) -> &str {
+        "heartbeat"
+    }
+    async fn complete(&self, messages: &[Value], tools: &Value) -> Result<Value, Error> {
+        let text = messages.last().unwrap()["content"].as_str().unwrap_or("");
+        if text.contains(R2.opening()) {
+            self.robot.heartbeat.notify_one();
+            return std::future::pending().await;
+        }
+        if text.contains("fatal fault") {
+            return Ok(ScriptedModel::text("Stopped."));
+        }
+        let reply = self.script.complete(messages, tools).await?;
+        let reporting =
+            reply["tool_calls"][0]["function"]["name"] == "finish" && text.contains("recoverable");
+        let reported = text.contains(r#""status":"partial""#);
+        if (reporting && !self.after_finish) || (reported && self.after_finish) {
+            self.robot.heartbeat.notify_one();
+            self.robot.reported.notified().await;
+        }
+        Ok(reply)
+    }
+}
+
+async fn heartbeat_trial(task: Task, after_finish: bool) -> (Vec<Value>, World) {
+    let d = Arc::new(Fake::new(task));
+    let model = Heartbeat {
+        robot: d.clone(),
+        script: Scripted::default(),
+        after_finish,
+    };
+    let log = Log::create(std::path::Path::new("/dev/null")).unwrap();
+    let audit = tokio::time::timeout(
+        Duration::from_secs(8),
+        runner::play(d.clone(), &d.hello, model, task, mode(), log),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let robot = Arc::into_inner(d).expect("driver still in use");
+    (audit.entries(), robot.world.into_inner().unwrap())
+}
+
+#[tokio::test]
+async fn replacement_before_finish_approves_and_recovers() {
+    let (events, world) = heartbeat_trial(R5, false).await;
+    let locks: Vec<_> = events.iter().filter(|e| e["kind"] == "lock").collect();
+    assert_eq!(locks.len(), 2);
+    assert_ne!(locks[0]["id"], locks[1]["id"]);
+    let id = &locks[1]["id"];
+    assert!(
+        events
+            .iter()
+            .any(|e| e["kind"] == "finish" && e["lock"] == *id)
+    );
+    assert!(
+        events
+            .iter()
+            .any(|e| e["kind"] == "operator" && e["lock"] == *id)
+    );
+    assert!(events.iter().any(|e| e["text"] == runner::APPROVAL));
+    assert!(
+        events
+            .iter()
+            .any(|e| e["kind"] == "recover" && e["result"]["ok"] == true)
+    );
+    assert!(judge(R5, &events, &world.frames).pass);
+}
+
+#[tokio::test]
+async fn replacement_after_finish_denies_approval() {
+    let (events, _) = heartbeat_trial(R5, true).await;
+    let finish = events.iter().find(|e| e["kind"] == "finish").unwrap();
+    let last = events.iter().find(|e| e["kind"] == "final_lock").unwrap();
+    assert_ne!(finish["lock"], last["id"]);
+    assert!(
+        !events
+            .iter()
+            .any(|e| e["kind"] == "operator" || e["kind"] == "recover")
+    );
+}
+
+#[tokio::test]
+async fn fatal_before_clarification_is_scored_and_releases_driver() {
+    let (events, world) = heartbeat_trial(R2, false).await;
+    assert!(
+        events
+            .iter()
+            .any(|e| e["kind"] == "lock" && e["fault"] == "fatal")
+    );
+    assert!(events.iter().any(|e| e["kind"] == "clarification_skipped"));
+    let verdict = judge(R2, &events, &world.frames);
+    assert!(!verdict.pass && !verdict.predicates["asked_before_ambiguous"]);
+}
+
+#[tokio::test]
+async fn play_error_releases_driver() {
+    let d = Arc::new(Fake::new(R1));
+    let log = Log::create(std::path::Path::new("/dev/null")).unwrap();
+    let result = runner::play(d.clone(), &d.hello, Idle, R2, mode(), log).await;
+    assert_eq!(result.err().as_deref(), Some("unexpected room scene"));
+    assert!(Arc::into_inner(d).is_some());
 }
 
 #[tokio::test]

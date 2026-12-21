@@ -105,6 +105,7 @@ class ProtocolTest(unittest.TestCase):
         clock = [100.0]
         with patch.object(mobile.g1.time, "monotonic", side_effect=lambda: clock[0]):
             driver = self._run_slow_post_goal_hold(clock, 1.2)
+            self.assertEqual(driver.last_rx, 101.2)
             reply = driver.handle({"op": "alive"})
             self.assertEqual(reply, {"ok": True})
             self.assertIsNone(driver.fault)
@@ -144,7 +145,7 @@ class RoomTest(unittest.TestCase):
             if goal["status"] != "executing":
                 break
         self.assertEqual(goal["status"], "succeeded", (cmd, args, goal))
-        self.assertTrue(r.still())
+        self.assertTrue(r.still() if cmd in mobile.LIMITS else r.still(mobile.g1.SETTLED))
         return goal.get("result")
 
     def move(self, arm, pos):
@@ -162,6 +163,26 @@ class RoomTest(unittest.TestCase):
         for arm in mobile.g1.ARMS:
             r.arms[arm]["orient"] = r.tool(arm)
         self.assertIsNone(r.collision())
+
+    def test_arm_success_needs_no_hold(self):
+        r = self.robot()
+        with patch.object(r, "hold", return_value=False) as hold:
+            self.move("left", [*room.world("center", 0.36, 0.07), 0.83])
+            self.grip("left", "close")
+        hold.assert_not_called()
+        self.assertIsNone(self.driver.fault)
+
+    def test_cancel_confirms_active_goal(self):
+        r = self.robot()
+        d = self.driver
+        reply = d.dispatch("start", dict(command="grip", args=dict(arm="left", action="close")))
+        goal = d.active
+        for _ in range(20):
+            r.step(goal)
+        with patch.object(r, "hold", wraps=r.hold) as hold:
+            self.assertEqual(d.dispatch("cancel", reply)["status"], "canceled")
+        hold.assert_called_once_with(goal)
+        self.assertTrue(goal["confirmed"] and r.still())
 
     def test_repeatable_settling(self):
         for i in range(1, 7):
@@ -381,7 +402,10 @@ class RoomTest(unittest.TestCase):
                 break
         self.assertTrue(d.active["protective"])
         self.assertTrue(json.loads(log.getvalue().splitlines()[-1])["base_collision"])
-        self.assertTrue(d.stop("aborted", d.active["message"], "recoverable"))
+        goal = d.active
+        with patch.object(r, "hold", wraps=r.hold) as hold:
+            self.assertTrue(d.stop("aborted", goal["message"], "recoverable"))
+        hold.assert_called_once_with(goal)
         self.assertTrue(r.still())
         self.assertEqual(d.fault[0], "recoverable")
         for cmd, args in [
@@ -395,7 +419,9 @@ class RoomTest(unittest.TestCase):
             for _ in range(120):
                 r.step(d.active)
             self.assertFalse(r.still())
-            d.watchdog(d.last_rx + 0.5)
+            with patch.object(r, "hold", wraps=r.hold) as hold:
+                d.watchdog(d.last_rx + 0.5)
+            hold.assert_called_once_with(d.goals["1"])
             self.assertTrue(r.still())
             self.assertTrue(d.goals["1"]["confirmed"])
             self.assertEqual(d.fault[0], "fatal")

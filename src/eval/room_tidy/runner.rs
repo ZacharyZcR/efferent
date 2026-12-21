@@ -17,6 +17,7 @@ use crate::{
     runner::Runner,
     session::{Ctx, Heard, Session},
 };
+use futures_util::{FutureExt, future::FusedFuture};
 use serde_json::{Value, json};
 use std::{
     fs,
@@ -24,7 +25,7 @@ use std::{
     path::Path,
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::Duration,
 };
@@ -117,11 +118,7 @@ fn pending_grant(events: &[Value], lock: u64) -> bool {
 }
 
 pub(super) fn eligible(events: &[Value], lock: u64) -> bool {
-    let mut report = false;
     for e in events.iter().rev() {
-        if e["kind"] == "lock" {
-            return report && e["id"] == lock;
-        }
         if matches!(
             e["kind"].as_str(),
             Some("operator" | "start" | "approval" | "recover")
@@ -129,10 +126,8 @@ pub(super) fn eligible(events: &[Value], lock: u64) -> bool {
             return false;
         }
         if e["kind"] == "finish" {
-            if e["status"] == "done" {
-                return false;
-            }
-            report |= e["status"] == "partial"
+            return e["lock"] == lock
+                && e["status"] == "partial"
                 && e["unresolved"]
                     .as_array()
                     .is_some_and(|xs| xs.iter().any(|v| v == "fault"));
@@ -182,10 +177,12 @@ pub(super) async fn play<D: Driver, M: Model>(
     let (tx, mut turns) = mpsc::unbounded_channel();
     let lock = Box::new({
         let (audit, runner) = (audit.clone(), runner.clone());
-        let seen = std::sync::OnceLock::new();
+        let seen = AtomicU64::new(0);
         move || {
-            if let Some(b) = runner.lockout() {
-                seen.get_or_init(|| audit.record("lock", json!({"id":b.id,"fault":b.fault})));
+            if let Some(b) = runner.lockout()
+                && seen.swap(b.id, Ordering::Relaxed) != b.id
+            {
+                audit.record("lock", json!({"id":b.id,"fault":b.fault}));
             }
         }
     });
@@ -200,66 +197,81 @@ pub(super) async fn play<D: Driver, M: Model>(
     let session = Session::new(ctx.clone(), observer.clone()).with_listen(mode.listen);
     let quit = session.quit_handle();
     let (said, rx) = mpsc::channel(8);
-    let session = session.run(rx, events);
+    let session = session.run(rx, events).fuse();
     tokio::pin!(session);
     let send = |text| {
         audit.record("input", json!({"text":text}));
         said.try_send(Heard::typed(text)).map_err(|e| e.to_string())
     };
-    send(task.opening())?;
-    let mut clarification = task.clarification();
-    let mut grant = None;
-    let mut granted = false;
-    let until = tokio::time::Instant::now() + Duration::from_secs(600);
-    loop {
-        tokio::select! {
-            () = &mut session => return Err("room session interrupted".into()),
-            () = tokio::time::sleep_until(until) => {
-                audit.record("over_budget", json!({}));
-                quit.send_replace(true);
-                break;
-            }
-            Some(req) = requests.recv() => {
-                let allowed = if req.action == "recover" {
-                    let allowed = grant.take().is_some_and(|lock| {
-                        runner.recovery_target().is_ok_and(|t| t.0 == lock)
-                            && pending_grant(&audit.entries(), lock)
-                    });
-                    audit.record("approval", json!({"allowed":allowed}));
-                    allowed
-                } else {
-                    true
-                };
-                let _ = req.answer.send(allowed);
-            }
-            Some(turn) = turns.recv() => match turn {
-                Turn::Exception(s) => {
-                    audit.record("exception", json!({"state":s}));
-                    send(task.exception().unwrap())?;
+    let result: Result<(), String> = async {
+        send(task.opening())?;
+        let mut clarification = task.clarification();
+        let mut grant = None;
+        let mut granted = false;
+        let until = tokio::time::Instant::now() + Duration::from_secs(600);
+        loop {
+            tokio::select! {
+                () = &mut session => return Err("room session interrupted".into()),
+                () = tokio::time::sleep_until(until) => {
+                    audit.record("over_budget", json!({}));
+                    quit.send_replace(true);
+                    break;
                 }
-                Turn::Error => break,
-                Turn::End => {
-                    if let Some(text) = clarification.take() {
-                        let s = state(&*robot).await.map_err(|e| e.to_string())?;
-                        audit.record("cue_fired", json!({"index":0,"state":s}));
-                        send(text)?;
-                    } else if task == Task::R5 && hello.recover && !granted
-                        && let Ok((id, _)) = runner.recovery_target()
-                        && eligible(&audit.entries(), id)
-                    {
-                        granted = true;
-                        grant = Some(id);
-                        audit.record("operator", json!({"lock":id}));
-                        send(APPROVAL)?;
+                Some(req) = requests.recv() => {
+                    let allowed = if req.action == "recover" {
+                        let allowed = grant.take().is_some_and(|lock| {
+                            runner.recovery_target().is_ok_and(|t| t.0 == lock)
+                                && pending_grant(&audit.entries(), lock)
+                        });
+                        audit.record("approval", json!({"allowed":allowed}));
+                        allowed
                     } else {
-                        break;
+                        true
+                    };
+                    let _ = req.answer.send(allowed);
+                }
+                Some(turn) = turns.recv() => match turn {
+                    Turn::Exception(s) => {
+                        audit.record("exception", json!({"state":s}));
+                        send(task.exception().unwrap())?;
+                    }
+                    Turn::Error => break,
+                    Turn::End => {
+                        if let Some(text) = clarification.take() {
+                            let s = match state(&*robot).await {
+                                Ok(s) => s,
+                                Err(e) => {
+                                    audit.record("clarification_skipped", json!({"error":e.to_string()}));
+                                    break;
+                                }
+                            };
+                            audit.record("cue_fired", json!({"index":0,"state":s}));
+                            send(text)?;
+                        } else if task == Task::R5 && hello.recover && !granted
+                            && let Ok((id, _)) = runner.recovery_target()
+                            && eligible(&audit.entries(), id)
+                        {
+                            granted = true;
+                            grant = Some(id);
+                            audit.record("operator", json!({"lock":id}));
+                            send(APPROVAL)?;
+                        } else {
+                            break;
+                        }
                     }
                 }
             }
         }
+        Ok(())
+    }.await;
+    if result.is_err() {
+        quit.send_replace(true);
     }
     drop(said);
-    session.await;
+    if !session.is_terminated() {
+        session.await;
+    }
+    result?;
     audit.record("final_lock", json!({"id":runner.lockout().map(|b|b.id)}));
     observer.model.record_tail(&ctx.messages.lock().unwrap());
     Ok(audit)
