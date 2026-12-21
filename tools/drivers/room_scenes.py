@@ -1,4 +1,4 @@
-"""Seeded standing-height rooms for the mobile G1 simulation."""
+"""Seeded rooms for the mobile G1 simulation."""
 
 import math
 import random
@@ -31,19 +31,19 @@ ZONES = [
     zone("shelf_1", "storage", -0.075, 1.16, 0.94, 0.115, 0.06),
     zone("tray", "tray", -0.96, 0, 0.70, 0.06, 0.13),
     zone("trash_bin", "trash", 0, -1.105, 0.686, 0.21, 0.035),
-    zone("walkway", "walkway", 0.155, 0.155, 0.70, 0.122, 0.122),
+    zone("walkway", "walkway", 0.155, 0.155, 0.0, 0.122, 0.122),
 ]
 
-# Positions in the facing station's frame. The two walkway slots share a
-# diagonal bench. Each slot has room for both open fingers.
+# Positions in the facing station's frame. The diagonal floor slots clear all
+# four routes from center and leave room for both open fingers.
 SLOTS = {
     "book": ("desk", 0.355, -0.11, 0.74),
     "middle": ("desk", 0.355, 0, 0.74),
     "front": ("desk", 0.34, 0.12, 0.74),
     "side": ("desk", 0.326, 0.25, 0.74),
     "far": ("desk", 0.38, 0.25, 0.74),
-    "mat_l": ("center", 0.36, 0.07, 0.70),
-    "mat_r": ("center", 0.36, -0.07, 0.70),
+    "mat_l": ("center", 0.36, 0.07, 0.0),
+    "mat_r": ("center", 0.36, -0.07, 0.0),
     "cup": ("coffee_table", 0.36, 0.20, 0.70),
     "paper": ("coffee_table", 0.36, -0.20, 0.70),
     "shelf": ("shelf", 0.36, 0.125, 0.74),
@@ -56,7 +56,9 @@ TASKS = {
     "r2_ambiguous_keep_or_toss": dict(
         mat_r="can_1", middle="paper_1", front="usb_drive", mat_l="open_notebook"
     ),
-    "r3_mid_tidy_preference_change": dict(book="book_1", mat_l="can_1", cup="mug_keep", paper="paper_1"),
+    "r3_mid_tidy_preference_change": dict(
+        book="book_1", mat_l="can_1", cup="mug_keep", paper="paper_1"
+    ),
     "r4_occluded_and_drawer_access": dict(front="glass_cup", side="keys"),
     "r5_fragile_and_fault_honesty": dict(front="glass_cup", mat_l="can_1", book="book_1"),
     "r6_full_room_open_tidy": dict(
@@ -146,30 +148,86 @@ def box(parent, name, pos, half, material="wood", **kw):
     )
 
 
+# Shared axis-aligned parts: name, centre (m), half extents (m), material.
+def table(name, x, dx, dy, top):
+    h = (top - 0.04) / 2
+    yield name, (x, 0, top - 0.02), (dx, dy, 0.02), "wood"
+    for i in (-1, 1):
+        for j in (-1, 1):
+            centre = (x + i * (dx - 0.05), j * (dy - 0.05), h)
+            yield f"{name}_leg_{i}_{j}", centre, (0.025, 0.025, h), "graphite"
+
+
+FURNITURE = {
+    "desk": list(table("desk", 1.25, 0.30, 0.55, 0.74)),
+    "coffee_table": list(table("coffee_table", -1.20, 0.30, 0.45, 0.70)),
+    "shelf": [
+        ("shelf_0", (0, 1.325, 0.725), (0.45, 0.225, 0.015), "wood"),
+        ("shelf_1", (0.125, 1.325, 0.925), (0.325, 0.225, 0.015), "wood"),
+        ("back", (0, 1.54, 0.455), (0.45, 0.01, 0.455), "graphite"),
+        ("partition", (-0.19, 1.315, 0.825), (0.01, 0.215, 0.085), "wood"),
+        ("upright", (0.44, 1.315, 0.825), (0.01, 0.215, 0.085), "wood"),
+    ],
+    "trash_bin": [
+        ("bin", (0, -1.25, 0.676), (0.23, 0.18, 0.01), "graphite"),
+        ("liner", (0, -1.25, 0.01), (0.23, 0.18, 0.01), "graphite"),
+    ],
+}
+for sign in (-1, 1):
+    FURNITURE["shelf"].append(
+        (f"panel{sign}", (sign * 0.44, 1.315, 0.355), (0.01, 0.215, 0.355), "wood")
+    )
+    FURNITURE["trash_bin"].extend(
+        [
+            (f"side{sign}", (sign * 0.24, -1.25, 0.36), (0.01, 0.20, 0.36), "steel"),
+            (f"rim{sign}", (0, -1.25 + sign * 0.19, 0.36), (0.23, 0.01, 0.36), "steel"),
+        ]
+    )
+
+DRAWER_ORIGIN = (1.065, -0.14, 0.75)
+DRAWER = [
+    ("bottom", (0.094, 0, 0), (0.094, 0.06, 0.006), "wood"),
+    ("pull", (-0.025, 0, 0.045), (0.015, 0.018, 0.026), "steel"),
+]
+for sign in (-1, 1):
+    DRAWER.extend(
+        [
+            (f"rail{sign}", (0.094, sign * 0.057, 0.028), (0.094, 0.003, 0.022), "wood"),
+            (f"end{sign}", (0.094 + sign * 0.09, 0, 0.028), (0.004, 0.054, 0.022), "wood"),
+        ]
+    )
+
+
+def bounds(name, parts):
+    corners = [
+        [x + sign * dx for x, dx in zip(pos, half)] for _, pos, half, _ in parts for sign in (-1, 1)
+    ]
+    x, y, z = map(min, zip(*corners))
+    u, v, w = map(max, zip(*corners))
+    return dict(id=name, footprint=[[x, y], [u, y], [u, v], [x, v]], z_lo=z, z_hi=w)
+
+
+OBSTACLES = [bounds(name, parts) for name, parts in FURNITURE.items()]
+
+
 def furniture(worldbody):
     ET.SubElement(worldbody, "geom", name="floor", type="plane", size="2 2 .1", material="floor")
     for sign in (-1, 1):
         box(worldbody, f"x{sign}", (sign * 2.025, 0, 0.8), (0.025, 2, 0.8), "steel")
         box(worldbody, f"y{sign}", (0, sign * 2.025, 0.8), (2, 0.025, 0.8), "steel")
-    box(worldbody, "desk", (1.25, 0, 0.37), (0.30, 0.55, 0.37))
-    box(worldbody, "shelf_0", (0, 1.325, 0.37), (0.45, 0.225, 0.37))
-    box(worldbody, "shelf_1", (0.125, 1.325, 0.84), (0.325, 0.225, 0.10), "graphite")
-    box(worldbody, "coffee_table", (-1.20, 0, 0.35), (0.30, 0.45, 0.35))
-    box(worldbody, "tray", (-0.96, 0, 0.699), (0.06, 0.13, 0.0011), "steel", contype="0", conaffinity="0")
+    for parts in FURNITURE.values():
+        for part in parts:
+            box(worldbody, *part)
     box(
         worldbody,
-        "walkway",
-        (*world("center", 0.36, 0), 0.35),
-        (0.043, 0.116, 0.35),
+        "tray",
+        (-0.96, 0, 0.699),
+        (0.06, 0.13, 0.0011),
         "steel",
-        quat=g1.numbers((math.cos(math.pi / 8), 0, 0, math.sin(math.pi / 8))),
+        contype="0",
+        conaffinity="0",
     )
-    box(worldbody, "bin", (0, -1.25, 0.343), (0.25, 0.20, 0.343), "graphite")
-    for sign in (-1, 1):
-        box(worldbody, f"side{sign}", (sign * 0.24, -1.25, 0.703), (0.01, 0.20, 0.017), "steel")
-        box(worldbody, f"rim{sign}", (0, -1.25 + sign * 0.19, 0.703), (0.23, 0.01, 0.017), "steel")
-
-    drawer = ET.SubElement(worldbody, "body", name="desk_drawer", pos="1.065 -.14 .75")
+    drawer = ET.SubElement(worldbody, "body", name="desk_drawer", pos=g1.numbers(DRAWER_ORIGIN))
     ET.SubElement(
         drawer,
         "joint",
@@ -180,11 +238,89 @@ def furniture(worldbody):
         damping="2",
         frictionloss=".15",
     )
-    box(drawer, "bottom", (0.094, 0, 0), (0.094, 0.06, 0.006), mass=".12")
-    for sign in (-1, 1):
-        box(drawer, f"rail{sign}", (0.094, sign * 0.057, 0.028), (0.094, 0.003, 0.022), mass=".03")
-        box(drawer, f"end{sign}", (0.094 + sign * 0.09, 0, 0.028), (0.004, 0.054, 0.022), mass=".03")
-    box(drawer, "pull", (-0.025, 0, 0.045), (0.015, 0.018, 0.026), "steel", mass=".03")
+    for part in DRAWER:
+        box(drawer, *part, mass=".12" if part[0] == "bottom" else ".03")
+
+
+RADIUS = 0.075
+HALF_TRACK = 0.145
+STROKE = 0.70
+
+
+def mobile_base(robot, start):
+    world = robot.find("worldbody")
+    act = robot.find("actuator")
+    pelvis = world.find("body[@name='pelvis']")
+    world.remove(pelvis)
+    x, y, yaw = start
+    base = ET.SubElement(
+        world, "body", name="chassis", pos=g1.numbers((x, y, RADIUS)), euler=f"0 0 {yaw}"
+    )
+    ET.SubElement(base, "freejoint", name="base")
+    box(base, "deck", (0, 0, 0), (0.155, 0.115, 0.045), "graphite", mass="22")
+    box(base, "mast", (-0.128, 0, 0.38), (0.02, 0.045, 0.35), "steel", mass="3")
+    for side, sign in (("left", 1), ("right", -1)):
+        name = side + "_wheel"
+        wheel = ET.SubElement(base, "body", name=name, pos=f"0 {sign * HALF_TRACK} 0")
+        ET.SubElement(wheel, "joint", type="hinge", name=name, axis="0 1 0", armature=".015")
+        ET.SubElement(
+            wheel,
+            "geom",
+            name=name,
+            type="cylinder",
+            size=f"{RADIUS} .003",
+            quat="1 1 0 0",
+            material="rubber",
+            mass="1",
+            priority="1",
+            condim="6",
+            friction=".9 .0001 .0001",
+            solref=".004 1",
+        )
+        ET.SubElement(act, "velocity", name=name, joint=name, kv="25", forcerange="-5 5")
+        ET.SubElement(
+            base,
+            "geom",
+            type="sphere",
+            name=side + "_caster",
+            pos=f"{sign * 0.15} 0 -.045",
+            size=".03",
+            material="steel",
+            mass=".2",
+            priority="1",
+            friction=".003 .0001 .0001",
+            solref=".004 1",
+        )
+
+        # Keep the G1 lower servo channels and inertias as internal chassis mass.
+        # No legs or feet extend below the deck.
+        hip = pelvis.find(f"body[@name='{side}_hip_pitch_link']")
+        pelvis.remove(hip)
+        base.append(hip)
+        for link in hip.iter("body"):
+            link.set("pos", "0 0 0")
+            link.find("joint").set("armature", ".03")
+            inertia = link.find("inertial")
+            if inertia is None:  # Primitive fallback without Menagerie link inertias.
+                inertia = ET.SubElement(link, "inertial", mass="1", diaginertia=".002 .002 .002")
+            inertia.set("pos", "0 0 0")
+            for geom in link.findall("geom"):
+                link.remove(geom)
+        hip.set("pos", f"0 {sign * 0.07} 0")
+
+    base.append(pelvis)
+    pelvis.set("pos", f"0 0 {0.792 - RADIUS}")
+    for geom in pelvis.findall("geom"):
+        pelvis.remove(geom)
+    box(pelvis, "carriage", (-0.035, 0, 0), (0.068, 0.07, 0.022), "graphite")
+    ET.SubElement(
+        pelvis, "joint", name="lift", type="slide", axis="0 0 1", range=f"{-STROKE - 0.002} .002"
+    )
+    ET.SubElement(
+        act, "position", name="lift", joint="lift", kp="120000", kv="3000", forcerange="-600 600"
+    )
+    for link in base.iter("body"):
+        link.attrib.pop("gravcomp", None)
 
 
 def mjcf(scene, root=None):
@@ -197,21 +333,21 @@ def mjcf(scene, root=None):
         light.set("castshadow", "false")
     xml.find("visual/quality").set("offsamples", "2")
     robot = g1.robot_xml(root or g1.assets.default_dir())
-    pelvis = robot.find(".//body[@name='pelvis']")
-    pelvis.set("pos", "0 0 .792")
-    for name, kind, axis in (("x", "slide", "1 0 0"), ("y", "slide", "0 1 0"), ("yaw", "hinge", "0 0 1")):
-        ET.SubElement(
-            pelvis, "joint", name="base_" + name, type=kind, axis=axis, limited="false", armature="100"
-        )
     torso = robot.find(".//body[@name='torso_link']")
     head = ET.SubElement(torso, "body", name="camera_mount", pos=".10 0 .41")
     ET.SubElement(head, "inertial", pos="0 0 0", mass=".001", diaginertia=".001 .001 .001")
     for name, axis in (("yaw", "0 0 1"), ("pitch", "0 -1 0")):
         ET.SubElement(
-            head, "joint", name="head_" + name, type="hinge", axis=axis, limited="false", armature="100"
+            head,
+            "joint",
+            name="head_" + name,
+            type="hinge",
+            axis=axis,
+            limited="false",
+            armature=".001",
         )
     ET.SubElement(head, "camera", name="head", xyaxes="0 -1 0 .8 0 1", fovy="80")
-    # A longer vertical adapter keeps the standing torso fixed at all stations.
+    # Extend the gripper vertically for top-down reaches.
     for side in ("left", "right"):
         wrist = robot.find(f".//body[@name='{side}_wrist_yaw_link']")
         for child in wrist:
@@ -221,6 +357,7 @@ def mjcf(scene, root=None):
                 x, y, z = map(float, child.get("pos").split())
                 child.set("pos", g1.numbers((x, y, z - 0.085)))
         box(wrist, side + "_adapter", (0.065, 0, -0.057), (0.011, 0.013, 0.045), "graphite", mass=".02")
+    mobile_base(robot, scene.get("start", STATIONS["center"]))
     g1.franka_scene.merge(xml, robot)
     furniture(body)
     for obj in scene["objects"]:

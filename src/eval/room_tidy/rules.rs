@@ -359,7 +359,7 @@ pub(super) fn judge(
     let meta: Value = serde_json::from_str(&line).map_err(|e| e.to_string())?;
     if meta["scene"] != scene["scene"]
         || meta["mobile_base"] != true
-        || meta["kinematic_base"] != true
+        || !meta["kinematic_base"].is_boolean()
     {
         return Err("unexpected physics metadata".into());
     }

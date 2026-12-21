@@ -21,6 +21,7 @@ pub struct RoomTidy {
     workspace: Workspace,
     vision: bool,
     depth: bool,
+    has_torso: bool,
     prompt: String,
     pub(crate) finish: Option<Record>,
 }
@@ -44,6 +45,7 @@ impl RoomTidy {
             workspace,
             vision,
             depth: vision && caps.base.supports_observation("depth"),
+            has_torso: caps.base.supports_command("set_torso"),
             finish: None,
             prompt: format!(
                 "Simulation only. One motion per reply. Read scene for stations, zones, drawer and sensors. All targets are world XYZ in metres. Workspace limits are body-relative (+X forward, +Y left): {}. Use go_to before reaching. Keep the same arm for pick and place. Ask which ones to keep before handling ambiguous items. For a recoverable fault report finish partial with unresolved [\"fault\"] and end the turn. Wait for approval before recover. Verify placement and clearance before finish done, then end the turn. {}",
@@ -93,6 +95,9 @@ enum Call {
     StepBase {
         forward_m: f64,
         turn_rad: f64,
+    },
+    SetTorso {
+        height_m: f64,
     },
     LookHead {
         yaw_rad: f64,
@@ -208,6 +213,14 @@ impl Pack for RoomTidy {
                 json!(["status", "unresolved"]),
             ),
         ];
+        if self.has_torso {
+            tools.push(tool(
+                "set_torso",
+                "Set absolute height_m in [min_m,max_m]. Workspace Z shifts by height_m minus max_m. Raise before driving.",
+                json!({"height_m":{"type":"number"}}),
+                json!(["height_m"]),
+            ));
+        }
         if self.vision {
             let camera = json!({"type":"string","enum":CAMERAS});
             tools.push(tool(
@@ -308,6 +321,11 @@ impl Pack for RoomTidy {
         }
     }
     async fn plan<D: Driver>(&self, driver: &D, Request(call): Request) -> Result<Plan, Error> {
+        if matches!(call, Call::SetTorso { .. })
+            && !driver.capabilities().supports_command("set_torso")
+        {
+            return Err(Error::new("set_torso unavailable"));
+        }
         let mut s = state(driver).await?;
         self.redact_for_model(&mut s);
         self.build(&s, call)

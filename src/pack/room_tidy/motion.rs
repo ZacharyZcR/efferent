@@ -93,12 +93,46 @@ fn number(v: &Value) -> Result<f64, Error> {
         .ok_or_else(|| Error::new("missing drawer coordinate"))
 }
 
+#[derive(serde::Deserialize)]
+pub(crate) struct Torso {
+    pub(crate) height_m: f64,
+    pub(crate) min_m: f64,
+    pub(crate) max_m: f64,
+}
+
+pub(crate) fn torso(s: &Value) -> Result<Option<Torso>, Error> {
+    s.get("torso")
+        .map(|v| {
+            serde_json::from_value::<Torso>(v.clone())
+                .ok()
+                .filter(|t| (t.min_m..=t.max_m).contains(&t.height_m))
+                .ok_or_else(|| Error::new("invalid torso state"))
+        })
+        .transpose()
+}
+
 impl RoomTidy {
     pub(super) fn build(&self, s: &Value, call: Call) -> Result<Plan, Error> {
         use Call::*;
-        let base = Odom::from_json(&s["base"]).ok_or_else(|| Error::new("missing odometry"))?;
+        let base = Odom::from_json(&s["base"]).ok_or_else(|| Error::new("missing base pose"))?;
         let pose = [base.x, base.y, base.yaw];
+        let lift = torso(s)?;
+        let offset = lift.as_ref().map_or(0., |t| t.height_m - t.max_m);
+        let mut workspace = self.workspace;
+        workspace.z = workspace.z.map(|z| z + offset);
         let (kind, arm, mut p, yaw) = match call {
+            SetTorso { height_m } => {
+                if !lift.is_some_and(|t| (t.min_m..=t.max_m).contains(&height_m)) {
+                    return Err(Error::new(
+                        "torso height outside limits or lift unavailable",
+                    ));
+                }
+                return Plan::new(
+                    "set_torso",
+                    vec![step("lift", "set_torso", json!({"height_m":height_m}))],
+                    json!({}),
+                );
+            }
             GoTo { station } => return navigate(s, base, &station),
             StepBase {
                 forward_m,
@@ -147,7 +181,7 @@ impl RoomTidy {
         };
         let arm = arms
             .into_iter()
-            .find(|a| s[a]["gripper"]["holding"] == place && reachable(self.workspace, a, pose, p))
+            .find(|a| s[a]["gripper"]["holding"] == place && reachable(workspace, a, pose, p))
             .ok_or_else(|| Error::new("no reachable arm with the required grasp state"))?;
         let tcp = pos(&s[arm]["tcp"]["pos"])?;
         let grip = &s[arm]["gripper"];
@@ -160,20 +194,20 @@ impl RoomTidy {
         }
         let drawer = kind.ends_with("_drawer");
         let height = if drawer {
-            0.90
+            0.90 + offset
         } else {
-            (p[2] + 0.08).max(0.92)
+            (p[2] + 0.08).max(0.92 + offset)
         };
         let (sin, cos) = pose[2].sin_cos();
         let side = if arm == "left" { 0.18 } else { -0.18 };
         let stow = [
             pose[0] + 0.32 * cos - side * sin,
             pose[1] + 0.32 * sin + side * cos,
-            1.025,
+            1.025 + offset,
         ];
         let above = |[x, y, _]: Pos| [x, y, height];
         let travel = |phase, q: Pos| -> Result<Step, Error> {
-            if !reachable(self.workspace, arm, pose, q) {
+            if !reachable(workspace, arm, pose, q) {
                 return Err(Error::new("TCP outside body workspace"));
             }
             let mut args = json!({"arm":arm,"pos":q});
@@ -187,7 +221,7 @@ impl RoomTidy {
         };
         let fingers = |action| step(action, "grip", json!({"arm":arm,"action":action}));
         let mut steps = vec![];
-        if tcp[2] < 0.90 {
+        if tcp[2] < 0.90 + offset {
             steps.push(travel("lift", above(tcp))?);
         }
         if !place && grip["open"] != true {

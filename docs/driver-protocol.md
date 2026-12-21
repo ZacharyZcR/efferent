@@ -141,7 +141,18 @@ Advertise `recover: true` for the fault scenario.
   The driver independently enforces these limits and caps linear and
   angular speeds at 0.1 m/s and 0.3 rad/s. A collision with furniture or
   an object triggers a recoverable protective stop. Base and arm or
-  gripper motions are mutually exclusive in both directions.
+  gripper motions are mutually exclusive in both directions. Report the
+  actual simulator pose in `result.base`. Abort with a recoverable stop
+  if the final XY or wrapped yaw error exceeds 0.02 m or 0.02 rad.
+* Drivers with a lift declare
+  `{"name":"set_torso","resumable":true,"result_key":"torso"}`.
+  Accept a finite absolute `height_m` within the range in `state.torso`
+  and independently enforce a speed limit of 0.05 m/s. Return the measured
+  torso state in `result.torso`. Reissuing the same target is idempotent.
+  Lift motion is explicit and mutually exclusive with `drive`, `move_ee`,
+  `move_j`, `grip` and `look_head` in both directions. Apply the same
+  cancel, hold and deadman rules. Contact with a fixture or an obstacle
+  during descent requires a recoverable protective stop.
 * Protocol v1 optionally supports
   `{"name":"look_head","resumable":true,"result_key":"head"}`.
   Room Tidy requires this command. Both arguments must be finite, with
@@ -149,8 +160,9 @@ Advertise `recover: true` for the fault scenario.
   angles in the goal's `result.head`. The same cancellation, hold and
   deadman requirements cover the base and head.
 
-```json
+```jsonl
 {"id":9,"op":"start","command":"look_head","args":{"yaw_rad":0.2,"pitch_rad":-0.4}}
+{"id":10,"op":"start","command":"set_torso","args":{"height_m":0.0}}
 ```
 
 ### `goal`
@@ -215,12 +227,19 @@ metres, angles in radians and time in seconds.
 | Field | Contents |
 | --- | --- |
 | `scene`, `time_s` | `room:<task_id>` and the simulation clock shared with the private physics log. |
-| `base`, `head` | Odometry `{x,y,yaw,lin,ang}` and `{yaw_rad,pitch_rad}`. |
+| `base`, `head` | Simulator pose and speeds `{x,y,yaw,lin,ang}` and head angles `{yaw_rad,pitch_rad}`. |
+| `torso` (optional) | `{height_m,min_m,max_m}` in metres. Required when `set_torso` is declared. |
+| `furniture` (optional) | Static furniture only. Each `{id,footprint,z_lo,z_hi}` contains a convex polygon of world [x,y] vertices and vertical bounds. Exclude movable objects and the sliding drawer. |
 | `left`, `right` | World-frame `tcp.{pos,quat_xyzw}` and `gripper.{open,holding,holding_id,width_m,normal_n}`. |
 | `stations` | A map from `desk`, `shelf`, `coffee_table`, `trash_bin` and `center` to world `[x,y,yaw]` poses. |
 | `zones` | Array of `{id,kind,lo,hi}` records with world XYZ corners. Kinds include `workzone`, `storage`, `trash`, `walkway` and `tray`. |
 | `fixtures` | Array of `{id,kind,axis,q,open_q,closed_q,handle_pos,lo,hi}` records. The drawer interior and handle move with the slide. |
 | `objects` | Array of `{id,category,fragile,color,pos,size_m}` records. Categories are `book`, `vessel`, `trash` and `ambiguous`. |
+
+The arm workspace stays in body coordinates at the fully raised reference.
+For each world target, undo the live base translation and yaw and subtract
+`height_m - max_m` from world Z. Use a zero offset when `torso` is absent.
+Keep `move_ee` targets in world coordinates.
 
 The vision pack removes object records and masks gripper identities before
 model feedback. Keep diagnostic strings free of private scene truth.

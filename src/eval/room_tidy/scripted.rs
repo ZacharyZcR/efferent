@@ -11,7 +11,7 @@ use crate::{
     ext::Workspace,
     model::Model,
     pack::{
-        room_tidy::motion::{body, reachable},
+        room_tidy::motion::{body, reachable, torso},
         universal::{Pos, named, pos},
     },
 };
@@ -86,6 +86,14 @@ impl Scripted {
         let held = ["left", "right"]
             .into_iter()
             .find(|a| s[a]["gripper"]["holding"] == true);
+        let lift = torso(s).ok()?;
+        let raise = |height_m| self.0.tool_call("set_torso", json!({"height_m":height_m}));
+        if let Some(t) = &lift
+            && held.is_some()
+            && t.height_m < t.max_m - 0.001
+        {
+            return Some(raise(t.max_m));
+        }
         for &id in task.items() {
             if id == "mug_keep" || held.is_some_and(|a| s[a]["gripper"]["holding_id"] != id) {
                 continue;
@@ -110,9 +118,19 @@ impl Scripted {
             let arm = if let Some(a) = held {
                 a
             } else {
+                let mut w = w;
+                let floor = lift.as_ref().filter(|_| p[2] < w.z[0]);
+                if let Some(t) = floor {
+                    w.z = w.z.map(|z| z + t.min_m - t.max_m);
+                }
                 let (from, base) = source(s, p, w)?;
                 if !at(s, from)? {
                     return Some(go(from));
+                }
+                if let Some(t) = floor
+                    && t.height_m > t.min_m + 0.001
+                {
+                    return Some(raise(t.min_m));
                 }
                 let left = match id {
                     "mug_1" | "glass_cup" | "keys" | "usb_drive" | "open_notebook" => true,

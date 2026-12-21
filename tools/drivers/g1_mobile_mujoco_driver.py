@@ -36,6 +36,7 @@ HELLO = dict(
                 ("move_j", None),
                 ("grip", "gripper"),
                 ("drive", "base"),
+                ("set_torso", "torso"),
                 ("look_head", "head"),
             )
         ],
@@ -46,7 +47,12 @@ HELLO = dict(
         ),
     },
 )
+# Leave tracking margin below the protocol speed ceilings.
+LINEAR_SPEED = 0.097
+TURN_SPEED = 0.29
+LIFT_SPEED = 0.048
 LIMITS = {
+    "set_torso": {"height_m": (0.0, room.STROKE)},
     "drive": {"forward_m": (-0.5, 0.5), "turn_rad": (-math.pi / 2 - 1e-9, math.pi / 2 + 1e-9)},
     "look_head": {"yaw_rad": (-1.0, 1.0), "pitch_rad": (-0.8, 0.35)},
 }
@@ -83,35 +89,60 @@ def parse(command, args):
 class MobileRobot(g1.G1Robot):
     cameras = ("head", "left_wrist", "right_wrist")
     on_hold = None
+    brake_hit = None
+    home = None
+    lift = None
 
     def load_model(self, mj):
+        self.home = self.scene.get("start", room.STATIONS["center"])
         return room.load(mj, self.scene), dict(left=[0.32, 0.18, 1.025], right=[0.32, -0.18, 1.025])
+
+    def solve(self, side, q, pos, rot, **kwargs):
+        # G1 initializes IK in a unit frame. Rotate both targets into the spawn frame.
+        if self.home is not None:
+            x, y, yaw = self.home
+            c, s = math.cos(yaw), math.sin(yaw)
+            turn = self.np.array([[c, -s, 0], [s, c, 0], [0, 0, 1]])
+            pos = turn @ pos + [x, y, 0]
+            rot = turn @ rot
+        return super().solve(side, q, pos, rot, **kwargs)
 
     def __init__(self, mj, scene, physics_log=None, *, perturb="nominal", seed=0):
         super().__init__(mj, scene, perturb=perturb, seed=seed)
         self.fault_once = scene["fault_once"]
-        self.log = PhysicsLog(self, physics_log, perturb, seed) if physics_log else None
+        self.log = (
+            PhysicsLog(self, physics_log, perturb, seed, kinematic_base=False) if physics_log else None
+        )
 
     def configure(self, profile, seed, hello):
-        names = ("base_x", "base_y", "base_yaw", "head_yaw", "head_pitch")
-        self.kin_q = [int(self.model.joint(n).qposadr[0]) for n in names]
-        self.kin_v = [int(self.model.joint(n).dofadr[0]) for n in names]
-        self.robot_qadr.extend(self.kin_q)
-        self.robot_dadr.extend(self.kin_v)
-        self.pose = self.np.array([*room.STATIONS["center"], 0.0, 0.0])
-        self.velocity = self.np.zeros(5)
-        self.data.qpos[self.kin_q] = self.pose
+        self.home = None
+        m = self.model
+        self.chassis = self.data.body("chassis")
+        self.twist = self.data.joint("base").qvel
+        self.lift = self.data.joint("lift")
+        self.head_q = [int(m.joint(n).qposadr[0]) for n in ("head_yaw", "head_pitch")]
+        self.head_v = [int(m.joint(n).dofadr[0]) for n in ("head_yaw", "head_pitch")]
+        self.head_speed = self.np.zeros(2)
+        names = ("left_wheel", "right_wheel", "lift")
+        self.wheels = [m.actuator(n).id for n in names[:2]]
+        self.supports = {m.geom(n).id for n in (*names[:2], "left_caster", "right_caster")}
+        self.floor = m.geom("floor").id
+        self.robot_qadr.extend([int(m.joint(n).qposadr[0]) for n in names] + self.head_q)
+        self.robot_dadr.extend([int(m.joint(n).dofadr[0]) for n in names] + self.head_v)
+        self.lift_ctrl = m.actuator("lift").id
+        self.servo = self.lower_act + self.all_arm_act + [self.lift_ctrl]
+        self.dofs = self.lower_dadr + self.all_arm_dadr + [int(m.joint("lift").dofadr[0])]
+        self.kp = m.actuator_gainprm[self.servo, 0]
         self.data.joint("desk_drawer").qpos[0] = self.scene["drawer_q"]
         self.mj.mj_forward(self.model, self.data)
+        self.update_pose()
         for side in g1.ARMS:
             self.arms[side]["orient"] = self.tool(side)
         self.robot_geoms = set(
-            self.np.flatnonzero(
-                self.model.body_rootid[self.model.geom_bodyid] == self.model.body("pelvis").id
-            )
+            self.np.flatnonzero(self.model.body_rootid[self.model.geom_bodyid] == self.chassis.id)
         )
         self.base_collision = self.static_collision = False
-        self.driving = False
+        self.driving = self.lifting = False
         self.carried = set()
         # perturb.shift operates in world coordinates, independently of arm reach.
         super().configure(profile, seed, {"capabilities": {"workspace": {"x": [-2, 2], "y": [-2, 2]}}})
@@ -119,13 +150,22 @@ class MobileRobot(g1.G1Robot):
     def hello(self, message):
         return perturb.hello(message, self)
 
+    def update_pose(self):
+        m = self.chassis.xmat
+        self.pose = self.np.array([*self.chassis.xpos[:2], math.atan2(m[3], m[0])])
+
     def odom(self):
-        x, y, yaw = self.pose[:3].tolist()
-        vx, vy, ang = self.velocity[:3].tolist()
-        return dict(x=x, y=y, yaw=yaw, lin=vx * math.cos(yaw) + vy * math.sin(yaw), ang=ang)
+        x, y, yaw = self.pose.tolist()
+        vx, vy = self.twist[:2]
+        return dict(x=x, y=y, yaw=yaw, lin=vx * math.cos(yaw) + vy * math.sin(yaw), ang=self.twist[5])
+
+    def torso(self):
+        h = room.STROKE + float(self.lift.qpos[0])
+        return dict(height_m=max(0.0, min(room.STROKE, h)), min_m=0.0, max_m=room.STROKE)
 
     def head(self):
-        return dict(yaw_rad=float(self.pose[3]), pitch_rad=float(self.pose[4]))
+        yaw, pitch = self.data.qpos[self.head_q].tolist()
+        return dict(yaw_rad=yaw, pitch_rad=pitch)
 
     def fixture(self):
         d = self.data
@@ -148,6 +188,8 @@ class MobileRobot(g1.G1Robot):
             time_s=self.data.time,
             base=self.odom(),
             head=self.head(),
+            torso=self.torso(),
+            furniture=room.OBSTACLES,
             left=self.arm_state("left"),
             right=self.arm_state("right"),
             q=self.data.qpos[self.robot_qadr].tolist(),
@@ -168,7 +210,8 @@ class MobileRobot(g1.G1Robot):
         x, y, yaw = self.pose[:3].tolist()
         dx, dy = pos[0] - x, pos[1] - y
         c, s = math.cos(yaw), math.sin(yaw)
-        return (c * dx + s * dy, -s * dx + c * dy, pos[2])
+        offset = float(self.lift.qpos[0]) if self.lift is not None else 0.0
+        return (c * dx + s * dy, -s * dx + c * dy, pos[2] - offset)
 
     def check_box(self, side, pos):
         for key, v in zip(("x", side + "_y", "z"), self.body_pos(pos)):
@@ -189,18 +232,24 @@ class MobileRobot(g1.G1Robot):
         else:
             self.command = command
             self.started = self.data.time
-            self.origin = self.pose.copy()
             self.active_arm = None
-            if command == "drive":
+            self.brake_hit = None
+            self.driving = command == "drive"
+            self.lifting = command == "set_torso"
+            if self.driving:
                 forward, turn = values
-                self.driving = True
-                self.turn_s = abs(turn) / 0.3
-                self.duration = self.turn_s + abs(forward) / 0.1
-                self.turn = turn
-                yaw = self.pose[2] + turn
-                self.delta = forward * self.np.array([math.cos(yaw), math.sin(yaw)])
+                self.heading = self.pose[2] + turn
+                self.axis = self.np.array([math.cos(self.heading), math.sin(self.heading)])
+                self.target = self.pose[:2] + self.axis * forward
+                self.turn_s = abs(turn) / TURN_SPEED + (0.8 if turn else 0)
+                self.duration = self.turn_s + abs(forward) / LINEAR_SPEED + (0.8 if forward else 0)
+            elif self.lifting:
+                self.origin = float(self.lift.qpos[0])
+                self.target = values[0] - room.STROKE
+                self.duration = abs(self.target - self.origin) / LIFT_SPEED
             else:
-                self.delta = self.np.array(values) - self.pose[3:]
+                self.origin = self.data.qpos[self.head_q]
+                self.delta = self.np.array(values) - self.origin
                 self.duration = max(self.dt, max(abs(self.delta)))
         self.carried = {self.measure_grip(a)["holding_id"] for a in g1.ARMS} - {None}
         self.inject = self.fault_once and (
@@ -209,35 +258,53 @@ class MobileRobot(g1.G1Robot):
         )
 
     def _motion(self, t):
-        target = self.origin.copy()
-        if self.command == "drive":
-            if self.turn_s:
-                target[2] += self.turn * min(1, t / self.turn_s)
-            if self.duration > self.turn_s:
-                target[:2] += self.delta * max(0, min(1, (t - self.turn_s) / (self.duration - self.turn_s)))
+        if self.driving:
+            x, y, yaw = self.pose
+            err = math.remainder(self.heading - yaw, math.tau)
+            turn = max(-TURN_SPEED, min(TURN_SPEED, 20 * err))
+            remaining = (self.target - [x, y]) @ self.axis
+            v = max(-LINEAR_SPEED, min(LINEAR_SPEED, 16 * remaining)) if t >= self.turn_s else 0.0
+            diff = turn * room.HALF_TRACK
+            self.data.ctrl[self.wheels] = [(v - diff) / room.RADIUS, (v + diff) / room.RADIUS]
+        elif self.lifting:
+            delta = self.target - self.origin
+            self.data.ctrl[self.lift_ctrl] = self.origin + math.copysign(
+                min(abs(delta), t * LIFT_SPEED), delta
+            )
         else:
-            target[3:] += self.delta * min(1, t / self.duration)
-        self.velocity[:] = (target - self.pose) / self.dt
+            target = self.origin + self.delta * min(1, t / self.duration)
+            self.head_speed = (target - self.data.qpos[self.head_q]) / self.dt
 
     def integrate(self, braking):
-        # Prescribe the planar and camera joints, including their velocities
-        # for the contact solver. Discard reaction-induced drift on these DOFs.
-        self.data.qvel[self.kin_v] = self.velocity
+        d = self.data
+        # Apply gravity/bias compensation only at the joint servos. The floor
+        # carries the full robot weight and the payload is uncompensated.
+        command = d.ctrl[self.servo]
+        d.ctrl[self.servo] = command + d.qfrc_bias[self.dofs] / self.kp
+        head = d.qpos[self.head_q] + self.dt * self.head_speed
+        d.qvel[self.head_v] = self.head_speed
         super().integrate(braking)
-        self.pose += self.dt * self.velocity
-        self.data.qpos[self.kin_q] = self.pose
-        self.data.qvel[self.kin_v] = self.velocity
+        d.ctrl[self.servo] = command
+        d.qpos[self.head_q] = head
+        d.qvel[self.head_v] = self.head_speed
+
+    def still(self, tol=g1.STILL):
+        return (
+            math.hypot(*self.twist[:3]) < tol
+            and math.hypot(*self.twist[3:]) < tol
+            and super().still(tol)
+        )
 
     def collision(self):
         for c in self.data.contact:
             a, b = c.geom
             if b in self.robot_geoms:
                 a, b = b, a
-            if b in self.robot_geoms:
+            if b in self.robot_geoms or (a in self.supports and b == self.floor):
                 continue
             if a not in self.robot_geoms:
                 # During transit a carried item is part of the swept volume.
-                if not self.driving:
+                if not (self.driving or self.lifting):
                     continue
                 if self.graspable.get(b) in self.carried:
                     a, b = b, a
@@ -245,26 +312,37 @@ class MobileRobot(g1.G1Robot):
                     continue
             hand = a in self.finger_geoms or a in self.palm_geoms
             if hand and (b in self.handles or b in self.graspable):
-                if not self.driving or self.graspable.get(b) in self.carried:
+                if not (self.driving or self.lifting) or self.graspable.get(b) in self.carried:
                     continue
             self.base_collision = self.driving or a not in self.bimanual_geoms
             self.static_collision = b not in self.graspable
-            return f"contact with {self.model.geom(b).name}"
+            return "contact with obstacle"
         return super().collision()
 
     def advance(self, braking=False):
         self.integrate(braking)
         self.mj.mj_forward(self.model, self.data)
+        self.update_pose()
         self.base_collision = self.static_collision = False
+        stopping = braking and (self.driving or self.lifting)
+        if self.log or stopping:
+            hit = self.collision()
+            if stopping and hit:
+                self.brake_hit = hit
+                if self.lifting:
+                    self.data.ctrl[self.lift_ctrl] = self.lift.qpos[0]
         if self.log:
-            self.collision()
             self.log.write()
+        if self.chassis.xmat[8] < math.cos(math.radians(5)):
+            raise RuntimeError("chassis tilt exceeds 5 degrees")
         if self.effects:
             self.effects.sample(self)
 
     def feedback(self, goal):
         if self.command in LIMITS:
-            goal["result"] = self.odom() if self.command == "drive" else self.head()
+            goal["result"] = {"drive": self.odom, "look_head": self.head, "set_torso": self.torso}[
+                self.command
+            ]()
         else:
             super().feedback(goal)
 
@@ -284,26 +362,46 @@ class MobileRobot(g1.G1Robot):
                 if self.on_hold is not None:
                     self.on_hold()
                 self.feedback(goal)
-                goal["status"] = "succeeded"
+                if self.brake_hit:
+                    goal.update(
+                        status="aborted", message=f"collision reflex: {self.brake_hit}", protective=True
+                    )
+                elif self.command == "drive" and (
+                    math.dist(self.pose[:2], self.target) > 0.02
+                    or abs(math.remainder(self.pose[2] - self.heading, math.tau)) > 0.02
+                ):
+                    goal.update(status="aborted", message="drive outside tolerance", protective=True)
+                elif self.command == "set_torso" and abs(self.target - self.lift.qpos[0]) > 0.001:
+                    goal.update(status="aborted", message="lift outside tolerance", protective=True)
+                else:
+                    goal["status"] = "succeeded"
         if goal is not None and self.inject:
             self.fault_once = self.inject = False
             goal.update(status="aborted", message="injected carry fault", protective=True)
 
     def hold(self, goal):
-        self.velocity.fill(0.0)
-        self.driving = False
-        return super().hold(goal)
+        self.head_speed.fill(0.0)
+        self.data.ctrl[self.wheels] = 0
+        if self.lifting:
+            self.data.ctrl[self.lift_ctrl] = self.lift.qpos[0] if goal is not None else self.target
+        confirmed = super().hold(goal)
+        self.driving = self.lifting = False
+        return confirmed
 
 
 class PhysicsLog:
-    def __init__(self, robot, stream, profile, seed):
+    def __init__(self, robot, stream, profile, seed, *, kinematic_base=True):
         self.r = robot
         self.stream = stream
         self.step = 0
         self.held = set()
         self.emit(
             dict(
-                scene=robot.scene["name"], seed=seed, perturb=profile, mobile_base=True, kinematic_base=True
+                scene=robot.scene["name"],
+                seed=seed,
+                perturb=profile,
+                mobile_base=True,
+                kinematic_base=kinematic_base,
             )
         )
 
@@ -348,7 +446,9 @@ class PhysicsLog:
             dict(
                 step=self.step,
                 t=r.data.time,
-                base=r.pose[:3].tolist(),
+                base=r.pose.tolist(),
+                chassis=dict(pos=r.chassis.xpos.tolist(), quat_wxyz=r.chassis.xquat.tolist()),
+                torso=r.torso(),
                 left_tcp=r.tcp("left")["pos"],
                 right_tcp=r.tcp("right")["pos"],
                 left_holding=left,
@@ -364,7 +464,7 @@ class PhysicsLog:
 
 def support_z(r, pos):
     height = 0.0
-    for name in ("desk", "shelf_0", "shelf_1", "coffee_table", "bin", "walkway", "bottom"):
+    for name in ("desk", "shelf_0", "shelf_1", "coffee_table", "bin", "bottom"):
         g = r.data.geom(name)
         x, y, _ = g.xmat.reshape(3, 3).T @ (pos - g.xpos)
         dx, dy, dz = r.model.geom(name).size

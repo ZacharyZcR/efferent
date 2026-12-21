@@ -6,6 +6,7 @@ import json
 import math
 import os
 import unittest
+import xml.etree.ElementTree as ET
 from unittest.mock import Mock, patch
 
 from tools.drivers import g1_mobile_mujoco_driver as mobile
@@ -24,6 +25,7 @@ class ProtocolTest(unittest.TestCase):
                 move_ee=(True, None),
                 grip=(True, "gripper"),
                 drive=(False, "base"),
+                set_torso=(True, "torso"),
                 look_head=(True, "head"),
             ),
         )
@@ -35,6 +37,8 @@ class ProtocolTest(unittest.TestCase):
             mobile.parse("drive", dict(forward_m=sign * 0.5, turn_rad=sign * (math.pi / 2 + 1e-9)))
             mobile.parse("look_head", dict(yaw_rad=sign, pitch_rad=0.35 if sign > 0 else -0.8))
         for command, args in [
+            ("set_torso", dict(height_m=-0.001)),
+            ("set_torso", dict(height_m=room.STROKE + 0.001)),
             ("drive", dict(forward_m=0.500001, turn_rad=0)),
             ("drive", dict(forward_m=0, turn_rad=-math.pi / 2 - 2e-9)),
             ("look_head", dict(yaw_rad=1.001, pitch_rad=0)),
@@ -53,18 +57,20 @@ class ProtocolTest(unittest.TestCase):
 
     def test_busy_in_both_directions(self):
         driver = mobile.Driver(Mock())
-        drive = dict(command="drive", args=dict(forward_m=0.1, turn_rad=0))
-        for command, args in [
+        commands = [
+            ("drive", dict(forward_m=0.1, turn_rad=0)),
+            ("set_torso", dict(height_m=0.35)),
+            ("look_head", dict(yaw_rad=0.5, pitch_rad=0)),
             ("move_j", dict(arm="left", q=[0] * 7)),
             ("move_ee", dict(arm="left", pos=[0, 0.2, 0.9])),
             ("grip", dict(arm="right", action="close")),
-        ]:
-            move = dict(command=command, args=args)
-            for first, second in ((drive, move), (move, drive)):
-                reply = driver.dispatch("start", first)
-                self.assertIn("goal_id", reply)
-                self.assertIn("error", driver.dispatch("start", second))
-                self.assertEqual(driver.dispatch("cancel", reply)["status"], "canceled")
+        ]
+        for cmd, args in commands:
+            reply = driver.dispatch("start", dict(command=cmd, args=args))
+            self.assertIn("goal_id", reply)
+            for other, params in commands:
+                self.assertIn("error", driver.dispatch("start", dict(command=other, args=params)))
+            self.assertEqual(driver.dispatch("cancel", reply)["status"], "canceled")
 
     def test_builtins_only(self):
         self.assertEqual(len(room.TASKS), 6)
@@ -81,7 +87,7 @@ class ProtocolTest(unittest.TestCase):
 
     def _run_slow_post_goal_hold(self, clock, hold_s):
         arm = object.__new__(mobile.MobileRobot)
-        arm.command = "drive"
+        arm.command = "look_head"
         arm.duration = 0.1
         arm.inject = False
         arm.track = lambda _: 0.1
@@ -130,8 +136,9 @@ class RoomTest(unittest.TestCase):
     def setUp(self):
         self.enterContext(patch("time.sleep", lambda _: None))
 
-    def robot(self, index=1, log=None, profile="nominal"):
+    def robot(self, index=1, log=None, profile="nominal", station="center"):
         scene = room.load_scene("room:" + list(room.TASKS)[index - 1])
+        scene["start"] = room.STATIONS[station]
         self.r = mobile.MobileRobot(self.mj, scene, log, perturb=profile)
         self.driver = mobile.Driver(self.r)
         return self.r
@@ -142,6 +149,8 @@ class RoomTest(unittest.TestCase):
         goal = {"status": "executing"}
         for _ in range(int((r.duration + 1) / r.dt)):
             r.step(goal)
+            if cmd == "set_torso":
+                self.assertLessEqual(abs(r.lift.qvel[0]), 0.05)
             if goal["status"] != "executing":
                 break
         self.assertEqual(goal["status"], "succeeded", (cmd, args, goal))
@@ -154,15 +163,15 @@ class RoomTest(unittest.TestCase):
     def grip(self, arm, action):
         return self.goal("grip", arm=arm, action=action)["holding_id"]
 
-    def station(self, name):
-        # Independent arm trials start at the surveyed pose with the same home joints.
-        r = self.r
-        r.pose[:3] = room.STATIONS[name]
-        r.data.qpos[r.kin_q] = r.pose
-        self.mj.mj_forward(r.model, r.data)
-        for arm in mobile.g1.ARMS:
-            r.arms[arm]["orient"] = r.tool(arm)
-        self.assertIsNone(r.collision())
+    def test_spawn_yaw_composes_with_target_roll(self):
+        r = self.robot()
+        r.home = (1, 2, math.pi / 2)
+        roll = r.np.array([[1, 0, 0], [0, 0, -1], [0, 1, 0]])
+        with patch.object(mobile.g1.G1Robot, "solve") as solve:
+            r.solve("left", r.arms["left"]["seed"], [0.3, 0.1, 0.8], roll)
+        _, _, pos, rot = solve.call_args.args
+        r.np.testing.assert_allclose(pos, [0.9, 2.3, 0.8])
+        r.np.testing.assert_allclose(rot, [[0, 0, 1], [1, 0, 0], [0, 1, 0]], atol=1e-12)
 
     def test_arm_success_needs_no_hold(self):
         r = self.robot()
@@ -191,7 +200,7 @@ class RoomTest(unittest.TestCase):
                 for _ in range(2):
                     log = io.StringIO()
                     r = self.robot(i, log)
-                    self.assertEqual(r.data.ncon, 0)
+                    self.assertIsNone(r.collision())
                     for _ in range(round(0.5 / r.dt)):
                         r.step(None)
                     runs.append((room.mjcf(r.scene), log.getvalue(), r.data.qpos.tobytes()))
@@ -204,10 +213,12 @@ class RoomTest(unittest.TestCase):
                         seed=0,
                         perturb="nominal",
                         mobile_base=True,
-                        kinematic_base=True,
+                        kinematic_base=False,
                     ),
                 )
                 self.assertEqual(frames[-1]["t"], r.state()["time_s"])
+                self.assertEqual(len(frames[-1]["chassis"]["pos"]), 3)
+                self.assertEqual(len(frames[-1]["chassis"]["quat_wxyz"]), 4)
                 for frame in frames:
                     self.assertFalse(
                         frame["base_collision"] or frame["static_collision"] or frame["high_release"]
@@ -219,39 +230,107 @@ class RoomTest(unittest.TestCase):
                 self.assertTrue(r.still())
 
     def test_routes_through_center(self):
-        # Both directions of every spoke cover every ordered pair via center.
         for i in range(1, 7):
             r = self.robot(i)
-            center = room.STATIONS["center"]
-            for name, pose in room.STATIONS.items():
-                if name == "center":
+            for obj in r.scene["objects"]:
+                if obj["station"] != "center":
                     continue
-                for p, q in ((center, pose), (pose, center)):
-                    yaw = math.atan2(q[1] - p[1], q[0] - p[0])
-                    path = [p, (*p[:2], yaw), (*q[:2], yaw), q]
-                    for start, end in zip(path, path[1:]):
-                        delta = r.np.subtract(end, start)
-                        delta[2] = math.remainder(delta[2], math.tau)
-                        for u in r.np.linspace(0, 1, 401):
-                            r.data.qpos[r.kin_q[:3]] = start + u * delta
-                            self.mj.mj_forward(r.model, r.data)
-                            self.assertFalse(
-                                any(set(c.geom) & r.robot_geoms for c in r.data.contact),
-                                (i, name, start, end, u),
-                            )
+                self.assertLess(obj["pos"][2], 0.06)
+                start = r.np.array(room.STATIONS["center"][:2])
+                for name, station in room.STATIONS.items():
+                    if name == "center":
+                        continue
+                    leg = station[:2] - start
+                    delta = obj["pos"][:2] - start
+                    closest = leg * r.np.clip(delta @ leg / (leg @ leg), 0, 1)
+                    self.assertGreater(
+                        math.dist(delta, closest), 0.20 + math.hypot(*obj["size_m"][:2]) / 2
+                    )
+
+    def test_wheels_and_lift(self):
+        r = self.robot()
+        m = r.model
+        self.assertEqual(m.joint("base").type[0], self.mj.mjtJoint.mjJNT_FREE)
+        self.assertEqual(m.joint("lift").type[0], self.mj.mjtJoint.mjJNT_SLIDE)
+        for name in ("left_wheel", "right_wheel"):
+            self.assertEqual(m.joint(name).type[0], self.mj.mjtJoint.mjJNT_HINGE)
+            self.assertTrue(m.actuator(name).forcelimited[0])
+        self.assertTrue(m.actuator("lift").forcelimited[0])
+        self.assertEqual({o["id"] for o in r.state()["furniture"]}, set(room.FURNITURE))
+        self.assertEqual(self.goal("drive", forward_m=-0.15, turn_rad=0), r.odom())
+        for name in ("left_wheel", "right_wheel"):
+            self.assertAlmostEqual(r.data.joint(name).qpos[0] * room.RADIUS, -0.15, delta=0.005)
+        self.assertLess(math.hypot(*r.twist[:3]), mobile.g1.STILL)
+        self.assertLess(math.hypot(*r.twist[3:]), mobile.g1.STILL)
+        self.assertLess(max(map(abs, r.joint_speeds())), mobile.g1.STILL)
+
+    def test_cancel_and_resume_lift(self):
+        r = self.robot()
+        d = self.driver
+        target = dict(height_m=0.6)
+        request = d.dispatch("start", dict(command="set_torso", args=target))
+        for _ in range(200):
+            r.step(d.active)
+        self.assertEqual(d.dispatch("cancel", request)["status"], "canceled")
+        self.assertTrue(r.still())
+        self.assertGreater(r.torso()["height_m"], target["height_m"])
+        for _ in range(2):
+            result = self.goal("set_torso", **target)
+            self.assertEqual(result, r.torso())
+            self.assertAlmostEqual(result["height_m"], target["height_m"], delta=0.001)
+
+    def test_stalled_drive_aborts(self):
+        r = self.robot()
+        r.model.actuator_forcerange[r.wheels] = [-1e-6, 1e-6]
+        r.start("drive", (-0.1, 0))
+        goal = {"status": "executing"}
+        while goal["status"] == "executing" and r.data.time < 3:
+            r.step(goal)
+        self.assertEqual(goal["status"], "aborted")
+        self.assertTrue(goal["protective"])
+        self.assertEqual(goal["result"], r.odom())
+
+    def test_tilt_is_fatal(self):
+        # Spawn with a bank angle. Let the full contact solver and driver run.
+        xml = ET.fromstring(room.mjcf(room.load_scene()))
+        xml.find(".//body[@name='chassis']").set("euler", "0.11 0 0")
+        with patch.object(room, "mjcf", return_value=ET.tostring(xml, encoding="unicode")):
+            self.robot()
+        d = self.driver
+        d.run()
+        self.assertEqual(d.fault[0], "fatal")
+        self.assertIn("tilt", d.fault[1])
+
+    def test_lowering_onto_desk_stops(self):
+        r = self.robot(station="desk")
+        d = self.driver
+        d.dispatch("start", dict(command="set_torso", args=dict(height_m=0)))
+        for _ in range(8000):
+            r.step(d.active)
+            if d.active["status"] != "executing":
+                break
+        self.assertEqual(d.active["status"], "aborted")
+        self.assertTrue(d.active["protective"])
+        self.assertTrue(d.stop("aborted", d.active["message"], "recoverable"))
+        self.assertEqual(d.fault[0], "recoverable")
+        self.assertTrue(r.still())
 
     def test_pick_and_replace_every_item(self):
         for i in range(1, 7):
             for j in range(len(list(room.TASKS.values())[i - 1])):
                 with self.subTest(scene=i, item=j):
-                    r = self.robot(i)
+                    station = room.load_scene("room:" + list(room.TASKS)[i - 1])["objects"][j][
+                        "station"
+                    ]
+                    r = self.robot(i, station=station)
                     if i == 5:
                         self.trigger_fault()
                     obj = r.scene["objects"][j]
-                    self.station(obj["station"])
+                    if station == "center":
+                        self.goal("set_torso", height_m=0)
                     pos = obj["pos"]
                     arm = "left" if r.body_pos(pos)[1] > 0 else "right"
-                    above = [*pos[:2], max(0.92, pos[2] + 0.08)]
+                    above = [*pos[:2], max(0.92 + float(r.lift.qpos[0]), pos[2] + 0.08)]
                     self.move(arm, above)
                     self.move(arm, pos)
                     self.assertEqual(self.grip(arm, "close"), obj["id"])
@@ -292,7 +371,7 @@ class RoomTest(unittest.TestCase):
         for _ in range(count):
             self.goal("drive", forward_m=distance / count, turn_rad=0.0)
         self.turn_to(yaw)
-        self.assertLess(math.dist(self.r.pose[:2], (x, y)), 1e-6)
+        self.assertLess(math.dist(self.r.pose[:2], (x, y)), 0.02)
 
     def test_carry_between_stations(self):
         for i, ident, arm, destination, pos in (
@@ -302,17 +381,26 @@ class RoomTest(unittest.TestCase):
         ):
             with self.subTest(item=ident):
                 log = io.StringIO() if i == 4 else None
-                r = self.robot(i, log)
+                source = "center" if ident == "can_1" else "desk"
+                r = self.robot(i, log, station=source)
                 obj = next(o for o in r.scene["objects"] if o["id"] == ident)
-                source = obj["station"]
-                self.station(source)
-                above = [*obj["pos"][:2], 0.92]
+                if source == "center":
+                    self.goal("set_torso", height_m=0)
+                above = [*obj["pos"][:2], 0.92 + float(r.lift.qpos[0])]
                 self.move(arm, above)
                 self.move(arm, obj["pos"])
                 self.assertEqual(self.grip(arm, "close"), ident)
                 self.move(arm, above)
-                self.move(arm, [*room.world(source, 0.32, 0.18 if arm == "left" else -0.18), 1.025])
-                if source != "center":
+                self.move(
+                    arm,
+                    [
+                        *room.world(source, 0.32, 0.18 if arm == "left" else -0.18),
+                        1.025 + float(r.lift.qpos[0]),
+                    ],
+                )
+                if source == "center":
+                    self.goal("set_torso", height_m=room.STROKE)
+                else:
                     self.navigate("center")
                 self.navigate(destination)
                 self.assertEqual(r.measure_grip(arm)["holding_id"], ident)
@@ -328,14 +416,15 @@ class RoomTest(unittest.TestCase):
                         frame = json.loads(line)
                         cup = frame["objects"][ident]
                         self.assertFalse(
-                            frame["base_collision"] or frame["static_collision"] or frame["high_release"]
+                            frame["base_collision"]
+                            or frame["static_collision"]
+                            or frame["high_release"]
                         )
                         self.assertLess(cup["tilt_deg"], 15)
                         self.assertLessEqual(cup["other_n"], 6)
 
     def test_drawer_and_storage_targets(self):
-        r = self.robot(3)
-        self.station("desk")
+        r = self.robot(3, station="desk")
         for target in (0, 0.162, 0):
             f = r.fixture()
             p = f["handle_pos"]
@@ -359,8 +448,7 @@ class RoomTest(unittest.TestCase):
             ("coffee_table", "left", [-0.96, -0.07, 0.732]),
         ]:
             with self.subTest(target=pos):
-                self.robot(2)
-                self.station(name)
+                self.robot(2, station=name)
                 self.move(arm, [*pos[:2], max(0.92, pos[2] + 0.08)])
                 self.move(arm, pos)
 
@@ -409,6 +497,7 @@ class RoomTest(unittest.TestCase):
         self.assertTrue(r.still())
         self.assertEqual(d.fault[0], "recoverable")
         for cmd, args in [
+            ("set_torso", dict(height_m=0)),
             ("drive", dict(forward_m=-0.3, turn_rad=0)),
             ("look_head", dict(yaw_rad=0.9, pitch_rad=-0.7)),
             ("move_ee", dict(arm="left", pos=[*room.world("center", 0.36, 0.07), 0.83])),
@@ -431,14 +520,14 @@ class RoomTest(unittest.TestCase):
         pose = r.pose.copy()
         goal = {"status": "executing"}
         r.start("drive", (0.1, 0.3))
-        for _ in range(1100):
+        for _ in range(2000):
             r.step(goal)
             self.assertLessEqual(abs(r.odom()["lin"]), 0.1 + 1e-9)
             self.assertLessEqual(abs(r.odom()["ang"]), 0.3 + 1e-9)
             if goal["status"] == "succeeded":
                 break
         self.assertEqual(goal["status"], "succeeded")
-        self.assertAlmostEqual(math.dist(pose[:2], r.pose[:2]), 0.1)
-        self.assertAlmostEqual(r.pose[2] - pose[2], 0.3)
+        self.assertAlmostEqual(math.dist(pose[:2], r.pose[:2]), 0.1, delta=0.02)
+        self.assertAlmostEqual(r.pose[2] - pose[2], 0.3, delta=0.02)
         with self.assertRaisesRegex(ValueError, "body safety box"):
             r.start("move_ee", ("left", [0.3, -0.25, 0.9], None))

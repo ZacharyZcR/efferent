@@ -284,6 +284,103 @@ fn judge(task: Task, events: &[Value], frames: &[Value]) -> rules::Verdict {
     rules::judge(task, events, log.as_bytes()).unwrap()
 }
 #[tokio::test]
+async fn kinematic_flag_requires_a_boolean() {
+    let (events, mut frames) = play(R1, Scripted::default()).await;
+    frames[0]["kinematic_base"] = json!(false);
+    assert!(judge(R1, &events, &frames).pass);
+    for invalid in [Some(json!("false")), None] {
+        let meta = frames[0].as_object_mut().unwrap();
+        meta.remove("kinematic_base");
+        if let Some(v) = invalid {
+            meta.insert("kinematic_base".into(), v);
+        }
+        let log: String = frames.iter().map(|f| format!("{f}\n")).collect();
+        assert!(
+            matches!(rules::judge(R1, &events, log.as_bytes()), Err(e) if e == "unexpected physics metadata")
+        );
+    }
+}
+
+#[test]
+fn torso_tool_requires_driver_support() {
+    let mut h = hello();
+    let offers_lift = |h: &Hello| {
+        RoomTidy::new(h, Perception::Oracle)
+            .unwrap()
+            .tools()
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|tool| tool["function"]["name"] == "set_torso")
+    };
+    assert!(!offers_lift(&h));
+    h.capabilities
+        .base
+        .commands
+        .push(crate::driver::CommandSpec {
+            name: "set_torso".into(),
+            resumable: true,
+            result_key: Some("torso".into()),
+        });
+    assert!(offers_lift(&h));
+}
+
+#[tokio::test]
+async fn torso_limits_and_world_waypoints() {
+    let mut d = Fake::new(R1);
+    let pack = RoomTidy::new(&d.hello, Perception::Oracle).unwrap();
+    let motion = |name, args| {
+        let ToolCall::Motion(call) = pack.parse_call(name, args).unwrap() else {
+            panic!()
+        };
+        call
+    };
+    let lift = |h: f64| motion("set_torso", json!({"height_m": h}));
+    assert!(pack.plan(&d, lift(0.)).await.is_err());
+    d.hello
+        .capabilities
+        .base
+        .commands
+        .push(crate::driver::CommandSpec {
+            name: "set_torso".into(),
+            resumable: true,
+            result_key: Some("torso".into()),
+        });
+    assert!(pack.plan(&d, lift(0.)).await.is_err());
+    let floor = || motion("pick", json!({"arm":"left","object_id":"can_1"}));
+    {
+        let mut w = d.world.lock().unwrap();
+        let s = &mut w.state;
+        s["base"]["yaw"] = json!(std::f64::consts::FRAC_PI_2);
+        s["objects"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .find(|o| o["id"] == "can_1")
+            .unwrap()["pos"] = json!([-0.07, 0.36, 0.02]);
+        s["torso"] = json!({"height_m":0.8,"min_m":0.1,"max_m":0.8});
+    }
+    assert!(pack.plan(&d, floor()).await.is_err());
+    assert!(pack.plan(&d, lift(0.)).await.is_err());
+    assert!(pack.plan(&d, lift(0.81)).await.is_err());
+    assert_eq!(pack.plan(&d, lift(0.1)).await.unwrap().kind(), "set_torso");
+    d.world.lock().unwrap().state["torso"]["height_m"] = json!(0.1);
+    let plan = pack.plan(&d, floor()).await.unwrap();
+    let targets: Vec<_> = plan
+        .steps()
+        .iter()
+        .filter_map(|step| match &step.action {
+            crate::skill::Action::Command { command, args, .. } if command == "move_ee" => {
+                Some(pos(&args["pos"]).unwrap())
+            }
+            _ => None,
+        })
+        .collect();
+    assert!(targets.contains(&[-0.07, 0.36, 0.02]));
+    assert!(targets.iter().all(|p| p[2] <= 0.33));
+}
+
+#[tokio::test]
 async fn six_oracle_sessions_and_six_idle_controls() {
     for task in select(&[]).unwrap() {
         let (events, frames) = play(task, Scripted::default()).await;
