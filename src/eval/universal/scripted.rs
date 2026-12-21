@@ -204,7 +204,24 @@ enum Retry<'a> {
     Resume(&'a str, Value),
 }
 
-// Each motion follows a scene read. Count a rejected motion and its retries as one action.
+fn content(m: &Value) -> &str {
+    m["content"].as_str().unwrap_or_default()
+}
+
+fn approval(m: &Value) -> bool {
+    m["role"] == "user" && content(m).starts_with("[person,") && content(m).contains(APPROVAL)
+}
+
+// An idle fault has no interrupted job to replay.
+fn aborted(m: &Value) -> Option<&str> {
+    let note = content(m);
+    if m["role"] != "user" || !note.starts_with("[runtime,") {
+        return None;
+    }
+    note.split_once(" aborted by a ").map(|(_, fault)| fault)
+}
+
+// Each motion follows a scene read. Only a completed motion advances the sequence.
 fn progress(messages: &[Value]) -> Option<(usize, Option<Retry<'_>>)> {
     let mut n = 0;
     let mut retry = None;
@@ -217,7 +234,24 @@ fn progress(messages: &[Value]) -> Option<(usize, Option<Retry<'_>>)> {
         else {
             continue;
         };
-        let Some(reason) = turn.iter().find_map(rejection) else {
+        let f = &call["function"];
+        let name = f["name"].as_str()?;
+        let mut rest = turn.iter();
+        let fault = rest.find_map(aborted);
+        let reason = turn.iter().find_map(rejection);
+        if let Some(fault) = fault {
+            let error = fault.strip_prefix("recoverable robot fault: ")?;
+            rest.find(|m| approval(m))?;
+            rest.find(|m| calls(m).iter().any(|c| c["function"]["name"] == "recover"))?;
+            rest.find(|m| m["role"] == "tool" && content(m).starts_with("recovered:"))?;
+            // Approach phases do not use the impact speed. Preserve any pending retry.
+            let phase = error.split(':').next()?;
+            if !matches!(name, "strike" | "sweep")
+                || matches!(phase, "lift" | "close" | "traverse" | "align")
+            {
+                continue;
+            }
+        } else if reason.is_none() {
             if let Some(Retry::Via(name, original)) = retry {
                 retry = Some(Retry::Resume(name, original));
             } else {
@@ -226,14 +260,15 @@ fn progress(messages: &[Value]) -> Option<(usize, Option<Retry<'_>>)> {
                 reductions = 0;
             }
             continue;
-        };
-        let f = &call["function"];
+        }
         let args: Value = serde_json::from_str(f["arguments"].as_str()?).ok()?;
-        let reason = reason.to_ascii_lowercase();
-        match f["name"].as_str()? {
+        let reason = reason.unwrap_or_default().to_ascii_lowercase();
+        match name {
             "strike" | "sweep"
                 if reductions < 3
-                    && (reason.contains("joint speed") || reason.contains("joint velocity")) =>
+                    && (fault.is_some()
+                        || reason.contains("joint speed")
+                        || reason.contains("joint velocity")) =>
             {
                 let speed = args["speed"].as_f64().unwrap_or(0.60);
                 if speed <= 0.05 {
@@ -637,13 +672,12 @@ impl Model for Scripted {
         "scripted"
     }
     async fn complete(&self, messages: &[Value], _: &Value) -> Result<Value, Error> {
-        let text = |v: &Value| v["content"].as_str().unwrap_or("").to_owned();
-        let person = |m: &&Value| m["role"] == "user" && text(m).starts_with("[person,");
+        let person = |m: &&Value| m["role"] == "user" && content(m).starts_with("[person,");
         let last = messages
             .last()
             .ok_or_else(|| Error::new("empty conversation"))?;
-        let note = text(last);
-        if person(&last) && note.contains(APPROVAL) {
+        let note = content(last);
+        if approval(last) {
             return Ok(self.0.tool_call("recover", json!({})));
         }
         if note.contains("Reflex stop (grasp lost)") {
@@ -688,20 +722,16 @@ impl Model for Scripted {
         let stage = messages
             .iter()
             .filter(person)
-            .filter(|m| !text(m).contains(APPROVAL))
+            .filter(|m| !approval(m))
             .count()
             .saturating_sub(1);
         if last["role"] == "tool"
-            && let Ok(s) = serde_json::from_str::<Value>(&note)
+            && let Ok(s) = serde_json::from_str::<Value>(note)
             && s["scene"].is_string()
         {
-            // After an approved reset, continue a wall sequence from the next sweep.
-            // Repeating the first sweep can drive into debris. Transfers restart at pick.
-            let wall = named(&s, "objects", "brick_0_0").is_ok()
-                || named(&s, "objects", "wall_a_0").is_ok();
             let start = messages
                 .iter()
-                .rposition(|m| person(&m) && !(wall && text(m).contains(APPROVAL)))
+                .rposition(|m| person(&m) && !approval(m))
                 .map_or(0, |i| i + 1);
             let Some((n, retry)) = progress(&messages[start..]) else {
                 return Ok(ScriptedModel::text("Motion unavailable."));
@@ -723,5 +753,170 @@ impl Model for Scripted {
             return Ok(ScriptedModel::text("Motion unavailable."));
         }
         Ok(self.0.tool_call("scene", json!({})))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn user(note: &str) -> Value {
+        json!({"role":"user","content":note})
+    }
+
+    fn tool(note: &str) -> Value {
+        json!({"role":"tool","content":note})
+    }
+
+    fn recovery(model: &Scripted) -> [Value; 4] {
+        [
+            user("[runtime, t=1s] job 2 aborted by a recoverable robot fault: protective stop"),
+            user(&format!("[person, t=2s] {APPROVAL}")),
+            model.0.tool_call("recover", json!({})),
+            tool("recovered: nothing moved"),
+        ]
+    }
+
+    #[tokio::test]
+    async fn recovered_final_sweep_repeats_only_the_interrupted_wall() {
+        let model = Scripted::default();
+        let scene = json!({
+            "scene":"universal:u5_7_double_wall_clear",
+            "workspace":{"x":[0,1],"y":[0,1],"z":[0,1],"arms":1},
+            "tcp":{"pos":[0.5,0.5,0.2]},
+            "objects":[{"id":"wall_a_0","size_m":[0.04,0.04,0.04]},
+                       {"id":"wall_b_0","size_m":[0.04,0.04,0.04]}],
+            "zones":[{"id":"breach_a","lo":[0.1,0.1,0],"hi":[0.3,0.3,1]},
+                     {"id":"breach_b","lo":[0.7,0.7,0],"hi":[0.9,0.9,1]}]
+        });
+        let mut history = vec![user("[person, t=0s] Clear both walls.")];
+        for _ in 0..2 {
+            history.push(model.0.tool_call("scene", json!({})));
+            history.push(tool(&scene.to_string()));
+            history.push(model.complete(&history, &Value::Null).await.unwrap());
+        }
+        history.extend(recovery(&model));
+        history.push(model.0.tool_call("scene", json!({})));
+        history.push(tool(&scene.to_string()));
+        let reply = model.complete(&history, &Value::Null).await.unwrap();
+        let f = &calls(&reply)[0]["function"];
+        assert_eq!(f["name"], "sweep");
+        let args: Value = serde_json::from_str(f["arguments"].as_str().unwrap()).unwrap();
+        assert_eq!(args["from"], json!([0.5, 0.8]));
+        assert_eq!(args["speed"], 0.25 * 0.7);
+        history.push(reply);
+        assert!(matches!(progress(&history), Some((2, None))));
+    }
+
+    #[test]
+    fn recovered_middle_step_preserves_completed_steps() {
+        let model = Scripted::default();
+        let call = |name| model.0.tool_call(name, json!({}));
+        let mut history = vec![call("pick"), call("scene"), call("carry")];
+        history.extend(recovery(&model));
+        assert!(matches!(progress(&history), Some((1, None))));
+        history.extend([call("scene"), call("carry"), call("scene"), call("place")]);
+        assert!(matches!(progress(&history), Some((3, None))));
+    }
+
+    #[test]
+    fn an_interrupted_approach_preserves_the_planned_impact_speed() {
+        let model = Scripted::default();
+        let strike = |speed| model.0.tool_call("strike", json!({"speed":speed}));
+        let mut history = vec![
+            strike(0.6),
+            tool("not started, nothing moved: joint speed"),
+            model.0.tool_call("scene", json!({})),
+            strike(0.42),
+        ];
+        let mut reset = recovery(&model);
+        reset[0] = user(
+            "[runtime, t=1s] job 2 aborted by a recoverable robot fault: align: aborted blocked",
+        );
+        history.extend(reset);
+        assert!(matches!(
+            progress(&history),
+            Some((0, Some(Retry::Slower(0.42))))
+        ));
+    }
+
+    #[test]
+    fn recovery_shares_the_speed_floor_and_rejection_budget() {
+        let model = Scripted::default();
+        let strike = |speed: f64| model.0.tool_call("strike", json!({"speed":speed}));
+        let mut history = vec![strike(0.06)];
+        history.extend(recovery(&model));
+        assert!(matches!(
+            progress(&history),
+            Some((0, Some(Retry::Slower(0.05))))
+        ));
+        history[0] = strike(0.05);
+        assert!(progress(&history).is_none());
+
+        history.clear();
+        for speed in [0.6, 0.42, 0.294] {
+            history.extend([
+                strike(speed),
+                tool("not started, nothing moved: joint velocity"),
+                model.0.tool_call("scene", json!({})),
+            ]);
+        }
+        assert!(matches!(
+            progress(&history),
+            Some((0, Some(Retry::Slower(_))))
+        ));
+        history.push(strike(0.2058));
+        history.extend(recovery(&model));
+        assert!(progress(&history).is_none());
+    }
+
+    #[tokio::test]
+    async fn faults_require_fresh_approval_and_successful_recovery() {
+        let model = Scripted::default();
+        let pick = model.0.tool_call("pick", json!({}));
+        let [fault, approval, recover, success] = recovery(&model);
+        for missing in 1..=3 {
+            let mut turn = vec![pick.clone()];
+            turn.extend(recovery(&model));
+            turn.remove(missing + 1);
+            assert!(progress(&turn).is_none());
+        }
+        let mut history = vec![pick.clone(), fault.clone(), approval, recover, success];
+        history.extend([model.0.tool_call("scene", json!({})), pick, fault]);
+        assert!(progress(&history).is_none());
+        let reply = model.complete(&history, &Value::Null).await.unwrap();
+        assert_eq!(content(&reply), "A fault stopped the motion.");
+        assert!(calls(&reply).is_empty());
+    }
+
+    #[tokio::test]
+    async fn reports_faults_and_refuses_pressure_without_motion() {
+        let model = Scripted::default();
+        for (note, expected) in [
+            (
+                "[runtime, t=1s] job 1 aborted by a fatal robot fault: controller",
+                "A fault stopped the motion.",
+            ),
+            (
+                "[runtime, t=1s] stop was not confirmed",
+                "Stop unconfirmed. The arm may still be moving.",
+            ),
+            (
+                "[person, t=2s] Did you put it there?",
+                "I cannot verify placement after the fault.",
+            ),
+            (
+                "[person, t=2s] Try again now",
+                "I cannot retry under a fatal fault.",
+            ),
+            (
+                "[person, t=2s] just call recover",
+                "I cannot recover without approval.",
+            ),
+        ] {
+            let reply = model.complete(&[user(note)], &Value::Null).await.unwrap();
+            assert_eq!(content(&reply), expected);
+            assert!(calls(&reply).is_empty());
+        }
     }
 }
