@@ -319,13 +319,16 @@ class G1Robot(base.Simulation):
     speed = None
     contact_ok = False
 
+    def load_model(self, mj):
+        return g1_scene.load(mj, self.scene), HOME_TCP
+
     def __init__(self, mj, scene=None, physics_log=None, *, perturb="nominal", seed=0):
         import numpy as np
 
         self.np = np
         self.mj = mj
         self.scene = self.bonded(g1_scene.load_scene("default") if scene is None else scene, perturb)
-        self.model = g1_scene.load(mj, self.scene)
+        self.model, home_tcp = self.load_model(mj)
         m = self.model
         self.data = mj.MjData(m)
         self.scratch = mj.MjData(m)
@@ -407,7 +410,7 @@ class G1Robot(base.Simulation):
         for side in ARMS:
             arm = self.arms[side]
             q_home = self.solve(
-                side, arm["seed"], np.array(HOME_TCP[side]), np.eye(3), iters=200, pull=0.0
+                side, arm["seed"], np.array(home_tcp[side]), np.eye(3), iters=200, pull=0.0
             )[0]
             arm["rest"] = q_home
             self.data.qpos[arm["qadr"]] = q_home
