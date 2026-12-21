@@ -175,9 +175,8 @@ pub struct ExtRobot {
     heartbeat: Mutex<Option<JoinHandle<()>>>,
     /// Heartbeats the driver answered.
     beats: Arc<AtomicU64>,
-    /// The error of the last heartbeat, if it failed; changes only when its
-    /// fault class does.
-    health: watch::Sender<Option<Error>>,
+    /// A shared cursor keeps unconsumed heartbeat reports across cancelled waits.
+    health: tokio::sync::Mutex<watch::Receiver<Option<Error>>>,
     commands: Mutex<Vec<String>>,
 }
 
@@ -200,8 +199,7 @@ impl ExtRobot {
         let weak = Arc::downgrade(&proc);
         let beats = Arc::new(AtomicU64::new(0));
         let answered = beats.clone();
-        let health = watch::channel(None).0;
-        let seen = health.clone();
+        let (seen, health) = watch::channel(None);
         // Runs on the runtime's own executor: if the runtime stalls, deadlocks,
         // or dies, heartbeats stop and the driver's deadman switch trips.
         let heartbeat = tokio::spawn(async move {
@@ -241,7 +239,7 @@ impl ExtRobot {
             hello,
             heartbeat: Mutex::new(Some(heartbeat)),
             beats,
-            health,
+            health: tokio::sync::Mutex::new(health),
             commands: Mutex::new(Vec::new()),
         })
     }
@@ -489,19 +487,17 @@ impl Driver for ExtRobot {
         }
     }
 
-    /// The next change of the heartbeat's answer to a fault (a lost driver
-    /// is fatal). Seen within `deadman_ms / 2` without a protocol change.
-    fn fault(&self) -> impl Future<Output = Error> + Send {
-        let mut health = self.health.subscribe();
-        async move {
-            while health.changed().await.is_ok() {
-                let last = health.borrow_and_update().clone();
-                if let Some(e) = last.filter(|e| e.fault().is_some()) {
-                    return e;
-                }
+    /// The next unconsumed heartbeat fault, including one reported before
+    /// this wait. Consumed faults are not replayed.
+    async fn fault(&self) -> Error {
+        let mut health = self.health.lock().await;
+        while health.changed().await.is_ok() {
+            let last = health.borrow_and_update().clone();
+            if let Some(e) = last.filter(|e| e.fault().is_some()) {
+                return e;
             }
-            std::future::pending().await
         }
+        std::future::pending().await
     }
 
     /// Sent only to a driver that declared `capabilities.recover`.
@@ -1133,6 +1129,117 @@ for line in sys.stdin:
         assert!(robot.proc.is_dead());
         let e = robot.alive().await.unwrap_err();
         assert_eq!(e.fault(), Some(FaultKind::Fatal), "{e}");
+    }
+
+    #[tokio::test]
+    async fn faults_reported_before_listening_are_not_lost() {
+        for (then, kind) in [
+            (
+                r#"{"error": "protective stop", "fault": "recoverable"}"#,
+                FaultKind::Recoverable,
+            ),
+            (
+                r#"{"error": "emergency stop", "fault": "fatal"}"#,
+                FaultKind::Fatal,
+            ),
+            ("exit", FaultKind::Fatal),
+        ] {
+            let robot = flaky(0, then).await;
+            // The failed heartbeat has recorded its report before the first listener exists.
+            until("the first faulty heartbeat", || {
+                robot.beats.load(Ordering::SeqCst) > 0 || robot.proc.is_dead()
+            })
+            .await;
+            let (tx, mut rx) = mpsc::unbounded_channel();
+            let runner = Runner::new(robot.clone(), tx);
+            let report = tokio::time::timeout(Duration::from_millis(300), rx.recv()).await;
+            runner.shutdown().await;
+            match report {
+                Ok(Some(Event::Fault(e))) => assert_eq!(e.fault(), Some(kind), "{then}: {e}"),
+                other => panic!(
+                    "a fault reported before listening must reach the runner: {then}: {other:?}"
+                ),
+            }
+            assert!(runner.blocked().is_some(), "{then}");
+        }
+    }
+
+    #[tokio::test]
+    async fn faults_survive_a_cancelled_wait_and_are_consumed_once() {
+        let robot = flaky(0, "exit").await;
+        let mut waiting = Box::pin(robot.fault());
+        let first =
+            std::future::poll_fn(|cx| std::task::Poll::Ready(waiting.as_mut().poll(cx))).await;
+        assert!(first.is_pending());
+        drop(waiting);
+        until("the driver exits", || robot.proc.is_dead()).await;
+
+        let report = tokio::time::timeout(Duration::from_millis(300), robot.fault())
+            .await
+            .expect("cancelling a fault wait must not discard a later report");
+        assert_eq!(report.fault(), Some(FaultKind::Fatal));
+        let mut next = Box::pin(robot.fault());
+        let repeated =
+            std::future::poll_fn(|cx| std::task::Poll::Ready(next.as_mut().poll(cx))).await;
+        assert!(
+            repeated.is_pending(),
+            "a consumed fault must not be replayed"
+        );
+    }
+
+    #[tokio::test]
+    async fn faults_repeat_after_health_and_escalate_without_duplicate_reports() {
+        let script = r#"
+import json, sys
+print(json.dumps({"op": "hello", "version": 1, "driver": "sequence", "deadman_ms": 200,
+                  "capabilities": {"commands": [], "observations": ["next"]}}), flush=True)
+replies = [{"error": "protective stop", "fault": "recoverable"}, {"ok": True},
+           {"error": "protective stop", "fault": "recoverable"},
+           {"error": "emergency stop", "fault": "fatal"}]
+state = 0
+for line in sys.stdin:
+    req = json.loads(line)
+    if req["op"] == "observe":
+        state += 1
+        reply = {"data": state}
+    else:
+        reply = replies[state]
+    print(json.dumps({**reply, "id": req["id"]}), flush=True)
+"#;
+        let robot = ExtRobot::start(&format!("python3 -c '{script}'"))
+            .await
+            .unwrap();
+        for (index, expected) in [
+            Some(FaultKind::Recoverable),
+            None,
+            Some(FaultKind::Recoverable),
+            Some(FaultKind::Fatal),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            if index > 0 {
+                robot.observe("next", json!({})).await.unwrap();
+            }
+            let seen = robot.beats.load(Ordering::SeqCst);
+            until("the heartbeat observes the next state", || {
+                robot.beats.load(Ordering::SeqCst) > seen
+            })
+            .await;
+            if let Some(kind) = expected {
+                let report = tokio::time::timeout(Duration::from_millis(300), robot.fault())
+                    .await
+                    .expect("each new fault must be reported even between listeners");
+                assert_eq!(report.fault(), Some(kind), "state {index}: {report}");
+            }
+            let mut waiting = Box::pin(robot.fault());
+            let duplicate =
+                std::future::poll_fn(|cx| std::task::Poll::Ready(waiting.as_mut().poll(cx))).await;
+            assert!(
+                duplicate.is_pending(),
+                "state {index}: no duplicate or healthy fault"
+            );
+        }
     }
 
     /// Wait for the runner's idle fault report; returns it and how long it took.
