@@ -79,6 +79,44 @@ class ProtocolTest(unittest.TestCase):
             self.assertEqual(scene["drawer_q"] >= 0.16, i in (3, 6))
             self.assertEqual(len(scene["objects"]), [5, 4, 4, 2, 3, 10][i - 1])
 
+    def _run_slow_post_goal_hold(self, clock, hold_s):
+        arm = object.__new__(mobile.MobileRobot)
+        arm.command = "drive"
+        arm.duration = 0.1
+        arm.inject = False
+        arm.track = lambda _: 0.1
+        arm.advance = lambda: None
+        arm.feedback = lambda g: None
+        arm.collision = lambda: None
+        arm._motion = lambda _: None
+
+        def slow_hold(_goal):
+            clock[0] += hold_s
+            return True
+
+        arm.hold = slow_hold
+        driver = mobile.Driver(arm)
+        goal = {"status": "executing"}
+        arm.step(goal)
+        self.assertEqual(goal["status"], "succeeded")
+        return driver
+
+    def test_post_goal_hold_refreshes_watchdog(self):
+        clock = [100.0]
+        with patch.object(mobile.g1.time, "monotonic", side_effect=lambda: clock[0]):
+            driver = self._run_slow_post_goal_hold(clock, 1.2)
+            reply = driver.handle({"op": "alive"})
+            self.assertEqual(reply, {"ok": True})
+            self.assertIsNone(driver.fault)
+
+    def test_silence_after_post_goal_hold_still_trips_deadman(self):
+        clock = [100.0]
+        with patch.object(mobile.g1.time, "monotonic", side_effect=lambda: clock[0]):
+            driver = self._run_slow_post_goal_hold(clock, 1.2)
+            clock[0] += 0.51
+            driver.watchdog(clock[0])
+            self.assertEqual(driver.fault, ("fatal", "deadman timeout"))
+
 
 @unittest.skipUnless(os.getenv("G1_MOBILE_LIVE") == "1", "requires MuJoCo and G1 assets")
 class RoomTest(unittest.TestCase):

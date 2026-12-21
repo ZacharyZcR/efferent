@@ -82,6 +82,7 @@ def parse(command, args):
 
 class MobileRobot(g1.G1Robot):
     cameras = ("head", "left_wrist", "right_wrist")
+    on_hold = None
 
     def load_model(self, mj):
         return room.load(mj, self.scene), dict(left=[0.32, 0.18, 1.025], right=[0.32, -0.18, 1.025])
@@ -287,6 +288,8 @@ class MobileRobot(g1.G1Robot):
         if goal["status"] == "succeeded":
             if not self.hold(None):
                 raise RuntimeError("hold not confirmed")
+            if self.on_hold is not None:
+                self.on_hold()
             self.feedback(goal)
 
     def hold(self, goal):
@@ -376,6 +379,14 @@ def support_z(r, pos):
 class Driver(g1.Driver):
     cameras = MobileRobot.cameras
     parse = staticmethod(parse)
+
+    def __init__(self, arm):
+        super().__init__(arm)
+        # Heartbeats queued behind the lock during a post-goal hold are not host silence.
+        arm.on_hold = self._refresh_rx
+
+    def _refresh_rx(self):
+        self.last_rx = g1.time.monotonic()
 
 
 def main():
