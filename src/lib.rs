@@ -1,7 +1,7 @@
 //! Efferent: a runtime between AI models and robots where every motion can be
 //! interrupted.
 //!
-//! v0.12 (simulation only; not run on real hardware):
+//! v0.13 (simulation only; not run on real hardware):
 //! - Capability-driven [`driver::Driver`] contract decoupled from robot-specific
 //!   types, with a backend-independent [`conformance`] suite (`efferent
 //!   conformance` CLI plus starter drivers), core-owned `resume`/`hold`/`say`/
@@ -17,6 +17,13 @@
 //!   perception mode ([`pack::universal::Perception`]) that hides object
 //!   truth from the model through [`pack::Pack::redact_for_model`] (all
 //!   three for simulated external drivers only) selected via `--pack`).
+//! - Room Tidy ([`pack::room_tidy::RoomTidy`], [`pack::room_tidy::Request`])
+//!   on a two-arm G1 with a planar kinematic base in MuJoCo and Isaac Sim
+//!   6.2 (simulation only, no walking dynamics). `--pack room_tidy` defaults
+//!   to `vision` with head and wrist RGB-D cameras. [`eval::room_tidy`]
+//!   scores six tasks in `room-tidy-v0-dev`, checking each `finish` claim
+//!   of completion against the physics and audit records at that step.
+//!   Scripted evaluation requires `--perception oracle`.
 //! - Two model drivers: OpenAI-compatible chat completions ([`model::Chat`])
 //!   and the Anthropic Messages API ([`model::Messages`], tested against a
 //!   loopback mock), plus realtime speech models over the OpenAI Realtime and
@@ -85,7 +92,7 @@
 //!   ([`eval::strike`]) and `bimanual-strike-v0-dev`
 //!   ([`eval::bimanual_strike`]), with one operator-approved recovery after a
 //!   reported protective stop (scripted runs only, no published model results
-//!   or leaderboard), and the MuJoCo-only `universal-v0-dev` suite
+//!   or leaderboard), and the `universal-v0-dev` suite
 //!   ([`eval::universal`]): 50 declarative tasks in eight families, with
 //!   unsupported tasks recorded apart from the scored denominator and
 //!   `oracle` and `vision` runs kept apart ([`eval::universal::runner::Mode`];

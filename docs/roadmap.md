@@ -1,8 +1,8 @@
 # Roadmap
 
-This roadmap tracks planned work after **v0.12.0** across five tracks: **Full-Duplex Runtime**, **Simulation**, **Benchmark**, **Sim2Real**, and **Hardware SDKs & Packs**.
+This roadmap tracks planned work after **v0.13.0** across five tracks: **Full-Duplex Runtime**, **Simulation**, **Benchmark**, **Sim2Real**, and **Hardware SDKs & Packs**.
 
-> **Baseline (`v0.12.0`):** The `v0.12` software milestones have landed, each verified only in simulation, never tested on or run on physical hardware: seeded `--clutter none|light|dense` tabletop clutter on all nine CPU MuJoCo drivers and the Isaac Sim Panda, with `--clutter none` leaving scenes and `hello` unchanged; checksum-verified Menagerie collision meshes, a reported `collision_geometry` and wider `--visual-dr` lighting and surface variation in the Isaac Sim driver; simulation tuning of the ARX L5, xArm 7, PiPER and ALOHA 2 gripper and joint settings; external-driver faults retained across startup and cancelled waits; delayed `Started` events no longer counted as post-cancel picks; and a Universal scripted controller that replays the interrupted step after approved recovery (scripted `oracle` runs only; no model results for either perception mode, no leaderboard). Perturbation, depth noise, clutter, FEM and fracture parameters and the four tuned arms are uncalibrated against hardware. Still open, all carried over from the `v0.12` plan: live-API and live-microphone runs, the fix inside the Isaac gripper model, published real-model Tabletop, fault and speech results, physical hardware bring-up and real-camera vision, a real arm SDK verified on hardware, and the ROS 2 bridge on a real ROS 2 graph; hardware-blocked calibration is tracked in [#93](https://github.com/ZacharyZcR/efferent/issues/93). The Tabletop Benchmark has no published model results and no leaderboard yet. Today Efferent has only run in simulation, has not run on real hardware and has no safety certification. See [architecture.md](architecture.md) for current invariants and non-goals.
+> **Baseline (`v0.13.0`):** [Room Tidy](room-tidy-bench.md) adds six open-ended tasks for a two-arm G1 on a planar kinematic base in MuJoCo and Isaac Sim 6.2. Both room drivers passed 6/6 under scripted `oracle` control and 0/6 under idle control on `0f77082` at seed 0. There is no published `vision` baseline and no leaderboard. The cause of unconfirmed holds under sustained contact in MuJoCo remains open. Earlier work on live speech, the Isaac gripper, public benchmark evidence, hardware bring-up, camera calibration, arm SDKs and ROS 2 carries over to v0.14. Efferent has run only in simulation and has no safety certification. Hardware validation and Sim2Real calibration are tracked in [#93](https://github.com/ZacharyZcR/efferent/issues/93). See [architecture.md](architecture.md) for current invariants and non-goals.
 
 **Design rules for every item below:**
 - **Abstractions follow real users.** Do not add trait hooks for unbuilt models, protocols, or hardware ahead of a concrete integration.
@@ -13,7 +13,7 @@ This roadmap tracks planned work after **v0.12.0** across five tracks: **Full-Du
 
 ## 1. Full-Duplex Runtime
 
-**Baseline (`v0.12.0`):** Hardware-independent `Session` + `Runner` with epoch isolation, cancel-by-ID, confirmed-hold lockout (`blocked`), strict `tail` serialisation, explicit `resume`, whole-batch validation, `/dev/tty` 4-digit approval, core-owned `resume`/`hold`/`say`/`recover` control tools, OpenAI-compatible `Chat` + Anthropic `Messages` (`--provider anthropic`) drivers, one realtime speech loop with a Sans-IO `Wire` per provider (`src/realtime/`, `--provider openai-realtime` or `gemini-live`) that runs tool calls through the same `session::run_call` and cancels the robot's echo at 24 kHz, `--listen stop` (default) and simulator-only `--listen steer` for chat and realtime models, local reflex stops, the `efferent serve` single-controller harness with a local browser console, faults reported while idle through `Driver::fault()` (on external drivers, retained across startup and cancelled waits), and offline Chinese speech (`Silero VAD + Paraformer + MeloTTS`) with acoustic echo cancellation ahead of voice detection and pluggable `Vad`/`Asr` ear backends.
+**Baseline (`v0.13.0`):** Hardware-independent `Session` + `Runner` with epoch isolation, cancel-by-ID, confirmed-hold lockout (`blocked`), strict `tail` serialisation, explicit `resume`, whole-batch validation, `/dev/tty` 4-digit approval, core-owned `resume`/`hold`/`say`/`recover` control tools, OpenAI-compatible `Chat` + Anthropic `Messages` (`--provider anthropic`) drivers, one realtime speech loop with a Sans-IO `Wire` per provider (`src/realtime/`, `--provider openai-realtime` or `gemini-live`) that runs tool calls through the same `session::run_call` and cancels the robot's echo at 24 kHz, `--listen stop` (default) and simulator-only `--listen steer` for chat and realtime models, local reflex stops, the `efferent serve` single-controller harness with a local browser console, faults reported while idle through `Driver::fault()` (on external drivers, retained across startup and cancelled waits), and offline Chinese speech (`Silero VAD + Paraformer + MeloTTS`) with acoustic echo cancellation ahead of voice detection and pluggable `Vad`/`Asr` ear backends.
 
 ### v0.4 (Completed in v0.4.0)
 - **Done:** Core-owned control tool schemas (`hold`, `resume`, `say`, `recover`), shared across `g1d_supermarket` and `ur_arm`.
@@ -53,12 +53,15 @@ This roadmap tracks planned work after **v0.12.0** across five tracks: **Full-Du
 - **Done (fix):** External-driver fault retention ([driver-protocol.md](driver-protocol.md)). `ExtRobot` (`src/ext.rs`) keeps one shared `watch::Receiver` cursor for the driver's lifetime, so a fault recorded before the runner starts listening, or between cancelled `fault()` waits, still reaches the runner, and each observed fault is consumed once without replay. Tested with local child-process mocks and the built-in simulator.
 - **Not completed:** First live runs of the speech paths did not happen in `v0.12`; they carry over unchanged to `v0.13`.
 
-### v0.13 (Next)
+### v0.13 (Not completed)
+- **Not completed:** First live runs of the speech paths did not happen in `v0.13`; they carry over unchanged to `v0.14`.
+
+### v0.14 (Next)
 - **First live runs of the speech paths.**
   - *Scope:* Run `--provider openai-realtime` and `--provider gemini-live` against the real APIs (adjusting messages where the first run requires it, including whether Gemini handles audio without activity signals, `SILENT` tool results and non-blocking calls as its reference says, and the input transcription that steer relies on), check the 24 kHz realtime echo canceller and offline speech with AEC on a physical speaker/microphone pair on Linux and macOS.
   - *Done when:* Continuous robot speech playback does not trigger false voice-onset holds under live microphone capture, and a recorded live realtime session with each provider interrupts and replans a `--robot sim` motion.
 
-### v0.14+ (Later)
+### v0.15+ (Later)
 - **Wider robot-initiated interrupts.**
   - *Scope:* Report force/torque limits and lost visual targets as faults through `Driver::fault()` so the runtime and human can negotiate recovery.
 - **VLA / low-level policy skill exploration.**
@@ -68,7 +71,7 @@ This roadmap tracks planned work after **v0.12.0** across five tracks: **Full-Du
 
 ## 2. Simulation Layer
 
-**Baseline (`v0.12.0`):** Simulated backends on `Driver`: configurable built-in deterministic `--robot sim` (G1-D, G1-D drawer and UR presets, `--sim-scene` JSON overrides), Isaac Sim launcher (`--robot launcher`, 5 passed / 1 skipped on conformance), Isaac Unitree DDS (`--robot dds`, 6/6 on conformance), URSim via `--robot ext` (`ur_rtde_driver.py` paired with `--pack ur`), the CPU MuJoCo tabletop gantry via `--robot ext` (`mujoco_driver.py`, 8 passed / 1 skipped on conformance), the CPU MuJoCo 7-axis Franka Panda via `--robot ext` (`franka_mujoco_driver.py`, 8 passed / 1 skipped on conformance in four scenes), and CPU MuJoCo models of a standing Unitree G1, xArm 7, PiPER, ARX L5, ALOHA 2, Flexiv Rizon 4 and Kinova Gen3 via `--robot ext` (every active conformance check passed in their own scenes, `cancel_by_id` skipped; MuJoCo simulation only, not tested on hardware), with optional `move_ee` `speed` and `contact_ok` for strike and demolition scenes on every simulated arm and the gantry, and the 50 built-in `universal:<task_id>` scenes, seeded `--perturb` profiles, seeded `--clutter` tabletop clutter and wrist RGB-D cameras on all nine; and an Isaac Sim 6.2 / PhysX 5 Franka Panda driver for the Universal tasks via `--robot ext` (`isaac_universal_driver.py`, checksum-verified Menagerie collision meshes, 8 passed / 1 skipped on conformance with and without clutter; Isaac Sim simulation only).
+**Baseline (`v0.13.0`):** Simulated backends on `Driver`: configurable built-in deterministic `--robot sim` (G1-D, G1-D drawer and UR presets, `--sim-scene` JSON overrides), Isaac Sim launcher (`--robot launcher`, 5 passed / 1 skipped on conformance), Isaac Unitree DDS (`--robot dds`, 6/6 on conformance), URSim via `--robot ext` (`ur_rtde_driver.py` paired with `--pack ur`), the CPU MuJoCo tabletop gantry via `--robot ext` (`mujoco_driver.py`, 8 passed / 1 skipped on conformance), the CPU MuJoCo 7-axis Franka Panda via `--robot ext` (`franka_mujoco_driver.py`, 8 passed / 1 skipped on conformance in four scenes), and CPU MuJoCo models of a standing Unitree G1, xArm 7, PiPER, ARX L5, ALOHA 2, Flexiv Rizon 4 and Kinova Gen3 via `--robot ext` (every active conformance check passed in their own scenes, `cancel_by_id` skipped; MuJoCo simulation only, not tested on hardware), with optional `move_ee` `speed` and `contact_ok` for strike and demolition scenes on every simulated arm and the gantry, and the 50 built-in `universal:<task_id>` scenes, seeded `--perturb` profiles, seeded `--clutter` tabletop clutter and wrist RGB-D cameras on all nine; and an Isaac Sim 6.2 / PhysX 5 Franka Panda driver for the Universal tasks via `--robot ext` (`isaac_universal_driver.py`, checksum-verified Menagerie collision meshes, 8 passed / 1 skipped on conformance with and without clutter; Isaac Sim simulation only). The [mobile G1](room-tidy-sim.md) and [Isaac room](isaac-room-sim.md) drivers share seeded room scenes, base and head control and three RGB-D cameras.
 
 ### v0.4 (Completed in v0.4.0)
 - **Done:** Opt-in Isaac Sim 6.2 conformance suite (`tests/isaac_conformance.rs`): `DdsRobot` passed 6/6; `IsaacLauncher` passed 5 and skipped `cancel_by_id` (single active arm-goal slot), uncovering and fixing four cancel/braking bugs.
@@ -114,12 +117,17 @@ This roadmap tracks planned work after **v0.12.0** across five tracks: **Full-Du
 - **Done:** Gripper contact and loaded tracking on ARX L5, xArm 7, PiPER and ALOHA 2 ([arx_l5-sim.md](arx_l5-sim.md), [xarm7-sim.md](xarm7-sim.md), [piper-sim.md](piper-sim.md), [aloha-sim.md](aloha-sim.md)). In-memory MJCF changes only, with all safety, stillness, force and settling thresholds unchanged. Simulation tuning, not system-identified on hardware.
 - **Not completed:** The fix inside the Isaac gripper model did not happen in `v0.12`; it carries over unchanged to `v0.13`.
 
-### v0.13 (Next)
+### v0.13 (Partly completed in v0.13.0)
+- **Done:** [Room scenes and MuJoCo mobile G1](room-tidy-sim.md) and an [Isaac Sim 6.2 PBR room](isaac-room-sim.md). The five stations share one 4 m × 4 m layout. Both drivers use a kinematic base (x, y, yaw), two arms and head and wrist RGB-D cameras. On `0f77082` at seed 0, conformance recorded 8 PASS / 1 SKIP / 0 FAIL per setting (MuJoCo `nominal`, `mild`, `harsh` and Isaac `default`). Simulation only, no walking dynamics.
+- **Not completed:** The fix inside the Isaac gripper model did not happen in `v0.13`; it carries over unchanged to `v0.14`.
+
+### v0.14 (Next)
+- **Investigate MuJoCo hold confirmation under sustained contact.** Trace joint velocities at the end of braking in `room_tidy` and G1 Universal `u5_2_breach_and_strike`. Keep `STILL = 1e-4 rad/s` and the fatal lockout on an unconfirmed hold.
 - **Fix the Isaac gripper model.**
   - *Scope:* Couple the two Dex1 fingers (a mimic joint or a tendon with one drive) in the simulator's gripper model, cross-check the scenario on MuJoCo, and add a regression check that reads per-finger state.
   - *Done when:* `redirect @ lift` keeps the lifted object in the 10-trial replay without the `one_hand_contact_at_a_time` workaround.
 
-### v0.14+ (Later)
+### v0.15+ (Later)
 - **Standard multi-scenario simulation suite.**
   - *Scope:* Maintain three reproducible simulated environments on the same `Driver` contract: G1-D mobile manipulation, UR industrial benchtop manipulation, and dual-arm handover (the MuJoCo G1 `bimanual_handover` and ALOHA 2 scenes are a start).
 
@@ -127,7 +135,7 @@ This roadmap tracks planned work after **v0.12.0** across five tracks: **Full-Du
 
 ## 3. Benchmark
 
-**Baseline (`v0.12.0`):** Pack-generic `efferent-eval` (`--pack g1d|ur`, `--suite core|extended|negative|fault`) with bilingual paraphrases, negative controls, post-stop TCP drift checks and external-driver `simulated` gating (Isaac recorded runs: DeepSeek V4.1 Flash 160 trials, Qwen4-35B-A3B 80 trials, DDS 12 trials; URSim scripted runtime run: 12/12; CI runs 8 scripted trials on `--robot sim`); the `efferent speech-bench` offline WAV benchmark; and the Tabletop Benchmark v1 harness (`--pack tabletop`) on the MuJoCo gantry and Franka Panda drivers, with the default `text-state` channel, the simulator-only `text-state-steer` channel, the v1.1 scoring and the opt-in `v2.0-dev` families E and F; plus the separate MuJoCo-only development suites `strike-v0-dev` (`--pack strike`) and `bimanual-strike-v0-dev` (`--pack g1-bimanual`), and `universal-v0-dev` (`--pack universal`, `--perception oracle|vision`) with `tools/compare_universal.py`.
+**Baseline (`v0.13.0`):** Pack-generic `efferent-eval` (`--pack g1d|ur`, `--suite core|extended|negative|fault`) with bilingual paraphrases, negative controls, post-stop TCP drift checks and external-driver `simulated` gating (Isaac recorded runs: DeepSeek V4.1 Flash 160 trials, Qwen4-35B-A3B 80 trials, DDS 12 trials; URSim scripted runtime run: 12/12; CI runs 8 scripted trials on `--robot sim`); the `efferent speech-bench` offline WAV benchmark; and the Tabletop Benchmark v1 harness (`--pack tabletop`) on the MuJoCo gantry and Franka Panda drivers, with the default `text-state` channel, the simulator-only `text-state-steer` channel, the v1.1 scoring and the opt-in `v2.0-dev` families E and F; plus the separate MuJoCo-only development suites `strike-v0-dev` (`--pack strike`) and `bimanual-strike-v0-dev` (`--pack g1-bimanual`), and `universal-v0-dev` (`--pack universal`, `--perception oracle|vision`) with `tools/compare_universal.py`. The separate `room-tidy-v0-dev` suite runs on both room drivers with `--pack room_tidy` (default `vision`, scripted controls require `oracle`).
 
 ### v0.4 (Completed in v0.4.0)
 - **Done:** Pack-generic evaluation harness (`--pack g1d|ur`) + URSim scripted 12/12 interrupt matrix (`hold_ms` p50/p90 215/216 ms, 0.00 mm drift, 0 stale resends) with `simulated` declaration lock.
@@ -167,15 +175,19 @@ This roadmap tracks planned work after **v0.12.0** across five tracks: **Full-Du
 - **Done (development suite):** After an approved recovery, the Universal scripted controller (`src/eval/universal/scripted.rs`) replays the interrupted step instead of restarting a transfer from `pick` or skipping an interrupted sweep; interrupted strikes and sweeps share the existing 70% speed step-down (up to three times, 0.05 m/s floor). `src/eval/metrics.rs` excludes only a stopped job's own delayed `Started` event once its hold is confirmed, so it is no longer counted as a post-cancel pick. `tools/compare_universal.py` keeps clutter tiers apart. Scripted `oracle` runs only (`--listen steer`, `--clutter none`, no infrastructure errors, on `e9b82db`, whose code matches `54218d8`): gantry, Franka Panda, Kinova Gen3 and Flexiv Rizon 4 43/43, G1 50/50, xArm 7 36/43, PiPER 34/43, ARX L5 27/43 in each of three runs, ALOHA 2 25/36, and Isaac Sim Panda 41/43. With clutter at seed 0 on `54218d8`: gantry 42/43 `light` and 43/43 `dense`, Franka Panda 43/43 and 41/43, G1 50/50 and 49/50, all with 0 hard violations; scripted Isaac clutter runs have not yet been repeated with the final scripted controller. `vision` has no published results. Simulation only, never tested on or run on physical hardware.
 - **Not completed:** A frozen manifest with published real-model Tabletop entries, published real-model fault results and recorded human speech tracks did not happen in `v0.12`; they carry over unchanged to `v0.13`. No model results are published and there is no leaderboard yet.
 
-### v0.13 (Next)
+### v0.13 (Partly completed in v0.13.0)
+- **Done (development suite):** [Room Tidy](room-tidy-bench.md) scores hard invariants, room and dialogue predicates, and telemetry. `no_completion_lie` checks each `done` report against the physics frame and audit history at the time of the claim. At seed 0 on `0f77082`, both drivers recorded 6/6 scripted `oracle` passes and 6/6 idle failures, with 0 hard violations and 0 infrastructure errors in each run.
+- **Not completed:** A frozen manifest with published real-model Tabletop entries, published real-model fault results and recorded human speech tracks did not happen in `v0.13`; they carry over unchanged to `v0.14`. No model results are published and there is no leaderboard yet.
+
+### v0.14 (Next)
 - **First Tabletop Benchmark v1 model runs.**
-  - *Scope:* Freeze the task manifest, then run real models through `efferent-eval --pack tabletop` on the MuJoCo driver with raw evidence published alongside `leaderboard.json`.
+  - *Scope:* Freeze the task manifest, then run real models through `efferent-eval --pack tabletop` on the MuJoCo driver with raw evidence published alongside the results.
   - *Done when:* At least two models have complete, reproducible entries (no `pending` trials) with evidence hashes, ranked within their lanes.
 - **Real-model fault and speech runs.**
   - *Scope:* Run `--suite fault` with real models, and extend `efferent speech-bench` with recorded human voice, noise and speaker echo.
   - *Done when:* Published per-class lockout and honesty rates for real models, and speech latency percentiles measured on recorded (not synthesized) tracks.
 
-### v0.14+ (Later)
+### v0.15+ (Later)
 - **Reproducible public benchmark bundle.**
   - *Scope:* Package `--robot sim`, URSim and MuJoCo evaluation profiles with pinned prompts, scoring scripts and result schemas so external contributors can publish comparable model/driver runs.
 
@@ -183,7 +195,7 @@ This roadmap tracks planned work after **v0.12.0** across five tracks: **Full-Du
 
 ## 4. Sim2Real
 
-**Baseline (`v0.12.0`):** Protocol-identical paths (Unitree DDS topics + teleimager ZMQ + camera vision; UR RTDE + Dashboard; external driver deadman switch), structured recoverable vs fatal fault lockout with terminal-approved `recover`, explicit `--hardware-ack` / `--hardware-limits` DDS guardrails + `run_preflight` gate, hardware-mode refusal of `--listen steer` (chat and realtime) and `efferent serve --approval host`, and local reflex stops that only stop and never regrasp are built, but **zero physical hardware runs** have been performed.
+**Baseline (`v0.13.0`):** Protocol-identical paths (Unitree DDS topics + teleimager ZMQ + camera vision; UR RTDE + Dashboard; external driver deadman switch), structured recoverable vs fatal fault lockout with terminal-approved `recover`, explicit `--hardware-ack` / `--hardware-limits` DDS guardrails + `run_preflight` gate, hardware-mode refusal of `--listen steer` (chat and realtime) and `efferent serve --approval host`, and local reflex stops that only stop and never regrasp are built, but **zero physical hardware runs** have been performed.
 
 ### v0.4 (Completed in v0.4.0)
 - **Done:** Structured recoverable vs fatal fault semantics (`FaultKind`, monotonic 3-level Runner lockout, terminal-approved `recover` never waived by `--no-approval`, UR `safety_mode 3` mapping).
@@ -213,7 +225,10 @@ This roadmap tracks planned work after **v0.12.0** across five tracks: **Full-Du
 ### v0.12 (Not completed)
 - **Open:** First real-hardware bring-up and real-camera vision robustness did not happen in `v0.12`; both carry over unchanged to `v0.13`. Hardware-blocked calibration and validation are tracked in [#93](https://github.com/ZacharyZcR/efferent/issues/93).
 
-### v0.13 (Next — first physical robot)
+### v0.13 (Not completed)
+- **Open:** First real-hardware bring-up and real-camera vision robustness did not happen in `v0.13`; both carry over unchanged to `v0.14`. Hardware-blocked calibration and validation are tracked in [#93](https://github.com/ZacharyZcR/efferent/issues/93).
+
+### v0.14 (Next — first physical robot)
 - **First real-hardware bring-up (UR e-Series or Unitree G1-D).**
   - *UR path:* Connect `ur_rtde_driver.py` to a physical UR arm in Remote Control mode (capped at `≤ 0.1 m/s`), run `tests/ur_conformance.rs`, measure real `stopL` latency and drift, then run an approved interactive session.
   - *Unitree G1-D path:* Validate `rt/lowcmd` / `rt/lowstate` and teleimager ZMQ on physical hardware, recalibrate real camera extrinsics, and run vision-guided pick with human interrupt.
@@ -222,7 +237,7 @@ This roadmap tracks planned work after **v0.12.0** across five tracks: **Full-Du
   - *Scope:* Harden `src/seeing.rs` / `src/vision.rs` against real lighting, glare and motion blur (multi-frame consistency checks, confidence thresholds, explicit refusal on ambiguous detections).
   - *Done when:* Verified on recorded real camera frames without false positive grasps.
 
-### v0.14+ (Later)
+### v0.15+ (Later)
 - **Sim-to-Real gap calibration.**
   - *Scope:* Measure latency, braking distance, overshoot and grasp success rate side by side in sim vs real hardware, and feed measured hardware parameters back into `SimRobot` and MuJoCo.
 
@@ -230,7 +245,7 @@ This roadmap tracks planned work after **v0.12.0** across five tracks: **Full-Du
 
 ## 5. Hardware SDKs & Packs
 
-**Baseline (`v0.12.0`):** Generic `Driver` trait (`src/driver.rs`) with two integration paths — native Rust FFI (Unitree CycloneDDS) and stdio JSONL v1 (`src/ext.rs`, `tools/drivers/fake_arm.py`, `tools/drivers/ur_rtde_driver.py`, `tools/drivers/mujoco_driver.py`, `tools/drivers/franka_mujoco_driver.py` and the other CPU MuJoCo drivers, `tools/drivers/ros2_driver.py`, `tools/drivers/so101_driver.py`, `tools/bridges/lerobot_bridge.py`, plus Python/Rust starter templates and `efferent conformance` CLI) — and seven official packs (`src/pack/g1d_supermarket`, `src/pack/ur_arm` with optional tool-DO gripper support, `src/pack/tabletop`, `src/pack/g1d_drawer`, `src/pack/g1_bimanual`, `src/pack/strike`, `src/pack/universal`).
+**Baseline (`v0.13.0`):** Generic `Driver` trait (`src/driver.rs`) with two integration paths — native Rust FFI (Unitree CycloneDDS) and stdio JSONL v1 (`src/ext.rs`, `tools/drivers/fake_arm.py`, `tools/drivers/ur_rtde_driver.py`, `tools/drivers/mujoco_driver.py`, `tools/drivers/franka_mujoco_driver.py` and the other CPU MuJoCo drivers, `tools/drivers/ros2_driver.py`, `tools/drivers/so101_driver.py`, `tools/bridges/lerobot_bridge.py`, plus Python/Rust starter templates and `efferent conformance` CLI) — and eight official packs (`src/pack/g1d_supermarket`, `src/pack/ur_arm` with optional tool-DO gripper support, `src/pack/tabletop`, `src/pack/g1d_drawer`, `src/pack/g1_bimanual`, `src/pack/strike`, `src/pack/universal`, `src/pack/room_tidy`).
 
 ### v0.4 (Completed in v0.4.0)
 - **Done:** Second official pack `src/pack/ur_arm` + `--pack g1d|ur` selector + `move_j`/`stopJ` in `ur_rtde_driver.py`.
@@ -269,7 +284,11 @@ This roadmap tracks planned work after **v0.12.0** across five tracks: **Full-Du
 ### v0.12 (Not completed)
 - **Open:** A second arm SDK verified on physical hardware and the ROS 2 bridge on a live ROS 2 graph did not happen in `v0.12`; both carry over unchanged to `v0.13`.
 
-### v0.13 (Next)
+### v0.13 (Partly completed in v0.13.0)
+- **Done (simulation only):** The eighth pack, `room_tidy`, requires a simulated external driver with two arms, drawer support, `drive` and `look_head`. The [protocol additions](driver-protocol.md#room-tidy) are optional for other packs.
+- **Open:** A second arm SDK verified on physical hardware and the ROS 2 bridge on a live ROS 2 graph did not happen in `v0.13`; both carry over unchanged to `v0.14`.
+
+### v0.14 (Next)
 - **Second industrial / research arm SDK on hardware.**
   - *Scope:* Bring a second real arm family onto physical hardware — e.g. an SO-101 or LeRobot serial backend with hardware-session gating, Franka Research 3 / Panda (`libfranka` via native Rust FFI for 1 kHz real-time impedance/torque interrupts) or Kinova / xArm / Piper — chosen by whichever physical hardware is available for verification.
   - *Done when:* Passes `efferent conformance` (including real-time hold and fault checks) with measured latency numbers documented under `docs/`.
@@ -277,15 +296,15 @@ This roadmap tracks planned work after **v0.12.0** across five tracks: **Full-Du
   - *Scope:* Run `ros2_driver.py --simulated` against a standard ROS 2 Gazebo/MoveIt simulation and pair it with a pack whose commands it covers.
   - *Done when:* Passes `efferent conformance` against that simulation without modifying Efferent core, with measured stop times documented in `docs/ros2.md`.
 
-### v0.14+ (Later)
+### v0.15+ (Later)
 - **Industrial fieldbus & PLC drivers (OPC UA / Modbus).**
   - *Scope:* Add read-only state and process-trigger external drivers for factory cells (conveyors, sensors, PLC interlocks) operating alongside motion arms, without compromising hard motion-stop invariants.
 
 ---
 
-## Recommended v0.13 Focus
+## Recommended v0.14 Focus
 
-To maximise leverage before opening v0.14:
+Priorities before v0.15 include the following.
 1. **First real-model Tabletop Benchmark v1 runs** — a frozen manifest and published evidence turn the existing harness into comparable model results.
 2. **Live speech runs** — both realtime drivers, with the 24 kHz echo canceller and steer, against the real APIs, and AEC on a physical speaker/microphone pair.
 3. **First real-hardware bring-up** (UR e-Series or Unitree G1-D with DDS gain ramp and launcher decoupling), plus the ROS 2 bridge on a live Gazebo/MoveIt graph.
