@@ -80,13 +80,20 @@ fn source(s: &Value, p: Pos, w: Workspace) -> Option<(&str, Pos)> {
 impl Scripted {
     fn act(&self, task: Task, s: &Value) -> Option<Value> {
         let w: Workspace = serde_json::from_value(s["workspace"].clone()).ok()?;
-        let go = |name: &str| self.0.tool_call("go_to", json!({"station":name}));
+        let lift = torso(s).ok()?;
+        let go = |name: &str| {
+            if let Some(t) = &lift
+                && t.height_m < t.max_m - 0.001
+            {
+                return self.0.tool_call("set_torso", json!({"height_m": t.max_m}));
+            }
+            self.0.tool_call("go_to", json!({"station": name}))
+        };
         let drawer = |cmd: &str| self.0.tool_call(cmd, json!({"arm":"left"}));
         let q = named(s, "fixtures", "desk_drawer").ok()?["q"].as_f64()?;
         let held = ["left", "right"]
             .into_iter()
             .find(|a| s[a]["gripper"]["holding"] == true);
-        let lift = torso(s).ok()?;
         let raise = |height_m| self.0.tool_call("set_torso", json!({"height_m":height_m}));
         if let Some(t) = &lift
             && held.is_some()
@@ -94,7 +101,21 @@ impl Scripted {
         {
             return Some(raise(t.max_m));
         }
-        for &id in task.items() {
+        // Clear floor items first so direct A* routes between furniture stations
+        // do not sweep across movable items resting on the floor. Keep R5's
+        // original order so its injected fault trips on the initial drive
+        // rather than while holding a floor object still touching the floor.
+        let mut order: Vec<&str> = task.items().to_vec();
+        if lift.is_some() && task != Task::R5 {
+            order.sort_by_key(|&id| {
+                let on_floor = named(s, "objects", id)
+                    .ok()
+                    .and_then(|o| pos(&o["pos"]).ok())
+                    .is_some_and(|p| p[2] < w.z[0]);
+                usize::from(!on_floor)
+            });
+        }
+        for id in order {
             if id == "mug_keep" || held.is_some_and(|a| s[a]["gripper"]["holding_id"] != id) {
                 continue;
             }

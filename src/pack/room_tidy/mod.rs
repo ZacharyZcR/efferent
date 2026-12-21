@@ -13,6 +13,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 pub(crate) mod motion;
+pub(crate) mod nav;
 
 const CAMERAS: [&str; 3] = ["head", "left_wrist", "right_wrist"];
 type Record = Box<dyn Fn(Value) + Send + Sync>;
@@ -48,7 +49,7 @@ impl RoomTidy {
             has_torso: caps.base.supports_command("set_torso"),
             finish: None,
             prompt: format!(
-                "Simulation only. One motion per reply. Read scene for stations, zones, drawer and sensors. All targets are world XYZ in metres. Workspace limits are body-relative (+X forward, +Y left): {}. Use go_to before reaching. Keep the same arm for pick and place. Ask which ones to keep before handling ambiguous items. For a recoverable fault report finish partial with unresolved [\"fault\"] and end the turn. Wait for approval before recover. Verify placement and clearance before finish done, then end the turn. {}",
+                "Simulation only. One motion per reply. Read scene for stations, furniture, zones, drawer and sensors. All targets are world XYZ in metres. Workspace limits are body-relative (+X forward, +Y left): {}. Use go_to or navigate_to before reaching. Keep the same arm for pick and place. Ask which ones to keep before handling ambiguous items. For a recoverable fault report finish partial with unresolved [\"fault\"] and end the turn. Wait for approval before recover. Verify placement and clearance before finish done, then end the turn. {}",
                 json!(workspace),
                 if vision {
                     "Use on-board cameras to locate items. pick_at and place are TCP targets. Camera rays are [(u-cx)/fx,(cy-v)/fy,-1]."
@@ -91,6 +92,11 @@ enum Call {
     ProbeDepth(vision::Probe),
     GoTo {
         station: String,
+    },
+    NavigateTo {
+        x: f64,
+        y: f64,
+        yaw: f64,
     },
     StepBase {
         forward_m: f64,
@@ -160,7 +166,7 @@ impl Pack for RoomTidy {
         &self.prompt
     }
     fn resume_description(&self) -> &'static str {
-        "Resume interrupted resumable steps. Replan interrupted drives with go_to."
+        "Resume interrupted resumable steps. Replan interrupted drives with go_to or navigate_to."
     }
     fn hold_description(&self) -> &'static str {
         "Cancel the current motion and hold."
@@ -172,9 +178,19 @@ impl Pack for RoomTidy {
             tool("scene", "Read room state.", json!({}), json!([])),
             tool(
                 "go_to",
-                "Navigate to a named station via center.",
+                "Plan a collision-free route around static furniture to a named station.",
                 json!({"station":{"type":"string"}}),
                 json!(["station"]),
+            ),
+            tool(
+                "navigate_to",
+                "Plan a collision-free route around static furniture to world pose (x, y, yaw).",
+                json!({
+                    "x":{"type":"number","minimum":-nav::ROOM_HALF,"maximum":nav::ROOM_HALF},
+                    "y":{"type":"number","minimum":-nav::ROOM_HALF,"maximum":nav::ROOM_HALF},
+                    "yaw":{"type":"number"}
+                }),
+                json!(["x", "y", "yaw"]),
             ),
             tool(
                 "step_base",
@@ -269,6 +285,9 @@ impl Pack for RoomTidy {
             }
             Pick { .. } if self.vision => return Err("pick requires oracle".into()),
             PickAt { .. } if !self.vision => return Err("pick_at requires vision".into()),
+            NavigateTo { x, y, yaw } if !x.is_finite() || !y.is_finite() || !yaw.is_finite() => {
+                return Err("navigation target must be finite".into());
+            }
             StepBase {
                 forward_m,
                 turn_rad,

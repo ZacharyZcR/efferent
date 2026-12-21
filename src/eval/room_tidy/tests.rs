@@ -42,6 +42,12 @@ fn initial(task: Task) -> Value {
     let mut s = json!({"scene":format!("room:{}",task.id()),"time_s":0.,
     "base":{"x":0.,"y":0.,"yaw":0.,"lin":0.,"ang":0.},"head":{"yaw_rad":0.,"pitch_rad":0.},
     "stations":{"center":[0.,0.,0.],"desk":[0.65,-0.26,0.],"shelf":[-0.21,0.8,FRAC_PI_2],"coffee_table":[-0.6,0.,PI],"trash_bin":[0.,-0.785,-FRAC_PI_2]},
+    "furniture":[
+        {"id":"desk","footprint":[[0.95,-0.55],[1.55,-0.55],[1.55,0.55],[0.95,0.55]],"z_lo":0.,"z_hi":0.74},
+        {"id":"coffee_table","footprint":[[-1.5,-0.45],[-0.9,-0.45],[-0.9,0.45],[-1.5,0.45]],"z_lo":0.,"z_hi":0.7},
+        {"id":"shelf","footprint":[[-0.45,1.1],[0.45,1.1],[0.45,1.55],[-0.45,1.55]],"z_lo":0.,"z_hi":0.94},
+        {"id":"trash_bin","footprint":[[-0.25,-1.45],[0.25,-1.45],[0.25,-1.05],[-0.25,-1.05]],"z_lo":0.,"z_hi":0.72}
+    ],
     "fixtures":[{"id":"desk_drawer","kind":"drawer","axis":"x","q":q,"open_q":0.162,"closed_q":0.,"handle_pos":[0.99-q,-0.1,0.72],"lo":[1.11-q,-0.19,0.68],"hi":[1.21-q,-0.01,0.76]}],
     "zones":[
         {"id":"walkway","lo":[0.2,-0.31,0.7],"hi":[0.44,0.31,0.85]},
@@ -109,7 +115,6 @@ impl World {
                 let m = args["forward_m"].as_f64().unwrap();
                 let r = args["turn_rad"].as_f64().unwrap();
                 base::check(m, r).unwrap();
-                assert!(m == 0. || r == 0.);
                 let b = base::Odom::from_json(&s["base"]).unwrap();
                 let yaw = b.yaw + r;
                 let (sin, cos) = yaw.sin_cos();
@@ -418,7 +423,7 @@ async fn room_tidy_vision_privacy_tools_and_body_limits() {
     d.world.lock().unwrap().state = s.clone();
     let raw = s.clone();
     pack.redact_for_model(&mut s);
-    for key in ["head", "base", "stations", "zones", "fixtures"] {
+    for key in ["head", "base", "stations", "furniture", "zones", "fixtures"] {
         assert_eq!(s[key], raw[key]);
     }
     assert!(s.get("objects").is_none() && s["result"].get("objects").is_none());
@@ -477,6 +482,9 @@ async fn room_tidy_vision_privacy_tools_and_body_limits() {
         ("step_base", json!({"turn_rad":1.6,"forward_m":0.})),
         ("look_head", json!({"yaw_rad":1.01,"pitch_rad":0.})),
         ("look_head", json!({"yaw_rad":0.,"pitch_rad":-0.81})),
+        ("navigate_to", json!({"x":0.,"y":0.})),
+        ("navigate_to", json!({"x":"bad","y":0.,"yaw":0.})),
+        ("navigate_to", json!({"x":0.,"y":0.,"yaw":0.,"extra":1})),
         ("finish", json!({"status":"maybe","unresolved":[]})),
         ("finish", json!({"status":"done"})),
         ("finish", json!({"status":"partial","unresolved":[1]})),
@@ -485,6 +493,9 @@ async fn room_tidy_vision_privacy_tools_and_body_limits() {
     }
     for (name, args, valid) in [
         ("go_to", json!({"station":"missing"}), false),
+        ("navigate_to", json!({"x":0.4,"y":0.3,"yaw":0.5}), true),
+        ("navigate_to", json!({"x":1.2,"y":0.,"yaw":0.}), false),
+        ("navigate_to", json!({"x":1.9,"y":0.,"yaw":0.}), false),
         (
             "pick_at",
             json!({"arm":"left","pos":[0.32,-0.22,0.74]}),
@@ -763,6 +774,92 @@ async fn translated_and_rotated_base_checks_body_limits_and_sends_world_targets(
             assert_eq!(args, json!({"pos":p,"arm":arm}));
         }
     }
+}
+
+#[tokio::test]
+async fn go_to_and_navigate_to_use_astar_and_handle_legacy_drivers() {
+    let d = Fake::new(R1);
+    let pack = RoomTidy::new(&d.hello, Perception::Vision).unwrap();
+    let motion = |name, args| {
+        let ToolCall::Motion(call) = pack.parse_call(name, args).unwrap() else {
+            panic!()
+        };
+        call
+    };
+
+    // Start at desk, navigate directly to trash_bin without detouring through center.
+    {
+        let mut w = d.world.lock().unwrap();
+        w.state["base"] = json!({"x":0.65,"y":-0.26,"yaw":0.,"lin":0.,"ang":0.});
+    }
+    let plan = pack
+        .plan(&d, motion("go_to", json!({"station":"trash_bin"})))
+        .await
+        .unwrap();
+    assert_eq!(plan.kind(), "go_to");
+    let mut visited_center = false;
+    for step in plan.steps() {
+        let (cmd, args) = step.command_call().unwrap();
+        assert_eq!(cmd, "drive");
+        d.world.lock().unwrap().apply(cmd, &args);
+        let b = base::Odom::from_json(&d.world.lock().unwrap().state["base"]).unwrap();
+        if b.x.hypot(b.y) < 0.05 {
+            visited_center = true;
+        }
+    }
+    assert!(!visited_center, "A* go_to should not detour via center");
+    let b = base::Odom::from_json(&d.world.lock().unwrap().state["base"]).unwrap();
+    assert!((b.x - 0.0).hypot(b.y - (-0.785)) < 1e-4);
+    assert!(base::wrap(b.yaw - (-std::f64::consts::FRAC_PI_2)).abs() < 1e-4);
+
+    // Free pose navigation around a central obstacle, checking vision privacy on rejections.
+    {
+        let mut w = d.world.lock().unwrap();
+        w.state["base"] = json!({"x":-0.6,"y":0.,"yaw":0.,"lin":0.,"ang":0.});
+        w.state["furniture"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"id":"island","footprint":[[-0.2,-0.25],[0.2,-0.25],[0.2,0.25],[-0.2,0.25]],"z_lo":0.,"z_hi":0.8}));
+        w.state["objects"][0]["pos"] = json!([0.123456, -0.654321, 0.77]);
+    }
+    let blocked = pack
+        .plan(&d, motion("navigate_to", json!({"x":0.,"y":0.,"yaw":0.})))
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(blocked.contains("island"), "{blocked}");
+    assert!(!blocked.contains("book_1") && !blocked.contains("0.123456"));
+
+    let nav_plan = pack
+        .plan(&d, motion("navigate_to", json!({"x":0.6,"y":0.,"yaw":1.0})))
+        .await
+        .unwrap();
+    assert_eq!(nav_plan.kind(), "navigate_to");
+    for step in nav_plan.steps() {
+        let (cmd, args) = step.command_call().unwrap();
+        assert_eq!(cmd, "drive");
+        d.world.lock().unwrap().apply(cmd, &args);
+    }
+    let b = base::Odom::from_json(&d.world.lock().unwrap().state["base"]).unwrap();
+    assert!((b.x - 0.6).hypot(b.y - 0.0) < 1e-4);
+    assert!(base::wrap(b.yaw - 1.0).abs() < 1e-4);
+
+    // Legacy driver without state.furniture: go_to falls back via center; navigate_to refuses cleanly.
+    {
+        let mut w = d.world.lock().unwrap();
+        w.state.as_object_mut().unwrap().remove("furniture");
+    }
+    assert!(
+        pack.plan(&d, motion("go_to", json!({"station":"desk"})))
+            .await
+            .is_ok()
+    );
+    let legacy_err = pack
+        .plan(&d, motion("navigate_to", json!({"x":0.2,"y":0.2,"yaw":0.})))
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(legacy_err.contains("state.furniture"), "{legacy_err}");
 }
 
 #[tokio::test]

@@ -68,10 +68,10 @@ workspace and outside the right arm's workspace.
 ## Perception and tools
 
 The default `--perception vision` rejects `--scripted`. The model can read
-base and head pose, world-frame TCPs, gripper sensors, stations, zones and
-fixture geometry with `scene({})`. Object records are removed and gripper
-identities are null. Driver diagnostics remain verbatim. Keep the audit
-and physics files private.
+base, torso and head pose, world-frame TCPs, gripper sensors, stations,
+static furniture footprints, zones and fixture geometry with `scene({})`.
+Object records are removed and gripper identities are null. Driver
+diagnostics remain verbatim. Keep the audit and physics files private.
 
 * `look({"camera":"head"})` returns a JPEG and live calibration. The other
   cameras are `left_wrist` and `right_wrist`. When depth is advertised,
@@ -79,10 +79,19 @@ and physics files private.
   integer pixels. Depth holes have no position. Projection never snaps to
   objects. Keep the base, head and wrists still between reads.
 * `look_head({"yaw_rad":0.0,"pitch_rad":-0.4})` changes the head pose.
-  `go_to({"station":"desk"})` routes through `center`, turns in place
-  and drives straight in segments of at most 0.5 m. Routes must fit one
-  eight-step plan. `step_base({"forward_m":0.1,"turn_rad":0.0})` sends
-  a single bounded relative drive. Replan after an interrupted drive.
+  `go_to({"station":"desk"})` and `navigate_to({"x":0.4,"y":0.3,"yaw":0.0})`
+  plan deterministic forward-only 2D A* routes around static
+  `state.furniture` polygons and the pack-assumed ±2.0 m room walls with a
+  0.24 m chassis clearance radius (stowed arms clear desks and shelves by
+  height rather than planar radius), smooth the polyline, and emit bounded
+  `drive` steps (at most 0.5 m forward and ±π/2 rad turn per step) within
+  one eight-step plan. Targets blocked by furniture or requiring more than
+  eight steps are rejected cleanly without exposing private object
+  coordinates. Legacy drivers without `state.furniture` fall back to
+  routing `go_to` through `center` and refuse `navigate_to`.
+  `step_base({"forward_m":0.1,"turn_rad":0.0})` sends a single bounded
+  relative drive. Replan after an interrupted drive. When `set_torso` is
+  advertised, raise the torso before driving.
 * `pick_at({"pos":[0.99,-0.14,0.77],"arm":"left","yaw":0.0})` in vision
   uses a world TCP target and optional yaw. Oracle exposes object state and
   `pick({"object_id":"glass_cup","arm":"left"})`.

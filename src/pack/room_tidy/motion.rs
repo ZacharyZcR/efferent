@@ -1,4 +1,4 @@
-use super::{Arm, Call, RoomTidy};
+use super::{Arm, Call, RoomTidy, nav};
 use crate::{
     Error,
     base::{self, Odom},
@@ -35,8 +35,14 @@ fn turn(steps: &mut Vec<Step>, angle: f64) -> Result<(), Error> {
     Ok(())
 }
 
-fn navigate(s: &Value, base: Odom, station: &str) -> Result<Plan, Error> {
-    let target = pos(&s["stations"][station])?;
+fn drive_steps(planned: Vec<nav::DriveStep>) -> Result<Vec<Step>, Error> {
+    planned
+        .into_iter()
+        .map(|s| drive(s.forward_m, s.turn_rad))
+        .collect()
+}
+
+fn navigate_via_center(s: &Value, base: Odom, target: Pos, station: &str) -> Result<Plan, Error> {
     let mut steps = vec![];
     let (mut x, mut y, mut yaw) = (base.x, base.y, base.yaw);
     if (target[0] - x).hypot(target[1] - y) > 1e-6 {
@@ -70,6 +76,25 @@ fn navigate(s: &Value, base: Odom, station: &str) -> Result<Plan, Error> {
         steps.push(drive(0., 0.)?);
     }
     Plan::new("go_to", steps, json!({"station":station}))
+}
+
+fn navigate_station(s: &Value, base: Odom, station: &str) -> Result<Plan, Error> {
+    let target = pos(&s["stations"][station])?;
+    if let Some(planned) = nav::plan_to_pose(s, base, target)? {
+        return Plan::new("go_to", drive_steps(planned)?, json!({"station":station}));
+    }
+    // Graceful fallback for legacy drivers that do not publish state.furniture.
+    navigate_via_center(s, base, target, station)
+}
+
+fn navigate_pose(s: &Value, base: Odom, target: Pos) -> Result<Plan, Error> {
+    let planned = nav::plan_to_pose(s, base, target)?
+        .ok_or_else(|| Error::new("navigate_to requires state.furniture from the driver"))?;
+    Plan::new(
+        "navigate_to",
+        drive_steps(planned)?,
+        json!({"target":target}),
+    )
 }
 
 pub(crate) fn body([x, y, yaw]: Pos, p: Pos) -> Pos {
@@ -133,7 +158,8 @@ impl RoomTidy {
                     json!({}),
                 );
             }
-            GoTo { station } => return navigate(s, base, &station),
+            GoTo { station } => return navigate_station(s, base, &station),
+            NavigateTo { x, y, yaw } => return navigate_pose(s, base, [x, y, yaw]),
             StepBase {
                 forward_m,
                 turn_rad,
