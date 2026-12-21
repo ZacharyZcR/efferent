@@ -85,6 +85,11 @@ LAG_RAD = 0.12  # tracking error that triggers a blocked protective stop
 CONTACT_LAG_RAD = 0.35  # the same for a move_ee with contact_ok, which may strike objects
 STRIKE_ACCEL = 4.0  # peak TCP acceleration of an explicit move_ee speed [m/s^2]
 HOLD_S = 1.0  # simulated time allowed to confirm a stop
+HOLD_DAMP_VEL = 2e-3  # arm joint speed [rad/s] ending post-brake pure damping
+HOLD_DAMP_MAX_S = 0.08  # cap on pure damping so uncompensated payloads latch promptly
+HOLD_CREEP_VEL = 3e-3  # low-speed bound [rad/s] for equilibrium-seeking integral trim
+HOLD_BLEED_GAIN = 15.0  # passive bleed gain when spring preload does positive work
+HOLD_CREEP_GAIN = 4.0  # integral trim gain opposing low-speed external-load creep
 STILL = 1e-4  # joint [rad/s or m/s] and TCP [m/s] speed confirming a stop
 SETTLED = 1e-3  # speed tolerance for a finished motion resting on contact
 MAX_MOVE_S = 30.0  # longest planned motion
@@ -957,26 +962,60 @@ class G1Robot(base.Simulation):
             d.ctrl[arm["gact"]] = float(d.qpos[arm["fqadr"]].mean())
         q0 = d.qpos[self.all_arm_qadr].copy()
         v0 = d.qvel[self.all_arm_dadr].copy()
+        ctrl_lo, ctrl_hi = self.model.actuator_ctrlrange[self.all_arm_act].T
         brake = max(float((np.abs(v0) / self.all_arm_qdd_stop).max()), self.dt)
         quiet = 0
         latched = False
+        freezing = False
         start = time.monotonic()
         for i in range(int(HOLD_S / self.dt)):
             time.sleep(max(0.0, start + (i + 1) * self.dt - time.monotonic()))
             t = (i + 1) * self.dt
+            ctrl_changed = False
             if t <= brake:
                 d.ctrl[self.all_arm_act] = (
                     q0
                     + v0 * (t - t * t / (2.0 * brake))
                     + self.all_arm_lead * v0 * (1.0 - t / brake)
                 )
+                ctrl_changed = True
             elif not latched:
-                # Damp any residual tracking lag briefly, then latch servo position so
-                # an uncompensated grasped payload cannot creep under pure damping.
+                # Damp post-brake rebound and tracking lag until velocity drops near rest
+                # (bounded so an uncompensated grasped payload cannot creep under pure damping).
                 d.ctrl[self.all_arm_act] = d.qpos[self.all_arm_qadr]
-                latched = float(np.abs(d.qvel[self.all_arm_dadr]).max()) < 2e-2 or t >= brake + 0.04
+                ctrl_changed = True
+                latched = (
+                    float(np.abs(d.qvel[self.all_arm_dadr]).max()) < HOLD_DAMP_VEL
+                    or t >= brake + HOLD_DAMP_MAX_S
+                )
+            elif not freezing:
+                # Under sustained unilateral contact, a latched setpoint left inside the
+                # contact surface drives quasi-static creep through regularized friction.
+                # Passively bleed spring preload wherever it does positive work ((u - q) * v > 0),
+                # and integrate low-speed external-load drift toward u* = q* - tau_ext / kp.
+                # Setpoints stay strictly frozen for all 10 steps of the still confirmation window.
+                q = d.qpos[self.all_arm_qadr]
+                v = d.qvel[self.all_arm_dadr]
+                u = d.ctrl[self.all_arm_act].copy()
+                err = u - q
+                pushing = err * v > 0.0
+                if pushing.any():
+                    bleed = np.minimum(
+                        np.abs(err[pushing]), HOLD_BLEED_GAIN * np.abs(v[pushing]) * self.dt
+                    )
+                    u[pushing] -= np.sign(err[pushing]) * bleed
+                creeping = (~pushing) & (np.abs(v) < HOLD_CREEP_VEL)
+                if creeping.any():
+                    u[creeping] -= HOLD_CREEP_GAIN * v[creeping] * self.dt
+                d.ctrl[self.all_arm_act] = np.clip(u, ctrl_lo, ctrl_hi)
+                ctrl_changed = True
             self.advance(braking=True)
-            quiet = quiet + 1 if latched and self.still() else 0
+            if latched and self.still():
+                freezing = True
+                quiet = 0 if ctrl_changed else quiet + 1
+            else:
+                freezing = False
+                quiet = 0
             if quiet >= 10:
                 if not self.log:
                     self.mj.mj_forward(self.model, d)

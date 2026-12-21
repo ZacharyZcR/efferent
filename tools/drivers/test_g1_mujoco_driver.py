@@ -22,6 +22,7 @@ from tools.drivers import fetch_g1_assets as fetch
 from tools.drivers import franka_scene
 from tools.drivers import g1_mujoco_driver as gd
 from tools.drivers import g1_scene
+from tools.drivers import universal_scenes as universal
 
 LIVE = os.environ.get("EFFERENT_G1_LIVE") == "1"
 
@@ -514,6 +515,137 @@ class LiveG1Test(unittest.TestCase):
         self.assertEqual(last["fixtures"][0]["id"], "kitchen_drawer")
         self.assertGreater(last["fixtures"][0]["peak"], 0.45)
         self.assertFalse(last["keepout_violated"])
+
+    def test_unilateral_contact_press_hold_confirms_without_creep(self):
+        """Driving a grasped object into the bench triggers protective stop; hold must confirm."""
+        r = self.robot("default")
+        for cmd, args in (
+            ("move_ee", {"arm": "left", "pos": [0.16, 0.16, 0.12]}),
+            ("move_ee", {"arm": "left", "pos": [0.16, 0.16, 0.032]}),
+            ("grip", {"arm": "left", "action": "close"}),
+        ):
+            self.assertEqual(self.run_goal(r, cmd, args)["status"], "succeeded")
+        self.assertTrue(r.measure_grip("left")["holding"])
+        goal = self.run_goal(r, "move_ee", {"arm": "left", "pos": [0.16, 0.16, 0.015]})
+        self.assertEqual(goal["status"], "aborted")
+        self.assertTrue(goal.get("protective"))
+        self.assertTrue(r.hold(goal))
+        self.assertTrue(r.still())
+        held_l = r.tcp("left")["pos"]
+        held_r = r.tcp("right")["pos"]
+        for _ in range(500):
+            r.step(None)
+        self.assertLess(1000.0 * math.dist(held_l, r.tcp("left")["pos"]), 0.1)
+        self.assertLess(1000.0 * math.dist(held_r, r.tcp("right")["pos"]), 0.1)
+
+    def test_unilateral_brick_contact_hold_confirms_without_creep(self):
+        """Deterministic fixed-step replay of sustained single-finger brick contact confirms hold."""
+        scene = universal.load("universal:u5_2_breach_and_strike", "g1", g1_scene.load_scene)
+        r = gd.G1Robot(self.mj, scene)
+        steps = 0
+
+        def idle_until(target_step):
+            nonlocal steps
+            while steps < target_step:
+                r.step(None)
+                steps += 1
+
+        def run_step(cmd, args):
+            nonlocal steps
+            r.start(cmd, gd.parse(cmd, args))
+            goal = {"status": "executing"}
+            while goal["status"] == "executing":
+                r.step(goal)
+                steps += 1
+            return goal
+
+        idle_until(14)
+        self.assertEqual(
+            run_step("move_ee", {"arm": "left", "pos": [0.13999982753443807, 0.17999994942154018, 0.14000014557595733]})["status"],
+            "succeeded",
+        )
+        idle_until(40)
+        self.assertEqual(run_step("grip", {"arm": "left", "action": "close"})["status"], "succeeded")
+        idle_until(589)
+        self.assertEqual(
+            run_step("move_ee", {"arm": "left", "pos": [0.1485, 0.006, 0.14000014557595733]})["status"],
+            "succeeded",
+        )
+        idle_until(1487)
+        self.assertEqual(run_step("move_ee", {"arm": "left", "pos": [0.1485, 0.006, 0.065]})["status"], "succeeded")
+        idle_until(1940)
+        g5 = run_step(
+            "move_ee",
+            {"arm": "left", "contact_ok": True, "pos": [0.1485, 0.274, 0.065], "speed": 0.32},
+        )
+        self.assertEqual(g5["status"], "aborted")
+        t0 = r.data.time
+        self.assertTrue(r.hold(g5))
+        steps += round((r.data.time - t0) / r.dt)
+        t0 = r.data.time
+        self.assertTrue(r.hold(None))
+        steps += round((r.data.time - t0) / r.dt)
+        idle_until(3297)
+        lpos = r.tcp("left")["pos"]
+        self.assertEqual(
+            run_step("move_ee", {"arm": "left", "pos": [lpos[0], lpos[1], 0.09560000000000002]})["status"],
+            "succeeded",
+        )
+        idle_until(3595)
+        self.assertEqual(
+            run_step("move_ee", {"arm": "left", "pos": [0.1485, 0.006, 0.09560000000000002]})["status"],
+            "succeeded",
+        )
+        idle_until(4920)
+        self.assertEqual(run_step("move_ee", {"arm": "left", "pos": [0.1485, 0.006, 0.065]})["status"], "succeeded")
+        idle_until(5204)
+        g9 = run_step(
+            "move_ee",
+            {"arm": "left", "contact_ok": True, "pos": [0.1485, 0.274, 0.065], "speed": 0.224},
+        )
+        self.assertEqual(g9["status"], "aborted")
+        self.assertGreater(r.measure_grip("left")["normal_n"][0], 1.0)
+        self.assertTrue(r.hold(g9))
+        self.assertTrue(r.still())
+        held_l = r.tcp("left")["pos"]
+        held_r = r.tcp("right")["pos"]
+        for _ in range(500):
+            r.step(None)
+        self.assertLess(1000.0 * math.dist(held_l, r.tcp("left")["pos"]), 0.1)
+        self.assertLess(1000.0 * math.dist(held_r, r.tcp("right")["pos"]), 0.1)
+
+    def test_hold_confirmation_window_keeps_ctrl_strictly_frozen(self):
+        """All 10 consecutive still steps confirming hold must run with d.ctrl unchanged."""
+        r = self.robot("default")
+        for cmd, args in (
+            ("move_ee", {"arm": "left", "pos": [0.16, 0.16, 0.12]}),
+            ("move_ee", {"arm": "left", "pos": [0.16, 0.16, 0.032]}),
+            ("grip", {"arm": "left", "action": "close"}),
+        ):
+            self.assertEqual(self.run_goal(r, cmd, args)["status"], "succeeded")
+        goal = self.run_goal(r, "move_ee", {"arm": "left", "pos": [0.16, 0.16, 0.015]})
+        self.assertEqual(goal["status"], "aborted")
+
+        trace = []
+        orig_advance = r.advance
+
+        def spy_advance(braking=False):
+            ctrl_before = r.data.ctrl.tolist()
+            orig_advance(braking=braking)
+            if braking:
+                trace.append((ctrl_before, r.data.ctrl.tolist(), r.still()))
+
+        r.advance = spy_advance
+        self.assertTrue(r.hold(goal))
+        self.assertGreaterEqual(len(trace), 11)
+        # The final 10 steps (quiet = 1..10) must all confirm still() under the exact same
+        # frozen ctrl established on the step immediately preceding the window.
+        window = trace[-11:]
+        frozen_ctrl = window[0][1]
+        for step_before, step_after, is_still in window[1:]:
+            self.assertTrue(is_still)
+            self.assertEqual(step_before, frozen_ctrl)
+            self.assertEqual(step_after, frozen_ctrl)
 
 
 if __name__ == "__main__":
