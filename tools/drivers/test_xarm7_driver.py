@@ -38,6 +38,23 @@ class AssetsTest(unittest.TestCase):
                 xarm7_scene.load(None, None, root)
 
 
+class CollisionTest(unittest.TestCase):
+    def test_collision_hides_object_ids(self):
+        arm = driver.Arm.__new__(driver.Arm)
+        arm.robot = {1: "link1"}
+        arm.finger = {}
+        arm.graspable = {2: "red_block"}
+        contact = Mock(geom=(1, 2))
+        arm.data = Mock(contact=[contact])
+        arm.model = Mock()
+        arm.model.geom.return_value.name = "red_block"
+        self.assertEqual(arm.collision(), "link1 hit an object")
+
+        contact.geom = (1, 3)
+        arm.model.geom.return_value.name = "table"
+        self.assertEqual(arm.collision(), "link1 hit table")
+
+
 class ProtocolTest(unittest.TestCase):
     def setUp(self):
         self.arm = Mock()

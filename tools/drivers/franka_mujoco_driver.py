@@ -415,6 +415,11 @@ class Arm(base.Arm):
         speed = step * n / self.duration if t < self.duration else self.np.zeros(7)
         self.data.ctrl[:7] = self.plan[k] + (x - k) * step + self.lead * speed
 
+    def collision_target(self, geom):
+        if geom in self.graspable:
+            return "an object"
+        return self.robot.get(geom) or self.model.geom(geom).name
+
     def collision(self):
         """Franka-style reflex: any arm or palm contact outside the hand's grasp, or a finger
         on the bench. With contact_ok the hand and wrist may also strike free objects."""
@@ -429,7 +434,7 @@ class Arm(base.Arm):
                         continue
                 if self.struck(mine, other):
                     continue
-                what = self.robot.get(other) or self.model.geom(other).name or "the bench"
+                what = self.collision_target(other) or "the bench"
                 return f"{part} hit {what}"
         return None
 

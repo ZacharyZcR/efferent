@@ -60,6 +60,25 @@ class HelloTest(unittest.TestCase):
             self.assertIn("simulation only", source)
 
 
+class CollisionTest(unittest.TestCase):
+    def test_collision_hides_object_ids(self):
+        arm = kd.Arm.__new__(kd.Arm)
+        arm.robot = {1: "shoulder_link"}
+        arm.finger = {}
+        arm.palm = 0
+        arm.resting = set()
+        arm.graspable = {2: "red_block"}
+        contact = Mock(geom1=1, geom2=2)
+        arm.data = Mock(contact=[contact])
+        arm.model = Mock()
+        arm.model.geom.return_value.name = "red_block"
+        self.assertEqual(arm.collision(), "shoulder_link hit an object")
+
+        contact.geom2 = 3
+        arm.model.geom.return_value.name = "table"
+        self.assertEqual(arm.collision(), "shoulder_link hit table")
+
+
 class ProtocolTest(unittest.TestCase):
     def setUp(self):
         self.arm = Mock()

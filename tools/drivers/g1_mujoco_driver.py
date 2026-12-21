@@ -825,6 +825,8 @@ class G1Robot(base.Simulation):
                     continue
                 if other in self.bimanual_geoms:
                     what = self.bimanual_geoms[other][1]
+                elif other in self.graspable:
+                    what = "an object"
                 else:
                     what = self.model.geom(other).name or "the bench"
                 return f"{part} hit {what}"

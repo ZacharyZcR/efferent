@@ -175,7 +175,7 @@ class Arm(tabletop.Arm):
             if a not in self.robot or (a in self.finger and b in self.graspable):
                 continue
             if not self.struck(a, b):
-                other = self.robot.get(b) or self.model.geom(b).name
+                other = self.collision_target(b)
                 return f"{self.robot[a]} hit {other}"
         return None
 

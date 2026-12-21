@@ -949,14 +949,16 @@ class IsaacFrankaBackend:
                     self.static = True
                     self.hit = f"{obj} hit {other}"
                 elif obj.startswith("link") and obj != "link6":
+                    is_object = any(o["id"] == other for o in self.spec["objects"])
                     allowed = (
                         self.command == "move_ee"
                         and self.args.get("contact_ok")
                         and obj in ("link4", "link5")
-                        and any(o["id"] == other for o in self.spec["objects"])
+                        and is_object
                     )
                     if not allowed and not self.static:
-                        self.hit = f"{obj} hit {other}"
+                        target = "an object" if is_object else other
+                        self.hit = f"{obj} hit {target}"
             self.intrusion |= bool({a, b} & {"human_hand", "gate_bar"})
             for point in data[h.contact_data_offset : h.contact_data_offset + h.num_contact_data]:
                 force = abs(sum(x * y for x, y in zip(point.impulse, point.normal))) / DT

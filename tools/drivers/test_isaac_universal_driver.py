@@ -251,6 +251,21 @@ class Scenes(unittest.TestCase):
         report("/gate_bar", "/Panda/right")
         self.assertTrue(b.intrusion)
 
+    def test_collision_hides_object_ids(self):
+        b = driver.IsaacFrankaBackend.__new__(driver.IsaacFrankaBackend)
+        b.spec = driver.compile_scene("universal:u4_3_dynamic_hand_intrusion")
+        b.path = str
+        b.command, b.args = "move_ee", {}
+        b.static = b.intrusion = False
+        b.forces = {}
+        point = SimpleNamespace(impulse=[0, 0, 1], normal=[0, 0, 1])
+        for name, target in (("red_block", "an object"), ("human_hand", "human_hand"), ("table", "table")):
+            header = SimpleNamespace(
+                actor0="/" + name, actor1="/Panda/link2", num_contact_data=1, contact_data_offset=0
+            )
+            b.contacts([header], [point])
+            self.assertEqual(b.hit, f"link2 hit {target}")
+
     def test_no_mesh_cache(self):
         with (
             tempfile.TemporaryDirectory() as tmp,

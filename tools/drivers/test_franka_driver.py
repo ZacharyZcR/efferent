@@ -70,6 +70,24 @@ class ParseTest(unittest.TestCase):
         self.assertAlmostEqual((fd.minjerk(0.5 + h) - fd.minjerk(0.5 - h)) / 2 / h, fd.PEAK_VEL, 5)
 
 
+class CollisionTest(unittest.TestCase):
+    def test_collision_hides_object_ids(self):
+        arm = fd.Arm.__new__(fd.Arm)
+        arm.robot = {1: "link1"}
+        arm.finger = {}
+        arm.palm = 0
+        arm.graspable = {2: "red_block"}
+        contact = Mock(geom1=1, geom2=2)
+        arm.data = Mock(contact=[contact])
+        arm.model = Mock()
+        arm.model.geom.return_value.name = "red_block"
+        self.assertEqual(arm.collision(), "link1 hit an object")
+
+        contact.geom2 = 3
+        arm.model.geom.return_value.name = "table"
+        self.assertEqual(arm.collision(), "link1 hit table")
+
+
 class ProtocolTest(unittest.TestCase):
     def setUp(self):
         self.arm = Mock()

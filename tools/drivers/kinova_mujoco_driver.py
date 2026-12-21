@@ -149,7 +149,7 @@ class Arm(franka.Arm):
     def collision(self):
         for mine, other in self.hits():
             if (mine, other) not in self.resting:
-                what = self.robot.get(other) or self.model.geom(other).name or "the bench"
+                what = self.collision_target(other) or "the bench"
                 return f"{self.robot[mine]} hit {what}"
         return None
 

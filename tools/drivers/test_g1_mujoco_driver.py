@@ -90,6 +90,23 @@ class ParseTest(unittest.TestCase):
                 gd.parse(command, args)
 
 
+class CollisionTest(unittest.TestCase):
+    def test_collision_hides_object_ids(self):
+        arm = gd.G1Robot.__new__(gd.G1Robot)
+        arm.bimanual_geoms = {1: ("left", "left_elbow")}
+        arm.finger_geoms = arm.palm_geoms = set()
+        arm.graspable = {2: "red_block"}
+        contact = Mock(geom1=1, geom2=2)
+        arm.data = Mock(contact=[contact])
+        arm.model = Mock()
+        arm.model.geom.return_value.name = "red_block"
+        self.assertEqual(arm.collision(), "left_elbow hit an object")
+
+        contact.geom2 = 3
+        arm.model.geom.return_value.name = "table"
+        self.assertEqual(arm.collision(), "left_elbow hit table")
+
+
 class ProtocolTest(unittest.TestCase):
     def setUp(self):
         self.robot = Mock()
