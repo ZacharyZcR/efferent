@@ -2,12 +2,14 @@
 
 **Isaac Sim simulation only, never tested on or run on physical hardware.**
 
-The [room driver](../tools/drivers/isaac_room_driver.py) currently uses a
-**kinematic planar base and kinematic torso lift** (logging
-`kinematic_base: true`). It loads the same six seeded [layouts](room-tidy-sim.md)
-with multi-part furniture (`room_scenes.FURNITURE`/`DRAWER`), floor-level
-walkway items (`z = 0`), and `set_torso` lift (`0.0–0.70 m`), and speaks the
-same stdio JSONL v1 protocol as the mobile G1 driver. The
+The [room driver](../tools/drivers/isaac_room_driver.py) builds the mobile G1
+as a 21-DOF floating-base PhysX Articulation (`kinematic_base: false`) with
+real torque-limited drive wheels, passive low-friction casters, a prismatic
+torso lift (`0.0–0.70 m`), and force-limited dual 7-DOF arms. It loads the same
+six seeded [layouts](room-tidy-sim.md) with multi-part furniture
+(`room_scenes.FURNITURE`/`DRAWER`), floor-level walkway items (`z = 0`), PBR
+interior materials and open-source 3D item meshes, and speaks the same stdio
+JSONL v1 protocol as the mobile G1 driver. The
 [Room Tidy evaluator](room-tidy-bench.md) reads the same private evidence
 stream.
 
@@ -23,20 +25,47 @@ python tools/drivers/isaac_room_driver.py --warmup
 efferent conformance --driver-cmd 'python tools/drivers/isaac_room_driver.py --scene default' --json
 ```
 
-The asset fetcher checks the pinned SHA-256 for every file in the G1
-cache. Set `EFFERENT_G1_ASSETS` to override the cache directory. A missing,
-unreadable or mismatched file switches the whole robot to a primitive
-surrogate. The driver reports `collision_geometry` as `menagerie_mesh` or
-`primitive_fallback` on stderr, in the greeting, and in every line of the
-private log. No mesh download occurs during startup.
+The G1 asset fetcher checks the pinned SHA-256 for every file in the G1 cache.
+Set `EFFERENT_G1_ASSETS` to override the G1 cache directory. A missing,
+unreadable or mismatched file switches the robot to a primitive surrogate.
+
+The interior PBR textures, indoor HDRI, and 3D everyday item meshes are managed
+by [isaac_room_assets.py](../tools/drivers/isaac_room_assets.py) and cached out
+of repository under `~/.local/share/efferent-isaac/room-assets` (override with
+`EFFERENT_ISAAC_ROOM_ASSETS`). Every entry in `MANIFEST` (23 files) pins its
+source URL, license (`CC0-1.0` Public Domain, unbranded, no login required),
+and SHA-256 digest:
+
+- Indoor lighting HDRI and PBR texture sets (`lythwood_room`, `wood_floor`,
+  `oak_veneer_01`, `beige_wall_001`) plus book, notebook, notepad and mug
+  meshes from Poly Haven (`CC0-1.0`).
+- Unbranded water bottle mesh (`WaterBottle`) from Khronos glTF-Sample-Assets
+  (`CC0-1.0`).
+- Unbranded can, wrapper and key meshes (`soda-can`, `candy-bar-wrapper`,
+  `key`) originally from `kenney.nl` (`CC0-1.0`), fetched via the pinned
+  third-party mirror `shorepine/kenney` (commit
+  `3694c6879e487c108f55677be7dd2ca75b07cc3b`). Inspecting their GLB JSON chunks
+  shows self-contained binary mesh geometry buffers paired with a glTF material
+  reference to an external `Textures/colormap.png`; the loader intentionally
+  reads only the embedded mesh geometry without fetching `colormap.png` and
+  shades each item with a solid PBR material tinted to its canonical task color.
+
+Assets are downloaded only during `--warmup` (or when invoking
+`isaac_room_assets.py` directly); no network access occurs at runtime. If any
+cached visual asset is missing or fails SHA-256 verification, that surface or
+item falls back cleanly to multi-part primitive geometry. The driver reports
+both `collision_geometry` (`menagerie_mesh` or `primitive_fallback`) and
+`visual_assets` (`pbr_mesh_cache` or `primitive_fallback`) on stderr, in the
+greeting, and in the private physics log header.
 
 Warm up once after changing the GPU, Kit cache or asset settings.
-`--warmup` builds the furnished R6 scene, renders all three RGB and
-depth products and exits before starting the protocol or watchdog. Keep
-`ISAAC_KIT_ROOT` consistent across launches if using a portable Kit cache.
-After warmup, three fresh processes in mesh mode took 12.00 s, 11.57 s
-and 11.09 s from launch to the first complete hello line for `default`
-with nominal physics. The host startup deadline remains 15 s.
+`--warmup` fetches and verifies the visual asset cache, builds the furnished
+R6 scene, renders all three RGB and depth products and exits before starting
+the protocol or watchdog. Keep `ISAAC_KIT_ROOT` consistent across launches if
+using a portable Kit cache. After warmup, three fresh processes in
+`menagerie_mesh` + `pbr_mesh_cache` mode took 11.72 s, 12.09 s and 11.58 s from
+launch to the first complete hello line for `default` with nominal physics. The
+host startup deadline remains 15 s.
 
 For evaluation, pass this command template to `efferent-eval` with the
 [Room Tidy options](room-tidy-bench.md#running-a-trial).
@@ -55,36 +84,73 @@ delays, and depth degradation. Arm servo dynamics differ across simulators.
 
 ## Motion and contact
 
-The driver reuses the mobile G1 MJCF, forward and inverse kinematics,
-path checks and joint limits. It prescribes the standing link poses in
-PhysX. MuJoCo performs geometric intersection checks for kinematic links
-against static furniture. PhysX runs the CPU TGS solver at 240 Hz for
-the sliding fingers, drawer and free objects. Grasp feedback requires
-opposing finger forces on the same body. Objects can slip during transit.
-PhysX contact impulses projected onto the contact normal and divided by
-the step duration supply the forces in the log.
+The driver reuses the mobile G1 MJCF for forward and inverse kinematics,
+path checks and joint limits, while simulating the full robot in PhysX as a
+single floating-base articulation (`/G1/chassis`) under the CPU PGS solver
+with stabilization at 240 Hz:
+
+- **Wheeled base (`kinematic_base: false`)**: the floating chassis rests on
+  two revolute drive wheels (`axle_left_wheel`, `axle_right_wheel`, 10 N·m
+  torque cap, velocity-controlled during `drive` and held with a force-limited
+  parking-brake stiffness when stationary) and two passive low-friction
+  spherical casters (`friction = 0.003` with `min` combine mode). Chassis tilt
+  exceeding 5° latches a fatal stop.
+- **Torso lift**: a prismatic `lift` joint moves the vertical carriage across
+  `height_m` in `[0.0, 0.70]` m at up to 0.05 m/s (`600 N` max force,
+  `resumable: true`), reaching floor items at `z = 0`.
+- **Force-limited dual arms**: all 14 arm revolute joints use PhysX PD drives
+  capped directly from the Menagerie G1 actuator force ranges shared with the
+  MuJoCo driver (`model.actuator_forcerange` indexed by `all_arm_act`,
+  `[25, 25, 25, 25, 25, 5, 5]` N·m per arm) with rotor armature inertia and
+  velocity limits. Projected joint torques and tracking errors are sampled
+  every step and logged in the private physics stream. Sustaining `>= 98%` of a
+  joint torque cap for 4 consecutive steps triggers a recoverable torque
+  reflex; exceeding `0.12 rad` tracking lag during `move_ee` or `move_j`
+  triggers a recoverable blocked-joint reflex.
+- **Grippers and contacts**: the four prismatic fingers (`40 N` cap), sliding
+  desk drawer and free objects simulate in the same PhysX scene. Grasp
+  feedback requires opposing finger forces on the same body. Objects can slip
+  during transit. PhysX contact impulses projected onto the contact normal and
+  divided by the step duration supply the forces in the log.
+
+Measured force-limited arm behavior on the full room driver (`r6_full_room_open_tidy`,
+`seed 0`, nominal):
+
+- **Payload sag and tracking error**: holding `book_1` (`0.06 kg`, `3.3 N`
+  opposing finger force) increases steady-state right-arm max joint tracking
+  error from `0.0014 mrad` (unloaded) to `0.0354 mrad` (`-0.025 N·m` shoulder
+  pitch torque). Adding a `0.50 kg` (`-4.905 N`) downward load on the held book
+  produces `2.02–2.07 mm` TCP sag, `3.350 mrad` max joint tracking error, and
+  `[-1.696, -0.284, -1.002, -0.672, 0.085, -0.534, 0.001]` N·m joint torques.
+- **Force-limited desk collision stop**: commanding the right TCP downward
+  through the desk surface (`z = 0.74 m`) toward `cmd_z = 0.7208 m` arrests the
+  actual TCP at `tcp_z = 0.7503 m` (`82.5 N` desk contact normal force, peak
+  `91.7 N`), saturating `right_wrist_pitch_joint` at its `5 N·m` cap for four
+  consecutive steps (`5.47`, `5.45`, `5.19`, `5.08 N·m`, with shoulder pitch at
+  `24.17 N·m` and `0.107 rad` tracking lag) and tripping
+  `torque reflex: right joint 6 hit 5 N m limit`, followed by a confirmed
+  post-stop hold (`max_qd = 0.00093 rad/s`).
 
 The [station and frame conventions](room-tidy-sim.md#frames-and-reach)
 apply. Give `move_ee` world coordinates. Both TCPs and all camera poses
 are in the world frame. The planner checks each arm's safety box in the
 base frame shifted vertically by the torso lift offset (`height_m - 0.70`).
-A `drive` turns first, then translates. Limits per command are ±π/2 rad and
-±0.5 m, with rates capped at 0.3 rad/s and 0.1 m/s. `set_torso` moves the
-vertical carriage across `height_m` in `[0.0, 0.70]` m at up to 0.05 m/s
-(`resumable: true`), and `state` exposes `torso` and `furniture` footprints.
-`look_head` takes absolute mount-relative yaw in [−1, 1] rad and pitch
-in [−0.8, 0.35] rad. Only one goal can run at a time.
+A `drive` turns first, then translates, and must settle within `0.02 m` and
+`0.02 rad` of its goal. Limits per command are ±π/2 rad and ±0.5 m, with rates
+capped at 0.3 rad/s and 0.1 m/s. `state` exposes `torso` and `furniture`
+footprints. `look_head` takes absolute mount-relative yaw in [−1, 1] rad and
+pitch in [−0.8, 0.35] rad. Only one goal can run at a time.
 
 Contact with furniture or an unheld item during travel or torso lift causes a
 recoverable stop. The first nonzero drive or arm carry in R5 injects
 one recoverable stop. Recovery requires host approval. After a goal,
-cancel or stop, the driver stops the base, torso lift and head, decelerates
-the arms and requires five consecutive quiet steps. The limits are
+cancel or stop, the driver brakes the wheels, holds the torso lift and head,
+decelerates the arms and requires five consecutive quiet steps. The limits are
 1e-3 rad/s for rotary joints and 1 mm/s for sliders and TCPs, ten
-times the mobile MuJoCo driver's tolerances. A failed hold or 500 ms
-of host silence latches a fatal stop. The synchronous post-goal hold
-refreshes the receive clock on completion. An idle image or depth read
-also refreshes it on return. A read during motion cannot extend the
+times the mobile MuJoCo driver's tolerances. A failed hold, chassis tilt
+exceeding 5°, or 500 ms of host silence latches a fatal stop. The synchronous
+post-goal hold refreshes the receive clock on completion. An idle image or
+depth read also refreshes it on return. A read during motion cannot extend the
 watchdog.
 
 ## Cameras and evidence
@@ -98,25 +164,24 @@ depth z in metres, transform the camera point
 the reported origin. Keep the robot still between reads.
 
 `--physics-log` requires a new file. The header records scene, seed,
-perturbation, both base flags and geometry mode. The mobile logger
-records poses, held IDs, drawer travel, per-object motion and peak
-forces, collisions and high releases at every step. Keep these logs
+perturbation, `mobile_base: true`, `kinematic_base: false`,
+`collision_geometry` and `visual_assets`. The logger records poses, held IDs,
+drawer travel, per-object motion and peak forces, collisions, high releases,
+per-joint arm torques and tracking errors at every step. Keep these logs
 private. Vision sessions must redact object truth and gripper identities.
 
 ## Known limits
 
-- The wheeled chassis, torso lift and arm links are driven by kinematic
-  targets in PhysX (`kinematic_base: true` in the private log); wheel
-  traction, chassis tilt dynamics, arm torque tracking and payload-induced
-  base motion are outside this compatibility release. The mobile MuJoCo
-  driver's torque and tracking reflexes have no counterpart here; arm safety
-  relies on the geometric collision checks and the hold. Kinematic links are
-  not force-limited: hand contacts are logged and judged, and other robot
-  contacts trigger a collision stop. The primitive fallback approximates the
-  standing body and its clearance. The OmniGlass cup has a hollow visual shell
-  and a solid collider. Round items use inscribed 32-sided convex hulls to
-  stabilize opposing finger contacts. Small decorative details have no
-  collision shapes.
+- Gravity acts on the chassis, drive wheels, free objects and payload, while
+  upper-body robot links run with gravity disabled (matching the gravity-
+  compensated servo model of the mobile MuJoCo driver). Payloads remain
+  uncompensated and produce real arm sag and joint torque loads.
+- The primitive fallback approximates the standing body and its clearance when
+  the G1 mesh cache is absent, and substitutes simple primitive shapes when
+  visual assets are absent. The OmniGlass cup has a hollow visual shell and a
+  solid collider. Round items use inscribed 32-sided convex hulls to stabilize
+  opposing finger contacts. Baseboards and other trim details have no collision
+  shapes.
 - Mesh colliders use cooked convex hulls and the source model's primitive
   proxies. At the home pose, rays from 180 mm off the visual mesh origin
   along local link axes compared the first visual triangle hit with the

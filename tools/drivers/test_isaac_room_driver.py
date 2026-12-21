@@ -1,10 +1,12 @@
-"""Room protocol, scene and safety checks without Kit or a GPU."""
+"""Room protocol, scene, open-source asset cache, and arm/chassis checks without Kit or a GPU."""
 
+import hashlib
 import io
 import json
 import math
 import os
 from pathlib import Path
+import struct
 import sys
 import tempfile
 from types import SimpleNamespace
@@ -12,13 +14,60 @@ import unittest
 from unittest.mock import Mock, patch
 import xml.etree.ElementTree as ET
 
-from tools.drivers import isaac_room_driver as driver
+from tools.drivers import isaac_room_assets as room_assets, isaac_room_driver as driver
+
+
+def _make_minimal_glb(verts, faces):
+    """Build a valid minimal GLB v2 buffer for offline loader tests."""
+    pos_bytes = struct.pack(f"<{len(verts) * 3}f", *[c for v in verts for c in v])
+    idx_bytes = struct.pack(f"<{len(faces) * 3}H", *[i for f in faces for i in f])
+    while len(idx_bytes) % 4:
+        idx_bytes += b"\x00"
+    bin_blob = pos_bytes + idx_bytes
+    lo = [min(v[i] for v in verts) for i in range(3)]
+    hi = [max(v[i] for v in verts) for i in range(3)]
+    gltf = {
+        "asset": {"version": "2.0"},
+        "meshes": [
+            {"primitives": [{"attributes": {"POSITION": 0}, "indices": 1, "mode": 4}]}
+        ],
+        "accessors": [
+            {
+                "bufferView": 0,
+                "componentType": 5126,
+                "count": len(verts),
+                "type": "VEC3",
+                "min": lo,
+                "max": hi,
+            },
+            {
+                "bufferView": 1,
+                "componentType": 5123,
+                "count": len(faces) * 3,
+                "type": "SCALAR",
+            },
+        ],
+        "bufferViews": [
+            {"buffer": 0, "byteOffset": 0, "byteLength": len(pos_bytes)},
+            {"buffer": 0, "byteOffset": len(pos_bytes), "byteLength": len(idx_bytes)},
+        ],
+        "buffers": [{"byteLength": len(bin_blob)}],
+    }
+    json_blob = json.dumps(gltf, separators=(",", ":")).encode("utf-8")
+    while len(json_blob) % 4:
+        json_blob += b" "
+    total = 12 + 8 + len(json_blob) + 8 + len(bin_blob)
+    header = struct.pack("<III", 0x46546C67, 2, total)
+    jchunk = struct.pack("<II", len(json_blob), 0x4E4F534A) + json_blob
+    bchunk = struct.pack("<II", len(bin_blob), 0x004E4942) + bin_blob
+    return header + jchunk + bchunk
 
 
 class ProtocolTest(unittest.TestCase):
     def setUp(self):
         self.now = 0.0
         self.backend = Mock()
+        self.backend.visual_assets = "pbr_mesh_cache"
         self.backend.arm.hello.side_effect = lambda hello: hello
         self.backend.hold.return_value = True
         self.driver = driver.Driver(self.backend, clock=lambda: self.now)
@@ -30,6 +79,7 @@ class ProtocolTest(unittest.TestCase):
     def test_contract_and_conflicts(self):
         self.assertEqual(self.driver.hello["capabilities"], driver.mobile.HELLO["capabilities"])
         self.assertEqual(self.driver.hello["deadman_ms"], 500)
+        self.assertEqual(self.driver.hello["visual_assets"], "pbr_mesh_cache")
         self.assertEqual(self.driver.cameras, ("head", "left_wrist", "right_wrist"))
         commands = [
             ("drive", self.probe["start"]["args"]),
@@ -109,6 +159,7 @@ class ProtocolTest(unittest.TestCase):
         arm.track.return_value = 0.1
         backend.step = Mock()
         backend.hit = None
+        backend.check_arm_reflexes = Mock(return_value=None)
         with self.assertRaises(driver.isaac.ProtectiveStop):
             backend.advance()
         self.assertFalse(arm.fault_once)
@@ -120,6 +171,7 @@ class ProtocolTest(unittest.TestCase):
         arm.track.return_value = 1.0
         backend.step = Mock()
         backend.hit = None
+        backend.check_arm_reflexes = Mock(return_value=None)
         backend.hold = Mock(return_value=False)
         with self.assertRaisesRegex(RuntimeError, "hold"):
             backend.advance()
@@ -157,6 +209,182 @@ class ProtocolTest(unittest.TestCase):
         self.assertTrue(backend.collision([(1, 6)]))
 
 
+class ReflexAndSafetyTest(unittest.TestCase):
+    def _make_backend(self, command="move_ee"):
+        try:
+            import numpy as np
+        except ImportError:
+            self.skipTest("numpy not installed in site-free python")
+        backend = object.__new__(driver.RoomBackend)
+        backend.np = np
+        backend.arm = SimpleNamespace(command=command)
+        backend.arm_tau_max = np.array(list(driver.mobile.g1.TAU_MAX) * 2, dtype=float)
+        backend.arm_tau = np.zeros(14, dtype=float)
+        backend.arm_tracking_err = np.zeros(14, dtype=float)
+        backend.torque_over_steps = np.zeros(14, dtype=int)
+        return backend
+
+    def test_torque_reflex_requires_sustained_saturation(self):
+        backend = self._make_backend("move_ee")
+        backend.arm_tau[12] = 4.95
+        for _ in range(driver.TORQUE_REFLEX_STEPS - 1):
+            self.assertIsNone(backend.check_arm_reflexes())
+        msg = backend.check_arm_reflexes()
+        self.assertIsNotNone(msg)
+        self.assertIn("torque reflex", msg)
+        self.assertIn("right joint 6", msg)
+
+    def test_tracking_lag_reflex_triggers_during_arm_motion(self):
+        backend = self._make_backend("move_ee")
+        backend.arm_tracking_err[3] = driver.ARM_LAG_RAD + 0.005
+        msg = backend.check_arm_reflexes()
+        self.assertIsNotNone(msg)
+        self.assertIn("blocked: left joint 4 lags", msg)
+
+    def test_tracking_lag_ignored_during_grip(self):
+        backend = self._make_backend("grip")
+        backend.arm_tracking_err[3] = driver.ARM_LAG_RAD + 0.05
+        self.assertIsNone(backend.check_arm_reflexes())
+
+    def test_chassis_tilt_over_5_deg_raises_fatal_runtime_error(self):
+        backend = object.__new__(driver.RoomBackend)
+        backend.tilt_cos_min = math.cos(math.radians(driver.CHASSIS_TILT_MAX_DEG))
+        xmat = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, math.cos(math.radians(4.0))]
+        backend.arm = SimpleNamespace(chassis=SimpleNamespace(xmat=xmat))
+        backend.check_chassis_tilt()
+        xmat[8] = math.cos(math.radians(5.5))
+        with self.assertRaisesRegex(RuntimeError, "tilt"):
+            backend.check_chassis_tilt()
+
+    def test_hold_still_tolerance_and_lift_speed_ceiling(self):
+        self.assertEqual(driver.HOLD_STILL_TOL, 1e-3)
+        self.assertLessEqual(driver.LIFT_MAX_SPEED, 0.05)
+
+    def test_arm_torque_limits_match_menagerie_forcerange(self):
+        expected = [float(v) for v in driver.mobile.g1.TAU_MAX] * 2
+        # Verify reading from model.actuator_forcerange in all_arm_act order.
+        forceranges = [(-1.0, 1.0)] * 2 + [(-v, v) for v in expected]
+        act_ids = list(range(2, 16))
+        model = SimpleNamespace(actuator_forcerange=forceranges)
+        self.assertEqual(driver.arm_torque_limits(model, act_ids), expected)
+        # Invalid zero range must fail closed.
+        bad = list(forceranges)
+        bad[5] = (0.0, 0.0)
+        with self.assertRaises(RuntimeError):
+            driver.arm_torque_limits(SimpleNamespace(actuator_forcerange=bad), act_ids)
+        # Verify fallback skeleton MJCF encodes matching forcerange on all 14 arm actuators.
+        with tempfile.TemporaryDirectory() as tmp:
+            driver.skeleton(Path(tmp))
+            tree = ET.parse(Path(tmp) / "g1.xml")
+            by_name = {el.get("name"): el.get("forcerange") for el in tree.findall(".//actuator/*")}
+            for jname, cap in zip(driver.ARM_JOINT_NAMES, expected):
+                lo, hi = map(float, by_name[jname].split())
+                self.assertEqual(max(abs(lo), abs(hi)), cap)
+        # Verify against real Menagerie g1.xml actuator force ranges when cached locally.
+        root = driver.cache()
+        if root is not None:
+            tree = ET.parse(Path(root) / "g1.xml")
+            class_fr = {
+                el.get("class"): el.find("general").get("forcerange")
+                for el in tree.findall(".//default[@class]")
+                if el.find("general") is not None and el.find("general").get("forcerange")
+            }
+            for jname, cap in zip(driver.ARM_JOINT_NAMES, expected):
+                act = tree.find(f".//actuator/*[@joint='{jname}']")
+                self.assertIsNotNone(act)
+                fr = act.get("forcerange") or class_fr.get(act.get("class"))
+                self.assertIsNotNone(fr)
+                lo, hi = map(float, fr.split())
+                self.assertEqual(max(abs(lo), abs(hi)), cap)
+
+
+class AssetCacheTest(unittest.TestCase):
+    def test_manifest_licenses_and_digests(self):
+        self.assertGreater(len(room_assets.MANIFEST), 0)
+        seen = set()
+        for entry in room_assets.MANIFEST:
+            self.assertIn(entry.license, room_assets.ALLOWED_LICENSES)
+            self.assertNotIn("NC", entry.license)
+            self.assertNotIn("ND", entry.license)
+            self.assertTrue(entry.url.startswith("https://"))
+            self.assertEqual(len(entry.sha256), 64)
+            int(entry.sha256, 16)
+            self.assertNotIn(entry.path, seen)
+            seen.add(entry.path)
+
+    def test_visual_assets_modes_and_fallback(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self.assertEqual(room_assets.visual_assets_mode(root), "primitive_fallback")
+            self.assertEqual(room_assets.visual_assets_mode(None), "primitive_fallback")
+
+            payload = b"test-asset-bytes"
+            entry_a = room_assets.AssetEntry(
+                path="models/a.glb",
+                url="https://example.invalid/a.glb",
+                license="CC0-1.0",
+                sha256=hashlib.sha256(payload).hexdigest(),
+                source="Unit Test",
+            )
+            entry_b = room_assets.AssetEntry(
+                path="models/b.glb",
+                url="https://example.invalid/b.glb",
+                license="CC0-1.0",
+                sha256=hashlib.sha256(b"other").hexdigest(),
+                source="Unit Test",
+            )
+            (root / "models").mkdir(parents=True)
+            (root / "models/a.glb").write_bytes(payload)
+            with (
+                patch.object(room_assets, "MANIFEST", (entry_a, entry_b)),
+                patch.object(
+                    room_assets, "ASSETS_BY_PATH", {entry_a.path: entry_a, entry_b.path: entry_b}
+                ),
+            ):
+                self.assertEqual(room_assets.visual_assets_mode(root), "partial_fallback")
+                (root / "models/b.glb").write_bytes(b"corrupted")
+                self.assertEqual(room_assets.visual_assets_mode(root), "partial_fallback")
+                (root / "models/b.glb").write_bytes(b"other")
+                self.assertEqual(room_assets.visual_assets_mode(root), "pbr_mesh_cache")
+
+    def test_glb_loader_scales_and_falls_back_on_corruption(self):
+        try:
+            import numpy as np
+        except ImportError:
+            self.skipTest("numpy not installed in site-free python")
+        verts = [(0.0, 0.0, 0.0), (2.0, 0.0, 0.0), (0.0, 4.0, 0.0), (0.0, 0.0, 6.0)]
+        faces = [(0, 1, 2), (0, 2, 3), (0, 3, 1), (1, 3, 2)]
+        blob = _make_minimal_glb(verts, faces)
+        entry = room_assets.AssetEntry(
+            path="models/soda-can.glb",
+            url="https://example.invalid/soda-can.glb",
+            license="CC0-1.0",
+            sha256=hashlib.sha256(blob).hexdigest(),
+            source="Unit Test",
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            target = root / entry.path
+            target.parent.mkdir(parents=True)
+            target.write_bytes(blob)
+            with patch.dict(room_assets.ASSETS_BY_PATH, {entry.path: entry}):
+                loaded = room_assets.load_item_mesh(np, root, "can", [0.042, 0.042, 0.054])
+                self.assertIsNotNone(loaded)
+                pts, tris, _, style = loaded
+                self.assertEqual(len(tris), 4)
+                self.assertTrue(
+                    np.allclose(pts.max(axis=0) - pts.min(axis=0), [0.042, 0.042, 0.054], atol=1e-5)
+                )
+                self.assertTrue(
+                    np.allclose((pts.max(axis=0) + pts.min(axis=0)) * 0.5, 0.0, atol=1e-5)
+                )
+                self.assertEqual(len(style), 2)
+                target.write_bytes(blob + b"x")
+                self.assertIsNone(
+                    room_assets.load_item_mesh(np, root, "can", [0.042, 0.042, 0.054])
+                )
+
+
 class SceneTest(unittest.TestCase):
     def test_cache_all_or_nothing(self):
         with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, EFFERENT_G1_ASSETS=tmp):
@@ -178,53 +406,36 @@ class SceneTest(unittest.TestCase):
         r.check_box("left", point)
         with self.assertRaises(ValueError):
             r.check_box("right", point)
-        # Floor pickup reach when torso is lowered to height_m = 0.0 (lift qpos = -STROKE).
         r.lift = SimpleNamespace(qpos=[-driver.room.STROKE])
         floor_point = [*driver.room.world("shelf", 0.32, 0.18), 0.03]
         r.check_box("left", floor_point)
 
-    def test_set_torso_rate_cap(self):
-        backend = object.__new__(driver.RoomBackend)
-        backend.lift_dadr = 0
-        lift = SimpleNamespace(qpos=[0.0])
-        qvel = [0.0]
-        ctrl = [0.0]
-
-        def motion(t):
-            ctrl[0] = -min(driver.room.STROKE, t * driver.mobile.LIFT_SPEED)
-
-        backend.arm = SimpleNamespace(
-            command="set_torso",
-            lift=lift,
-            lift_ctrl=0,
-            _motion=motion,
-            data=SimpleNamespace(ctrl=ctrl, qvel=qvel),
-        )
-        backend.setpoint(driver.DT)
-        self.assertLessEqual(abs(qvel[0]), 0.05)
-        self.assertAlmostEqual(lift.qpos[0], -driver.mobile.LIFT_SPEED * driver.DT, places=7)
-
-    def test_moving_links_follow_the_camera(self):
+    def test_camera_mounts_sync_on_visual_update(self):
         backend = object.__new__(driver.RoomBackend)
         backend.apple = None
         backend.visuals = {}
-        backend.mounts = {"head": Mock()}
+        backend.mounts = {"head": Mock(), "left_wrist": Mock()}
         backend.aim = Mock()
-        backend.arm = SimpleNamespace(
-            data=SimpleNamespace(xpos={7: [-0.14, -0.20, 0.836]}, xquat={7: [0.83, 0.0, 0.0, 0.56]})
-        )
-        backend.F = SimpleNamespace(Vec3d=lambda *v: v, Quatf=lambda *v: v)
-        pos, rot = Mock(), Mock()
-        backend.ids, backend.link_ops = [7], [(pos, rot)]
         backend.sync_visuals()
-        pos.Set.assert_called_once_with((-0.14, -0.20, 0.836))
-        rot.Set.assert_called_once_with((0.83, 0.0, 0.0, 0.56))
-        backend.aim.assert_called_once_with("head")
+        self.assertEqual(backend.aim.call_count, 2)
+
+    def test_axis_spec(self):
+        self.assertEqual(driver.axis_spec([1.0, 0.0, 0.0]), ("X", None))
+        self.assertEqual(driver.axis_spec([0.0, 1.0, 0.0]), ("Y", None))
+        tok, flip = driver.axis_spec([0.0, 0.0, -1.0])
+        self.assertEqual(tok, "Z")
+        self.assertIsNotNone(flip)
 
     def test_log(self):
         output = io.StringIO()
-        r = SimpleNamespace(scene=driver.room.load_scene(), collision_geometry="primitive_fallback")
-        log = driver.PhysicsLog(r, output, "nominal", 7)
+        r = SimpleNamespace(
+            scene=driver.room.load_scene(),
+            collision_geometry="primitive_fallback",
+            visual_assets="pbr_mesh_cache",
+            arm_tau=[0.1] * 14,
+            arm_tracking_err=[0.001] * 14,
+        )
+        log = driver.PhysicsLog(r, output, "nominal", 7, kinematic_base=False)
         log.emit(dict(step=1))
         meta, frame = map(json.loads, output.getvalue().splitlines())
         self.assertEqual(
@@ -232,20 +443,26 @@ class SceneTest(unittest.TestCase):
             dict(
                 scene="default",
                 mobile_base=True,
-                kinematic_base=True,
+                kinematic_base=False,
                 seed=7,
                 perturb="nominal",
                 collision_geometry=r.collision_geometry,
+                visual_assets=r.visual_assets,
             ),
         )
         self.assertEqual(frame["collision_geometry"], r.collision_geometry)
+        self.assertEqual(frame["visual_assets"], r.visual_assets)
+        self.assertEqual(len(frame["arm_tau_nm"]), 14)
+        self.assertEqual(len(frame["arm_tracking_err_rad"]), 14)
 
     def test_warmup(self):
         with (
             patch.object(sys, "argv", ["driver", "--warmup", "--visual-dr", "--seed", "7"]),
+            patch.object(driver.room_assets, "warmup") as asset_warmup,
             patch.object(driver.isaac, "run") as run,
         ):
             driver.main()
+        asset_warmup.assert_called_once_with()
         args, stream, scene, backend, protocol = run.call_args.args
         self.assertTrue(args.visual_dr)
         self.assertEqual(args.seed, 7)

@@ -14,12 +14,14 @@ if __package__:
         fetch_g1_assets,
         g1_mobile_mujoco_driver as mobile,
         isaac_assets as assets,
+        isaac_room_assets as room_assets,
     )
     from . import isaac_universal_driver as isaac, perturb, room_scenes as room
 else:
     import fetch_g1_assets
     import g1_mobile_mujoco_driver as mobile
     import isaac_assets as assets
+    import isaac_room_assets as room_assets
     import isaac_universal_driver as isaac
     import perturb
     import room_scenes as room
@@ -28,6 +30,48 @@ DT = isaac.DT
 ARMS = mobile.g1.ARMS
 DRAWER = "desk_drawer"
 HELLO = dict(mobile.HELLO, driver="isaac-g1-mobile")
+
+# Per-arm 7-DOF PhysX Articulation PD gains and rotor inertia; per-joint torque caps
+# are read directly from the Menagerie G1 actuator force ranges shared with the MuJoCo driver.
+ARM_STIFFNESS = (500.0, 500.0, 400.0, 400.0, 300.0, 260.0, 260.0)
+ARM_DAMPING = (36.0, 36.0, 28.0, 28.0, 24.0, 28.0, 28.0)
+ARM_ARMATURE = (0.12, 0.12, 0.10, 0.10, 0.10, 0.10, 0.10)
+ARM_QD_MAX = tuple(mobile.g1.QD_MAX)
+ARM_LAG_RAD = mobile.g1.LAG_RAD
+TORQUE_REFLEX_RATIO = 0.98
+TORQUE_REFLEX_STEPS = 4
+
+# Wheeled chassis and vertical torso lift PhysX joint drive parameters.
+WHEEL_DAMPING = 40.0  # N m s / rad
+WHEEL_BRAKE_STIFFNESS = 60.0  # N m / rad parking-brake hold when stopped
+WHEEL_MAX_FORCE = 10.0  # N m
+WHEEL_ARMATURE = 0.15
+WHEEL_JOINT_FRICTION = 0.15
+LIFT_STIFFNESS = 120000.0  # N / m
+LIFT_DAMPING = 3000.0  # N s / m
+LIFT_MAX_FORCE = 600.0  # N
+LIFT_ARMATURE = 1.0
+LIFT_MAX_SPEED = 0.05  # m / s protocol ceiling
+
+FINGER_STIFFNESS = 250.0
+FINGER_DAMPING = 40.0
+FINGER_MAX_FORCE = 40.0
+FINGER_ARMATURE = 1.5
+FINGER_PINCH_MARGIN = 0.013  # 13 mm inward preload -> ~3.25 N controlled pinch per finger
+HOLD_LATCH_S = 0.08
+HOLD_STILL_TOL = 1e-3  # 1e-3 rad/s and 1 mm/s, never relaxed
+CHASSIS_TILT_MAX_DEG = 5.0
+
+WHEEL_BODY_NAMES = ("left_wheel", "right_wheel")
+WHEEL_JOINT_NAMES = ("axle_left_wheel", "axle_right_wheel")
+LIFT_JOINT_NAME = "lift"
+ARM_JOINT_NAMES = tuple(room.g1.LEFT_ARM_JOINTS) + tuple(room.g1.RIGHT_ARM_JOINTS)
+FINGER_JOINT_NAMES = (
+    "slide_left_finger_a",
+    "slide_left_finger_b",
+    "slide_right_finger_a",
+    "slide_right_finger_b",
+)
 
 
 def cache():
@@ -47,12 +91,15 @@ def skeleton(root):
     controls = ET.SubElement(tree, "actuator")
     world = ET.SubElement(tree, "worldbody")
 
-    def link(parent, name, pos, axis="0 0 1", limits=(-1, 1), quat="1 0 0 0"):
+    def link(parent, name, pos, axis="0 0 1", limits=(-1, 1), quat="1 0 0 0", forcerange=None):
         body = ET.SubElement(parent, "body", name=name, pos=room.g1.numbers(pos), quat=quat)
         if parent is not world:
             joint = "waist_pitch_joint" if name == "torso_link" else name.replace("_link", "_joint")
             ET.SubElement(body, "joint", name=joint, axis=axis, range=room.g1.numbers(limits))
-            ET.SubElement(controls, "position", name=joint, joint=joint, kp="500")
+            attrs = dict(name=joint, joint=joint, kp="500")
+            if forcerange is not None:
+                attrs["forcerange"] = f"-{forcerange:g} {forcerange:g}"
+            ET.SubElement(controls, "position", **attrs)
         return body
 
     def block(body, half, pos=(0, 0, 0)):
@@ -80,7 +127,7 @@ def skeleton(root):
             )
             block(leg, (0.044, 0.04, dz / 2), (0, 0, dz / 2))
         parent = torso
-        for suffix, axis, offset, limits, roll in zip(
+        for suffix, axis, offset, limits, roll, tau in zip(
             room.g1.ARM_BODY_SUFFIXES,
             "yxzyxyz",
             (
@@ -102,19 +149,48 @@ def skeleton(root):
                 (-1.61443, 1.61443),
             ),
             (0.2793, -0.2793, 0, 0, 0, 0, 0),
+            mobile.g1.TAU_MAX,
         ):
             x, y, z = offset
             quat = room.g1.numbers((math.cos(roll / 2), sign * math.sin(roll / 2), 0, 0))
             direction = " ".join("1" if a == axis else "0" for a in "xyz")
-            parent = link(parent, side + "_" + suffix, (x, sign * y, z), direction, limits, quat)
+            parent = link(
+                parent, side + "_" + suffix, (x, sign * y, z), direction, limits, quat, tau
+            )
             block(parent, (0.024, 0.024, 0.024))
     ET.ElementTree(tree).write(root / "g1.xml")
 
 
+def arm_torque_limits(model, act_ids):
+    """Read per-joint arm torque caps from the Menagerie G1 actuator force ranges."""
+    limits = []
+    for act_id in act_ids:
+        lo, hi = model.actuator_forcerange[act_id]
+        cap = max(abs(float(lo)), abs(float(hi)))
+        if not math.isfinite(cap) or cap <= 0.0:
+            raise RuntimeError(f"invalid actuator_forcerange for arm actuator {act_id}")
+        limits.append(cap)
+    if len(limits) != len(ARM_JOINT_NAMES):
+        raise RuntimeError(f"expected {len(ARM_JOINT_NAMES)} arm actuators, got {len(limits)}")
+    return limits
+
+
+def axis_spec(vec):
+    """Map a unit principal axis vector to a USD joint axis token and optional 180-deg flip."""
+    ax = max(range(3), key=lambda i: abs(vec[i]))
+    token = ("X", "Y", "Z")[ax]
+    if vec[ax] >= 0:
+        return token, None
+    flip = [0.0, 0.0, 0.0]
+    flip[(ax + 1) % 3] = math.pi
+    return token, flip
+
+
 class Planner(mobile.MobileRobot):
-    """Use the mobile planner's coordinates and sensors without stepping MuJoCo."""
+    """Use the mobile planner's coordinates, IK and sensors without stepping MuJoCo."""
 
     impulses = ()
+    visual_assets = "primitive_fallback"
 
     def load_model(self, mj):
         self.home = self.scene.get("start", room.STATIONS["center"])
@@ -129,23 +205,20 @@ class Planner(mobile.MobileRobot):
         model.opt.timestep = DT
         return model, dict(left=[0.32, 0.18, 1.025], right=[0.32, -0.18, 1.025])
 
-    def start(self, command, values):
-        super().start(command, values)
-        if command == "drive":
-            forward, turn = values
-            self.origin = self.pose.copy()
-            self.turn = turn
-            self.turn_s = abs(turn) / mobile.TURN_SPEED
-            self.duration = self.turn_s + abs(forward) / mobile.LINEAR_SPEED
-            self.delta = self.axis * forward
-
     def contacts(self):
         return iter(self.impulses)
 
 
 class PhysicsLog(mobile.PhysicsLog):
     def emit(self, row):
-        super().emit(dict(row, collision_geometry=self.r.collision_geometry))
+        extra = dict(
+            collision_geometry=self.r.collision_geometry,
+            visual_assets=self.r.visual_assets,
+        )
+        if "step" in row and getattr(self.r, "arm_tau", None) is not None:
+            extra["arm_tau_nm"] = [round(float(v), 4) for v in self.r.arm_tau]
+            extra["arm_tracking_err_rad"] = [round(float(v), 5) for v in self.r.arm_tracking_err]
+        super().emit(dict(row, **extra))
 
 
 def camera_info(camera, backend):
@@ -169,7 +242,9 @@ class Driver(isaac.Driver):
 
     def __init__(self, backend, **kwargs):
         super().__init__(backend, **kwargs)
-        self.hello = backend.arm.hello(HELLO)
+        hello = backend.arm.hello(HELLO)
+        visual = getattr(backend, "visual_assets", None)
+        self.hello = dict(hello, visual_assets=visual) if isinstance(visual, str) else hello
         backend.arm.on_hold = self.refresh
 
     def dispatch(self, request):
@@ -192,41 +267,132 @@ class RoomBackend(isaac.IsaacFrankaBackend):
 
         self.arm = r = Planner(mujoco, scene, perturb=perturb, seed=seed)
         self.np, r.R = r.np, Rotation
-        # Kinematic setpoints need no servo lag compensation.
-        r.all_arm_lead.fill(0.0)
-        for arm in r.arms.values():
-            arm["lead"].fill(0.0)
+        # PD lag compensation matching the PhysX arm gains (kd / kp).
+        lead = self.np.array([d / k for k, d in zip(ARM_STIFFNESS, ARM_DAMPING)], dtype=float)
+        for side in ARMS:
+            r.arms[side]["lead"] = lead.copy()
+        r.all_arm_lead = self.np.concatenate([lead, lead])
 
+        self.asset_root = room_assets.default_dir()
+        self.visual_assets = room_assets.visual_assets_mode(self.asset_root)
+        r.visual_assets = self.visual_assets
         self.collision_geometry = r.collision_geometry
-        print(f"collision_geometry={self.collision_geometry}", file=sys.__stderr__)
+        print(
+            f"collision_geometry={self.collision_geometry} visual_assets={self.visual_assets}",
+            file=sys.__stderr__,
+        )
+
         self.base_q = r.data.joint("base").qpos
         self.base_v = r.twist
         self.lift_dadr = int(r.model.joint("lift").dofadr[0])
-        self.wheel_q = [int(r.model.joint(n).qposadr[0]) for n in ("left_wheel", "right_wheel")]
-        self.wheel_v = [int(r.model.joint(n).dofadr[0]) for n in ("left_wheel", "right_wheel")]
-        self.log = PhysicsLog(r, log, perturb, seed) if log else None
-        self.tint, self.wood_roughness = assets.lighting(self, visual_dr, seed, tabletop=False)
+        self.wheel_q = [int(r.model.joint(n).qposadr[0]) for n in WHEEL_BODY_NAMES]
+        self.wheel_v = [int(r.model.joint(n).dofadr[0]) for n in WHEEL_BODY_NAMES]
+
+        self.arm_tau_max = self.np.array(arm_torque_limits(r.model, r.all_arm_act), dtype=float)
+        self.arm_tau = self.np.zeros(14, dtype=float)
+        self.arm_tracking_err = self.np.zeros(14, dtype=float)
+        self.arm_target_q = r.data.qpos[r.all_arm_qadr].copy()
+        self.torque_over_steps = self.np.zeros(14, dtype=int)
+        r.arm_tau = self.arm_tau
+        r.arm_tracking_err = self.arm_tracking_err
+
+        self.log = (
+            PhysicsLog(r, log, perturb, seed, kinematic_base=False) if log else None
+        )
+        self.tint, self.wood_roughness = room_assets.apply_room_lighting(
+            self, self.asset_root, visual_dr, seed
+        )
         self.apple = None
         self.time = 0.0
         self.geom_ids = {}
         self.mounts = {}
-        self.drives = {}
+        self.item_visual_modes = {}
+        self.hit = None
+        self.tilt_cos_min = math.cos(math.radians(CHASSIS_TILT_MAX_DEG))
+
         self.build_scene()
         self.build_robot()
         self.attach("numpy")
-        self.view.initialize_kinematic_bodies()
-        self.links = self.view.create_rigid_body_view("/G1/*")
-        self.ids = [r.model.body(p.split("/")[-1]).id for p in self.links.prim_paths]
-        self.link_ops = [
-            self.G.Xform.Get(self.stage, p).GetOrderedXformOps() for p in self.links.prim_paths
-        ]
-        self.indices = self.np.arange(len(self.ids), dtype="int32")
+
+        self.robot = self.view.create_articulation_view("/G1/chassis")
+        if self.robot.count != 1:
+            raise RuntimeError("missing G1 articulation")
+        self.robot_index = self.np.array([0], dtype="int32")
+        self.dof_names = [p.split("/")[-1] for p in self.robot.dof_paths[0]]
+        self.dof_map = {name: i for i, name in enumerate(self.dof_names)}
+        self.wheel_dof_idx = [self.dof_map[n] for n in WHEEL_JOINT_NAMES]
+        self.lift_dof_idx = self.dof_map[LIFT_JOINT_NAME]
+        self.arm_dof_idx = [self.dof_map[n] for n in ARM_JOINT_NAMES]
+        self.finger_dof_idx = [self.dof_map[n] for n in FINGER_JOINT_NAMES]
+        self.finger_signs = self.np.array(
+            [1.0 if n.endswith("_a") else -1.0 for n in FINGER_JOINT_NAMES], dtype=float
+        )
+        self.base_dof_stiff = self.robot.get_dof_stiffnesses()[0].astype("float32")
+        self.wheel_hold_q = self.np.zeros(2, dtype=float)
+        self.wheel_braked = False
+
+        # Place floating chassis at spawn pose and initialize all 21 DOFs.
+        init_root = self.np.array(
+            [[*self.base_q[:3], self.base_q[4], self.base_q[5], self.base_q[6], self.base_q[3]]],
+            dtype="float32",
+        )
+        self.robot.set_root_transforms(init_root, self.robot_index)
+        self.robot.set_root_velocities(self.np.zeros((1, 6), dtype="float32"), self.robot_index)
+        pos_targets, vel_targets = self._compose_dof_targets()
+        self.robot.set_dof_positions(pos_targets.reshape(1, -1).astype("float32"), self.robot_index)
+        self.robot.set_dof_velocities(
+            self.np.zeros((1, len(self.dof_names)), dtype="float32"), self.robot_index
+        )
+        self._set_wheel_brake(True)
+        pos_targets, vel_targets = self._compose_dof_targets()
+        self.robot.set_dof_position_targets(
+            pos_targets.reshape(1, -1).astype("float32"), self.robot_index
+        )
+        self.robot.set_dof_velocity_targets(
+            vel_targets.reshape(1, -1).astype("float32"), self.robot_index
+        )
+
         self.bodies = {
-            key: self.view.create_rigid_body_view("/" + key)
-            for key in [*r.parts, DRAWER, *self.drives]
+            key: self.view.create_rigid_body_view("/" + key) for key in [*r.parts, DRAWER]
         }
         self.subscription = self.sim.subscribe_contact_report_events(self.contacts)
         self.step()
+
+    def _set_wheel_brake(self, engaged):
+        if self.wheel_braked == engaged:
+            return
+        if engaged:
+            self.wheel_hold_q[:] = self.arm.data.qpos[self.wheel_q]
+        self.wheel_braked = engaged
+        stiff = self.base_dof_stiff.copy()
+        val = WHEEL_BRAKE_STIFFNESS if engaged else 0.0
+        for idx in self.wheel_dof_idx:
+            stiff[idx] = val
+        self.robot.set_dof_stiffnesses(stiff.reshape(1, -1), self.robot_index)
+
+    def _compose_dof_targets(self):
+        r = self.arm
+        d = r.data
+        pos = self.np.zeros(len(self.dof_names), dtype=float)
+        vel = self.np.zeros(len(self.dof_names), dtype=float)
+        if self.wheel_braked:
+            for i, q_w in zip(self.wheel_dof_idx, self.wheel_hold_q):
+                pos[i] = float(q_w)
+        else:
+            for i, w in zip(self.wheel_dof_idx, d.ctrl[r.wheels]):
+                vel[i] = float(w)
+        pos[self.lift_dof_idx] = float(d.ctrl[r.lift_ctrl])
+        for i, q in zip(self.arm_dof_idx, d.ctrl[r.all_arm_act]):
+            pos[i] = float(q)
+        f_ctrl = [
+            float(d.ctrl[r.arms["left"]["gact"]]),
+            float(d.ctrl[r.arms["left"]["gact"]]),
+            float(d.ctrl[r.arms["right"]["gact"]]),
+            float(d.ctrl[r.arms["right"]["gact"]]),
+        ]
+        for i, sign, val in zip(self.finger_dof_idx, self.finger_signs, f_ctrl):
+            pos[i] = sign * val
+        return pos, vel
 
     def focal_px(self, camera):
         return camera_info(camera, self)["intrinsics"]["fx"]
@@ -246,12 +412,6 @@ class RoomBackend(isaac.IsaacFrankaBackend):
 
     def sync_visuals(self):
         super().sync_visuals()
-        # PhysX writes dynamic bodies back to USD, but leaves kinematic
-        # transforms at their authored poses when driven by tensor targets.
-        d = self.arm.data
-        for i, (pos, rot) in zip(self.ids, self.link_ops):
-            pos.Set(self.F.Vec3d(*map(float, d.xpos[i])))
-            rot.Set(self.F.Quatf(*map(float, d.xquat[i])))
         for camera in self.mounts:
             self.aim(camera)
 
@@ -259,7 +419,16 @@ class RoomBackend(isaac.IsaacFrankaBackend):
         row = self.bodies[key].get_transforms()[0]
         return row[:3], row[3:]
 
-    def body(self, path, pos, mass, quat=None, robot=False, kinematic=False):
+    def body(
+        self,
+        path,
+        pos,
+        mass,
+        quat=None,
+        robot=False,
+        kinematic=False,
+        disable_gravity=None,
+    ):
         x = self.G.Xform.Define(self.stage, path)
         x.AddTranslateOp().Set(self.F.Vec3d(*map(float, pos)))
         if quat is not None:
@@ -267,9 +436,38 @@ class RoomBackend(isaac.IsaacFrankaBackend):
         prim = x.GetPrim()
         self.rigid(prim, mass, robot, kinematic)
         api = self.X.PhysxRigidBodyAPI(prim)
-        api.CreateSolverPositionIterationCountAttr(16)
+        if disable_gravity is not None:
+            api.CreateDisableGravityAttr(bool(disable_gravity))
+        api.CreateSolverPositionIterationCountAttr(32 if robot else 16)
         api.CreateSolverVelocityIterationCountAttr(4)
+        if path in ("/G1/chassis", "/G1/left_wheel", "/G1/right_wheel"):
+            api.CreateMaxDepenetrationVelocityAttr(0.25)
+        if path == "/G1/chassis":
+            api.CreateAngularDampingAttr(5.0)
         return prim
+
+    def _paint_low_friction(self, prim, color, friction):
+        """Bind a physics material using min friction combine mode for passive casters."""
+        S, T = self.Shade, self.Sdf.ValueTypeNames
+        key = (color, friction, "min")
+        if key not in self.materials:
+            path = "/Materials/m" + str(len(self.materials))
+            mat = S.Material.Define(self.stage, path)
+            shader = S.Shader.Define(self.stage, path + "/Surface")
+            shader.CreateIdAttr("UsdPreviewSurface")
+            shader.CreateInput("diffuseColor", T.Color3f).Set(isaac.COLORS[color])
+            shader.CreateInput("roughness", T.Float).Set(0.28)
+            shader.CreateInput("metallic", T.Float).Set(0.85)
+            mat.CreateSurfaceOutput().ConnectToSource(shader.ConnectableAPI(), "surface")
+            api = self.P.MaterialAPI.Apply(mat.GetPrim())
+            api.CreateStaticFrictionAttr(friction)
+            api.CreateDynamicFrictionAttr(friction)
+            api.CreateRestitutionAttr(0.0)
+            pm = self.X.PhysxMaterialAPI.Apply(mat.GetPrim())
+            pm.CreateFrictionCombineModeAttr("min")
+            pm.CreateRestitutionCombineModeAttr("min")
+            self.materials[key] = mat
+        S.MaterialBindingAPI.Apply(prim).Bind(self.materials[key])
 
     def build_scene(self):
         r = self.arm
@@ -285,62 +483,160 @@ class RoomBackend(isaac.IsaacFrankaBackend):
         rail.CreateLowerLimitAttr(-0.165)
         rail.CreateUpperLimitAttr(0.0)
         self.P.DriveAPI.Apply(rail.GetPrim(), "linear").CreateDampingAttr(2.0)
+
+        walls = {"x-1", "x1", "y-1", "y1"}
+        wall_tint = tuple(min(1.2, c * s) for c, s in zip(self.tint, (1.12, 1.12, 1.10)))
         for parent, path in ((world, "/Room/"), (drawer, "/" + DRAWER + "/")):
             for geom in parent.findall("geom"):
                 key = geom.get("name")
                 g = r.model.geom(key)
                 usd_path = path + key.replace("-", "_")
                 self.geom_ids[usd_path] = g.id
-                wood = geom.get("material") == "wood"
-                color = (
-                    "wood" if wood else "dark" if geom.get("material") == "graphite" else "slate"
-                )
+                mat_name = geom.get("material")
+                wood = mat_name == "wood"
+                color = "wood" if wood else "dark" if mat_name == "graphite" else "slate"
                 pos, size = (
                     (g.pos, 2 * g.size) if key != "floor" else ((0, 0, -0.025), (4, 4, 0.05))
                 )
                 rot = r.R.from_quat(g.quat[[1, 2, 3, 0]]).as_matrix()
-                prim = self.shape(usd_path, pos, size, color, collision=key != "tray", rot=rot)
-                if wood:
-                    assets.box(self, prim, "wood", None, self.wood_roughness)
+                prim = self.shape(
+                    usd_path, pos, size, color, collision=key not in ("tray", "floor"), rot=rot
+                )
+                if key == "floor":
+                    plane = self.G.Plane.Define(self.stage, "/Room/floor_plane")
+                    plane.CreateAxisAttr("Z")
+                    plane.MakeInvisible()
+                    pprim = plane.GetPrim()
+                    self.geom_ids["/Room/floor_plane"] = g.id
+                    self.paint(pprim, "slate", 1.0)
+                    self.collider(pprim)
+                    room_assets.textured_box_shell(
+                        self,
+                        prim,
+                        "room_wood_floor",
+                        root=self.asset_root,
+                        tex_key="wood_floor",
+                        color=(0.56, 0.41, 0.27),
+                        roughness=min(0.65, self.wood_roughness + 0.04),
+                        uv_scale=(3.5, 3.5),
+                        tint=self.tint,
+                    )
+                elif key in walls:
+                    room_assets.textured_box_shell(
+                        self,
+                        prim,
+                        "room_matte_wall",
+                        root=self.asset_root,
+                        tex_key="matte_wall",
+                        color=(0.88, 0.86, 0.82),
+                        roughness=0.88,
+                        uv_scale=(2.0, 1.0),
+                        tint=wall_tint,
+                    )
+                elif wood:
+                    room_assets.textured_box_shell(
+                        self,
+                        prim,
+                        "room_oak_wood",
+                        root=self.asset_root,
+                        tex_key="oak_veneer",
+                        color=(0.52, 0.36, 0.22),
+                        roughness=self.wood_roughness,
+                        uv_scale=(1.5, 1.5),
+                        tint=self.tint,
+                    )
+                elif mat_name == "steel":
+                    room_assets.bind_pbr_material(
+                        self,
+                        prim,
+                        "room_brushed_metal",
+                        color=(0.76, 0.78, 0.81),
+                        roughness=0.24,
+                        metallic=0.90,
+                        tint=self.tint,
+                    )
+                elif mat_name == "graphite":
+                    room_assets.bind_pbr_material(
+                        self,
+                        prim,
+                        "room_matte_graphite",
+                        color=(0.18, 0.19, 0.21),
+                        roughness=0.62,
+                        metallic=0.15,
+                        tint=self.tint,
+                    )
+
+        room_assets.build_apartment_trim(self, self.asset_root, self.tint)
+
         for obj in self.spec["objects"]:
             key = obj["id"]
             self.compound(dict(obj, pos=r.data.body(key).xpos.tolist()))
             x = self.G.Xform.Get(self.stage, "/" + key)
             x.AddOrientOp().Set(self.F.Quatf(*map(float, r.data.body(key).xquat)))
             self.P.MassAPI(x.GetPrim()).CreateMassAttr(float(r.model.body(key).mass[0]))
+            part_prims = []
             for i in range(len(obj["_parts"])):
                 path = f"/{key}/part_{i}"
                 gid = int(r.model.body(key).geomadr[0]) + i
                 self.geom_ids[path] = gid
                 prim = self.stage.GetPrimAtPath(path)
+                part_prims.append(prim)
                 if prim.IsA(self.G.Cylinder):
                     self.round_hull(prim, gid)
                 if self.perturb != "nominal":
                     self.paint(prim, obj["color"], float(r.model.geom_friction[gid, 0]))
-                if key == "glass_cup":
+
+            if key == "glass_cup":
+                for prim in part_prims:
                     self.G.Imageable(prim).MakeInvisible()
-                    self.cups[key] = cup = assets.cup(self, key, obj["size_m"])
-                    self.visuals[key] = cup.AddTranslateOp(), cup.AddOrientOp()
+                self.cups[key] = cup = assets.cup(self, key, obj["size_m"])
+                self.visuals[key] = cup.AddTranslateOp(), cup.AddOrientOp()
+                self.item_visual_modes[key] = "omniglass"
+            elif not self.attach_item_mesh(obj, part_prims):
+                self.finish(obj)
+                self.item_visual_modes[key] = "primitive"
+            else:
+                self.item_visual_modes[key] = "mesh"
 
-            self.finish(obj)
+    def attach_item_mesh(self, obj, part_prims):
+        """Attach a verified open-source 3D visual mesh under the object rigid body."""
+        loaded = room_assets.load_item_mesh(self.np, self.asset_root, obj["shape"], obj["size_m"])
+        if loaded is None:
+            return False
+        points, faces, normals, (roughness, metallic) = loaded
+        for prim in part_prims:
+            self.G.Imageable(prim).MakeInvisible()
+        key = obj["id"]
+        mesh = assets.mesh(self, f"/{key}/visual_mesh", points, faces, normals=normals)
+        rgb = isaac.COLORS.get(obj["color"], (0.65, 0.65, 0.65))
+        room_assets.bind_pbr_material(
+            self,
+            mesh.GetPrim(),
+            f"item_{obj['shape']}_{obj['color']}",
+            color=rgb,
+            roughness=roughness,
+            metallic=metallic,
+            tint=self.tint,
+        )
+        return True
 
-    def round_hull(self, prim, gid):
-        # Flat opposing facets keep the contact manifold stable at rest.
+    def round_hull(self, prim, gid, sides=32):
+        # Inscribed regular prism convex hull gives smooth, stable contact on cylinders.
         prim.RemoveAPI(self.P.CollisionAPI)
         prim.RemoveAPI(self.X.PhysxCollisionAPI)
-        n = 32
-        angles = (self.np.arange(n) + 0.5) * math.tau / n
+        angles = (self.np.arange(sides) + 0.5) * math.tau / sides
         points = [(0.5 * math.cos(a), 0.5 * math.sin(a), z) for z in (-0.5, 0.5) for a in angles]
-        faces = [(i, (i + 1) % n, (i + 1) % n + n, i + n) for i in range(n)]
+        faces = [(i, (i + 1) % sides, (i + 1) % sides + sides, i + sides) for i in range(sides)]
         path = str(prim.GetPath()) + "/hull"
         hull = assets.mesh(self, path, points, faces)
         hull.MakeInvisible()
         self.geom_ids[path] = gid
         self.collider(hull.GetPrim())
         self.P.MeshCollisionAPI.Apply(hull.GetPrim()).CreateApproximationAttr("convexHull")
+        return hull.GetPrim()
 
     def finish(self, obj):
-        """Visual-only details, in object coordinates."""
+        """Visual-only fallback details when no external 3D mesh is cached."""
         x, y, z = obj["size_m"]
         key, shape = obj["id"], obj["shape"]
 
@@ -360,7 +656,16 @@ class RoomBackend(isaac.IsaacFrankaBackend):
         elif shape == "mug":
             detail("inside", (-0.011, 0, z / 2), (0.038, 0.038, 0.0005), "dark", "cylinder")
         elif shape == "usb_drive":
-            detail("plug", (x * 0.38, 0, 0), (x * 0.26, y + 0.001, z + 0.001), "slate")
+            plug = self.shape(
+                f"/{key}/plug",
+                (x * 0.38, 0, 0),
+                (x * 0.26, y + 0.001, z + 0.001),
+                "slate",
+                collision=False,
+            )
+            room_assets.bind_pbr_material(
+                self, plug, "room_brushed_metal", color=(0.76, 0.78, 0.81), roughness=0.24, metallic=0.90
+            )
             detail("led", (-0.01, 0, z / 2), (0.004, 0.004, 0.001), "green")
         elif shape == "keys":
             detail("bow", (-0.01, 0, z / 2), (0.015, 0.015, 0.001), "slate", "cylinder")
@@ -369,30 +674,234 @@ class RoomBackend(isaac.IsaacFrankaBackend):
             prim = self.stage.GetPrimAtPath(f"/{key}/part_0")
             assets.box(self, prim, "paper", (220, 211, 190), 0.91)
 
-    def build_robot(self):
+    def _quat_mul(self, a, b):
+        aw, ax, ay, az = a
+        bw, bx, by, bz = b
+        return (
+            aw * bw - ax * bx - ay * by - az * bz,
+            aw * bx + ax * bw + ay * bz - az * by,
+            aw * by - ax * bz + ay * bw + az * bx,
+            aw * bz + ax * by - ay * bx + az * bw,
+        )
+
+    def _zero_kinematics(self):
         r = self.arm
-        m, d = r.model, r.data
-        for bid in sorted(set(m.geom_bodyid[list(r.robot_geoms)])):
+        s = r.scratch
+        s.qpos[:] = 0.0
+        # Keep floating chassis upright at (0, 0, RADIUS) for clean local joint authoring.
+        badr = int(r.model.joint("base").qposadr[0])
+        s.qpos[badr : badr + 7] = [0.0, 0.0, room.RADIUS, 1.0, 0.0, 0.0, 0.0]
+        r.mj.mj_kinematics(r.model, s)
+        return s
+
+    def build_robot(self):
+        """Build G1 as a floating-base wheeled PhysX Articulation with lift and force-limited arms."""
+        r = self.arm
+        m = r.model
+        s = self._zero_kinematics()
+
+        phys_prim = self.stage.GetPrimAtPath("/Physics")
+        if phys_prim.IsValid():
+            sapi = self.X.PhysxSceneAPI(phys_prim)
+            sapi.CreateSolverTypeAttr("PGS")
+            sapi.CreateEnableStabilizationAttr(True)
+
+        self.G.Xform.Define(self.stage, "/G1")
+
+        chassis_id = int(m.body("chassis").id)
+        # Skip internal leg mass bodies (which have no geoms and sit inside chassis) and camera_mount.
+        skip_names = {"camera_mount"}
+        for side in ARMS:
+            for part in ("hip_pitch", "hip_roll", "hip_yaw", "knee", "ankle_pitch", "ankle_roll"):
+                skip_names.add(f"{side}_{part}_link")
+
+        robot_bodies = [
+            b
+            for b in range(1, m.nbody)
+            if int(m.body_rootid[b]) == chassis_id and m.body(b).name not in skip_names
+        ]
+
+        arm_joint_index = {name: idx for idx, name in enumerate(ARM_JOINT_NAMES)}
+        wheel_names = set(WHEEL_BODY_NAMES)
+        created = set()
+
+        for bid in robot_bodies:
             name = m.body(bid).name
-            finger = "_finger_" in name
-            path = ("/" if finger else "/G1/") + name
-            self.body(
+            path = "/G1/" + name
+            is_base = name == "chassis" or name in wheel_names
+            # Keep low-CG ballast mass on chassis (deck + mast + internal ballast) so the
+            # floating base rolls stably under gravity while upper links are gravity-compensated.
+            if name == "chassis":
+                mass = 32.0
+            elif name in wheel_names:
+                mass = 1.0
+            else:
+                mass = max(0.05, float(m.body_mass[bid]))
+            prim = self.body(
                 path,
-                d.xpos[bid],
-                0.08 if finger else 1.0,
-                d.xquat[bid],
-                True,
-                not finger,
+                s.xpos[bid],
+                mass,
+                s.xquat[bid],
+                robot=True,
+                disable_gravity=not is_base,
             )
-            if finger:
-                self.finger(name, bid)
-            for i in range(m.body_geomadr[bid], m.body_geomadr[bid] + m.body_geomnum[bid]):
-                self.robot_geom(path + "/g" + str(i), i)
+            if name == "chassis":
+                self.P.MassAPI(prim).CreateCenterOfMassAttr(self.F.Vec3f(0.0, 0.0, 0.02))
+                self.P.ArticulationRootAPI.Apply(prim)
+                art_api = self.X.PhysxArticulationAPI.Apply(prim)
+                art_api.CreateEnabledSelfCollisionsAttr(False)
+                art_api.CreateSolverPositionIterationCountAttr(32)
+                art_api.CreateSolverVelocityIterationCountAttr(4)
+                art_api.CreateStabilizationThresholdAttr(0.05)
+            created.add(bid)
+            for gid in range(m.body_geomadr[bid], m.body_geomadr[bid] + m.body_geomnum[bid]):
+                self.robot_geom(path + "/g" + str(gid), gid)
+
+        for bid in robot_bodies:
+            if bid == chassis_id:
+                continue
+            name = m.body(bid).name
+            parent_id = int(m.body_parentid[bid])
+            if parent_id not in created:
+                continue
+            parent_path = "/G1/" + m.body(parent_id).name
+            child_path = "/G1/" + name
+            bpos = tuple(float(v) for v in m.body_pos[bid])
+            bquat = tuple(float(v) for v in m.body_quat[bid])
+
+            jnum = int(m.body_jntnum[bid])
+            jadr = int(m.body_jntadr[bid])
+            jname = m.joint(jadr).name if jnum == 1 else None
+
+            if name in wheel_names:
+                self._add_wheel_joint(name, parent_path, child_path, bpos, bquat)
+            elif jname == LIFT_JOINT_NAME:
+                self._add_lift_joint(jadr, parent_path, child_path, bpos, bquat)
+            elif "_finger_" in name:
+                self._add_finger_joint(name, parent_path, child_path, bpos, bquat)
+            elif jname in arm_joint_index:
+                full_idx = arm_joint_index[jname]
+                self._add_arm_joint(jname, jadr, full_idx, parent_path, child_path, bpos, bquat)
+            else:
+                fj = self.P.FixedJoint.Define(self.stage, "/G1/fix_" + name)
+                fj.CreateBody0Rel().SetTargets([parent_path])
+                fj.CreateBody1Rel().SetTargets([child_path])
+                fj.CreateLocalPos0Attr(self.F.Vec3f(*bpos))
+                fj.CreateLocalRot0Attr(self.F.Quatf(*bquat))
+                fj.CreateLocalPos1Attr(self.F.Vec3f(0.0, 0.0, 0.0))
+                fj.CreateLocalRot1Attr(self.F.Quatf(1.0, 0.0, 0.0, 0.0))
+
+    def _add_wheel_joint(self, name, parent_path, child_path, bpos, bquat):
+        joint = self.P.RevoluteJoint.Define(self.stage, "/G1/axle_" + name)
+        joint.CreateBody0Rel().SetTargets([parent_path])
+        joint.CreateBody1Rel().SetTargets([child_path])
+        joint.CreateLocalPos0Attr(self.F.Vec3f(*bpos))
+        joint.CreateLocalRot0Attr(self.F.Quatf(*bquat))
+        joint.CreateLocalPos1Attr(self.F.Vec3f(0.0, 0.0, 0.0))
+        joint.CreateLocalRot1Attr(self.F.Quatf(1.0, 0.0, 0.0, 0.0))
+        joint.CreateAxisAttr("Y")
+        japi = self.X.PhysxJointAPI.Apply(joint.GetPrim())
+        japi.CreateArmatureAttr(WHEEL_ARMATURE)
+        japi.CreateJointFrictionAttr(WHEEL_JOINT_FRICTION)
+        drive = self.P.DriveAPI.Apply(joint.GetPrim(), "angular")
+        drive.CreateTypeAttr("force")
+        drive.CreateStiffnessAttr(0.0)
+        drive.CreateDampingAttr(math.radians(WHEEL_DAMPING))
+        drive.CreateMaxForceAttr(WHEEL_MAX_FORCE)
+        drive.CreateTargetVelocityAttr(0.0)
+
+    def _add_lift_joint(self, jid, parent_path, child_path, bpos, bquat):
+        lo, hi = map(float, self.arm.model.jnt_range[jid])
+        joint = self.P.PrismaticJoint.Define(self.stage, "/G1/" + LIFT_JOINT_NAME)
+        joint.CreateBody0Rel().SetTargets([parent_path])
+        joint.CreateBody1Rel().SetTargets([child_path])
+        joint.CreateLocalPos0Attr(self.F.Vec3f(*bpos))
+        joint.CreateLocalRot0Attr(self.F.Quatf(*bquat))
+        joint.CreateLocalPos1Attr(self.F.Vec3f(0.0, 0.0, 0.0))
+        joint.CreateLocalRot1Attr(self.F.Quatf(1.0, 0.0, 0.0, 0.0))
+        joint.CreateAxisAttr("Z")
+        joint.CreateLowerLimitAttr(lo)
+        joint.CreateUpperLimitAttr(hi)
+        japi = self.X.PhysxJointAPI.Apply(joint.GetPrim())
+        japi.CreateArmatureAttr(LIFT_ARMATURE)
+        japi.CreateMaxJointVelocityAttr(LIFT_MAX_SPEED)
+        drive = self.P.DriveAPI.Apply(joint.GetPrim(), "linear")
+        drive.CreateTypeAttr("force")
+        drive.CreateStiffnessAttr(LIFT_STIFFNESS)
+        drive.CreateDampingAttr(LIFT_DAMPING)
+        drive.CreateMaxForceAttr(LIFT_MAX_FORCE)
+        drive.CreateTargetPositionAttr(0.0)
+
+    def _add_arm_joint(self, jname, jid, full_idx, parent_path, child_path, bpos, bquat):
+        arm_idx = full_idx % 7
+        m = self.arm.model
+        jpos = m.jnt_pos[jid]
+        jaxis = m.jnt_axis[jid]
+        axis_tok, flip_euler = axis_spec(jaxis)
+
+        rot_b = self.arm.R.from_quat([bquat[1], bquat[2], bquat[3], bquat[0]]).as_matrix()
+        lpos0 = tuple(float(v) for v in (self.np.array(bpos) + rot_b @ jpos))
+        lpos1 = tuple(float(v) for v in jpos)
+
+        if flip_euler is not None:
+            fq = self.arm.R.from_euler("xyz", flip_euler).as_quat()
+            q1 = (float(fq[3]), float(fq[0]), float(fq[1]), float(fq[2]))
+            q0 = self._quat_mul(bquat, q1)
+        else:
+            q1 = (1.0, 0.0, 0.0, 0.0)
+            q0 = bquat
+
+        lo, hi = map(float, m.jnt_range[jid])
+        joint = self.P.RevoluteJoint.Define(self.stage, "/G1/" + jname)
+        joint.CreateBody0Rel().SetTargets([parent_path])
+        joint.CreateBody1Rel().SetTargets([child_path])
+        joint.CreateLocalPos0Attr(self.F.Vec3f(*lpos0))
+        joint.CreateLocalRot0Attr(self.F.Quatf(*q0))
+        joint.CreateLocalPos1Attr(self.F.Vec3f(*lpos1))
+        joint.CreateLocalRot1Attr(self.F.Quatf(*q1))
+        joint.CreateAxisAttr(axis_tok)
+        joint.CreateLowerLimitAttr(math.degrees(lo))
+        joint.CreateUpperLimitAttr(math.degrees(hi))
+
+        japi = self.X.PhysxJointAPI.Apply(joint.GetPrim())
+        japi.CreateArmatureAttr(ARM_ARMATURE[arm_idx])
+        japi.CreateMaxJointVelocityAttr(math.degrees(ARM_QD_MAX[arm_idx]))
+
+        drive = self.P.DriveAPI.Apply(joint.GetPrim(), "angular")
+        drive.CreateTypeAttr("force")
+        drive.CreateStiffnessAttr(math.radians(ARM_STIFFNESS[arm_idx]))
+        drive.CreateDampingAttr(math.radians(ARM_DAMPING[arm_idx]))
+        drive.CreateMaxForceAttr(float(self.arm_tau_max[full_idx]))
+
+    def _add_finger_joint(self, name, parent_path, child_path, bpos, bquat):
+        sign = 1.0 if name.endswith("_a") else -1.0
+        joint = self.P.PrismaticJoint.Define(self.stage, "/G1/slide_" + name)
+        joint.CreateBody0Rel().SetTargets([parent_path])
+        joint.CreateBody1Rel().SetTargets([child_path])
+        joint.CreateLocalPos0Attr(self.F.Vec3f(*bpos))
+        joint.CreateLocalRot0Attr(self.F.Quatf(*bquat))
+        joint.CreateLocalPos1Attr(self.F.Vec3f(0.0, 0.0, 0.0))
+        joint.CreateLocalRot1Attr(self.F.Quatf(1.0, 0.0, 0.0, 0.0))
+        joint.CreateAxisAttr("Y")
+        joint.CreateLowerLimitAttr(min(0.0, sign * 0.04) - 0.002)
+        joint.CreateUpperLimitAttr(max(0.0, sign * 0.04) + 0.002)
+
+        japi = self.X.PhysxJointAPI.Apply(joint.GetPrim())
+        japi.CreateArmatureAttr(FINGER_ARMATURE)
+        japi.CreateMaxJointVelocityAttr(0.10)
+
+        drive = self.P.DriveAPI.Apply(joint.GetPrim(), "linear")
+        drive.CreateTypeAttr("force")
+        drive.CreateStiffnessAttr(FINGER_STIFFNESS)
+        drive.CreateDampingAttr(FINGER_DAMPING)
+        drive.CreateMaxForceAttr(FINGER_MAX_FORCE)
+        drive.CreateTargetPositionAttr(sign * 0.04)
 
     def robot_geom(self, path, i):
         r = self.arm
         m = r.model
         g = m.geom(i)
+        gname = g.name or ""
         self.geom_ids[path] = i
         collision = bool(g.contype[0])
         color = "dark" if collision or "wrist" in path else "white"
@@ -415,40 +924,36 @@ class RoomBackend(isaac.IsaacFrankaBackend):
             kind, size = "cylinder", size[[0, 0, 1]]
         if g.type[0] == r.mj.mjtGeom.mjGEOM_SPHERE:
             kind, size = "sphere", [size[0]] * 3
+        is_wheel = gname in WHEEL_BODY_NAMES
+        is_caster = gname.endswith("_caster")
+        friction = 1.6 if i in r.finger_geoms else 1.2 if is_wheel else 0.003 if is_caster else 1.0
         prim = self.shape(
             path,
             g.pos,
             size,
-            color,
+            "dark" if is_wheel else "slate" if is_caster else color,
             kind,
             collision,
             rot,
-            1.6 if i in r.finger_geoms else 1.0,
+            friction,
         )
-        if kind != "box" and i not in r.supports:
+        if is_wheel:
+            # Native implicit cylinder collider gives ripple-free rolling and clean zero-velocity stop.
+            self.X.PhysxCollisionAPI(prim).CreateContactOffsetAttr(0.001)
+        elif is_caster:
+            self._paint_low_friction(prim, "slate", 0.003)
+            self.X.PhysxCollisionAPI(prim).CreateContactOffsetAttr(0.001)
+        elif kind != "box":
             self.G.Imageable(prim).MakeInvisible()
-
-    def finger(self, name, bid):
-        m = self.arm.model
-        parent = m.body(m.body_parentid[bid]).name
-        joint = self.P.PrismaticJoint.Define(self.stage, "/slide_" + name)
-        joint.CreateBody0Rel().SetTargets(["/G1/" + parent])
-        joint.CreateBody1Rel().SetTargets(["/" + name])
-        joint.CreateLocalPos0Attr(tuple(m.body_pos[bid]))
-        joint.CreateAxisAttr("Y")
-        sign = 1 if name.endswith("_a") else -1
-        joint.CreateLowerLimitAttr(min(0.0, sign * 0.04))
-        joint.CreateUpperLimitAttr(max(0.0, sign * 0.04))
-        drive = self.P.DriveAPI.Apply(joint.GetPrim(), "linear")
-        drive.CreateStiffnessAttr(150.0)
-        drive.CreateDampingAttr(7.0)
-        self.drives[name] = drive.CreateTargetPositionAttr(sign * 0.04), sign
 
     def contacts(self, headers, data):
         for h in headers:
             if not h.num_contact_data:
                 continue
-            a, b = (self.geom_ids[str(self.path(i))] for i in (h.collider0, h.collider1))
+            p0, p1 = str(self.path(h.collider0)), str(self.path(h.collider1))
+            if p0 not in self.geom_ids or p1 not in self.geom_ids:
+                continue
+            a, b = self.geom_ids[p0], self.geom_ids[p1]
             for p in data[h.contact_data_offset : h.contact_data_offset + h.num_contact_data]:
                 u, n = p.impulse, p.normal
                 force = abs(u.x * n.x + u.y * n.y + u.z * n.z) / DT
@@ -457,6 +962,41 @@ class RoomBackend(isaac.IsaacFrankaBackend):
     def readback(self):
         r = self.arm
         m, d = r.model, r.data
+
+        # Floating chassis root state from PhysX
+        root_tf = self.robot.get_root_transforms()[0].astype(float)
+        root_vel = self.robot.get_root_velocities()[0].astype(float)
+        self.base_q[:3] = root_tf[:3]
+        self.base_q[3:7] = root_tf[[6, 3, 4, 5]]  # xyzw -> wxyz
+        self.base_v[:] = root_vel
+
+        # Articulation 21-DOF joint states
+        q_dof = self.robot.get_dof_positions()[0].astype(float)
+        qd_dof = self.robot.get_dof_velocities()[0].astype(float)
+        tau_dof = self.robot.get_dof_projected_joint_forces()[0].astype(float)
+
+        d.qpos[self.wheel_q] = q_dof[self.wheel_dof_idx]
+        d.qvel[self.wheel_v] = qd_dof[self.wheel_dof_idx]
+
+        r.lift.qpos[0] = q_dof[self.lift_dof_idx]
+        d.qvel[self.lift_dadr] = qd_dof[self.lift_dof_idx]
+
+        arm_q = q_dof[self.arm_dof_idx]
+        arm_qd = qd_dof[self.arm_dof_idx]
+        arm_tau = tau_dof[self.arm_dof_idx]
+        d.qpos[r.all_arm_qadr] = arm_q
+        d.qvel[r.all_arm_dadr] = arm_qd
+        self.arm_tau[:] = arm_tau
+        self.arm_tracking_err[:] = self.np.abs(arm_q - self.arm_target_q)
+
+        finger_q = self.finger_signs * q_dof[self.finger_dof_idx]
+        finger_qd = self.finger_signs * qd_dof[self.finger_dof_idx]
+        f_qadr = r.arms["left"]["fqadr"] + r.arms["right"]["fqadr"]
+        f_dadr = r.arms["left"]["fdadr"] + r.arms["right"]["fdadr"]
+        d.qpos[f_qadr] = finger_q
+        d.qvel[f_dadr] = finger_qd
+
+        # Free objects and drawer
         for name in r.parts:
             body = m.body(name)
             i, j = m.jnt_qposadr[body.jntadr[0]], body.dofadr[0]
@@ -465,22 +1005,16 @@ class RoomBackend(isaac.IsaacFrankaBackend):
             d.qpos[i + 3 : i + 7] = quat[[3, 0, 1, 2]]
             d.qvel[j : j + 6] = self.bodies[name].get_velocities()[0]
         d.joint(DRAWER).qpos[0] = m.body(DRAWER).pos[0] - self.transform(DRAWER)[0][0]
-        for name, (_, sign) in self.drives.items():
-            bid = m.body(name).id
-            wrist = m.body_parentid[bid]
-            y = d.xmat[wrist].reshape(3, 3)[:, 1]
-            q = sign * (y @ (self.transform(name)[0] - d.xpos[wrist]))
-            i = m.jnt_qposadr[m.body_jntadr[bid]]
-            d.qvel[m.body_dofadr[bid]] = (q - d.qpos[i]) / DT
-            d.qpos[i] = q
-        # Static vs kinematic pairs do not generate a PhysX impulse. Check
-        # intersections too, with all free poses taken from this PhysX step.
+
         r.mj.mj_fwdPosition(m, d)
         r.update_pose()
         r.base_collision = r.static_collision = False
-        pairs = set(map(tuple, d.contact.geom.tolist()))
-        pairs.update((a, b) for a, b, f in r.impulses if f > 0.0)
+        pairs = {(a, b) for a, b, f in r.impulses if f > 0.0}
         self.hit = self.collision(pairs)
+
+    def check_chassis_tilt(self):
+        if float(self.arm.chassis.xmat[8]) < self.tilt_cos_min:
+            raise RuntimeError("chassis tilt exceeds 5 degrees")
 
     def collision(self, pairs):
         r = self.arm
@@ -501,12 +1035,36 @@ class RoomBackend(isaac.IsaacFrankaBackend):
             r.static_collision = b not in r.graspable
             return f"contact with {r.model.geom(b).name}"
 
+    def check_arm_reflexes(self):
+        """Evaluate joint torque saturation and tracking lag reflexes."""
+        over = self.np.abs(self.arm_tau) >= self.arm_tau_max * TORQUE_REFLEX_RATIO
+        self.torque_over_steps = self.np.where(over, self.torque_over_steps + 1, 0)
+        tripped = self.torque_over_steps >= TORQUE_REFLEX_STEPS
+        if tripped.any():
+            idx = int(tripped.argmax())
+            side = "left" if idx < 7 else "right"
+            j = (idx % 7) + 1
+            limit = self.arm_tau_max[idx]
+            return f"torque reflex: {side} joint {j} hit {limit:g} N m limit"
+
+        if self.arm.command in ("move_ee", "move_j"):
+            max_err = float(self.arm_tracking_err.max())
+            if max_err > ARM_LAG_RAD:
+                idx = int(self.arm_tracking_err.argmax())
+                side = "left" if idx < 7 else "right"
+                return f"blocked: {side} joint {(idx % 7) + 1} lags ({max_err:.3f} rad)"
+        return None
+
     def step(self):
         r = self.arm
-        m, d = r.model, r.data
-        r.mj.mj_kinematics(m, d)
-        poses = self.np.column_stack((d.xpos[self.ids], d.xquat[self.ids][:, [1, 2, 3, 0]]))
-        self.links.set_kinematic_targets(poses.astype("float32"), self.indices)
+        d = r.data
+        pos_targets, vel_targets = self._compose_dof_targets()
+        self.robot.set_dof_position_targets(
+            pos_targets.reshape(1, -1).astype("float32"), self.robot_index
+        )
+        self.robot.set_dof_velocity_targets(
+            vel_targets.reshape(1, -1).astype("float32"), self.robot_index
+        )
         r.impulses = []
         self.sim.simulate(DT, self.time)
         self.sim.fetch_results()
@@ -515,6 +1073,7 @@ class RoomBackend(isaac.IsaacFrankaBackend):
         self.readback()
         if self.log:
             self.log.write()
+        self.check_chassis_tilt()
         if r.effects:
             r.effects.sample(r)
 
@@ -525,6 +1084,8 @@ class RoomBackend(isaac.IsaacFrankaBackend):
         r = self.arm
         try:
             r.start(command, mobile.parse(command, args))
+            self.torque_over_steps.fill(0)
+            self._set_wheel_brake(command != "drive")
         except ValueError:
             r.command = None
             raise
@@ -536,41 +1097,31 @@ class RoomBackend(isaac.IsaacFrankaBackend):
         r = self.arm
         d = r.data
         if r.command == "drive":
-            target = r.origin.copy()
-            if r.turn_s:
-                target[2] += r.turn * min(1.0, t / r.turn_s)
-            if r.duration > r.turn_s:
-                u = max(0.0, min(1.0, (t - r.turn_s) / (r.duration - r.turn_s)))
-                target[:2] += r.delta * u
-            vx, vy, wz = ((target - r.pose) / DT).tolist()
-            x, y, yaw = target.tolist()
-            self.base_q[:3] = [x, y, room.RADIUS]
-            self.base_q[3:] = [math.cos(yaw / 2), 0.0, 0.0, math.sin(yaw / 2)]
-            self.base_v[:] = [vx, vy, 0.0, 0.0, 0.0, wz]
-            r.pose[:] = target
-            v_lin = vx * math.cos(yaw) + vy * math.sin(yaw)
-            diff = wz * room.HALF_TRACK
-            wheel_w = [(v_lin - diff) / room.RADIUS, (v_lin + diff) / room.RADIUS]
-            d.qvel[self.wheel_v] = wheel_w
-            d.qpos[self.wheel_q] += self.np.array(wheel_w) * DT
-        elif r.command == "set_torso":
             r._motion(t)
-            q_next = float(d.ctrl[r.lift_ctrl])
-            d.qvel[self.lift_dadr] = (q_next - float(r.lift.qpos[0])) / DT
-            r.lift.qpos[0] = q_next
+        elif r.command == "set_torso":
+            d.ctrl[r.wheels] = [0.0, 0.0]
+            r._motion(t)
         elif r.command == "look_head":
+            d.ctrl[r.wheels] = [0.0, 0.0]
             r._motion(t)
             d.qpos[r.head_q] += r.head_speed * DT
             d.qvel[r.head_v] = r.head_speed
         elif r.command == "grip":
+            d.ctrl[r.wheels] = [0.0, 0.0]
             r._setpoint(t)
-            for name, (attr, sign) in self.drives.items():
-                if name.startswith(r.active_arm):
-                    attr.Set(float(sign * d.ctrl[r.arms[r.active_arm]["gact"]]))
         else:
+            d.ctrl[r.wheels] = [0.0, 0.0]
             r._setpoint(t)
-            d.qvel[r.all_arm_dadr] = (d.ctrl[r.all_arm_act] - d.qpos[r.all_arm_qadr]) / DT
-            d.qpos[r.all_arm_qadr] = d.ctrl[r.all_arm_act]
+            n = len(r.plan) - 1
+            x = min(t / r.duration, 1.0) * n
+            k = min(int(x), n - 1)
+            cmd = r.plan[k] + (x - k) * (r.plan[k + 1] - r.plan[k])
+            if r.active_arm == "left":
+                self.arm_target_q[:7] = cmd
+            elif r.active_arm == "right":
+                self.arm_target_q[7:] = cmd
+            else:
+                self.arm_target_q[:] = cmd
 
     def advance(self):
         r = self.arm
@@ -579,6 +1130,9 @@ class RoomBackend(isaac.IsaacFrankaBackend):
         self.step()
         if self.hit:
             raise isaac.ProtectiveStop("collision reflex: " + self.hit)
+        reflex = self.check_arm_reflexes()
+        if reflex:
+            raise isaac.ProtectiveStop(reflex)
         if not r.command:
             return
         if r.inject:
@@ -587,7 +1141,7 @@ class RoomBackend(isaac.IsaacFrankaBackend):
         goal = dict(status="executing")
         if t >= r.duration:
             command = r.command
-            if not self.hold():
+            if not self.hold(completed=True):
                 raise RuntimeError("hold not confirmed")
             if r.on_hold is not None:
                 r.on_hold()
@@ -596,38 +1150,70 @@ class RoomBackend(isaac.IsaacFrankaBackend):
             r.command = None
             if self.hit:
                 raise isaac.ProtectiveStop("collision reflex: " + self.hit)
+            if command == "drive" and (
+                math.dist(r.pose[:2], r.target) > 0.02
+                or abs(math.remainder(r.pose[2] - r.heading, math.tau)) > 0.02
+            ):
+                raise isaac.ProtectiveStop("drive outside tolerance")
+            if command == "set_torso" and abs(r.target - float(r.lift.qpos[0])) > 0.001:
+                raise isaac.ProtectiveStop("lift outside tolerance")
             goal["status"] = "succeeded"
         return goal
 
-    def hold(self):
+    def hold(self, *, completed=False):
         r = self.arm
         d = r.data
-        q, v = d.qpos[r.all_arm_qadr], d.qvel[r.all_arm_dadr]
-        brake = max(DT, float((abs(v) / r.all_arm_qdd_stop).max()))
-        self.base_v[:] = 0.0
-        d.qvel[self.wheel_v] = 0.0
-        d.qvel[self.lift_dadr] = 0.0
-        d.ctrl[r.lift_ctrl] = float(r.lift.qpos[0])
+        q0 = d.qpos[r.all_arm_qadr].copy()
+        v0 = d.qvel[r.all_arm_dadr].copy()
+        brake = max(DT, float((abs(v0) / r.all_arm_qdd_stop).max()))
+        d.ctrl[r.wheels] = [0.0, 0.0]
+        if self.wheel_braked:
+            self.wheel_hold_q[:] = d.qpos[self.wheel_q]
+        if r.lifting:
+            d.ctrl[r.lift_ctrl] = r.target if completed else float(r.lift.qpos[0])
+        if r.command == "grip" and r.active_arm in ARMS:
+            arm = r.arms[r.active_arm]
+            q_avg = float(d.qpos[arm["fqadr"]].mean())
+            if r.target == 0.0 and r.measure_grip(r.active_arm)["holding"]:
+                d.ctrl[arm["gact"]] = max(0.0, q_avg - FINGER_PINCH_MARGIN)
+            else:
+                d.ctrl[arm["gact"]] = q_avg
         r.head_speed.fill(0.0)
         d.qvel[r.head_v] = 0.0
         r.command = None
+        self.torque_over_steps.fill(0)
         quiet = 0
+        latched = False
         for i in range(240):
+            t = (i + 1) * DT
             before = d.site_xpos.copy()
-            target = isaac.brake_target(q, v, min(brake, (i + 1) * DT), brake)
-            d.qvel[r.all_arm_dadr] = (target - d.qpos[r.all_arm_qadr]) / DT
-            d.qpos[r.all_arm_qadr] = d.ctrl[r.all_arm_act] = target
+            if t <= brake:
+                target = isaac.brake_target(q0, v0, t, brake, r.all_arm_lead)
+                d.ctrl[r.all_arm_act] = target
+                self.arm_target_q[:] = target
+            elif not latched:
+                q_now = d.qpos[r.all_arm_qadr].copy()
+                d.ctrl[r.all_arm_act] = q_now
+                self.arm_target_q[:] = q_now
+                holding = any(r.measure_grip(side)["holding"] for side in ARMS)
+                latched = float(abs(d.qvel[r.all_arm_dadr]).max()) < 0.005 or (
+                    t > brake + HOLD_LATCH_S and holding
+                )
+            if not self.wheel_braked and float(abs(d.qvel[self.wheel_v]).max()) < 0.05:
+                self._set_wheel_brake(True)
             self.step()
+            if self.hit and r.lifting:
+                d.ctrl[r.lift_ctrl] = float(r.lift.qpos[0])
             still = (
-                math.hypot(*self.base_v[:3]) < 0.001
-                and math.hypot(*self.base_v[3:]) < 0.001
-                and abs(d.qvel[r.robot_dadr]).max() < 0.001
+                math.hypot(*self.base_v[:3]) < HOLD_STILL_TOL
+                and math.hypot(*self.base_v[3:]) < HOLD_STILL_TOL
+                and abs(d.qvel[r.robot_dadr]).max() < HOLD_STILL_TOL
                 and all(
-                    math.dist(before[a["site"]], d.site_xpos[a["site"]]) < DT * 0.001
+                    math.dist(before[a["site"]], d.site_xpos[a["site"]]) < DT * HOLD_STILL_TOL
                     for a in r.arms.values()
                 )
             )
-            quiet = quiet + 1 if still else 0
+            quiet = quiet + 1 if latched and still else 0
             if quiet >= 5:
                 r.driving = r.lifting = False
                 for side in ARMS:
@@ -644,6 +1230,11 @@ def main():
     parser.add_argument("--visual-dr", action="store_true")
     parser.add_argument("--physics-log")
     args = perturb.parse_args(parser)
+    if args.warmup:
+        try:
+            room_assets.warmup()
+        except (OSError, ValueError) as exc:
+            print(f"room asset warmup warning: {exc}; continuing with fallback", file=sys.stderr)
     try:
         scene = room.load_scene(
             "room:" + list(room.TASKS)[-1] if args.warmup else args.scene, args.seed
