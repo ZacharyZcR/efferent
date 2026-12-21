@@ -31,13 +31,30 @@ class ProtocolTest(unittest.TestCase):
         self.assertEqual(self.driver.hello["capabilities"], driver.mobile.HELLO["capabilities"])
         self.assertEqual(self.driver.hello["deadman_ms"], 500)
         self.assertEqual(self.driver.cameras, ("head", "left_wrist", "right_wrist"))
-        for first, second in (("start", "conflict"), ("conflict", "start")):
-            goal = self.call("start", **self.probe[first])
-            self.assertEqual(self.call("start", **self.probe[second])["error"], "busy")
+        commands = [
+            ("drive", self.probe["start"]["args"]),
+            ("set_torso", dict(height_m=0.35)),
+            ("look_head", dict(yaw_rad=0.2, pitch_rad=0.0)),
+            ("grip", self.probe["conflict"]["args"]),
+            ("move_ee", dict(arm="left", pos=[0.2, 0.2, 0.9])),
+            ("move_j", dict(arm="left", q=[0] * 7)),
+        ]
+        for first_cmd, first_args in commands:
+            goal = self.call("start", command=first_cmd, args=first_args)
+            self.assertIn("goal_id", goal)
+            for second_cmd, second_args in commands:
+                self.assertEqual(
+                    self.call("start", command=second_cmd, args=second_args)["error"], "busy"
+                )
             self.assertEqual(self.call("cancel", goal_id=goal["goal_id"])["status"], "canceled")
 
     def test_limits(self):
         for command, args in [
+            ("set_torso", dict(height_m=-0.001)),
+            ("set_torso", dict(height_m=driver.room.STROKE + 0.001)),
+            ("set_torso", dict(height_m=math.nan)),
+            ("set_torso", dict(height_m=True)),
+            ("set_torso", dict(height_m=0.2, extra=1)),
             ("drive", dict(forward_m=0.50001, turn_rad=0)),
             ("drive", dict(forward_m=0, turn_rad=-math.pi / 2 - 1e-6)),
             ("look_head", dict(yaw_rad=1.01, pitch_rad=0)),
@@ -111,7 +128,9 @@ class ProtocolTest(unittest.TestCase):
     def test_collision(self):
         backend = object.__new__(driver.RoomBackend)
         backend.arm = r = Mock(
-            robot_geoms={1, 2},
+            robot_geoms={1, 2, 7},
+            supports={7},
+            floor=8,
             bimanual_geoms={2},
             finger_geoms={2},
             palm_geoms=set(),
@@ -119,7 +138,9 @@ class ProtocolTest(unittest.TestCase):
             graspable={3: "can", 4: "bottle"},
             handles={5},
             driving=True,
+            lifting=False,
         )
+        self.assertIsNone(backend.collision([(7, 8)]))
         self.assertIsNone(backend.collision([(2, 3)]))
         self.assertTrue(backend.collision([(2, 4)]))
         self.assertTrue(r.base_collision)
@@ -127,6 +148,11 @@ class ProtocolTest(unittest.TestCase):
         self.assertTrue(backend.collision([(6, 3)]))
         self.assertTrue(r.static_collision)
         r.driving = False
+        r.lifting = True
+        self.assertIsNone(backend.collision([(2, 3)]))
+        self.assertTrue(backend.collision([(2, 4)]))
+        self.assertTrue(backend.collision([(6, 3)]))
+        r.lifting = False
         self.assertIsNone(backend.collision([(2, 5)]))
         self.assertTrue(backend.collision([(1, 6)]))
 
@@ -142,15 +168,41 @@ class SceneTest(unittest.TestCase):
             for side in driver.ARMS:
                 self.assertIsNotNone(tree.find(f".//site[@name='{side}_tcp']"))
 
-    def test_body_frame_after_turn(self):
+    def test_body_frame_after_turn_and_torso_lift(self):
         r = object.__new__(driver.Planner)
         r.pose = Mock()
         r.pose.__getitem__ = Mock(return_value=Mock())
         r.pose[:3].tolist.return_value = driver.room.STATIONS["shelf"]
+        r.lift = SimpleNamespace(qpos=[0.0])
         point = [*driver.room.world("shelf", 0.32, 0.18), 0.8]
         r.check_box("left", point)
         with self.assertRaises(ValueError):
             r.check_box("right", point)
+        # Floor pickup reach when torso is lowered to height_m = 0.0 (lift qpos = -STROKE).
+        r.lift = SimpleNamespace(qpos=[-driver.room.STROKE])
+        floor_point = [*driver.room.world("shelf", 0.32, 0.18), 0.03]
+        r.check_box("left", floor_point)
+
+    def test_set_torso_rate_cap(self):
+        backend = object.__new__(driver.RoomBackend)
+        backend.lift_dadr = 0
+        lift = SimpleNamespace(qpos=[0.0])
+        qvel = [0.0]
+        ctrl = [0.0]
+
+        def motion(t):
+            ctrl[0] = -min(driver.room.STROKE, t * driver.mobile.LIFT_SPEED)
+
+        backend.arm = SimpleNamespace(
+            command="set_torso",
+            lift=lift,
+            lift_ctrl=0,
+            _motion=motion,
+            data=SimpleNamespace(ctrl=ctrl, qvel=qvel),
+        )
+        backend.setpoint(driver.DT)
+        self.assertLessEqual(abs(qvel[0]), 0.05)
+        self.assertAlmostEqual(lift.qpos[0], -driver.mobile.LIFT_SPEED * driver.DT, places=7)
 
     def test_moving_links_follow_the_camera(self):
         backend = object.__new__(driver.RoomBackend)

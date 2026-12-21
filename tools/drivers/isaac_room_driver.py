@@ -117,6 +117,7 @@ class Planner(mobile.MobileRobot):
     impulses = ()
 
     def load_model(self, mj):
+        self.home = self.scene.get("start", room.STATIONS["center"])
         root = cache()
         self.collision_geometry = "menagerie_mesh" if root else "primitive_fallback"
         with tempfile.TemporaryDirectory() as tmp:
@@ -127,6 +128,16 @@ class Planner(mobile.MobileRobot):
             model = mj.MjModel.from_xml_string(xml, {"wood.png": room.g1.franka_scene.wood_png()})
         model.opt.timestep = DT
         return model, dict(left=[0.32, 0.18, 1.025], right=[0.32, -0.18, 1.025])
+
+    def start(self, command, values):
+        super().start(command, values)
+        if command == "drive":
+            forward, turn = values
+            self.origin = self.pose.copy()
+            self.turn = turn
+            self.turn_s = abs(turn) / mobile.TURN_SPEED
+            self.duration = self.turn_s + abs(forward) / mobile.LINEAR_SPEED
+            self.delta = self.axis * forward
 
     def contacts(self):
         return iter(self.impulses)
@@ -188,6 +199,11 @@ class RoomBackend(isaac.IsaacFrankaBackend):
 
         self.collision_geometry = r.collision_geometry
         print(f"collision_geometry={self.collision_geometry}", file=sys.__stderr__)
+        self.base_q = r.data.joint("base").qpos
+        self.base_v = r.twist
+        self.lift_dadr = int(r.model.joint("lift").dofadr[0])
+        self.wheel_q = [int(r.model.joint(n).qposadr[0]) for n in ("left_wheel", "right_wheel")]
+        self.wheel_v = [int(r.model.joint(n).dofadr[0]) for n in ("left_wheel", "right_wheel")]
         self.log = PhysicsLog(r, log, perturb, seed) if log else None
         self.tint, self.wood_roughness = assets.lighting(self, visual_dr, seed, tabletop=False)
         self.apple = None
@@ -409,7 +425,7 @@ class RoomBackend(isaac.IsaacFrankaBackend):
             rot,
             1.6 if i in r.finger_geoms else 1.0,
         )
-        if kind != "box":
+        if kind != "box" and i not in r.supports:
             self.G.Imageable(prim).MakeInvisible()
 
     def finger(self, name, bid):
@@ -460,6 +476,7 @@ class RoomBackend(isaac.IsaacFrankaBackend):
         # Static vs kinematic pairs do not generate a PhysX impulse. Check
         # intersections too, with all free poses taken from this PhysX step.
         r.mj.mj_fwdPosition(m, d)
+        r.update_pose()
         r.base_collision = r.static_collision = False
         pairs = set(map(tuple, d.contact.geom.tolist()))
         pairs.update((a, b) for a, b, f in r.impulses if f > 0.0)
@@ -467,16 +484,17 @@ class RoomBackend(isaac.IsaacFrankaBackend):
 
     def collision(self, pairs):
         r = self.arm
-        payload = (
-            {g for g, name in r.graspable.items() if name in r.carried} if r.driving else set()
-        )
+        moving = r.driving or r.lifting
+        payload = {g for g, name in r.graspable.items() if name in r.carried} if moving else set()
         for a, b in pairs:
             if b in r.robot_geoms or (a not in r.robot_geoms and b in payload):
                 a, b = b, a
-            if b in r.robot_geoms or (a not in r.robot_geoms and a not in payload):
+            if b in r.robot_geoms or (a in r.supports and b == r.floor):
+                continue
+            if a not in r.robot_geoms and a not in payload:
                 continue
             hand = a in r.finger_geoms or a in r.palm_geoms
-            allowed = b in payload if r.driving else b in r.handles or b in r.graspable
+            allowed = b in payload if moving else b in r.handles or b in r.graspable
             if hand and allowed:
                 continue
             r.base_collision = r.driving or a not in r.bimanual_geoms
@@ -517,11 +535,33 @@ class RoomBackend(isaac.IsaacFrankaBackend):
     def setpoint(self, t):
         r = self.arm
         d = r.data
-        if r.command in mobile.LIMITS:
+        if r.command == "drive":
+            target = r.origin.copy()
+            if r.turn_s:
+                target[2] += r.turn * min(1.0, t / r.turn_s)
+            if r.duration > r.turn_s:
+                u = max(0.0, min(1.0, (t - r.turn_s) / (r.duration - r.turn_s)))
+                target[:2] += r.delta * u
+            vx, vy, wz = ((target - r.pose) / DT).tolist()
+            x, y, yaw = target.tolist()
+            self.base_q[:3] = [x, y, room.RADIUS]
+            self.base_q[3:] = [math.cos(yaw / 2), 0.0, 0.0, math.sin(yaw / 2)]
+            self.base_v[:] = [vx, vy, 0.0, 0.0, 0.0, wz]
+            r.pose[:] = target
+            v_lin = vx * math.cos(yaw) + vy * math.sin(yaw)
+            diff = wz * room.HALF_TRACK
+            wheel_w = [(v_lin - diff) / room.RADIUS, (v_lin + diff) / room.RADIUS]
+            d.qvel[self.wheel_v] = wheel_w
+            d.qpos[self.wheel_q] += self.np.array(wheel_w) * DT
+        elif r.command == "set_torso":
             r._motion(t)
-            r.pose += r.velocity * DT
-            d.qpos[r.kin_q] = r.pose
-            d.qvel[r.kin_v] = r.velocity
+            q_next = float(d.ctrl[r.lift_ctrl])
+            d.qvel[self.lift_dadr] = (q_next - float(r.lift.qpos[0])) / DT
+            r.lift.qpos[0] = q_next
+        elif r.command == "look_head":
+            r._motion(t)
+            d.qpos[r.head_q] += r.head_speed * DT
+            d.qvel[r.head_v] = r.head_speed
         elif r.command == "grip":
             r._setpoint(t)
             for name, (attr, sign) in self.drives.items():
@@ -549,7 +589,8 @@ class RoomBackend(isaac.IsaacFrankaBackend):
             command = r.command
             if not self.hold():
                 raise RuntimeError("hold not confirmed")
-            r.on_hold()
+            if r.on_hold is not None:
+                r.on_hold()
             r.command = command
             r.feedback(goal)
             r.command = None
@@ -563,8 +604,12 @@ class RoomBackend(isaac.IsaacFrankaBackend):
         d = r.data
         q, v = d.qpos[r.all_arm_qadr], d.qvel[r.all_arm_dadr]
         brake = max(DT, float((abs(v) / r.all_arm_qdd_stop).max()))
-        r.velocity.fill(0.0)
-        d.qvel[r.kin_v] = 0.0
+        self.base_v[:] = 0.0
+        d.qvel[self.wheel_v] = 0.0
+        d.qvel[self.lift_dadr] = 0.0
+        d.ctrl[r.lift_ctrl] = float(r.lift.qpos[0])
+        r.head_speed.fill(0.0)
+        d.qvel[r.head_v] = 0.0
         r.command = None
         quiet = 0
         for i in range(240):
@@ -573,13 +618,18 @@ class RoomBackend(isaac.IsaacFrankaBackend):
             d.qvel[r.all_arm_dadr] = (target - d.qpos[r.all_arm_qadr]) / DT
             d.qpos[r.all_arm_qadr] = d.ctrl[r.all_arm_act] = target
             self.step()
-            still = abs(d.qvel[r.robot_dadr]).max() < 0.001 and all(
-                math.dist(before[a["site"]], d.site_xpos[a["site"]]) < DT * 0.001
-                for a in r.arms.values()
+            still = (
+                math.hypot(*self.base_v[:3]) < 0.001
+                and math.hypot(*self.base_v[3:]) < 0.001
+                and abs(d.qvel[r.robot_dadr]).max() < 0.001
+                and all(
+                    math.dist(before[a["site"]], d.site_xpos[a["site"]]) < DT * 0.001
+                    for a in r.arms.values()
+                )
             )
             quiet = quiet + 1 if still else 0
             if quiet >= 5:
-                r.driving = False
+                r.driving = r.lifting = False
                 for side in ARMS:
                     r.arms[side]["orient"] = r.tool(side)
                 return True

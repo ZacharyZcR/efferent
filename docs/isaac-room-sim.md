@@ -2,11 +2,14 @@
 
 **Isaac Sim simulation only, never tested on or run on physical hardware.**
 
-The [room driver](../tools/drivers/isaac_room_driver.py) uses a
-**kinematic planar base, no legged locomotion dynamics**. It loads the
-same six seeded [layouts](room-tidy-sim.md) and speaks the same stdio
-JSONL v1 protocol as the mobile G1 driver. The [Room Tidy evaluator](room-tidy-bench.md)
-reads the same private evidence stream.
+The [room driver](../tools/drivers/isaac_room_driver.py) currently uses a
+**kinematic planar base and kinematic torso lift** (logging
+`kinematic_base: true`). It loads the same six seeded [layouts](room-tidy-sim.md)
+with multi-part furniture (`room_scenes.FURNITURE`/`DRAWER`), floor-level
+walkway items (`z = 0`), and `set_torso` lift (`0.0–0.70 m`), and speaks the
+same stdio JSONL v1 protocol as the mobile G1 driver. The
+[Room Tidy evaluator](room-tidy-bench.md) reads the same private evidence
+stream.
 
 ## Setup and launch
 
@@ -31,8 +34,8 @@ Warm up once after changing the GPU, Kit cache or asset settings.
 `--warmup` builds the furnished R6 scene, renders all three RGB and
 depth products and exits before starting the protocol or watchdog. Keep
 `ISAAC_KIT_ROOT` consistent across launches if using a portable Kit cache.
-After warmup, three fresh processes in mesh mode took 11.89 s, 12.15 s
-and 12.54 s from launch to the first complete hello line for `default`
+After warmup, three fresh processes in mesh mode took 12.00 s, 11.57 s
+and 11.09 s from launch to the first complete hello line for `default`
 with nominal physics. The host startup deadline remains 15 s.
 
 For evaluation, pass this command template to `efferent-eval` with the
@@ -64,16 +67,19 @@ the step duration supply the forces in the log.
 The [station and frame conventions](room-tidy-sim.md#frames-and-reach)
 apply. Give `move_ee` world coordinates. Both TCPs and all camera poses
 are in the world frame. The planner checks each arm's safety box in the
-base frame. A `drive` turns first, then translates. Limits per command
-are ±π/2 rad and ±0.5 m, with rates capped at 0.3 rad/s and 0.1 m/s.
+base frame shifted vertically by the torso lift offset (`height_m - 0.70`).
+A `drive` turns first, then translates. Limits per command are ±π/2 rad and
+±0.5 m, with rates capped at 0.3 rad/s and 0.1 m/s. `set_torso` moves the
+vertical carriage across `height_m` in `[0.0, 0.70]` m at up to 0.05 m/s
+(`resumable: true`), and `state` exposes `torso` and `furniture` footprints.
 `look_head` takes absolute mount-relative yaw in [−1, 1] rad and pitch
 in [−0.8, 0.35] rad. Only one goal can run at a time.
 
-Contact with furniture or an unheld item during travel causes a
+Contact with furniture or an unheld item during travel or torso lift causes a
 recoverable stop. The first nonzero drive or arm carry in R5 injects
 one recoverable stop. Recovery requires host approval. After a goal,
-cancel or stop, the driver stops the base and head, decelerates the
-arms and requires five consecutive quiet steps. The limits are
+cancel or stop, the driver stops the base, torso lift and head, decelerates
+the arms and requires five consecutive quiet steps. The limits are
 1e-3 rad/s for rotary joints and 1 mm/s for sliders and TCPs, ten
 times the mobile MuJoCo driver's tolerances. A failed hold or 500 ms
 of host silence latches a fatal stop. The synchronous post-goal hold
@@ -99,16 +105,18 @@ private. Vision sessions must redact object truth and gripper identities.
 
 ## Known limits
 
-- The arm links follow planned joint trajectories. Arm torque tracking,
-  balance, walking and payload-induced base motion are outside this
-  simulation. The mobile MuJoCo driver's torque and tracking reflexes have
-  no counterpart here; arm safety relies on the geometric collision checks
-  and the hold. Kinematic links are not force-limited: hand contacts are
-  logged and judged, and other robot contacts trigger a collision stop. The primitive fallback approximates the standing body
-  and its clearance. The OmniGlass cup has a hollow visual shell and a
-  solid collider. Round items use inscribed 32-sided convex hulls to
-  stabilize opposing finger contacts. Small decorative details have no collision
-  shapes.
+- The wheeled chassis, torso lift and arm links are driven by kinematic
+  targets in PhysX (`kinematic_base: true` in the private log); wheel
+  traction, chassis tilt dynamics, arm torque tracking and payload-induced
+  base motion are outside this compatibility release. The mobile MuJoCo
+  driver's torque and tracking reflexes have no counterpart here; arm safety
+  relies on the geometric collision checks and the hold. Kinematic links are
+  not force-limited: hand contacts are logged and judged, and other robot
+  contacts trigger a collision stop. The primitive fallback approximates the
+  standing body and its clearance. The OmniGlass cup has a hollow visual shell
+  and a solid collider. Round items use inscribed 32-sided convex hulls to
+  stabilize opposing finger contacts. Small decorative details have no
+  collision shapes.
 - Mesh colliders use cooked convex hulls and the source model's primitive
   proxies. At the home pose, rays from 180 mm off the visual mesh origin
   along local link axes compared the first visual triangle hit with the
