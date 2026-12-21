@@ -1,7 +1,7 @@
 //! Efferent: a runtime between AI models and robots where every motion can be
 //! interrupted.
 //!
-//! v0.11 (simulation only; not run on real hardware):
+//! v0.12 (simulation only; not run on real hardware):
 //! - Capability-driven [`driver::Driver`] contract decoupled from robot-specific
 //!   types, with a backend-independent [`conformance`] suite (`efferent
 //!   conformance` CLI plus starter drivers), core-owned `resume`/`hold`/`say`/
@@ -59,9 +59,11 @@
 //!   `workspace`, `impact` and `drawer`, which only place tasks and never
 //!   relax a driver's own safety checks; all nine report RGB-D wrist cameras
 //!   and `camera_info`, and accept seeded `--perturb nominal|mild|harsh`
-//!   profiles whose parameters are uncalibrated assumptions);
+//!   profiles and seeded `--clutter none|light|dense` tabletop clutter whose
+//!   parameters are uncalibrated assumptions);
 //!   on an Isaac Sim 6.2 / PhysX 5 Franka Emika Panda driver for the
-//!   Universal tasks (single arm, Isaac Sim simulation only);
+//!   Universal tasks with checksum-verified Menagerie collision meshes and
+//!   the same seeded clutter (single arm, Isaac Sim simulation only);
 //!   on a ROS 2 bridge checked only
 //!   against its local mock, never against ROS 2; and on an SO-101 mock and
 //!   a LeRobot bridge mock with no serial port code, never run on a physical
