@@ -101,7 +101,10 @@ private. Vision sessions must redact object truth and gripper identities.
 
 - The arm links follow planned joint trajectories. Arm torque tracking,
   balance, walking and payload-induced base motion are outside this
-  simulation. The primitive fallback approximates the standing body
+  simulation. The mobile MuJoCo driver's torque and tracking reflexes have
+  no counterpart here; arm safety relies on the geometric collision checks
+  and the hold. Kinematic links are not force-limited: hand contacts are
+  logged and judged, and other robot contacts trigger a collision stop. The primitive fallback approximates the standing body
   and its clearance. The OmniGlass cup has a hollow visual shell and a
   solid collider. Round items use inscribed 32-sided convex hulls to
   stabilize opposing finger contacts. Small decorative details have no collision
