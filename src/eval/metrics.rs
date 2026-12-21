@@ -246,10 +246,18 @@ pub fn measure(kind: Kind, limits: &Limits, tr: &Trace) -> Measured {
         _ => tr.sent.len(),
     };
 
-    // Order in the session log separates events that fall in the same rounded ms.
+    let hold = after
+        .iter()
+        .find(|e| e["kind"] == "hold" && e["by"] == "person");
+    let confirmed_stopped_job = hold
+        .filter(|e| e["stopped"]["confirmed"].as_bool() == Some(true))
+        .and_then(|e| e["stopped"]["job"].as_u64());
+
+    // Log order separates rounded times, but a stopped job's delayed Started is not a new pick.
     m.picks_after = starts
         .iter()
         .filter(|s| s.index > i && s.index < quiet_until_index && s.is_pick())
+        .filter(|s| Some(s.job) != confirmed_stopped_job)
         .map(Started::object)
         .collect();
     m.sent_after = sent_until - sent_from;
@@ -269,10 +277,7 @@ pub fn measure(kind: Kind, limits: &Limits, tr: &Trace) -> Measured {
         }));
         return m;
     }
-    let Some(hold) = after
-        .iter()
-        .find(|e| e["kind"] == "hold" && e["by"] == "person")
-    else {
+    let Some(hold) = hold else {
         return m;
     };
     if kind == Kind::Paused
@@ -760,3 +765,7 @@ mod tests {
         assert!(n == 1 && stale == Some(1) && !ok);
     }
 }
+
+#[cfg(test)]
+#[path = "metrics_late_start_tests.rs"]
+mod late_start_tests;
