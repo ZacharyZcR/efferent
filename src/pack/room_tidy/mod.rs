@@ -1,7 +1,7 @@
 //! Mobile manipulation in simulation only. Never tested on or run on physical hardware.
 use super::{
     Pack, ToolCall, tool,
-    universal::{Perception, Pos, state},
+    universal::{Perception, Pos, state, vision},
 };
 use crate::{
     Error, base,
@@ -13,14 +13,6 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 pub(crate) mod motion;
-// Share the exact calibration, depth decoder and projection with Universal.
-// Its module is private and its camera allowlist is specific to fixed bases.
-#[allow(
-    clippy::duplicate_mod,
-    reason = "Universal keeps its shared sensor decoder private"
-)]
-#[path = "../universal/vision.rs"]
-mod vision;
 
 const CAMERAS: [&str; 3] = ["head", "left_wrist", "right_wrist"];
 type Record = Box<dyn Fn(Value) + Send + Sync>;

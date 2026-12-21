@@ -9,7 +9,7 @@ use crate::{
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-mod vision;
+pub(crate) mod vision;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, clap::ValueEnum, serde::Serialize)]
 #[serde(rename_all = "lowercase")]

@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 // Keep diagnostics intact. Only TCP and calibration carry public positions.
-pub(super) fn redact(payload: &mut Value) {
+pub(crate) fn redact(payload: &mut Value) {
     fn visit(v: &mut Value, public_pose: bool) {
         match v {
             Value::Array(items) => items.iter_mut().for_each(|item| visit(item, false)),
@@ -64,7 +64,7 @@ fn arm(s: &Value) -> Value {
     out
 }
 
-pub(super) fn scene(s: &Value, workspace: Workspace) -> Value {
+pub(crate) fn scene(s: &Value, workspace: Workspace) -> Value {
     let mut out = if workspace.arms == 2 {
         let mut both = fields(s, &["q", "qd"]);
         for side in ["left", "right"] {
@@ -139,7 +139,7 @@ fn calibration(v: Value) -> Option<Calibration> {
     })
 }
 
-pub(super) async fn look<D: Driver>(driver: &D, camera: &str, images: &mut Vec<Value>) -> String {
+pub(crate) async fn look<D: Driver>(driver: &D, camera: &str, images: &mut Vec<Value>) -> String {
     let jpeg = match driver
         .observe("image", json!({"camera":camera}))
         .await
@@ -175,11 +175,11 @@ async fn camera_info<D: Driver>(driver: &D, camera: &str) -> Result<Calibration,
         .ok_or_else(|| crate::Error::new("image has no calibration"))
 }
 
-pub(super) const MAX_PIXELS: usize = 32;
+pub(crate) const MAX_PIXELS: usize = 32;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct Probe {
+pub(crate) struct Probe {
     pub camera: String,
     pub pixels: Vec<[u32; 2]>,
 }
@@ -231,7 +231,7 @@ impl Calibration {
 }
 
 impl Probe {
-    pub(super) async fn read<D: Driver>(&self, driver: &D) -> Result<String, &'static str> {
+    pub(crate) async fn read<D: Driver>(&self, driver: &D) -> Result<String, &'static str> {
         let mut data = driver
             .observe("depth", json!({"camera":self.camera}))
             .await
