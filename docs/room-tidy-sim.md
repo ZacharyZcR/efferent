@@ -135,6 +135,22 @@ along +x to close. The drawer counts as open at 0.16 m and closed at or below 0.
 - `state` includes the layout, fixtures, simulator pose, lift and head positions, arm feedback
   and object truth. A vision host must strip `objects` and each gripper's
   `holding_id` before presenting state to the model.
+- `hello.capabilities.force_control` is `true` (omitted on the standing G1
+  driver). `move_ee` accepts optional `stop_on_contact_n` in `(0, 30]` N
+  (strictly below the 5 N·m wrist torque reflex) as a guarded move whose
+  peak TCP speed is capped at `GUARDED_EE_SPEED = 0.015 m/s`. External
+  contact force is summed across `(active arm palm/fingers + currently held
+  object/handle)` against external geoms outside the robot and held object,
+  excluding internal finger–object pinch forces. Triggering stops via the
+  unchanged confirmed `hold()`, and every `move_ee` returns
+  `result: {"stopped_on_contact": <bool>, "contact_n": <peak external N>}`
+  (guarded moves do not exempt hand contact with static furniture; existing
+  collision-reflex, torque-reflex and unconfirmed-hold protections remain
+  unchanged). `grip` accepts optional `width_m` in
+  `[0, 0.08]` m and `max_force_n` in `(0, 40]` N, limiting pinch force via
+  position-servo setpoint clamping (`ctrl >= q - max_force_n / GRIP_KP`)
+  without mutating model actuator limits. Out-of-range or non-finite
+  arguments are rejected without clamping.
 
 ## Private evidence
 
@@ -164,4 +180,10 @@ bias on `camera_info` only (rendering stays at true camera poses), and
 The camera mount is prescribed. The floor is flat and the model does not
 simulate walking, suspension travel or a steering fork. Static furniture
 footprints conservatively enclose all parts of each piece. The sliding
-drawer is reported separately in `fixtures`.
+drawer is reported separately in `fixtures`. Under rigid contact modeling,
+the first-step normal force spike on initial contact during a guarded
+`move_ee` (`stop_on_contact_n`) is governed by contact stiffness and the
+fixed simulation step size rather than the requested threshold (for
+example, ~3.37 N on a rigid book top and ~5.92 N on a held glass cup for
+both 1 N and 3 N thresholds at `GUARDED_EE_SPEED = 0.015 m/s`), until
+compliant finger pads are modeled.

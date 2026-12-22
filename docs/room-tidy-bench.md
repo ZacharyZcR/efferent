@@ -120,18 +120,30 @@ existing `move_ee` and `grip` driver commands:
 
 * `move_ee({"arm":"left","pos":[0.99,-0.14,0.77],"yaw":0.0})` moves the
   named arm TCP to a world XYZ target in metres with an optional yaw in
-  radians, returning a single-step `move_ee` plan.
+  radians, returning a single-step `move_ee` plan. When the driver
+  declares `capabilities.force_control: true`, `move_ee` also exposes
+  optional positive `stop_on_contact_n` (N).
 * `delta_ee({"arm":"left","dpos":[0.0,0.0,-0.05],"dyaw":0.0,"frame":"world"|"tcp"})`
   adds a displacement `dpos` to the live `state[arm].tcp.pos` and, when
   `dyaw` is provided, adds a world-Z yaw delta to the yaw extracted from
   `state[arm].tcp.quat_xyzw`, then validates and plans through the same
-  `move_ee` path. `frame` is optional and defaults to `"world"` (adding
-  `dpos` directly in world coordinates). When `frame` is `"tcp"`, `dpos`
-  is rotated from the current TCP orientation (`state[arm].tcp.quat_xyzw`)
-  into the world frame before adding to `tcp.pos`; missing or invalid
-  `tcp.quat_xyzw` is rejected cleanly.
+  `move_ee` path (including optional positive `stop_on_contact_n` when
+  `capabilities.force_control: true`). `frame` is optional and defaults
+  to `"world"` (adding `dpos` directly in world coordinates). When
+  `frame` is `"tcp"`, `dpos` is rotated from the current TCP orientation
+  (`state[arm].tcp.quat_xyzw`) into the world frame before adding to
+  `tcp.pos`; missing or invalid `tcp.quat_xyzw` is rejected cleanly.
 * `grip({"arm":"left","action":"open"|"close"})` emits a single-step
-  `grip` plan.
+  `grip` plan. When `capabilities.force_control: true`, `grip` also
+  exposes optional non-negative `width_m` (m) and positive `max_force_n`
+  (N).
+
+When `capabilities.force_control` is `false` or omitted, those optional
+fields are omitted from the `raw` tool schemas and rejected by `plan()`
+if supplied. The pack checks finiteness and sign (`> 0` for forces,
+`>= 0` for width); driver-specific upper bounds are enforced fail-closed
+by the driver without clamping. `Control::Skill` is unchanged regardless
+of `capabilities.force_control`.
 
 In `--perception vision --control raw`, when a `move_ee` (including
 `delta_ee`, which finishes as a `move_ee` job) or `grip` job finishes

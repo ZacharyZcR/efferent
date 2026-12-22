@@ -8,6 +8,43 @@ use crate::{
 };
 use serde_json::{Value, json};
 
+fn check_stop_on_contact(
+    has_force_control: bool,
+    limit: Option<f64>,
+) -> Result<Option<f64>, Error> {
+    let Some(v) = limit else {
+        return Ok(None);
+    };
+    if !has_force_control {
+        return Err(Error::new("force_control unavailable"));
+    }
+    if !v.is_finite() || v <= 0.0 {
+        return Err(Error::new("stop_on_contact_n must be finite and positive"));
+    }
+    Ok(Some(v))
+}
+
+fn check_grip_force_args(
+    has_force_control: bool,
+    width_m: Option<f64>,
+    max_force_n: Option<f64>,
+) -> Result<(Option<f64>, Option<f64>), Error> {
+    if (width_m.is_some() || max_force_n.is_some()) && !has_force_control {
+        return Err(Error::new("force_control unavailable"));
+    }
+    if let Some(w) = width_m
+        && (!w.is_finite() || w < 0.0)
+    {
+        return Err(Error::new("width_m must be finite and non-negative"));
+    }
+    if let Some(f) = max_force_n
+        && (!f.is_finite() || f <= 0.0)
+    {
+        return Err(Error::new("max_force_n must be finite and positive"));
+    }
+    Ok((width_m, max_force_n))
+}
+
 fn step(phase: &'static str, command: &str, args: Value) -> Step {
     Step {
         phase,
@@ -143,6 +180,7 @@ fn move_ee_step(
     phase: &'static str,
     target: Pos,
     yaw: Option<f64>,
+    stop_on_contact_n: Option<f64>,
 ) -> Result<Step, Error> {
     if !target.into_iter().all(f64::is_finite) || yaw.is_some_and(|a| !a.is_finite()) {
         return Err(Error::new("TCP target must be finite"));
@@ -155,6 +193,9 @@ fn move_ee_step(
         let (sin, cos) = (a * 0.5).sin_cos();
         args["quat_xyzw"] = json!([0., 0., sin, cos]);
     }
+    if let Some(n) = stop_on_contact_n {
+        args["stop_on_contact_n"] = json!(n);
+    }
     Ok(step(phase, "move_ee", args))
 }
 
@@ -164,8 +205,9 @@ fn plan_move_ee(
     pose: Pos,
     target: Pos,
     yaw: Option<f64>,
+    stop_on_contact_n: Option<f64>,
 ) -> Result<Plan, Error> {
-    let s = move_ee_step(workspace, arm, pose, "move", target, yaw)?;
+    let s = move_ee_step(workspace, arm, pose, "move", target, yaw, stop_on_contact_n)?;
     Plan::new("move_ee", vec![s], json!({"arm":arm}))
 }
 
@@ -241,15 +283,23 @@ impl RoomTidy {
                     json!({}),
                 );
             }
-            MoveEe { arm, pos, yaw } => {
-                return plan_move_ee(workspace, arm.as_str(), pose, pos, yaw);
+            MoveEe {
+                arm,
+                pos,
+                yaw,
+                stop_on_contact_n,
+            } => {
+                let stop_n = check_stop_on_contact(self.has_force_control, stop_on_contact_n)?;
+                return plan_move_ee(workspace, arm.as_str(), pose, pos, yaw, stop_n);
             }
             DeltaEe {
                 arm,
                 dpos,
                 dyaw,
                 frame,
+                stop_on_contact_n,
             } => {
+                let stop_n = check_stop_on_contact(self.has_force_control, stop_on_contact_n)?;
                 let arm = arm.as_str();
                 let tcp = &s[arm]["tcp"];
                 let cur = pos(&tcp["pos"])?;
@@ -265,16 +315,26 @@ impl RoomTidy {
                     Some(dy) => Some(base::wrap(tcp_yaw(tcp)? + dy)),
                     None => None,
                 };
-                return plan_move_ee(workspace, arm, pose, target, yaw);
+                return plan_move_ee(workspace, arm, pose, target, yaw, stop_n);
             }
-            Grip { arm, action } => {
+            Grip {
+                arm,
+                action,
+                width_m,
+                max_force_n,
+            } => {
+                let (width_m, max_force_n) =
+                    check_grip_force_args(self.has_force_control, width_m, max_force_n)?;
                 let arm = arm.as_str();
                 let action = action.as_str();
-                return Plan::new(
-                    "grip",
-                    vec![step(action, "grip", json!({"arm":arm,"action":action}))],
-                    json!({"arm":arm}),
-                );
+                let mut args = json!({"arm":arm,"action":action});
+                if let Some(w) = width_m {
+                    args["width_m"] = json!(w);
+                }
+                if let Some(f) = max_force_n {
+                    args["max_force_n"] = json!(f);
+                }
+                return Plan::new("grip", vec![step(action, "grip", args)], json!({"arm":arm}));
             }
             Pick { object_id, arm } => (
                 "pick",
@@ -341,6 +401,7 @@ impl RoomTidy {
                 phase,
                 q,
                 (phase == "traverse").then_some(yaw).flatten(),
+                None,
             )
         };
         let fingers = |action| step(action, "grip", json!({"arm":arm,"action":action}));

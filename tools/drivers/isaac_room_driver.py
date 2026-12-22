@@ -58,6 +58,7 @@ FINGER_DAMPING = 40.0
 FINGER_MAX_FORCE = 40.0
 FINGER_ARMATURE = 1.5
 FINGER_PINCH_MARGIN = 0.013  # 13 mm inward preload -> ~3.25 N controlled pinch per finger
+GRIP_WIDTH_SETTLE_S = 0.8  # extra settling window for explicit grip width_m targets
 HOLD_LATCH_S = 0.08
 HOLD_STILL_TOL = 1e-3  # 1e-3 rad/s and 1 mm/s, never relaxed
 HOLD_CONFIRM_STEPS = 5  # consecutive quiet steps required to confirm hold
@@ -214,6 +215,7 @@ class Planner(mobile.MobileRobot):
 
     impulses = ()
     visual_assets = "primitive_fallback"
+    grip_kp = 2.0 * FINGER_STIFFNESS
 
     def load_model(self, mj):
         self.home = self.scene.get("start", room.STATIONS["center"])
@@ -1121,6 +1123,10 @@ class RoomBackend(isaac.IsaacFrankaBackend):
         self.time += DT
         d.time = self.time
         self.readback()
+        if getattr(r, "_track_contact_arm", None) is not None:
+            r._contact_peak_n = max(
+                r._contact_peak_n, r.hand_contact_force(r._track_contact_arm)
+            )
         if self.log:
             self.log.write()
         self.check_chassis_tilt()
@@ -1189,9 +1195,49 @@ class RoomBackend(isaac.IsaacFrankaBackend):
             r.inject = r.fault_once = False
             raise isaac.ProtectiveStop("injected carry fault")
         goal = dict(status="executing")
+        if r.command == "move_ee" and getattr(r, "stop_on_contact_n", None) is not None:
+            contact_n = r.hand_contact_force(r.active_arm)
+            if contact_n >= r.stop_on_contact_n:
+                command = r.command
+                r._contact_peak_n = contact_n
+                r._track_contact_arm = r.active_arm
+                try:
+                    confirmed = self.hold(completed=False)
+                finally:
+                    r._track_contact_arm = None
+                if not confirmed:
+                    raise RuntimeError("hold not confirmed")
+                if r.on_hold is not None:
+                    r.on_hold()
+                r.command = command
+                r.feedback(goal)
+                r.command = None
+                if self.hit:
+                    raise isaac.ProtectiveStop("collision reflex: " + self.hit)
+                goal["result"] = {
+                    "stopped_on_contact": True,
+                    "contact_n": r._contact_peak_n,
+                }
+                goal["status"] = "succeeded"
+                return goal
         if t >= r.duration:
+            if (
+                r.command == "grip"
+                and getattr(r, "grip_width_m", None) is not None
+                and t < r.duration + GRIP_WIDTH_SETTLE_S
+                and not r._reached()
+                and not (getattr(r, "grip_closing", False) and r.measure_grip(r.active_arm)["holding"])
+            ):
+                return goal
             command = r.command
-            if not self.hold(completed=True):
+            if command == "move_ee":
+                r._contact_peak_n = r.hand_contact_force(r.active_arm)
+                r._track_contact_arm = r.active_arm
+            try:
+                confirmed = self.hold(completed=True)
+            finally:
+                r._track_contact_arm = None
+            if not confirmed:
                 raise RuntimeError("hold not confirmed")
             if r.on_hold is not None:
                 r.on_hold()
@@ -1207,6 +1253,11 @@ class RoomBackend(isaac.IsaacFrankaBackend):
                 raise isaac.ProtectiveStop("drive outside tolerance")
             if command == "set_torso" and abs(r.target - float(r.lift.qpos[0])) > 0.001:
                 raise isaac.ProtectiveStop("lift outside tolerance")
+            if command == "move_ee":
+                goal["result"] = {
+                    "stopped_on_contact": False,
+                    "contact_n": r._contact_peak_n,
+                }
             goal["status"] = "succeeded"
         return goal
 
@@ -1255,8 +1306,12 @@ class RoomBackend(isaac.IsaacFrankaBackend):
         if r.command == "grip" and r.active_arm in ARMS:
             arm = r.arms[r.active_arm]
             q_avg = float(d.qpos[arm["fqadr"]].mean())
-            if r.target == 0.0 and r.measure_grip(r.active_arm)["holding"]:
-                d.ctrl[arm["gact"]] = max(0.0, q_avg - FINGER_PINCH_MARGIN)
+            if getattr(r, "grip_closing", r.target == 0.0) and r.measure_grip(r.active_arm)["holding"]:
+                margin = FINGER_PINCH_MARGIN
+                max_force_n = getattr(r, "grip_max_force_n", None)
+                if max_force_n is not None:
+                    margin = min(margin, max_force_n / r.grip_kp)
+                d.ctrl[arm["gact"]] = max(r.target, q_avg - margin)
             else:
                 d.ctrl[arm["gact"]] = q_avg
         r.head_speed.fill(0.0)

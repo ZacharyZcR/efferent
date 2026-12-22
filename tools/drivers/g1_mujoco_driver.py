@@ -74,6 +74,7 @@ QDD_MAX = [15.0, 15.0, 15.0, 15.0, 20.0, 20.0, 20.0]
 TAU_MAX = [25.0, 25.0, 25.0, 25.0, 25.0, 5.0, 5.0]  # N m
 SPEED = 0.35
 EE_SPEED = 0.20  # peak TCP speed [m/s]
+GUARDED_EE_SPEED = 0.015  # peak TCP speed for guarded move_ee with stop_on_contact_n [m/s]
 EE_ACCEL = 0.80  # peak TCP acceleration [m/s^2]
 EE_TURN = 1.50  # peak tool rotation speed [rad/s]
 FINGER_SPEED = 0.05  # per finger [m/s]
@@ -96,6 +97,9 @@ MAX_MOVE_S = 30.0  # longest planned motion
 NULL_STEP = 0.003  # posture drift per path sample [rad]
 PEAK_VEL = 1.875  # min-jerk peak speed / mean speed
 PEAK_ACC = 5.7735  # min-jerk peak acceleration * T^2 / distance
+STOP_ON_CONTACT_MAX_N = 30.0  # strictly below the 5 N m wrist torque reflex (~47-77 N at TCP)
+GRIP_MAX_WIDTH_M = 2.0 * g1_scene.GRIP_OPEN_M  # full two-finger opening [m]
+GRIP_MAX_FORCE_N = float(g1_scene.GRIP_FORCE_N)  # gripper actuator force cap [N]
 ARMS = ("left", "right")
 
 
@@ -113,18 +117,56 @@ def _finite_number(value):
     return type(value) in (int, float) and math.isfinite(value)
 
 
+def parse_stop_on_contact(args):
+    """Validate optional move_ee stop_on_contact_n in (0, STOP_ON_CONTACT_MAX_N] N."""
+    if "stop_on_contact_n" not in args:
+        return None
+    limit = args["stop_on_contact_n"]
+    if not _finite_number(limit) or not 0.0 < limit <= STOP_ON_CONTACT_MAX_N:
+        raise ValueError(
+            f"stop_on_contact_n must be a finite number in (0, {STOP_ON_CONTACT_MAX_N:g}] N"
+        )
+    return float(limit)
+
+
+def parse_grip(args, *, force_control=False):
+    """Validate grip arguments; force_control unlocks optional width_m and max_force_n."""
+    allowed = {"arm", "action", "width_m", "max_force_n"} if force_control else {"arm", "action"}
+    if args.keys() - allowed or "arm" not in args or "action" not in args:
+        if force_control:
+            raise ValueError(
+                "grip requires arm ('left'|'right'), action ('open'|'close'), "
+                "and optional width_m / max_force_n"
+            )
+        raise ValueError("grip requires arm ('left'|'right') and action ('open'|'close')")
+    arm = args["arm"]
+    if arm not in ARMS or args["action"] not in ("open", "close"):
+        raise ValueError("grip requires arm ('left'|'right') and action ('open'|'close')")
+    close = args["action"] == "close"
+    if not force_control:
+        return arm, close
+    width_m = None
+    if "width_m" in args:
+        w = args["width_m"]
+        if not _finite_number(w) or not 0.0 <= w <= GRIP_MAX_WIDTH_M:
+            raise ValueError(f"width_m must be a finite number in [0, {GRIP_MAX_WIDTH_M:g}] m")
+        width_m = float(w)
+    max_force_n = None
+    if "max_force_n" in args:
+        f = args["max_force_n"]
+        if not _finite_number(f) or not 0.0 < f <= GRIP_MAX_FORCE_N:
+            raise ValueError(f"max_force_n must be a finite number in (0, {GRIP_MAX_FORCE_N:g}] N")
+        max_force_n = float(f)
+    return arm, close, width_m, max_force_n
+
+
 def parse(command, args):
     """Validate and normalize command args. Fails closed on unknown fields or bad ranges."""
     if not isinstance(args, dict):
         raise ValueError("expected args object")
 
     if command == "grip":
-        if set(args) != {"arm", "action"}:
-            raise ValueError("grip requires arm ('left'|'right') and action ('open'|'close')")
-        arm = args["arm"]
-        if arm not in ARMS or args["action"] not in ("open", "close"):
-            raise ValueError("grip requires arm ('left'|'right') and action ('open'|'close')")
-        return arm, args["action"] == "close"
+        return parse_grip(args, force_control=False)
 
     if command == "move_j":
         if set(args) != {"arm", "q"}:
@@ -320,9 +362,17 @@ class G1Robot(base.Simulation):
     """29-DOF Unitree G1 tabletop simulation with bimanual DLS IK and full-arm safety."""
 
     cameras = ("desk", "studio", "overhead", "left_wrist", "right_wrist")
-    # The move_ee strike settings of the current goal.
+    # The move_ee strike and force-control settings of the current goal.
+    force_control = False
+    grip_kp = float(g1_scene.GRIP_KP)
     speed = None
     contact_ok = False
+    stop_on_contact_n = None
+    grip_closing = False
+    grip_width_m = None
+    grip_max_force_n = None
+    _contact_peak_n = 0.0
+    _track_contact_arm = None
 
     def load_model(self, mj):
         return g1_scene.load(mj, self.scene), HOME_TCP
@@ -478,6 +528,12 @@ class G1Robot(base.Simulation):
                 f_map[gid] = idx
                 self.finger_geoms[gid] = (side, idx)
             self.arms[side]["finger_geoms"] = f_map
+            self.arms[side]["hand_geoms"] = frozenset((palm_id, *f_map))
+
+        root_id = int(m.body_rootid[m.body("pelvis").id])
+        self.robot_geoms = {
+            g for g in range(m.ngeom) if int(m.body_rootid[m.geom_bodyid[g]]) == root_id
+        }
 
         for g in range(m.ngeom):
             if not m.geom_contype[g]:
@@ -536,6 +592,30 @@ class G1Robot(base.Simulation):
         for i, c in enumerate(self.data.contact):
             self.mj.mj_contactForce(self.model, self.data, i, self.wrench)
             yield int(c.geom1), int(c.geom2), float(self.wrench[0])
+
+    def held_object_geoms(self, side):
+        """Geoms belonging to the object or handle currently held by `side`, if any."""
+        held_id = self.measure_grip(side)["holding_id"]
+        if held_id is None:
+            return frozenset()
+        return frozenset(
+            g for g, name in (*self.graspable.items(), *self.handles.items()) if name == held_id
+        )
+
+    def hand_contact_force(self, side):
+        """External normal contact force [N] on (`side` hand/fingers + held object) vs outside."""
+        held = self.held_object_geoms(side)
+        end_effector = self.arms[side]["hand_geoms"] | held
+        ignored = self.robot_geoms | held
+        total = 0.0
+        for a, b, force in self.contacts():
+            if force <= 0.0:
+                continue
+            if (a in end_effector and b not in ignored) or (
+                b in end_effector and a not in ignored
+            ):
+                total += force
+        return float(total)
 
     # ------------------------------------------------------------------ kinematics & IK
 
@@ -665,6 +745,9 @@ class G1Robot(base.Simulation):
         speed, accel = EE_SPEED, EE_ACCEL
         if self.speed is not None:
             speed, accel = self.speed, min(EE_ACCEL * self.speed / EE_SPEED, STRIKE_ACCEL)
+        elif self.stop_on_contact_n is not None:
+            speed = GUARDED_EE_SPEED
+            accel = min(EE_ACCEL, EE_ACCEL * GUARDED_EE_SPEED / EE_SPEED)
         duration = max(
             PEAK_VEL * dist / speed,
             math.sqrt(PEAK_ACC * dist / accel),
@@ -764,15 +847,30 @@ class G1Robot(base.Simulation):
     def start(self, command, values):
         d = self.data
         self.command = command
-        # The strike settings of a move_ee target; every other command clears them.
+        # The strike and force-control settings of the current goal; every other command clears them.
         self.speed = getattr(values, "speed", None)
         self.contact_ok = getattr(values, "contact_ok", False)
+        self.stop_on_contact_n = None
+        self.grip_closing = False
+        self.grip_width_m = None
+        self.grip_max_force_n = None
+        self._contact_peak_n = 0.0
+        self._track_contact_arm = None
         if command == "grip":
-            side, close = values
+            if len(values) == 2:
+                side, close = values
+                width_m = max_force_n = None
+            else:
+                side, close, width_m, max_force_n = values
             self.active_arm = side
             gact = self.arms[side]["gact"]
             self.origin = float(d.ctrl[gact])
-            self.target = 0.0 if close else g1_scene.GRIP_OPEN_M
+            self.target = (
+                width_m * 0.5 if width_m is not None else (0.0 if close else g1_scene.GRIP_OPEN_M)
+            )
+            self.grip_closing = (self.target < self.origin) or (self.target == 0.0 and close)
+            self.grip_width_m = width_m
+            self.grip_max_force_n = max_force_n
             self.duration = max(abs(self.target - self.origin) / FINGER_SPEED, self.dt)
         elif command == "move_j":
             arm_spec, q_goal = values
@@ -780,8 +878,13 @@ class G1Robot(base.Simulation):
             self.plan, self.duration = self.plan_j(arm_spec, q_goal)
             self.target = self.plan[-1]
         else:
-            side, pos, quat = values
+            if len(values) == 3:
+                side, pos, quat = values
+                stop_on_contact_n = None
+            else:
+                side, pos, quat, stop_on_contact_n = values
             self.active_arm = side
+            self.stop_on_contact_n = stop_on_contact_n
             self.plan, self.duration, self.goal_rot = self.plan_ee(side, pos, quat)
             self.target = self.np.array(pos)
         self.started = d.time
@@ -790,8 +893,13 @@ class G1Robot(base.Simulation):
         d = self.data
         if self.command == "grip":
             u = min(1.0, t / self.duration)
-            gact = self.arms[self.active_arm]["gact"]
-            d.ctrl[gact] = self.origin + (self.target - self.origin) * u
+            arm = self.arms[self.active_arm]
+            cmd = self.origin + (self.target - self.origin) * u
+            if self.grip_max_force_n is not None:
+                q_now = float(d.qpos[arm["fqadr"]].mean())
+                delta = self.grip_max_force_n / self.grip_kp
+                cmd = min(max(cmd, q_now - delta), q_now + delta)
+            d.ctrl[arm["gact"]] = cmd
             return
         n = len(self.plan) - 1
         x = min(t / self.duration, 1.0) * n
@@ -932,15 +1040,48 @@ class G1Robot(base.Simulation):
                 )
                 return
 
+        if self.command == "move_ee" and self.stop_on_contact_n is not None:
+            contact_n = self.hand_contact_force(self.active_arm)
+            if contact_n >= self.stop_on_contact_n:
+                self._contact_peak_n = contact_n
+                self._track_contact_arm = self.active_arm
+                try:
+                    confirmed = self.hold(goal)
+                finally:
+                    self._track_contact_arm = None
+                if not confirmed:
+                    raise RuntimeError("hold not confirmed")
+                if getattr(self, "on_hold", None) is not None:
+                    self.on_hold()
+                hit = self.collision()
+                if hit:
+                    goal.update(status="aborted", message=f"collision reflex: {hit}", protective=True)
+                else:
+                    goal["result"] = {
+                        "stopped_on_contact": True,
+                        "contact_n": self._contact_peak_n,
+                    }
+                    goal["status"] = "succeeded"
+                return
+
         if elapsed < self.duration:
             return
+        if self.force_control and self.command == "move_ee":
+            self._contact_peak_n = max(
+                self._contact_peak_n, self.hand_contact_force(self.active_arm)
+            )
         if self.still(SETTLED):
             done = self._reached()
             if self.command == "grip":
-                done |= self.target == 0.0 and goal["result"]["holding"]
+                done |= self.grip_closing and goal["result"]["holding"]
             if done:
                 if self.command == "move_ee":
                     self.arms[self.active_arm]["orient"] = self.goal_rot
+                    if self.force_control:
+                        goal["result"] = {
+                            "stopped_on_contact": False,
+                            "contact_n": self._contact_peak_n,
+                        }
                 elif self.command == "move_j":
                     for side in (ARMS if self.active_arm == "both" else (self.active_arm,)):
                         self.arms[side]["orient"] = self.tool(side)

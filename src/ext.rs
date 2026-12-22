@@ -43,6 +43,8 @@ pub struct HelloCapabilities {
     pub impact: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub drawer: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub force_control: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
@@ -94,6 +96,8 @@ struct HelloCaps {
     impact: bool,
     #[serde(default)]
     drawer: bool,
+    #[serde(default)]
+    force_control: bool,
 }
 
 fn parse_hello(v: &Value) -> Result<Hello, Error> {
@@ -135,6 +139,7 @@ fn parse_hello(v: &Value) -> Result<Hello, Error> {
         workspace: parsed_caps.workspace,
         impact: parsed_caps.impact,
         drawer: parsed_caps.drawer,
+        force_control: parsed_caps.force_control,
         base: DriverCapabilities {
             driver: parsed_caps.driver.unwrap_or_else(|| driver.clone()),
             robot: parsed_caps
@@ -619,6 +624,7 @@ mod tests {
         let old = parse_hello(&v).unwrap();
         assert_eq!(old.capabilities.workspace, None);
         assert!(!old.capabilities.impact);
+        assert!(!old.capabilities.force_control);
         assert_eq!(
             serde_json::to_vec(&old.capabilities).unwrap(),
             serde_json::to_vec(&old.capabilities.base).unwrap()
@@ -626,9 +632,11 @@ mod tests {
         let w = json!({"x":[0.1,0.6],"y":[-0.3,0.3],"z":[0.02,0.35],"arms":2,"left_y":[-0.1,0.3],"right_y":[-0.3,0.1]});
         v["capabilities"]["workspace"] = w.clone();
         v["capabilities"]["impact"] = json!(true);
+        v["capabilities"]["force_control"] = json!(true);
         let new = parse_hello(&v).unwrap();
         assert_eq!(new.capabilities.base, old.capabilities.base);
         assert!(new.capabilities.impact);
+        assert!(new.capabilities.force_control);
         assert_eq!(json!(new.capabilities.workspace), w);
         let legacy = new.capabilities.workspace.unwrap();
         for arm in ["left", "right"] {

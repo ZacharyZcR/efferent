@@ -18,11 +18,12 @@ class ProtocolTest(unittest.TestCase):
         caps = mobile.HELLO["capabilities"]
         self.assertNotIn("mobile_base", caps)
         self.assertNotIn("room_stations", caps)
+        self.assertIs(caps["force_control"], True)
         self.assertEqual(
             {c["name"]: (c["resumable"], c["result_key"]) for c in caps["commands"]},
             dict(
                 move_j=(True, None),
-                move_ee=(True, None),
+                move_ee=(True, "move_ee"),
                 grip=(True, "gripper"),
                 drive=(False, "base"),
                 set_torso=(True, "torso"),
@@ -142,6 +143,92 @@ class ProtocolTest(unittest.TestCase):
         for filename in ("g1_mobile_mujoco_driver.py", "isaac_room_driver.py"):
             src = (drivers_dir / filename).read_text(encoding="utf-8")
             self.assertNotIn("glass_cup", src)
+
+    def test_force_control_parse_and_contact_stop(self):
+        self.assertEqual(
+            mobile.parse("move_ee", dict(arm="left", pos=[0.3, 0.1, 0.9], stop_on_contact_n=5.0)),
+            ("left", [0.3, 0.1, 0.9], None, 5.0),
+        )
+        self.assertEqual(
+            mobile.parse(
+                "grip",
+                dict(arm="right", action="close", width_m=0.0, max_force_n=mobile.g1.GRIP_MAX_FORCE_N),
+            ),
+            ("right", True, 0.0, mobile.g1.GRIP_MAX_FORCE_N),
+        )
+        self.assertEqual(
+            mobile.parse("grip", dict(arm="left", action="open", width_m=mobile.g1.GRIP_MAX_WIDTH_M)),
+            ("left", False, mobile.g1.GRIP_MAX_WIDTH_M, None),
+        )
+        for bad in (0.0, -1.0, mobile.g1.STOP_ON_CONTACT_MAX_N + 0.01, math.nan, math.inf, True, None):
+            with self.assertRaises(ValueError):
+                mobile.parse("move_ee", dict(arm="left", pos=[0.3, 0.1, 0.9], stop_on_contact_n=bad))
+        for bad in (-0.001, mobile.g1.GRIP_MAX_WIDTH_M + 0.001, math.nan, math.inf, True, None):
+            with self.assertRaises(ValueError):
+                mobile.parse("grip", dict(arm="left", action="close", width_m=bad))
+        for bad in (0.0, -0.5, mobile.g1.GRIP_MAX_FORCE_N + 0.1, math.nan, math.inf, True, None):
+            with self.assertRaises(ValueError):
+                mobile.parse("grip", dict(arm="left", action="close", max_force_n=bad))
+
+        # hand_contact_force treats (active hand + held object) as one rigid assembly:
+        # internal hand-object pinch force is excluded; held-object vs external force is included.
+        arm = object.__new__(mobile.MobileRobot)
+        arm.arms = {
+            "left": {"hand_geoms": frozenset((10, 11, 12)), "act": [0]},
+            "right": {"hand_geoms": frozenset((20, 21, 22)), "act": [1]},
+        }
+        arm.robot_geoms = {1, 10, 11, 12, 20, 21, 22}
+        arm.graspable = {50: "glass_cup", 51: "book_1"}
+        arm.handles = {}
+        arm.measure_grip = lambda side: {"holding_id": "glass_cup" if side == "left" else None}
+        arm.contacts = lambda: iter(
+            [
+                (10, 1, 9.0),   # hand vs self -> ignored
+                (11, 50, 6.5),  # left hand vs held glass_cup (internal pinch) -> ignored
+                (50, 99, 2.2),  # held glass_cup vs desk (external) -> counted for left
+                (12, 51, 1.3),  # left finger vs other object -> counted for left
+                (21, 50, 7.0),  # right hand vs glass_cup (right not holding) -> counted for right
+                (51, 99, 8.0),  # unheld object vs desk -> ignored
+            ]
+        )
+        self.assertAlmostEqual(arm.hand_contact_force("left"), 3.5)
+        self.assertAlmostEqual(arm.hand_contact_force("right"), 7.0)
+
+        # Contact trigger calls standard hold() (no immediate_latch) and reports peak contact_n.
+        arm.command = "move_ee"
+        arm.active_arm = "left"
+        arm.stop_on_contact_n = 3.0
+        arm.duration = 2.0
+        arm.inject = False
+        arm.all_arm_act = [0]
+        arm.all_arm_qadr = [0]
+        arm.tau_max = [25.0]
+        arm.np = Mock(abs=lambda v: Mock(__gt__=lambda _s, _o: Mock(any=lambda: False), max=lambda: 0.0))
+        arm.data = Mock(
+            actuator_force=Mock(__getitem__=lambda _s, _i: 0.0),
+            ctrl=Mock(__getitem__=lambda _s, _i: 0.0),
+            qpos=Mock(__getitem__=lambda _s, _i: 0.0),
+        )
+        arm.track = lambda _: 0.2
+        arm.advance = lambda: None
+        arm.feedback = lambda g: g.update(pos_err_mm=12.5)
+        arm.collision = lambda: None
+        arm.on_hold = Mock()
+        def _fake_hold(_goal):
+            arm._contact_peak_n = max(arm._contact_peak_n, 4.2)
+            return True
+        arm.hold = Mock(side_effect=_fake_hold)
+        goal = {"status": "executing"}
+        arm.step(goal)
+        arm.hold.assert_called_once_with(goal)
+        arm.on_hold.assert_called_once_with()
+        self.assertEqual(goal["status"], "succeeded")
+        self.assertEqual(goal["result"], {"stopped_on_contact": True, "contact_n": 4.2})
+
+        # Unconfirmed hold raises RuntimeError (fatal path).
+        arm.hold = Mock(return_value=False)
+        with self.assertRaisesRegex(RuntimeError, "hold not confirmed"):
+            arm.step({"status": "executing"})
 
 
 @unittest.skipUnless(os.getenv("G1_MOBILE_LIVE") == "1", "requires MuJoCo and G1 assets")
@@ -745,3 +832,82 @@ class RoomTest(unittest.TestCase):
         self.assertEqual(r_harsh.data.qpos.tobytes(), r_s2r.data.qpos.tobytes())
         self.assertIsNone(r_harsh.effects.odom)
         self.assertIsNone(r_harsh.effects.handeye)
+
+    def test_force_control_contact_stop_and_grip_limits(self):
+        r = self.robot(1, station="desk")
+        # 1. Explicit grip width_m reaches target opening; normal move_ee returns stopped_on_contact=False.
+        res = self.goal("grip", arm="left", action="close", width_m=0.05)
+        self.assertAlmostEqual(res["width_m"], 0.05, delta=0.002)
+        self.goal("grip", arm="left", action="open")
+        book = r.data.body("book_1").xpos.tolist()
+        mv_res = self.goal("move_ee", arm="right", pos=[book[0], book[1], book[2] + 0.14])
+        self.assertEqual(mv_res["stopped_on_contact"], False)
+        self.assertEqual(mv_res["contact_n"], 0.0)
+
+        # 2. Guarded move_ee stop_on_contact_n stops on object contact via standard hold().
+        self.goal("grip", arm="right", action="close")
+        r.start(
+            "move_ee",
+            mobile.parse(
+                "move_ee",
+                dict(arm="right", pos=[book[0], book[1], book[2] - 0.01], stop_on_contact_n=1.0),
+            ),
+        )
+        goal = {"status": "executing"}
+        for _ in range(int((r.duration + 1.0) / r.dt)):
+            r.step(goal)
+            if goal["status"] != "executing":
+                break
+        self.assertEqual(goal["status"], "succeeded", goal)
+        self.assertTrue(goal["result"]["stopped_on_contact"])
+        self.assertGreaterEqual(goal["result"]["contact_n"], 1.0)
+        self.assertTrue(r.still())
+
+        # 3. grip max_force_n limits grasp force via setpoint clamping without mutating model forcerange.
+        self.move("right", [book[0], book[1], book[2] + 0.14])
+        self.goal("grip", arm="right", action="open")
+        self.move("right", [book[0], book[1], book[2]])
+        gact = r.arms["right"]["gact"]
+        default_range = r.model.actuator_forcerange[gact].tolist()
+        r.start("grip", mobile.parse("grip", dict(arm="right", action="close", max_force_n=4.0)))
+        goal = {"status": "executing"}
+        peak_act = 0.0
+        for _ in range(int((r.duration + 1.0) / r.dt)):
+            r.step(goal)
+            peak_act = max(peak_act, abs(float(r.data.actuator_force[gact])))
+            self.assertEqual(r.model.actuator_forcerange[gact].tolist(), default_range)
+            if goal["status"] != "executing":
+                break
+        self.assertEqual(goal["status"], "succeeded", goal)
+        res_lim = goal["result"]
+        self.assertTrue(res_lim["holding"])
+        self.assertLessEqual(peak_act, 4.6)
+        self.assertLess(sum(res_lim["normal_n"]), 6.0)
+        # Subsequent default grip uses full force range (not polluted).
+        self.goal("grip", arm="right", action="open")
+        res_def = self.goal("grip", arm="right", action="close")
+        self.assertTrue(res_def["holding"])
+        self.assertGreater(sum(res_def["normal_n"]), sum(res_lim["normal_n"]) * 3.0)
+
+        # 4. Guarded move_ee does NOT exempt empty hand touching static furniture (desk).
+        self.goal("grip", arm="right", action="open")
+        self.move("right", [book[0], book[1], book[2] + 0.14])
+        self.goal("grip", arm="right", action="close")
+        bare = [0.95, -0.32, 0.82]
+        self.move("right", bare)
+        r.start(
+            "move_ee",
+            mobile.parse(
+                "move_ee",
+                dict(arm="right", pos=[bare[0], bare[1], 0.72], stop_on_contact_n=1.0),
+            ),
+        )
+        goal = {"status": "executing"}
+        for _ in range(int((r.duration + 1.0) / r.dt)):
+            r.step(goal)
+            if goal["status"] != "executing":
+                break
+        self.assertEqual(goal["status"], "aborted", goal)
+        self.assertTrue(goal.get("protective"), goal)
+        self.assertIn("collision reflex", goal.get("message", ""))
+        self.assertTrue(r.static_collision)

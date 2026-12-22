@@ -111,6 +111,12 @@ class ProtocolTest(unittest.TestCase):
             ("look_head", dict(yaw_rad=0, pitch_rad=-0.801)),
             ("look_head", dict(yaw_rad=0, pitch_rad=0.351)),
             ("move_ee", dict(arm="left", pos=[0, math.nan, 1])),
+            ("move_ee", dict(arm="left", pos=[0.3, 0.1, 0.9], stop_on_contact_n=0.0)),
+            ("move_ee", dict(arm="left", pos=[0.3, 0.1, 0.9], stop_on_contact_n=35.0)),
+            ("grip", dict(arm="left", action="close", width_m=-0.01)),
+            ("grip", dict(arm="left", action="close", width_m=0.09)),
+            ("grip", dict(arm="left", action="close", max_force_n=0.0)),
+            ("grip", dict(arm="left", action="close", max_force_n=41.0)),
             ("move_j", dict(arm="both", q=[0] * 7)),
         ]:
             self.assertIn("error", self.call("start", command=command, args=args))
@@ -177,6 +183,67 @@ class ProtocolTest(unittest.TestCase):
             backend.advance()
         arm.on_hold.assert_not_called()
 
+    def test_force_control_contact_stop_and_grip_setpoint_clamp(self):
+        self.assertIs(self.driver.hello["capabilities"]["force_control"], True)
+        # 1. stop_on_contact_n triggers standard hold() and reports peak contact_n during hold.
+        backend = object.__new__(driver.RoomBackend)
+        backend.arm = arm = Mock(
+            command="move_ee",
+            active_arm="left",
+            inject=False,
+            duration=2.0,
+            stop_on_contact_n=2.0,
+            _contact_peak_n=0.0,
+            _track_contact_arm=None,
+        )
+        arm.track.return_value = 0.2
+        arm.hand_contact_force.return_value = 2.6
+        arm.feedback.side_effect = lambda g: g.update(pos_err_mm=8.0)
+        backend.step = Mock()
+        backend.hit = None
+        backend.check_arm_reflexes = Mock(return_value=None)
+        def _fake_hold(completed=False):
+            arm._contact_peak_n = max(arm._contact_peak_n, 3.1)
+            return True
+        backend.hold = Mock(side_effect=_fake_hold)
+        out = backend.advance()
+        backend.hold.assert_called_once_with(completed=False)
+        arm.on_hold.assert_called_once_with()
+        self.assertEqual(out["status"], "succeeded")
+        self.assertEqual(out["result"], {"stopped_on_contact": True, "contact_n": 3.1})
+
+        # Normal move_ee arrival also returns stopped_on_contact=False and contact_n.
+        arm.command = "move_ee"
+        arm.stop_on_contact_n = None
+        arm.track.return_value = 2.0
+        arm.hand_contact_force.return_value = 0.0
+        backend.hold = Mock(return_value=True)
+        out_norm = backend.advance()
+        self.assertEqual(out_norm["status"], "succeeded")
+        self.assertEqual(out_norm["result"], {"stopped_on_contact": False, "contact_n": 0.0})
+
+        # Unconfirmed hold raises RuntimeError.
+        arm.command = "move_ee"
+        arm.stop_on_contact_n = 2.0
+        arm.track.return_value = 0.2
+        arm.hand_contact_force.return_value = 2.6
+        backend.hold = Mock(return_value=False)
+        with self.assertRaisesRegex(RuntimeError, "hold"):
+            backend.advance()
+
+        # 2. Planner setpoint clamping enforces ctrl >= q - max_force_n / (2 * FINGER_STIFFNESS).
+        planner = object.__new__(driver.Planner)
+        planner.command = "grip"
+        planner.active_arm = "left"
+        planner.origin = 0.04
+        planner.target = 0.0
+        planner.duration = 0.8
+        planner.grip_max_force_n = 2.0
+        planner.arms = {"left": {"fqadr": [0, 1], "gact": 0}}
+        planner.data = SimpleNamespace(qpos=_Vec([0.022, 0.022]), ctrl=_Vec([0.04]))
+        planner._setpoint(0.8)
+        self.assertAlmostEqual(planner.data.ctrl[0], 0.022 - 2.0 / (2.0 * driver.FINGER_STIFFNESS))
+
     def test_collision(self):
         backend = object.__new__(driver.RoomBackend)
         backend.arm = r = Mock(
@@ -207,6 +274,10 @@ class ProtocolTest(unittest.TestCase):
         r.lifting = False
         self.assertIsNone(backend.collision([(2, 5)]))
         self.assertTrue(backend.collision([(1, 6)]))
+        # Guarded move_ee must not exempt hand contact with static furniture.
+        r.stop_on_contact_n = 1.0
+        self.assertEqual(backend.collision([(2, 6)]), "contact with obstacle")
+        self.assertTrue(r.static_collision)
 
 
 class ReflexAndSafetyTest(unittest.TestCase):

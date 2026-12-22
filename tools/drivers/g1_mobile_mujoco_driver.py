@@ -28,11 +28,12 @@ HELLO = dict(
         "workspace": WORKSPACE,
         "drawer": True,
         "impact": False,
+        "force_control": True,
         "observations": ["state", "image", "depth", "camera_info"],
         "commands": [
             dict(name=name, resumable=name != "drive", result_key=key)
             for name, key in (
-                ("move_ee", None),
+                ("move_ee", "move_ee"),
                 ("move_j", None),
                 ("grip", "gripper"),
                 ("drive", "base"),
@@ -69,25 +70,28 @@ def parse(command, args):
             if type(args[key]) not in (int, float) or not lo <= args[key] <= hi:
                 raise ValueError(f"invalid {key}")
         return tuple(float(args[k]) for k in bounds)
+    if command == "grip":
+        return g1.parse_grip(args, force_control=True)
     if command != "move_ee":
         return g1.parse(command, args)
     if (
-        args.keys() - {"arm", "pos", "quat_xyzw"}
+        args.keys() - {"arm", "pos", "quat_xyzw", "stop_on_contact_n"}
         or args.get("arm") not in g1.ARMS
         or not g1.base.vector(args.get("pos"), 3)
     ):
-        raise ValueError("expected arm, world pos and optional quat_xyzw")
+        raise ValueError("expected arm, world pos, optional quat_xyzw and stop_on_contact_n")
     quat = None
     if "quat_xyzw" in args:
         q = args["quat_xyzw"]
         if not g1.base.vector(q, 4) or abs(math.hypot(*q) - 1) > 1e-5:
             raise ValueError("expected unit quat_xyzw")
         quat = [q[3], *q[:3]]
-    return args["arm"], args["pos"], quat
+    return args["arm"], args["pos"], quat, g1.parse_stop_on_contact(args)
 
 
 class MobileRobot(g1.G1Robot):
     cameras = ("head", "left_wrist", "right_wrist")
+    force_control = True
     on_hold = None
     brake_hit = None
     home = None
@@ -263,17 +267,23 @@ class MobileRobot(g1.G1Robot):
 
     def start(self, command, values):
         if command == "move_ee":
-            side, pos, quat = values
+            side, pos, quat = values[:3]
+            stop_n = values[3] if len(values) > 3 else None
             odom = self.effects.odom if self.effects else None
             if odom is not None:
                 pos = odom.to_true_pos(pos)
                 if quat is not None:
                     quat = odom.to_true_quat_wxyz(quat)
-                values = (side, pos, quat)
+            values = (side, pos, quat, stop_n)
             self.check_box(side, pos)
         if command not in LIMITS:
             super().start(command, values)
         else:
+            self.stop_on_contact_n = None
+            self.grip_width_m = None
+            self.grip_max_force_n = None
+            self._contact_peak_n = 0.0
+            self._track_contact_arm = None
             self.command = command
             self.started = self.data.time
             self.active_arm = None
@@ -323,14 +333,18 @@ class MobileRobot(g1.G1Robot):
         d = self.data
         # Apply gravity/bias compensation only at the joint servos. The floor
         # carries the full robot weight and the payload is uncompensated.
-        command = d.ctrl[self.servo]
+        command = d.ctrl[self.servo].copy()
         d.ctrl[self.servo] = command + d.qfrc_bias[self.dofs] / self.kp
         head = d.qpos[self.head_q] + self.dt * self.head_speed
         d.qvel[self.head_v] = self.head_speed
         super().integrate(braking)
-        d.ctrl[self.servo] = command
         d.qpos[self.head_q] = head
         d.qvel[self.head_v] = self.head_speed
+        # Evaluate mj_forward with the active gravity-compensated ctrl so contact
+        # and actuator forces reflect the actual step forces, then restore ctrl.
+        d.ctrl[self.servo] = command + d.qfrc_bias[self.dofs] / self.kp
+        self.mj.mj_forward(self.model, d)
+        d.ctrl[self.servo] = command
 
     def still(self, tol=g1.STILL):
         return (
@@ -365,8 +379,11 @@ class MobileRobot(g1.G1Robot):
 
     def advance(self, braking=False):
         self.integrate(braking)
-        self.mj.mj_forward(self.model, self.data)
         self.update_pose()
+        if self._track_contact_arm is not None:
+            self._contact_peak_n = max(
+                self._contact_peak_n, self.hand_contact_force(self._track_contact_arm)
+            )
         self.base_collision = self.static_collision = False
         stopping = braking and (self.driving or self.lifting)
         if self.log or stopping:

@@ -32,6 +32,7 @@ pub struct RoomTidy {
     vision: bool,
     depth: bool,
     has_torso: bool,
+    has_force_control: bool,
     prompt: String,
     pub(crate) finish: Option<Record>,
 }
@@ -87,6 +88,7 @@ impl RoomTidy {
             vision,
             depth: vision && caps.base.supports_observation("depth"),
             has_torso: caps.base.supports_command("set_torso"),
+            has_force_control: caps.force_control,
             finish: None,
             prompt,
         };
@@ -197,6 +199,7 @@ enum Call {
         arm: Arm,
         pos: Pos,
         yaw: Option<f64>,
+        stop_on_contact_n: Option<f64>,
     },
     DeltaEe {
         arm: Arm,
@@ -204,10 +207,13 @@ enum Call {
         dyaw: Option<f64>,
         #[serde(default)]
         frame: DeltaFrame,
+        stop_on_contact_n: Option<f64>,
     },
     Grip {
         arm: Arm,
         action: GripAction,
+        width_m: Option<f64>,
+        max_force_n: Option<f64>,
     },
     Finish {
         status: Status,
@@ -329,31 +335,40 @@ impl Pack for RoomTidy {
                     json!([]),
                 ),
             ]),
-            Control::Raw => tools.extend([
-                tool(
-                    "move_ee",
-                    "Move the arm TCP to world XYZ pos with optional yaw in radians.",
-                    json!({"arm":arm,"pos":xyz,"yaw":{"type":"number"}}),
-                    json!(["arm", "pos"]),
-                ),
-                tool(
-                    "delta_ee",
-                    "Shift the arm TCP by dpos [dx,dy,dz] in frame (world or tcp, default world) with optional world-Z dyaw in radians.",
-                    json!({
-                        "arm": arm,
-                        "dpos": xyz,
-                        "dyaw": {"type": "number"},
-                        "frame": {"type": "string", "enum": ["world", "tcp"]}
-                    }),
-                    json!(["arm", "dpos"]),
-                ),
-                tool(
-                    "grip",
-                    "Open or close the gripper on arm.",
-                    json!({"arm":arm,"action":{"type":"string","enum":["open","close"]}}),
-                    json!(["arm", "action"]),
-                ),
-            ]),
+            Control::Raw => {
+                let mut move_props = json!({"arm":arm,"pos":xyz,"yaw":{"type":"number"}});
+                let mut delta_props = json!({
+                    "arm": arm,
+                    "dpos": xyz,
+                    "dyaw": {"type": "number"},
+                    "frame": {"type": "string", "enum": ["world", "tcp"]}
+                });
+                let mut grip_props =
+                    json!({"arm":arm,"action":{"type":"string","enum":["open","close"]}});
+                let mut move_desc =
+                    "Move the arm TCP to world XYZ pos with optional yaw in radians.".to_string();
+                let mut delta_desc = "Shift the arm TCP by dpos [dx,dy,dz] in frame (world or tcp, default world) with optional world-Z dyaw in radians.".to_string();
+                let mut grip_desc = "Open or close the gripper on arm.".to_string();
+                if self.has_force_control {
+                    let stop_schema = json!({"type": "number"});
+                    move_props["stop_on_contact_n"] = stop_schema.clone();
+                    delta_props["stop_on_contact_n"] = stop_schema;
+                    grip_props["width_m"] = json!({"type": "number", "minimum": 0.0});
+                    grip_props["max_force_n"] = json!({"type": "number"});
+                    let contact_note =
+                        " Optional positive stop_on_contact_n stops on external contact.";
+                    move_desc.push_str(contact_note);
+                    delta_desc.push_str(contact_note);
+                    grip_desc.push_str(
+                        " Optional width_m and positive max_force_n set opening and force.",
+                    );
+                }
+                tools.extend([
+                    tool("move_ee", &move_desc, move_props, json!(["arm", "pos"])),
+                    tool("delta_ee", &delta_desc, delta_props, json!(["arm", "dpos"])),
+                    tool("grip", &grip_desc, grip_props, json!(["arm", "action"])),
+                ]);
+            }
         }
         tools.push(tool(
             "finish",

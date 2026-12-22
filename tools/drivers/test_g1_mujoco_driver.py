@@ -35,6 +35,7 @@ class ParseTest(unittest.TestCase):
         caps = gd.HELLO["capabilities"]
         self.assertIs(caps["simulated"], True)
         self.assertIs(caps["recover"], True)
+        self.assertNotIn("force_control", caps)
         self.assertEqual([c["name"] for c in caps["commands"]], ["move_ee", "move_j", "grip"])
         self.assertEqual(caps["observations"], ["state", "image", "depth"])
         self.assertEqual(caps["probe"]["hold_pos"], "/left/tcp/pos")
@@ -77,6 +78,7 @@ class ParseTest(unittest.TestCase):
             ("move_ee", {"arm": "left", "pos": [0.35, 0.0, 0.12]}),  # beyond x hi
             ("move_ee", {"arm": "right", "pos": [0.16, -0.35, 0.12]}),  # beyond y lo
             ("move_ee", {"arm": "left", "pos": [0.16, 0.0, 0.12], "speed": 1.2}),
+            ("move_ee", {"arm": "left", "pos": [0.16, 0.0, 0.12], "stop_on_contact_n": 5.0}),
             ("move_j", {"q": [0] * 7}),  # missing arm
             ("move_j", {"arm": "left", "q": [0] * 6}),
             ("move_j", {"arm": "both", "q": [0] * 7}),
@@ -84,6 +86,8 @@ class ParseTest(unittest.TestCase):
             ("grip", {"action": "close"}),  # missing arm
             ("grip", {"arm": "both", "action": "close"}),
             ("grip", {"arm": "left", "action": "drop"}),
+            ("grip", {"arm": "left", "action": "close", "width_m": 0.04}),
+            ("grip", {"arm": "left", "action": "close", "max_force_n": 10.0}),
             ("drive", {}),
         ):
             with self.assertRaises(ValueError, msg=f"{command} {args}"):

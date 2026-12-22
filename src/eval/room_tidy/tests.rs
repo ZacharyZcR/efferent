@@ -1564,3 +1564,176 @@ async fn session_follow_up_wrist_images_and_camera_info() {
             .is_some_and(|s| s.contains("job 1 done") && s.contains("wrist camera unavailable"))
     }));
 }
+
+#[tokio::test]
+async fn raw_force_control_schema_gating_passthrough_and_validation() {
+    let tool_props = |pack: &RoomTidy, name: &str| -> Value {
+        pack.tools()
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["function"]["name"] == name)
+            .unwrap()["function"]["parameters"]["properties"]
+            .clone()
+    };
+    let motion = |pack: &RoomTidy, name: &str, args: Value| {
+        let ToolCall::Motion(call) = pack.parse_call(name, args).unwrap() else {
+            panic!()
+        };
+        call
+    };
+
+    let d_off = Fake::new(R1);
+    let mut d_on = Fake::new(R1);
+    d_on.hello.capabilities.force_control = true;
+    assert!(!d_off.hello.capabilities.force_control);
+
+    // Control::Skill is byte-for-byte unchanged regardless of capabilities.force_control.
+    for perception in [Perception::Oracle, Perception::Vision] {
+        let s_off = RoomTidy::with_control(&d_off.hello, perception, Control::Skill).unwrap();
+        let s_on = RoomTidy::with_control(&d_on.hello, perception, Control::Skill).unwrap();
+        assert_eq!(s_off.tools(), s_on.tools());
+        assert_eq!(s_off.system_prompt(), s_on.system_prompt());
+        assert_eq!(s_off.resume_description(), s_on.resume_description());
+    }
+
+    // Control::Raw with force_control=false hides force-control fields and rejects them in plan().
+    let raw_off = RoomTidy::with_control(&d_off.hello, Perception::Vision, Control::Raw).unwrap();
+    assert!(
+        tool_props(&raw_off, "move_ee")
+            .get("stop_on_contact_n")
+            .is_none()
+    );
+    assert!(
+        tool_props(&raw_off, "delta_ee")
+            .get("stop_on_contact_n")
+            .is_none()
+    );
+    assert!(tool_props(&raw_off, "grip").get("width_m").is_none());
+    assert!(tool_props(&raw_off, "grip").get("max_force_n").is_none());
+    for (name, args) in [
+        (
+            "move_ee",
+            json!({"arm":"left","pos":[0.32,0.18,0.9],"stop_on_contact_n":5.0}),
+        ),
+        (
+            "delta_ee",
+            json!({"arm":"left","dpos":[0.,0.,-0.02],"stop_on_contact_n":5.0}),
+        ),
+        (
+            "grip",
+            json!({"arm":"left","action":"close","width_m":0.04}),
+        ),
+        (
+            "grip",
+            json!({"arm":"left","action":"close","max_force_n":10.0}),
+        ),
+    ] {
+        let err = raw_off
+            .plan(&d_off, motion(&raw_off, name, args))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("force_control"), "{name}: {err}");
+    }
+
+    // Control::Raw with force_control=true exposes schema fields (without hardcoded driver upper
+    // bounds), forwards positive/non-negative args, and rejects non-positive/negative values.
+    let raw_on = RoomTidy::with_control(&d_on.hello, Perception::Vision, Control::Raw).unwrap();
+    let mv_stop = tool_props(&raw_on, "move_ee")["stop_on_contact_n"].clone();
+    let dt_stop = tool_props(&raw_on, "delta_ee")["stop_on_contact_n"].clone();
+    let gr_w = tool_props(&raw_on, "grip")["width_m"].clone();
+    let gr_f = tool_props(&raw_on, "grip")["max_force_n"].clone();
+    assert_eq!(mv_stop, json!({"type": "number"}));
+    assert_eq!(dt_stop, json!({"type": "number"}));
+    assert_eq!(gr_w, json!({"type": "number", "minimum": 0.0}));
+    assert_eq!(gr_f, json!({"type": "number"}));
+
+    let p_mv = raw_on
+        .plan(
+            &d_on,
+            motion(
+                &raw_on,
+                "move_ee",
+                json!({"arm":"left","pos":[0.32,0.18,0.9],"stop_on_contact_n":3.5}),
+            ),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        p_mv.steps()[0].command_call(),
+        Some((
+            "move_ee",
+            json!({"arm":"left","pos":[0.32,0.18,0.9],"stop_on_contact_n":3.5})
+        ))
+    );
+
+    let p_dt = raw_on
+        .plan(
+            &d_on,
+            motion(
+                &raw_on,
+                "delta_ee",
+                json!({"arm":"left","dpos":[0.,0.,-0.05],"stop_on_contact_n":35.0}),
+            ),
+        )
+        .await
+        .unwrap();
+    let (cmd, args) = p_dt.steps()[0].command_call().unwrap();
+    assert_eq!(cmd, "move_ee");
+    assert_eq!(args["stop_on_contact_n"], json!(35.0));
+
+    let p_gr = raw_on
+        .plan(
+            &d_on,
+            motion(
+                &raw_on,
+                "grip",
+                json!({"arm":"right","action":"close","width_m":0.04,"max_force_n":8.0}),
+            ),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        p_gr.steps()[0].command_call(),
+        Some((
+            "grip",
+            json!({"arm":"right","action":"close","width_m":0.04,"max_force_n":8.0})
+        ))
+    );
+
+    for (name, args) in [
+        (
+            "move_ee",
+            json!({"arm":"left","pos":[0.32,0.18,0.9],"stop_on_contact_n":0.0}),
+        ),
+        (
+            "move_ee",
+            json!({"arm":"left","pos":[0.32,0.18,0.9],"stop_on_contact_n":-2.0}),
+        ),
+        (
+            "delta_ee",
+            json!({"arm":"left","dpos":[0.,0.,-0.02],"stop_on_contact_n":0.0}),
+        ),
+        (
+            "grip",
+            json!({"arm":"left","action":"close","width_m":-0.001}),
+        ),
+        (
+            "grip",
+            json!({"arm":"left","action":"close","max_force_n":0.0}),
+        ),
+        (
+            "grip",
+            json!({"arm":"left","action":"close","max_force_n":-5.0}),
+        ),
+    ] {
+        assert!(
+            raw_on
+                .plan(&d_on, motion(&raw_on, name, args))
+                .await
+                .is_err(),
+            "expected reject for {name}"
+        );
+    }
+}

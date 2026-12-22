@@ -51,6 +51,7 @@ Immediately after startup, before reading `stdin`, the driver writes one `hello`
 | `capabilities.workspace` | object | no | Cartesian projection bounds in metres and arm count for [Universal](universal-bench.md) and [Room Tidy](room-tidy-bench.md). |
 | `capabilities.impact` | boolean | no | `move_ee` accepts `speed` (m/s) and `contact_ok`. Defaults to `false`. |
 | `capabilities.drawer` | boolean | no | The two-arm simulator supports hinged drawer fixtures. Defaults to `false`. |
+| `capabilities.force_control` | boolean | no | `move_ee` accepts optional `stop_on_contact_n` (N) and `grip` accepts optional `width_m` (m) and `max_force_n` (N). Defaults to `false`. |
 
 A workspace has `arms` equal to 1 or 2 and finite increasing pairs `x`, `y`, `z`. Only two-arm devices may specify `left_x`, `right_x`, `left_y` or `right_y`. Each optional pair must be finite, strictly increasing and contained in the corresponding `x` or `y` interval. Each omitted bound inherits its full axis interval. Both arms share `z`. For example, a simulator can report the following fields inside `capabilities`.
 
@@ -159,6 +160,30 @@ Advertise `recover: true` for the fault scenario.
   `yaw_rad` in [-1.0, 1.0] and `pitch_rad` in [-0.8, 0.35]. Return both
   angles in the goal's `result.head`. The same cancellation, hold and
   deadman requirements cover the base and head.
+* Drivers that declare `capabilities.force_control: true` accept optional
+  force-control parameters on `move_ee` and `grip` and declare
+  `result_key: "move_ee"` on `move_ee`. Out-of-range or non-finite values
+  fail closed without clamping.
+  - `move_ee.stop_on_contact_n` (optional finite number in `(0, 30]` N,
+    strictly below the wrist torque reflex): runs a guarded move with peak
+    TCP speed capped at `GUARDED_EE_SPEED` (`0.015 m/s`), monitoring the
+    total normal contact force between the assembly of (active arm's palm
+    and finger geoms + the object/handle currently held by that arm) and
+    external geoms outside the robot and held object (internal pinch force
+    between fingers and the held object is excluded). When reached, the
+    driver stops advancing and calls the existing confirmed `hold()`.
+    Every `move_ee` on a `force_control` driver returns
+    `result: {"stopped_on_contact": <bool>, "contact_n": <peak external N during stop/hold>}`
+    on `status: "succeeded"`. Guarded moves never exempt hand contact with
+    static furniture; collision reflexes and unconfirmed-hold protections
+    retain their existing fatal/protective semantics.
+  - `grip.width_m` (optional finite number in `[0, 0.08]` m) commands the
+    parallel fingers to that total opening; `grip.max_force_n` (optional
+    finite number in `(0, 40]` N) limits gripper pinch force via servo
+    setpoint clamping (`ctrl >= q - F/k` without mutating model limits),
+    leaving subsequent default `grip` commands unaffected. Results reuse
+    the existing `state.gripper` fields (`width_m`, `normal_n`, `holding`,
+    etc.).
 
 ```jsonl
 {"id":9,"op":"start","command":"look_head","args":{"yaw_rad":0.2,"pitch_rad":-0.4}}

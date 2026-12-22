@@ -121,6 +121,22 @@ with stabilization at 240 Hz:
   feedback requires opposing finger forces on the same body. Objects can slip
   during transit. PhysX contact impulses projected onto the contact normal and
   divided by the step duration supply the forces in the log.
+- **Force control (`capabilities.force_control: true`)**: shares the room
+  driver limits, `GUARDED_EE_SPEED = 0.015 m/s` guarded move speed cap,
+  and fail-closed validation (no clamping). `move_ee` accepts optional
+  `stop_on_contact_n` in `(0, 30]` N using live PhysX normal contact forces
+  between `(active arm palm/fingers + currently held object/handle)` and
+  external colliders outside the robot and held object (excluding internal
+  pinch forces), stopping via the unchanged 5-step frozen-displacement
+  `hold()`. Every `move_ee` returns
+  `result: {"stopped_on_contact": <bool>, "contact_n": <peak external N>}`
+  (guarded moves do not exempt hand contact with static furniture; collision,
+  torque-reflex and unconfirmed-hold protections remain unchanged). `grip`
+  accepts optional `width_m` in `[0, 0.08]` m (real
+  prismatic finger targets) and `max_force_n` in `(0, 40]` N via servo
+  setpoint clamping (`ctrl >= q - (0.5 * max_force_n) / FINGER_STIFFNESS`
+  during motion and hold, without mutating PhysX `maxForce` limits),
+  leaving subsequent default `grip` commands unaffected.
 
 Measured force-limited arm behavior on the full room driver (`r6_full_room_open_tidy`,
 `seed 0`, nominal):
@@ -215,6 +231,12 @@ private. Vision sessions must redact object truth and gripper identities.
   joints, chassis pose and TCPs while keeping a `1e-2` coarse solver-velocity
   guard (`HOLD_SOLVER_VEL_MAX`) against jitter or divergence. The MuJoCo
   drivers are unaffected.
+- Under rigid PhysX contact modeling, the first-step normal impulse on
+  initial rigid-on-rigid contact during a guarded `move_ee`
+  (`stop_on_contact_n`) is governed by contact stiffness and the 240 Hz step
+  size rather than the requested threshold (for example, ~4.64 N on a rigid
+  book top for both 1 N and 3 N thresholds at `GUARDED_EE_SPEED = 0.015 m/s`),
+  until compliant finger pads are modeled.
 - Shader compilation and synchronous camera reads can stall the Kit
   main thread. A slow render during motion can trip the watchdog.
 
