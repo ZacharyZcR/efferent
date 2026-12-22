@@ -607,7 +607,7 @@ impl<D: Driver, M: Model, P: Pack> Session<D, M, P> {
                 Some(event) = events.recv(), if control.as_ref().is_none_or(|c| c.opened()) => {
                     let fault = matches!(event, Event::Fault(_));
                     let active = control.as_ref().is_none_or(|c| !fault && c.can_wake());
-                    self.job_event(event, active);
+                    self.job_event(event, active).await;
                     if let Some(c) = &mut control {
                         if fault && !self.controller_fault(c) { break; }
                         self.snapshot(c, None);
@@ -847,7 +847,7 @@ impl<D: Driver, M: Model, P: Pack> Session<D, M, P> {
         }
     }
 
-    fn job_event(&mut self, event: Event, active: bool) {
+    async fn job_event(&mut self, event: Event, active: bool) {
         if matches!(event, Event::Ended { .. } | Event::Fault(_)) {
             self.steer_due = None;
         }
@@ -857,12 +857,36 @@ impl<D: Driver, M: Model, P: Pack> Session<D, M, P> {
             log.event("stale", json!({"job": job, "outcome": outcome}));
             return;
         }
-        if let Some(note) = job_note(&self.ctx, &mut self.last_progress, self.spoke, event)
-            && active
-        {
-            self.ctx.push(json!({"role": "user", "content": note}));
-            self.wake();
+        let follow_up = match &event {
+            Event::Ended {
+                job,
+                outcome: Outcome::Done { result },
+            } if active && runner.job() == Some(*job) => runner
+                .busy()
+                .and_then(|kind| self.ctx.pack.follow_up(kind, result)),
+            _ => None,
+        };
+        let Some(mut note) = job_note(&self.ctx, &mut self.last_progress, self.spoke, event) else {
+            return;
+        };
+        if !active {
+            return;
         }
+        let mut images = Vec::new();
+        if let Some(call) = follow_up {
+            let out = self
+                .ctx
+                .pack
+                .read(&*self.ctx.robot, call, &mut images)
+                .await;
+            note.push('\n');
+            note.push_str(&out);
+        }
+        self.ctx.push(json!({"role": "user", "content": note}));
+        if !images.is_empty() {
+            self.ctx.push(json!({"role": "user", "content": images}));
+        }
+        self.wake();
     }
 
     /// Stop the motion, unless quit comes first: then `None`, and the caller
@@ -1497,7 +1521,7 @@ mod tests {
         let (out, _) = run_call(&rig.ctx, epoch, ToolCall::Hold, &mut vec![]).await;
         assert_eq!(out, "nothing was moving");
         assert!(!session.turn.as_ref().unwrap().is_finished());
-        session.job_event(event, true);
+        session.job_event(event, true).await;
         assert_eq!(session.steer_due, None);
         assert!(rig.runner.busy().is_none());
         assert_eq!(turn_done(&mut session.turn).await, "done");
@@ -1525,7 +1549,7 @@ mod tests {
         session.person(Utterance::new("Nice.")).await;
         *rig.ctx.robot.fault.lock().unwrap() = Some(FaultKind::Fatal);
         rig.ctx.robot.goal_errors.store(1, Ordering::SeqCst);
-        session.job_event(ended(&mut rig.events).await, true);
+        session.job_event(ended(&mut rig.events).await, true).await;
         assert_eq!(session.steer_due, None);
         session.person(Utterance::new("Try again.")).await;
         assert!(rig.runner.confirm().await.is_err());

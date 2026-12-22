@@ -121,13 +121,29 @@ existing `move_ee` and `grip` driver commands:
 * `move_ee({"arm":"left","pos":[0.99,-0.14,0.77],"yaw":0.0})` moves the
   named arm TCP to a world XYZ target in metres with an optional yaw in
   radians, returning a single-step `move_ee` plan.
-* `delta_ee({"arm":"left","dpos":[0.0,0.0,-0.05],"dyaw":0.0})` adds a
-  world XYZ displacement `dpos` to the live `state[arm].tcp.pos` (and,
-  when `dyaw` is provided, adds it to the yaw extracted from
-  `state[arm].tcp.quat_xyzw`), then validates and plans through the same
-  `move_ee` path.
+* `delta_ee({"arm":"left","dpos":[0.0,0.0,-0.05],"dyaw":0.0,"frame":"world"|"tcp"})`
+  adds a displacement `dpos` to the live `state[arm].tcp.pos` and, when
+  `dyaw` is provided, adds a world-Z yaw delta to the yaw extracted from
+  `state[arm].tcp.quat_xyzw`, then validates and plans through the same
+  `move_ee` path. `frame` is optional and defaults to `"world"` (adding
+  `dpos` directly in world coordinates). When `frame` is `"tcp"`, `dpos`
+  is rotated from the current TCP orientation (`state[arm].tcp.quat_xyzw`)
+  into the world frame before adding to `tcp.pos`; missing or invalid
+  `tcp.quat_xyzw` is rejected cleanly.
 * `grip({"arm":"left","action":"open"|"close"})` emits a single-step
   `grip` plan.
+
+In `--perception vision --control raw`, when a `move_ee` (including
+`delta_ee`, which finishes as a `move_ee` job) or `grip` job finishes
+cleanly (`Outcome::Done`) in the standard `Session` loop, the runtime
+automatically reads the active arm's wrist camera (`left_wrist` or
+`right_wrist`) through the same `look` observation and redaction path,
+appending its `camera_info` text (or read error text if capture fails)
+and the JPEG image before waking the model for the next turn. Non-arm
+motions (`step_base`, `set_torso`, `look_head`),
+aborted/failed/cancelled jobs, `skill` mode and `oracle` mode do not
+trigger automatic wrist reads. The `realtime` session loop does not yet
+wire this automatic wrist-image follow-up.
 
 Each target is checked against `workspace` in body coordinates using the
 live base pose and `set_torso` lift height before planning, and each

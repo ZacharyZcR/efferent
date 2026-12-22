@@ -134,6 +134,14 @@ impl GripAction {
     }
 }
 
+#[derive(Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub(super) enum DeltaFrame {
+    #[default]
+    World,
+    Tcp,
+}
+
 #[derive(Deserialize)]
 #[serde(
     tag = "name",
@@ -194,6 +202,8 @@ enum Call {
         arm: Arm,
         dpos: Pos,
         dyaw: Option<f64>,
+        #[serde(default)]
+        frame: DeltaFrame,
     },
     Grip {
         arm: Arm,
@@ -232,6 +242,17 @@ impl Pack for RoomTidy {
                 }
             }
         }
+    }
+    fn follow_up(&self, kind: &str, result: &Value) -> Option<Self::Call> {
+        if !self.vision || self.control != Control::Raw || !matches!(kind, "move_ee" | "grip") {
+            return None;
+        }
+        let arm = result["plan"]["arm"].as_str()?;
+        matches!(arm, "left" | "right").then(|| {
+            Request(Call::Look {
+                camera: format!("{arm}_wrist"),
+            })
+        })
     }
     fn system_prompt(&self) -> &str {
         &self.prompt
@@ -317,8 +338,13 @@ impl Pack for RoomTidy {
                 ),
                 tool(
                     "delta_ee",
-                    "Shift the arm TCP by world dpos [dx,dy,dz] with optional dyaw in radians.",
-                    json!({"arm":arm,"dpos":xyz,"dyaw":{"type":"number"}}),
+                    "Shift the arm TCP by dpos [dx,dy,dz] in frame (world or tcp, default world) with optional world-Z dyaw in radians.",
+                    json!({
+                        "arm": arm,
+                        "dpos": xyz,
+                        "dyaw": {"type": "number"},
+                        "frame": {"type": "string", "enum": ["world", "tcp"]}
+                    }),
                     json!(["arm", "dpos"]),
                 ),
                 tool(

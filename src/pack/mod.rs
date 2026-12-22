@@ -49,6 +49,10 @@ pub trait Pack: Send + Sync + 'static {
     }
     /// Remove private fields from structured feedback after logging and before formatting.
     fn redact_for_model(&self, _payload: &mut Value) {}
+    /// Optional read-only follow-up call after a job finishes cleanly.
+    fn follow_up(&self, _kind: &str, _result: &Value) -> Option<Self::Call> {
+        None
+    }
     fn system_prompt(&self) -> &str;
     /// Schemas of the pack's own reads and motions; [`tools`] appends the core control tools.
     fn tools(&self) -> Value;

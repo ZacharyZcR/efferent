@@ -1,4 +1,4 @@
-use super::{Arm, Call, RoomTidy, nav};
+use super::{Arm, Call, DeltaFrame, RoomTidy, nav};
 use crate::{
     Error,
     base::{self, Odom},
@@ -169,13 +169,33 @@ fn plan_move_ee(
     Plan::new("move_ee", vec![s], json!({"arm":arm}))
 }
 
-fn tcp_yaw(tcp: &Value) -> Result<f64, Error> {
-    let [qx, qy, qz, qw]: [f64; 4] = serde_json::from_value(tcp["quat_xyzw"].clone())
-        .map_err(|_| Error::new("delta_ee with dyaw requires tcp.quat_xyzw"))?;
+fn tcp_quat(tcp: &Value, missing: &str) -> Result<[f64; 4], Error> {
+    let [qx, qy, qz, qw]: [f64; 4] =
+        serde_json::from_value(tcp["quat_xyzw"].clone()).map_err(|_| Error::new(missing))?;
     let norm2 = qx * qx + qy * qy + qz * qz + qw * qw;
     if !norm2.is_finite() || norm2 < 1e-12 {
         return Err(Error::new("invalid tcp.quat_xyzw"));
     }
+    let inv = norm2.sqrt().recip();
+    Ok([qx * inv, qy * inv, qz * inv, qw * inv])
+}
+
+fn rotate_quat([x, y, z, w]: [f64; 4], [vx, vy, vz]: Pos) -> Pos {
+    [
+        (1.0 - 2.0 * (y * y + z * z)) * vx
+            + 2.0 * (x * y - w * z) * vy
+            + 2.0 * (x * z + w * y) * vz,
+        2.0 * (x * y + w * z) * vx
+            + (1.0 - 2.0 * (x * x + z * z)) * vy
+            + 2.0 * (y * z - w * x) * vz,
+        2.0 * (x * z - w * y) * vx
+            + 2.0 * (y * z + w * x) * vy
+            + (1.0 - 2.0 * (x * x + y * y)) * vz,
+    ]
+}
+
+fn tcp_yaw(tcp: &Value) -> Result<f64, Error> {
+    let [qx, qy, qz, qw] = tcp_quat(tcp, "delta_ee with dyaw requires tcp.quat_xyzw")?;
     Ok(f64::atan2(
         2.0 * (qw * qz + qx * qy),
         qw * qw + qx * qx - qy * qy - qz * qz,
@@ -224,11 +244,23 @@ impl RoomTidy {
             MoveEe { arm, pos, yaw } => {
                 return plan_move_ee(workspace, arm.as_str(), pose, pos, yaw);
             }
-            DeltaEe { arm, dpos, dyaw } => {
+            DeltaEe {
+                arm,
+                dpos,
+                dyaw,
+                frame,
+            } => {
                 let arm = arm.as_str();
                 let tcp = &s[arm]["tcp"];
                 let cur = pos(&tcp["pos"])?;
-                let target = std::array::from_fn(|i| cur[i] + dpos[i]);
+                let world_dpos = match frame {
+                    DeltaFrame::World => dpos,
+                    DeltaFrame::Tcp => {
+                        let q = tcp_quat(tcp, "delta_ee with frame tcp requires tcp.quat_xyzw")?;
+                        rotate_quat(q, dpos)
+                    }
+                };
+                let target = std::array::from_fn(|i| cur[i] + world_dpos[i]);
                 let yaw = match dyaw {
                     Some(dy) => Some(base::wrap(tcp_yaw(tcp)? + dy)),
                     None => None,

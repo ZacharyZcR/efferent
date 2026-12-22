@@ -189,6 +189,8 @@ struct Fake {
     world: Mutex<World>,
     heartbeat: Notify,
     reported: Notify,
+    fail_image: bool,
+    abort_move_ee: bool,
 }
 impl Fake {
     fn new(task: Task) -> Self {
@@ -206,6 +208,8 @@ impl Fake {
             world: Mutex::new(world),
             heartbeat: Notify::new(),
             reported: Notify::new(),
+            fail_image: false,
+            abort_move_ee: false,
         }
     }
 }
@@ -213,7 +217,22 @@ impl Driver for Fake {
     fn capabilities(&self) -> &Capabilities {
         &self.hello.capabilities.base
     }
-    async fn observe(&self, what: &str, _: Value) -> Result<Observation, Error> {
+    async fn observe(&self, what: &str, args: Value) -> Result<Observation, Error> {
+        if what == "image" {
+            return if self.fail_image {
+                Err(Error::new("wrist camera unavailable"))
+            } else {
+                Ok(Observation::Bytes(vec![0xff, 0xd8, 0xff, 0xd9]))
+            };
+        }
+        if what == "camera_info" {
+            return Ok(Observation::Json(json!({
+                "camera": args["camera"], "width": 640, "height": 480,
+                "intrinsics": {"fx": 500., "fy": 500., "cx": 320., "cy": 240.},
+                "extrinsics": {"pos": [0.32, 0.18, 1.], "rot_world_from_cam": [[1., 0., 0.], [0., 1., 0.], [0., 0., 1.]]},
+                "object_pos": [0.987654, -0.345678, 0.765432]
+            })));
+        }
         assert_eq!(what, "state");
         let w = self.world.lock().unwrap();
         if w.fault == Some(FaultKind::Fatal) {
@@ -224,9 +243,16 @@ impl Driver for Fake {
     async fn start(&self, cmd: &str, args: Value) -> Result<String, Error> {
         let mut w = self.world.lock().unwrap();
         assert!(w.fault.is_none());
-        if cmd == "drive" && std::mem::take(&mut w.inject) {
+        if (cmd == "drive" && std::mem::take(&mut w.inject))
+            || (cmd == "move_ee" && self.abort_move_ee)
+        {
             w.fault = Some(FaultKind::Recoverable);
             return Err(Error::with_fault(FaultKind::Recoverable, "protective stop"));
+        }
+        if cmd == "set_torso" {
+            w.state["torso"]["height_m"] = args["height_m"].clone();
+            w.sample();
+            return Ok(w.frames.len().to_string());
         }
         w.apply(cmd, &args);
         Ok(w.frames.len().to_string())
@@ -1371,4 +1397,170 @@ async fn eval_suite_with_control_rejects_scripted_raw() {
     .await
     .unwrap_err();
     assert!(err.contains("--control raw"), "{err}");
+}
+
+#[tokio::test]
+async fn delta_ee_frame_world_and_tcp() {
+    let d = Fake::new(R1);
+    let pack = RoomTidy::with_control(&d.hello, Perception::Vision, Control::Raw).unwrap();
+    let call = |a| match pack.parse_call("delta_ee", a).unwrap() {
+        ToolCall::Motion(c) => c,
+        _ => panic!(),
+    };
+    let bad = json!({"arm":"left","dpos":[0.01,0.,0.],"frame":"base"});
+    assert!(pack.parse_call("delta_ee", bad).is_err());
+
+    // Unnormalized 120 deg rotation about (1,1,1): TCP [dx,dy,dz] -> world [dz,dx,dy], yaw=pi/2.
+    let tcp_pos = [0.32, 0.18, 0.90];
+    d.world.lock().unwrap().state["left"]["tcp"] =
+        json!({"pos": tcp_pos, "quat_xyzw": [1., 1., 1., 1.]});
+    let dpos = [0.05, -0.04, -0.06];
+    let a = json!({"arm":"left","dpos":dpos});
+    let b = json!({"arm":"left","dpos":dpos,"frame":"world"});
+    let p0 = pack.plan(&d, call(a)).await.unwrap();
+    let p1 = pack.plan(&d, call(b)).await.unwrap();
+    assert_eq!(p0.steps()[0].command_call(), p1.steps()[0].command_call());
+
+    let c = json!({"arm":"left","dpos":dpos,"dyaw":-0.25,"frame":"tcp"});
+    let p2 = pack.plan(&d, call(c)).await.unwrap();
+    let (cmd, args) = p2.steps()[0].command_call().unwrap();
+    assert_eq!(cmd, "move_ee");
+    let got = pos(&args["pos"]).unwrap();
+    let exp = [
+        tcp_pos[0] + dpos[2],
+        tcp_pos[1] + dpos[0],
+        tcp_pos[2] + dpos[1],
+    ];
+    assert!((0..3).all(|i| (got[i] - exp[i]).abs() < 1e-12));
+    let q: [f64; 4] = serde_json::from_value(args["quat_xyzw"].clone()).unwrap();
+    let y = std::f64::consts::FRAC_PI_2 - 0.25;
+    assert!((q[2] - (y * 0.5).sin()).abs() < 1e-12 && (q[3] - (y * 0.5).cos()).abs() < 1e-12);
+
+    for bad in [Some(json!([0., 0., 0., 0.])), Some(json!("bad")), None] {
+        {
+            let mut w = d.world.lock().unwrap();
+            let obj = w.state["left"]["tcp"].as_object_mut().unwrap();
+            match bad {
+                Some(v) => _ = obj.insert("quat_xyzw".into(), v),
+                None => _ = obj.remove("quat_xyzw"),
+            }
+        }
+        let req = call(json!({"arm":"left","dpos":[0.01,0.,0.],"frame":"tcp"}));
+        assert!(pack.plan(&d, req).await.is_err());
+    }
+}
+
+struct Steps(Mutex<std::collections::VecDeque<Value>>);
+impl Model for Steps {
+    fn name(&self) -> &str {
+        "steps"
+    }
+    async fn complete(&self, _: &[Value], _: &Value) -> Result<Value, Error> {
+        let next = self.0.lock().unwrap().pop_front();
+        Ok(next.unwrap_or_else(|| ScriptedModel::text("done")))
+    }
+}
+
+async fn run_wrist(
+    p: Perception,
+    c: Control,
+    fail: bool,
+    abort: bool,
+    seq: Vec<Value>,
+) -> Vec<Value> {
+    use crate::{
+        approval::Approver,
+        runner::Runner,
+        session::{Ctx, Heard, Session},
+    };
+    let mut f = Fake::new(R1);
+    (f.fail_image, f.abort_move_ee) = (fail, abort);
+    let spec = serde_json::from_value(json!({"name":"set_torso","resumable":true})).unwrap();
+    f.hello.capabilities.base.commands.push(spec);
+    {
+        let mut w = f.world.lock().unwrap();
+        w.state["torso"] = json!({"height_m": 0.8, "min_m": 0.1, "max_m": 0.8});
+        w.state["right"]["tcp"]["quat_xyzw"] = json!([0., 0., 0., 1.]);
+        w.state["objects"][0]["pos"] = json!([0.987654, -0.345678, 0.765432]);
+        w.state["left"]["gripper"]["holding_id"] = json!("book_1");
+    }
+    let d = Arc::new(f);
+    let pack = RoomTidy::with_control(&d.hello, p, c).unwrap();
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+    let runner = Arc::new(Runner::new(d.clone(), tx));
+    let log = Log::create(std::path::Path::new("/dev/null")).unwrap();
+    let ctx = Arc::new(Ctx::with_pack(d, runner, pack, Approver::Off, log));
+    let (stx, srx) = tokio::sync::mpsc::channel(2);
+    stx.send(Heard::typed("tidy")).await.unwrap();
+    drop(stx);
+    let m = Arc::new(Steps(Mutex::new(seq.into())));
+    let run = Session::new(ctx.clone(), m).run(srx, rx);
+    tokio::time::timeout(Duration::from_secs(5), run)
+        .await
+        .unwrap();
+    ctx.messages.lock().unwrap().clone()
+}
+
+#[tokio::test]
+async fn session_follow_up_wrist_images_and_camera_info() {
+    let sm = ScriptedModel::default();
+    let b64 = crate::session::base64(&[0xff, 0xd8, 0xff, 0xd9]);
+    let url = format!("data:image/jpeg;base64,{b64}");
+    let mv = || sm.tool_call("move_ee", json!({"arm":"left","pos":[0.34,0.18,0.98]}));
+
+    // 1. vision+raw: move_ee, delta_ee, grip attach wrist JPEG + camera_info; step_base/set_torso do not.
+    let d_arg = json!({"arm":"right","dpos":[0.02,0.,0.],"frame":"tcp"});
+    let seq = vec![
+        mv(),
+        sm.tool_call("delta_ee", d_arg),
+        sm.tool_call("grip", json!({"arm":"left","action":"close"})),
+        sm.tool_call("step_base", json!({"forward_m":0.05,"turn_rad":0.})),
+        sm.tool_call("set_torso", json!({"height_m":0.6})),
+    ];
+    let msgs = run_wrist(Perception::Vision, Control::Raw, false, false, seq).await;
+    let img_n = msgs
+        .iter()
+        .filter(|m| m["content"][0]["image_url"]["url"] == url)
+        .count();
+    assert_eq!(img_n, 3);
+    let notes: Vec<&str> = msgs
+        .iter()
+        .filter_map(|m| m["content"].as_str())
+        .filter(|s| s.starts_with("[runtime"))
+        .collect();
+    assert_eq!(notes.len(), 5);
+    for (i, cam) in ["left_wrist", "right_wrist", "left_wrist"]
+        .iter()
+        .enumerate()
+    {
+        assert!(
+            notes[i].contains(&format!("\"camera\":\"{cam}\""))
+                && notes[i].contains("\"intrinsics\"")
+        );
+    }
+    assert!(!notes[3].contains("intrinsics") && !notes[4].contains("intrinsics"));
+    let dump = serde_json::to_string(&msgs).unwrap();
+    for s in ["0.987654", "-0.345678", "0.765432", "book_1"] {
+        assert!(!dump.contains(s));
+    }
+
+    // 2. abort, skill mode, and oracle mode never attach images.
+    let pick = sm.tool_call("pick_at", json!({"arm":"left","pos":[0.32,0.18,0.74]}));
+    for (p, c, ab, call) in [
+        (Perception::Vision, Control::Raw, true, mv()),
+        (Perception::Vision, Control::Skill, false, pick),
+        (Perception::Oracle, Control::Raw, false, mv()),
+    ] {
+        let msgs = run_wrist(p, c, false, ab, vec![call]).await;
+        assert!(msgs.iter().all(|m| !m["content"].is_array()));
+    }
+
+    // 3. Image read failure still delivers job note and error text.
+    let msgs = run_wrist(Perception::Vision, Control::Raw, true, false, vec![mv()]).await;
+    assert!(msgs.iter().all(|m| !m["content"].is_array()));
+    assert!(msgs.iter().any(|m| {
+        m["content"]
+            .as_str()
+            .is_some_and(|s| s.contains("job 1 done") && s.contains("wrist camera unavailable"))
+    }));
 }

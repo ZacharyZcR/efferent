@@ -490,11 +490,11 @@ impl<D: Driver, M: Model, P: Pack> Session<D, M, P> {
             let Some(event) = events.recv().await else {
                 break;
             };
-            self.job_event(event, false);
+            self.job_event(event, false).await;
         }
         self.ctx.runner.drain().await;
         while let Ok(event) = events.try_recv() {
-            self.job_event(event, false);
+            self.job_event(event, false).await;
         }
     }
 
