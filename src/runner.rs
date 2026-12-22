@@ -21,8 +21,9 @@
 //!   approved it, and only if no stop is left unconfirmed); a fatal fault is
 //!   never cleared in this session.
 //! - A fault the robot reports on its own ([`Driver::fault`]) locks motions
-//!   at once, even while idle. A running job reports it when it ends;
-//!   otherwise `Event::Fault` does. Only serve needs repeated lock IDs.
+//!   at once, even while idle, and interrupts the current plan. A running job
+//!   reports it when it ends; otherwise `Event::Fault` does. Only serve needs
+//!   repeated lock IDs.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -31,7 +32,7 @@ use std::time::{Duration, Instant};
 use serde::Serialize;
 use serde_json::{Value, json};
 use tokio::sync::{Notify, mpsc, oneshot};
-use tokio::task::JoinHandle;
+use tokio::task::{AbortHandle, JoinHandle};
 
 use crate::Error;
 use crate::driver::{Driver, FaultKind};
@@ -163,6 +164,8 @@ struct Inner {
     paused: Option<Paused>,
     /// The last job that was stopped or ended; the next job waits for it.
     tail: Option<JoinHandle<()>>,
+    /// Completion must remain observable even while `drain` owns the join handle.
+    tail_completion: Option<AbortHandle>,
 }
 
 /// Why no motion may start: a stop the robot did not confirm (so `goal` may
@@ -225,6 +228,23 @@ fn recoverable(blocked: Option<Arc<Blocked>>) -> Result<Arc<Blocked>, Error> {
     }
 }
 
+fn ensure_recovery_idle(inner: &Inner) -> Result<(), Error> {
+    let running = inner
+        .current
+        .as_ref()
+        .is_some_and(|job| !job.status.lock().unwrap().ended);
+    let stopping = inner
+        .tail_completion
+        .as_ref()
+        .is_some_and(|tail| !tail.is_finished());
+    if running || stopping {
+        return Err(Error::new(
+            "recovery must wait until the running job and its stop have finished",
+        ));
+    }
+    Ok(())
+}
+
 /// Lock out motions as soon as the robot reports a fault, under the same
 /// lock a job starts with. A running job reports its own fault. While idle,
 /// notify on escalation and, for controllers using lock IDs, on replacement.
@@ -251,6 +271,8 @@ async fn watch_faults<D: Driver>(
         // the same fault invalidates its snapshot and pending recovery.
         if idle && (!known || inner.report_replacements) {
             let _ = events.send(Event::Fault(e));
+        } else if let Some(job) = &inner.current {
+            job.cancel_notify.notify_one();
         }
     }
 }
@@ -528,6 +550,7 @@ impl<D: Driver> Runner<D> {
             return false;
         }
         let ended = inner.current.take().unwrap();
+        inner.tail_completion = Some(ended.handle.abort_handle());
         inner.tail = Some(ended.handle);
         true
     }
@@ -586,7 +609,7 @@ impl<D: Driver> Runner<D> {
             let (tx, report) = oneshot::channel();
             let driver = self.driver.clone();
             let (blocked, limit) = (self.blocked.clone(), self.cancel_timeout);
-            inner.tail = Some(tokio::spawn(async move {
+            let tail = tokio::spawn(async move {
                 match goal {
                     Some(goal) => {
                         let _ = tx.send(cancel_confirmed(&*driver, &goal, limit, &blocked).await);
@@ -612,7 +635,9 @@ impl<D: Driver> Runner<D> {
                             ));
                     }
                 }
-            }));
+            });
+            inner.tail_completion = Some(tail.abort_handle());
+            inner.tail = Some(tail);
             let stopped = Stopped {
                 job: id,
                 kind,
@@ -676,12 +701,15 @@ impl<D: Driver> Runner<D> {
     }
 
     pub(crate) fn recovery_target(&self) -> Result<(u64, String), Error> {
+        let inner = self.lock();
+        ensure_recovery_idle(&inner)?;
         recoverable(self.lockout()).map(|b| (b.id, b.why.clone()))
     }
 
     /// Clear a recoverable fault. Call it only after a person approved the
-    /// recovery: the driver clears the fault, then the robot must answer
-    /// `alive`. On any failure motions stay locked; nothing is retried.
+    /// recovery, and only after the current job and its stop have finished:
+    /// the driver clears the fault, then the robot must answer `alive`.
+    /// On any failure motions stay locked; nothing is retried.
     pub async fn recover(&self) -> Result<(), Error> {
         let blocked = recoverable(self.lockout())?;
         self.recover_if(self.epoch(), blocked.id).await
@@ -691,6 +719,7 @@ impl<D: Driver> Runner<D> {
         let blocked = {
             let inner = self.lock();
             let blocked = recoverable(self.lockout())?;
+            ensure_recovery_idle(&inner)?;
             if inner.closed || epoch != inner.epoch || blocked.id != id {
                 return Err(Error::new("recovery superseded"));
             }
@@ -774,6 +803,21 @@ impl<D: Driver> Work<D> {
         self.cancel.load(Ordering::SeqCst)
     }
 
+    fn fault_error(&self) -> Option<Error> {
+        self.blocked
+            .lock()
+            .unwrap()
+            .as_ref()
+            .and_then(|b| b.fault.map(|fault| Error::with_fault(fault, b.why.clone())))
+    }
+
+    async fn interrupted(&self) -> Outcome {
+        match self.fault_error() {
+            Some(e) => self.failed(e).await,
+            None => Outcome::Cancelled,
+        }
+    }
+
     async fn run(&self, plan: &Plan) -> Outcome {
         let mut results = self.initial_results.clone();
         let mut plan = plan.clone();
@@ -784,6 +828,9 @@ impl<D: Driver> Work<D> {
             next += 1;
             if self.cancelled() {
                 return Outcome::Cancelled;
+            }
+            if let Some(e) = self.fault_error() {
+                return self.failed(e).await;
             }
             {
                 let mut s = self.status.lock().unwrap();
@@ -806,7 +853,7 @@ impl<D: Driver> Work<D> {
                             .into_snapshot()
                     };
                     match self.unless_stopped(fut).await {
-                        None => return Outcome::Cancelled,
+                        None => return self.interrupted().await,
                         Some(Ok(s)) => snaps.push(s),
                         Some(Err(e)) => return self.failed(e).await,
                     }
@@ -816,7 +863,7 @@ impl<D: Driver> Work<D> {
                         .unless_stopped(self.driver.locate(object, &snaps))
                         .await
                     else {
-                        return Outcome::Cancelled;
+                        return self.interrupted().await;
                     };
                     snaps.clear();
                     // the rest of the plan is made from what was seen, then checked as a whole
@@ -871,6 +918,9 @@ impl<D: Driver> Work<D> {
         if self.cancelled() {
             return Outcome::Cancelled;
         }
+        if let Some(e) = self.fault_error() {
+            return self.failed(e).await;
+        }
         let mut out = serde_json::Map::new();
         out.insert("plan".into(), plan.info().clone());
         for (k, v) in results {
@@ -893,6 +943,9 @@ impl<D: Driver> Work<D> {
     }
 
     async fn run_goal(&self, step: &Step) -> Result<Value, Error> {
+        if let Some(e) = self.fault_error() {
+            return Err(e);
+        }
         let phase = step.phase;
         {
             let mut status = self.status.lock().unwrap();
@@ -928,13 +981,18 @@ impl<D: Driver> Work<D> {
             return Err(Error::new("cancelled"));
         }
         loop {
+            if let Some(e) = self.fault_error() {
+                return Err(e);
+            }
             let id = self.status.lock().unwrap().goal.clone();
             let Some(id) = id else {
                 return Err(Error::new("cancelled")); // stop() took the goal and cancelled it
             };
             let g = tokio::select! {
                 biased;
-                () = self.cancel_notify.notified() => Err(Error::new("cancelled")),
+                () = self.cancel_notify.notified() => Err(
+                    self.fault_error().unwrap_or_else(|| Error::new("cancelled"))
+                ),
                 g = self.driver.goal(&id, POLL) => g,
             };
             if self.cancelled() {
@@ -978,16 +1036,34 @@ impl<D: Driver> Work<D> {
     /// recoverable fault (the controller holds the robot and still answers)
     /// first settles the goal, so a stop it did not confirm keeps its lock.
     async fn failed(&self, e: Error) -> Outcome {
-        let Err(lost) = within(self.cancel_timeout, self.driver.alive()).await else {
-            return Outcome::Failed {
-                error: self.settle(e).await,
-            };
+        let strongest = |error: Error| {
+            self.fault_error()
+                .filter(|latched| latched.fault() >= error.fault())
+                .unwrap_or(error)
+        };
+        let reported = strongest(e.clone());
+        let lost = if reported.fault().is_some() {
+            Some(reported)
+        } else {
+            match within(self.cancel_timeout, self.driver.alive()).await {
+                Ok(()) => self.fault_error(),
+                Err(error) => Some(strongest(error)),
+            }
+        };
+        let should_settle = lost
+            .as_ref()
+            .is_none_or(|error| error.fault() == Some(FaultKind::Recoverable));
+        let error = if should_settle {
+            self.settle(e).await
+        } else {
+            e.to_string()
+        };
+        // Settlement can await a cancel while a fault arrives or escalates.
+        let lost = lost.map(strongest).or_else(|| self.fault_error());
+        let Some(lost) = lost else {
+            return Outcome::Failed { error };
         };
         let fault = lost.fault();
-        let error = match fault {
-            Some(FaultKind::Recoverable) => self.settle(e).await,
-            _ => e.to_string(),
-        };
         let goal = self.status.lock().unwrap().goal.take();
         block(&self.blocked, goal, fault, lock_why(&lost));
         Outcome::Aborted {
@@ -2683,7 +2759,7 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn a_fault_during_a_job_locks_motions_and_is_left_to_the_job() {
+    async fn a_fault_during_a_job_aborts_it_and_locks_motions() {
         let (robot, runner, mut rx) = setup(Fake::default());
         let job = runner.start(runner.epoch(), apple()).unwrap();
         until(|| robot.commands().iter().any(|l| l == "move_ee g1 returned")).await;
@@ -2693,8 +2769,22 @@ pub(crate) mod tests {
             .start_resume(runner.epoch(), job, apple())
             .unwrap_err();
         assert!(refused.to_string().contains("rejected"), "{refused}");
-        runner.stop().await.unwrap();
-        assert_eq!(ended(&mut rx, job).await, Outcome::Cancelled);
+        let outcome = ended(&mut rx, job).await;
+        assert!(
+            matches!(
+                outcome,
+                Outcome::Aborted {
+                    fault: Some(FaultKind::Recoverable),
+                    ..
+                }
+            ),
+            "{outcome:?}"
+        );
+        assert_eq!(robot.commands().last().unwrap(), "cancel_goal g1");
+        assert!(
+            runner.stop().await.is_none(),
+            "the fault already ended the job"
+        );
         no_fault_event(&mut rx);
     }
 
