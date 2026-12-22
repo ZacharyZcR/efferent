@@ -19,18 +19,20 @@
 //!   perception mode ([`pack::universal::Perception`]) that hides object
 //!   truth from the model through [`pack::Pack::redact_for_model`] (all
 //!   three for simulated external drivers only) selected via `--pack`).
-//! - Room Tidy ([`pack::room_tidy::RoomTidy`], [`pack::room_tidy::Request`])
-//!   on a two-arm G1 with a wheeled differential-drive base (`kinematic_base:
-//!   false`) and prismatic torso lift (`set_torso`, `state.torso`) in MuJoCo
-//!   and Isaac Sim 6.2 (simulation only, no walking dynamics). The Isaac room
-//!   driver uses force-limited dual arms, a 21-DOF floating-base PhysX
-//!   articulation and 23 SHA-256 verified CC0-1.0 PBR interior and item
-//!   assets. `go_to` and `navigate_to` plan forward-only 2D A* routes around
-//!   static `state.furniture` polygons. `--pack room_tidy` defaults to
-//!   `vision` with head and wrist RGB-D cameras. [`eval::room_tidy`]
-//!   scores six tasks in `room-tidy-v0-dev`, checking each `finish` claim
-//!   of completion against the physics and audit records at that step.
-//!   Scripted evaluation requires `--perception oracle`.
+//! - Room Tidy ([`pack::room_tidy::RoomTidy`], [`pack::room_tidy::Control`],
+//!   [`pack::room_tidy::Request`]) on a two-arm G1 with a wheeled
+//!   differential-drive base (`kinematic_base: false`) and prismatic torso
+//!   lift (`set_torso`, `state.torso`) in MuJoCo and Isaac Sim 6.2
+//!   (simulation only, no walking dynamics). The Isaac room driver uses
+//!   force-limited dual arms, a 21-DOF floating-base PhysX articulation and
+//!   23 SHA-256 verified CC0-1.0 PBR interior and item assets. `go_to` and
+//!   `navigate_to` plan forward-only 2D A* routes around static
+//!   `state.furniture` polygons. `--pack room_tidy` defaults to `vision` with
+//!   head and wrist RGB-D cameras and `--control skill`, with `--control raw`
+//!   exposing atomic base, arm and gripper tools. [`eval::room_tidy`] scores
+//!   six tasks in `room-tidy-v0-dev`, checking each `finish` claim of
+//!   completion against the physics and audit records at that step. Scripted
+//!   evaluation requires `--perception oracle` and `--control skill`.
 //! - Two model drivers: OpenAI-compatible chat completions ([`model::Chat`])
 //!   and the Anthropic Messages API ([`model::Messages`], tested against a
 //!   loopback mock), plus realtime speech models over the OpenAI Realtime and

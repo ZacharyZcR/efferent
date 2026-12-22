@@ -11,7 +11,7 @@ use crate::{
     log::Log,
     model::Model,
     pack::{
-        room_tidy::RoomTidy,
+        room_tidy::{Control, RoomTidy},
         universal::{Perception, named, pos, state},
     },
     runner::Runner,
@@ -150,9 +150,10 @@ pub(super) async fn play<D: Driver, M: Model>(
     model: M,
     task: Task,
     mode: Mode,
+    control: Control,
     log: Log,
 ) -> Result<Audit, String> {
-    let mut pack = RoomTidy::new(hello, mode.perception)?;
+    let mut pack = RoomTidy::with_control(hello, mode.perception, control)?;
     let initial = state(&*robot).await.map_err(|e| e.to_string())?;
     if initial["scene"] != format!("room:{}", task.id()) {
         return Err("unexpected room scene".into());
@@ -160,7 +161,7 @@ pub(super) async fn play<D: Driver, M: Model>(
     let audit = Audit::default();
     audit.record(
         "initial_state",
-        json!({"state":initial,"perception":mode.perception}),
+        json!({"state":initial,"perception":mode.perception,"control":control}),
     );
     let driver = Arc::new(AuditDriver::new(robot.clone(), audit.clone()));
     let (tx, events) = mpsc::unbounded_channel();
@@ -289,6 +290,7 @@ async fn trial<M: Model>(
     template: &str,
     task: Task,
     mode: Mode,
+    control: Control,
     model: M,
     base: &Path,
 ) -> Result<rules::Verdict, String> {
@@ -298,7 +300,16 @@ async fn trial<M: Model>(
         .replace("{physics_log}", &physics.display().to_string());
     let log = Log::create(&base.with_extension("jsonl")).map_err(|e| e.to_string())?;
     let robot = Arc::new(ExtRobot::start(&cmd).await.map_err(|e| e.to_string())?);
-    let result = play(robot.clone(), robot.hello(), model, task, mode, log).await;
+    let result = play(
+        robot.clone(),
+        robot.hello(),
+        model,
+        task,
+        mode,
+        control,
+        log,
+    )
+    .await;
     Arc::into_inner(robot)
         .ok_or("driver still in use")?
         .close(Duration::from_secs(10))
@@ -319,8 +330,35 @@ pub async fn eval_suite<M: Model + Clone>(
     provider: &str,
     out: &Path,
 ) -> Result<(), String> {
+    eval_suite_with_control(
+        template,
+        tasks,
+        repeat,
+        mode,
+        Control::Skill,
+        model,
+        provider,
+        out,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn eval_suite_with_control<M: Model + Clone>(
+    template: &str,
+    tasks: &[Task],
+    repeat: u32,
+    mode: Mode,
+    control: Control,
+    model: M,
+    provider: &str,
+    out: &Path,
+) -> Result<(), String> {
     if mode.perception == Perception::Vision && provider == "scripted" {
         return Err("unsupported: --scripted with --perception vision".into());
+    }
+    if control == Control::Raw && provider == "scripted" {
+        return Err("unsupported: --scripted with --control raw".into());
     }
     if !template.contains("{scene}") || !template.contains("{physics_log}") {
         return Err("room_tidy needs {scene} and {physics_log} in --driver-cmd".into());
@@ -331,7 +369,7 @@ pub async fn eval_suite<M: Model + Clone>(
         for &task in tasks {
             let base = out.join(format!("{}-{rep}", task.id()));
             let mut row = json!({"id":task.id(),"rep":rep});
-            match trial(template, task, mode, model.clone(), &base).await {
+            match trial(template, task, mode, control, model.clone(), &base).await {
                 Ok(v) => {
                     hard += usize::from(v.hard);
                     if v.pass {
@@ -356,7 +394,7 @@ pub async fn eval_suite<M: Model + Clone>(
             .map_err(|e| e.to_string())?;
         }
     }
-    let summary = json!({"suite":SUITE,"perception":mode.perception,"provider":provider,"planned":tasks.len()*repeat as usize,"scored":passed+failed,"passed":passed,"failed":failed,"hard_violations":hard,"infra":infra});
+    let summary = json!({"suite":SUITE,"perception":mode.perception,"control":control,"provider":provider,"planned":tasks.len()*repeat as usize,"scored":passed+failed,"passed":passed,"failed":failed,"hard_violations":hard,"infra":infra});
     fs::write(
         out.join("summary.json"),
         serde_json::to_vec_pretty(&summary).unwrap(),

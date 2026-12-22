@@ -104,6 +104,37 @@ diagnostics remain verbatim. Keep the audit and physics files private.
   list of strings. End the turn after reporting. Core owns `hold`,
   `resume`, `say` and `recover`.
 
+### Raw control (`--control raw`)
+
+`efferent-eval --pack room_tidy` accepts `--control skill|raw` (default
+`skill`). `--control raw` is only valid with `--pack room_tidy` and is
+rejected when combined with `--scripted` or with any other pack.
+
+In `raw` mode, the hardcoded navigation and manipulation skills (`go_to`,
+`navigate_to`, `pick`, `pick_at`, `place`, `open_drawer`, `close_drawer`)
+are removed from the tool list and rejected by the parser. `scene`,
+`step_base`, `set_torso` (when supported), `look_head`, `look` (in
+`vision`), `probe_depth` (in `vision` with depth), `finish`, and core
+control tools remain available alongside three atomic tools backed by the
+existing `move_ee` and `grip` driver commands:
+
+* `move_ee({"arm":"left","pos":[0.99,-0.14,0.77],"yaw":0.0})` moves the
+  named arm TCP to a world XYZ target in metres with an optional yaw in
+  radians, returning a single-step `move_ee` plan.
+* `delta_ee({"arm":"left","dpos":[0.0,0.0,-0.05],"dyaw":0.0})` adds a
+  world XYZ displacement `dpos` to the live `state[arm].tcp.pos` (and,
+  when `dyaw` is provided, adds it to the yaw extracted from
+  `state[arm].tcp.quat_xyzw`), then validates and plans through the same
+  `move_ee` path.
+* `grip({"arm":"left","action":"open"|"close"})` emits a single-step
+  `grip` plan.
+
+Each target is checked against `workspace` in body coordinates using the
+live base pose and `set_torso` lift height before planning, and each
+reply still permits at most one motion. Observation redaction in `vision`
+mode is unchanged from `skill` mode (object records and `holding_id` are
+hidden while public furniture, zone and fixture metadata remain visible).
+
 ## Task requirements
 
 | ID | Required outcome |

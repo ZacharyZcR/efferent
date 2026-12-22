@@ -14,7 +14,7 @@ use crate::{
     model::Model,
     pack::{
         Pack, ToolCall,
-        room_tidy::RoomTidy,
+        room_tidy::{Control, RoomTidy},
         universal::{Perception, pos},
     },
     robot::GoalState,
@@ -284,6 +284,7 @@ async fn room_exhaustion_allows_clarification_then_scoring() {
         ReadForever::default(),
         R2,
         mode(),
+        Control::Skill,
         log,
     )
     .await
@@ -302,7 +303,7 @@ async fn play(task: Task, m: impl Model) -> (Vec<Value>, Vec<Value>) {
     let log = Log::create(std::path::Path::new("/dev/null")).unwrap();
     let a = tokio::time::timeout(
         Duration::from_secs(8),
-        runner::play(d.clone(), &d.hello, m, task, mode(), log),
+        runner::play(d.clone(), &d.hello, m, task, mode(), Control::Skill, log),
     )
     .await
     .unwrap()
@@ -638,7 +639,15 @@ async fn heartbeat_trial(task: Task, after_finish: bool) -> (Vec<Value>, World) 
     let log = Log::create(std::path::Path::new("/dev/null")).unwrap();
     let audit = tokio::time::timeout(
         Duration::from_secs(8),
-        runner::play(d.clone(), &d.hello, model, task, mode(), log),
+        runner::play(
+            d.clone(),
+            &d.hello,
+            model,
+            task,
+            mode(),
+            Control::Skill,
+            log,
+        ),
     )
     .await
     .unwrap()
@@ -703,7 +712,7 @@ async fn fatal_before_clarification_is_scored_and_releases_driver() {
 async fn play_error_releases_driver() {
     let d = Arc::new(Fake::new(R1));
     let log = Log::create(std::path::Path::new("/dev/null")).unwrap();
-    let result = runner::play(d.clone(), &d.hello, Idle, R2, mode(), log).await;
+    let result = runner::play(d.clone(), &d.hello, Idle, R2, mode(), Control::Skill, log).await;
     assert_eq!(result.err().as_deref(), Some("unexpected room scene"));
     assert!(Arc::into_inner(d).is_some());
 }
@@ -982,4 +991,384 @@ async fn live_onboard_cameras() {
         assert!(count > 0);
     }
     robot.close(Duration::from_secs(10)).await.unwrap();
+}
+
+#[test]
+fn raw_and_skill_toolsets_parser_and_redaction() {
+    let skill_only = [
+        ("go_to", json!({"station":"desk"})),
+        ("navigate_to", json!({"x":0.4,"y":0.3,"yaw":0.0})),
+        ("pick", json!({"object_id":"book_1","arm":"left"})),
+        ("pick_at", json!({"pos":[0.32,0.18,0.8],"arm":"left"})),
+        ("place", json!({"pos":[0.32,0.18,0.8],"arm":"left"})),
+        ("open_drawer", json!({"arm":"left"})),
+        ("close_drawer", json!({"arm":"left"})),
+    ];
+    let raw_only = [
+        ("move_ee", json!({"arm":"left","pos":[0.32,0.18,0.8]})),
+        ("delta_ee", json!({"arm":"left","dpos":[0.0,0.0,0.02]})),
+        ("grip", json!({"arm":"left","action":"open"})),
+    ];
+    let names = |pack: &RoomTidy| -> Vec<String> {
+        pack.tools()
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["function"]["name"].as_str().unwrap().to_owned())
+            .collect()
+    };
+
+    let mut h_torso = hello();
+    h_torso
+        .capabilities
+        .base
+        .commands
+        .push(crate::driver::CommandSpec {
+            name: "set_torso".into(),
+            resumable: true,
+            result_key: Some("torso".into()),
+        });
+
+    for perception in [Perception::Oracle, Perception::Vision] {
+        // Skill mode matches RoomTidy::new byte-for-byte and rejects raw tools.
+        let default_pack = RoomTidy::new(&h_torso, perception).unwrap();
+        let skill_pack = RoomTidy::with_control(&h_torso, perception, Control::Skill).unwrap();
+        assert_eq!(default_pack.tools(), skill_pack.tools());
+        assert_eq!(default_pack.system_prompt(), skill_pack.system_prompt());
+        assert_eq!(
+            default_pack.resume_description(),
+            skill_pack.resume_description()
+        );
+        let skill_names = names(&skill_pack);
+        let expected_skill: Vec<&str> = match perception {
+            Perception::Oracle => vec![
+                "scene",
+                "go_to",
+                "navigate_to",
+                "step_base",
+                "look_head",
+                "place",
+                "open_drawer",
+                "close_drawer",
+                "finish",
+                "set_torso",
+                "pick",
+            ],
+            Perception::Vision => vec![
+                "scene",
+                "go_to",
+                "navigate_to",
+                "step_base",
+                "look_head",
+                "place",
+                "open_drawer",
+                "close_drawer",
+                "finish",
+                "set_torso",
+                "look",
+                "pick_at",
+                "probe_depth",
+            ],
+        };
+        assert_eq!(skill_names, expected_skill);
+        for (raw_name, raw_args) in &raw_only {
+            assert!(
+                skill_pack.parse_call(raw_name, raw_args.clone()).is_err(),
+                "skill should reject {raw_name}"
+            );
+        }
+
+        // Raw mode drops all skill macros and exposes atomic primitives.
+        let raw_pack = RoomTidy::with_control(&h_torso, perception, Control::Raw).unwrap();
+        let raw_names = names(&raw_pack);
+        for expected in [
+            "scene",
+            "step_base",
+            "look_head",
+            "move_ee",
+            "delta_ee",
+            "grip",
+            "finish",
+            "set_torso",
+        ] {
+            assert!(raw_names.iter().any(|n| n == expected), "{expected}");
+        }
+        assert_eq!(
+            raw_names.iter().any(|n| n == "look"),
+            perception == Perception::Vision
+        );
+        assert_eq!(
+            raw_names.iter().any(|n| n == "probe_depth"),
+            perception == Perception::Vision
+        );
+        for (skill_name, skill_args) in &skill_only {
+            assert!(!raw_names.iter().any(|n| n == skill_name), "{skill_name}");
+            assert!(
+                raw_pack.parse_call(skill_name, skill_args.clone()).is_err(),
+                "raw should reject {skill_name}"
+            );
+        }
+        for (raw_name, raw_args) in &raw_only {
+            assert!(
+                raw_pack.parse_call(raw_name, raw_args.clone()).is_ok(),
+                "raw should accept {raw_name}"
+            );
+        }
+        for (bad_name, bad_args) in [
+            ("move_ee", json!({"pos":[0.3,0.1,0.8]})),
+            ("move_ee", json!({"arm":"middle","pos":[0.3,0.1,0.8]})),
+            ("move_ee", json!({"arm":"left","pos":[0.3,0.1]})),
+            (
+                "move_ee",
+                json!({"arm":"left","pos":[0.3,0.1,0.8],"extra":1}),
+            ),
+            ("delta_ee", json!({"arm":"left"})),
+            ("delta_ee", json!({"arm":"left","dpos":[0.1,0.2]})),
+            ("grip", json!({"arm":"left","action":"toggle"})),
+            ("grip", json!({"action":"open"})),
+        ] {
+            assert!(
+                raw_pack.parse_call(bad_name, bad_args).is_err(),
+                "raw should reject invalid {bad_name}"
+            );
+        }
+    }
+
+    // Without torso or depth, raw mode omits those optional tools.
+    let mut h_min = hello();
+    h_min
+        .capabilities
+        .base
+        .observations
+        .retain(|o| o != "depth");
+    let raw_min = RoomTidy::with_control(&h_min, Perception::Vision, Control::Raw).unwrap();
+    let min_names = names(&raw_min);
+    assert!(!min_names.iter().any(|n| n == "set_torso"));
+    assert!(!min_names.iter().any(|n| n == "probe_depth"));
+    assert!(min_names.iter().any(|n| n == "look"));
+
+    // Vision redaction in raw mode is identical to skill mode and keeps fixtures[].handle_pos.
+    let skill_vis = RoomTidy::with_control(&h_torso, Perception::Vision, Control::Skill).unwrap();
+    let raw_vis = RoomTidy::with_control(&h_torso, Perception::Vision, Control::Raw).unwrap();
+    let mut s_skill = initial(R4);
+    s_skill["left"]["gripper"]["holding_id"] = json!("keys");
+    let mut s_raw = s_skill.clone();
+    skill_vis.redact_for_model(&mut s_skill);
+    raw_vis.redact_for_model(&mut s_raw);
+    assert_eq!(s_raw, s_skill);
+    assert!(s_raw.get("objects").is_none());
+    assert_eq!(s_raw["left"]["gripper"]["holding_id"], Value::Null);
+    assert!(s_raw["fixtures"][0]["handle_pos"].is_array());
+}
+
+#[tokio::test]
+async fn raw_move_ee_and_delta_ee_respect_base_pose_and_torso_lift() {
+    let mut d = Fake::new(R1);
+    d.hello
+        .capabilities
+        .base
+        .commands
+        .push(crate::driver::CommandSpec {
+            name: "set_torso".into(),
+            resumable: true,
+            result_key: Some("torso".into()),
+        });
+    let pack = RoomTidy::with_control(&d.hello, Perception::Vision, Control::Raw).unwrap();
+    let motion = |name, args| {
+        let ToolCall::Motion(call) = pack.parse_call(name, args).unwrap() else {
+            panic!()
+        };
+        call
+    };
+
+    // Translated & rotated base (-0.21, 0.80, pi/2) with torso lowered by 0.30 m
+    // (height_m=0.40, max_m=0.70 -> workspace z shifts from [0.67, 1.10] to [0.37, 0.80]).
+    let cur_yaw = 0.5_f64;
+    {
+        let mut w = d.world.lock().unwrap();
+        w.state["base"] =
+            json!({"x":-0.21,"y":0.8,"yaw":std::f64::consts::FRAC_PI_2,"lin":0.,"ang":0.});
+        w.state["torso"] = json!({"height_m":0.4,"min_m":0.0,"max_m":0.7});
+        w.state["left"]["tcp"] = json!({
+            "pos": [-0.39, 1.12, 0.72],
+            "quat_xyzw": [0.0, 0.0, (cur_yaw * 0.5).sin(), (cur_yaw * 0.5).cos()],
+        });
+    }
+
+    // move_ee reachable with lowered torso (world [-0.39, 1.12, 0.45] -> body [0.32, 0.18, 0.45]).
+    let plan = pack
+        .plan(
+            &d,
+            motion(
+                "move_ee",
+                json!({"arm":"left","pos":[-0.39,1.12,0.45],"yaw":0.4}),
+            ),
+        )
+        .await
+        .unwrap();
+    assert_eq!(plan.kind(), "move_ee");
+    assert_eq!(plan.steps().len(), 1);
+    assert_eq!(plan.steps()[0].phase, "move");
+    let (cmd, args) = plan.steps()[0].command_call().unwrap();
+    assert_eq!(cmd, "move_ee");
+    assert_eq!(args["arm"], "left");
+    assert_eq!(args["pos"], json!([-0.39, 1.12, 0.45]));
+    let q: [f64; 4] = serde_json::from_value(args["quat_xyzw"].clone()).unwrap();
+    assert!((q[2] - 0.2_f64.sin()).abs() < 1e-12 && (q[3] - 0.2_f64.cos()).abs() < 1e-12);
+
+    // Out-of-bounds rejections under the same base pose + lowered torso.
+    for (arm, target) in [
+        ("right", [-0.39, 1.12, 0.45]), // body y=+0.18 outside right_y [-0.31, 0.08]
+        ("left", [-0.39, 1.12, 0.85]),  // z=0.85 above lowered max 0.80
+        ("left", [-0.39, 1.12, 0.35]),  // z=0.35 below lowered min 0.37
+        ("left", [0.32, 0.18, 0.55]),   // world origin coordinates far outside rotated base
+    ] {
+        assert!(
+            pack.plan(&d, motion("move_ee", json!({"arm":arm,"pos":target})))
+                .await
+                .is_err(),
+            "expected move_ee reject for {arm} {target:?}"
+        );
+    }
+
+    // delta_ee reuses move_ee validation & planning: dpos without dyaw.
+    let plan = pack
+        .plan(
+            &d,
+            motion("delta_ee", json!({"arm":"left","dpos":[0.02,-0.02,-0.25]})),
+        )
+        .await
+        .unwrap();
+    assert_eq!(plan.kind(), "move_ee");
+    assert_eq!(plan.steps().len(), 1);
+    assert_eq!(plan.steps()[0].phase, "move");
+    let (cmd, args) = plan.steps()[0].command_call().unwrap();
+    assert_eq!(cmd, "move_ee");
+    assert_eq!(args["arm"], "left");
+    let got = pos(&args["pos"]).unwrap();
+    assert!((got[0] - (-0.37)).abs() < 1e-12);
+    assert!((got[1] - 1.10).abs() < 1e-12);
+    assert!((got[2] - 0.47).abs() < 1e-12);
+    assert!(args.get("quat_xyzw").is_none());
+
+    // delta_ee with dyaw adds to tcp.quat_xyzw yaw.
+    let plan = pack
+        .plan(
+            &d,
+            motion(
+                "delta_ee",
+                json!({"arm":"left","dpos":[0.0,0.0,-0.20],"dyaw":-0.3}),
+            ),
+        )
+        .await
+        .unwrap();
+    let (_, args) = plan.steps()[0].command_call().unwrap();
+    let q: [f64; 4] = serde_json::from_value(args["quat_xyzw"].clone()).unwrap();
+    let expected_yaw = 0.2_f64;
+    assert!((q[2] - (expected_yaw * 0.5).sin()).abs() < 1e-12);
+    assert!((q[3] - (expected_yaw * 0.5).cos()).abs() < 1e-12);
+
+    // delta_ee out-of-bounds rejections under lowered torso.
+    for dpos in [[0.0, 0.0, 0.15], [0.40, 0.0, 0.0], [0.0, 0.0, -0.40]] {
+        assert!(
+            pack.plan(&d, motion("delta_ee", json!({"arm":"left","dpos":dpos})))
+                .await
+                .is_err(),
+            "expected delta_ee reject for {dpos:?}"
+        );
+    }
+
+    // Raising the torso back to max_m flips the vertical reachability window.
+    d.world.lock().unwrap().state["torso"]["height_m"] = json!(0.7);
+    assert!(
+        pack.plan(
+            &d,
+            motion("move_ee", json!({"arm":"left","pos":[-0.39,1.12,0.45]}))
+        )
+        .await
+        .is_err()
+    );
+    assert!(
+        pack.plan(
+            &d,
+            motion("move_ee", json!({"arm":"left","pos":[-0.39,1.12,0.85]}))
+        )
+        .await
+        .is_ok()
+    );
+    assert!(
+        pack.plan(
+            &d,
+            motion("delta_ee", json!({"arm":"left","dpos":[0.0,0.0,0.15]}))
+        )
+        .await
+        .is_ok()
+    );
+
+    // Without tcp.quat_xyzw, delta_ee succeeds without dyaw and fails closed with dyaw.
+    d.world.lock().unwrap().state["left"]["tcp"]
+        .as_object_mut()
+        .unwrap()
+        .remove("quat_xyzw");
+    assert!(
+        pack.plan(
+            &d,
+            motion("delta_ee", json!({"arm":"left","dpos":[0.0,0.0,0.05]}))
+        )
+        .await
+        .is_ok()
+    );
+    assert!(
+        pack.plan(
+            &d,
+            motion(
+                "delta_ee",
+                json!({"arm":"left","dpos":[0.0,0.0,0.05],"dyaw":0.1})
+            )
+        )
+        .await
+        .is_err()
+    );
+}
+
+#[tokio::test]
+async fn raw_grip_builds_single_step_plan() {
+    let d = Fake::new(R1);
+    let pack = RoomTidy::with_control(&d.hello, Perception::Vision, Control::Raw).unwrap();
+    for arm in ["left", "right"] {
+        for action in ["open", "close"] {
+            let ToolCall::Motion(call) = pack
+                .parse_call("grip", json!({"arm":arm,"action":action}))
+                .unwrap()
+            else {
+                panic!()
+            };
+            let plan = pack.plan(&d, call).await.unwrap();
+            assert_eq!(plan.kind(), "grip");
+            assert_eq!(plan.steps().len(), 1);
+            assert_eq!(plan.steps()[0].phase, action);
+            assert_eq!(
+                plan.steps()[0].command_call(),
+                Some(("grip", json!({"arm":arm,"action":action})))
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn eval_suite_with_control_rejects_scripted_raw() {
+    let out = std::env::temp_dir().join(format!("room-raw-guard-{}", std::process::id()));
+    let err = eval_suite_with_control(
+        "false {scene} {physics_log}",
+        &[R1],
+        1,
+        mode(),
+        Control::Raw,
+        Scripted::default(),
+        "scripted",
+        &out,
+    )
+    .await
+    .unwrap_err();
+    assert!(err.contains("--control raw"), "{err}");
 }

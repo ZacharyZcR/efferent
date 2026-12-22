@@ -6,7 +6,7 @@ mod spec;
 #[cfg(test)]
 mod tests;
 
-pub use runner::eval_suite;
+pub use runner::{eval_suite, eval_suite_with_control};
 pub use scripted::Scripted;
 pub use spec::{Task, select};
 pub const SUITE: &str = "room-tidy-v0-dev";

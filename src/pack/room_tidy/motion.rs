@@ -136,6 +136,52 @@ pub(crate) fn torso(s: &Value) -> Result<Option<Torso>, Error> {
         .transpose()
 }
 
+fn move_ee_step(
+    workspace: Workspace,
+    arm: &str,
+    pose: Pos,
+    phase: &'static str,
+    target: Pos,
+    yaw: Option<f64>,
+) -> Result<Step, Error> {
+    if !target.into_iter().all(f64::is_finite) || yaw.is_some_and(|a| !a.is_finite()) {
+        return Err(Error::new("TCP target must be finite"));
+    }
+    if !reachable(workspace, arm, pose, target) {
+        return Err(Error::new("TCP outside body workspace"));
+    }
+    let mut args = json!({"arm":arm,"pos":target});
+    if let Some(a) = yaw {
+        let (sin, cos) = (a * 0.5).sin_cos();
+        args["quat_xyzw"] = json!([0., 0., sin, cos]);
+    }
+    Ok(step(phase, "move_ee", args))
+}
+
+fn plan_move_ee(
+    workspace: Workspace,
+    arm: &str,
+    pose: Pos,
+    target: Pos,
+    yaw: Option<f64>,
+) -> Result<Plan, Error> {
+    let s = move_ee_step(workspace, arm, pose, "move", target, yaw)?;
+    Plan::new("move_ee", vec![s], json!({"arm":arm}))
+}
+
+fn tcp_yaw(tcp: &Value) -> Result<f64, Error> {
+    let [qx, qy, qz, qw]: [f64; 4] = serde_json::from_value(tcp["quat_xyzw"].clone())
+        .map_err(|_| Error::new("delta_ee with dyaw requires tcp.quat_xyzw"))?;
+    let norm2 = qx * qx + qy * qy + qz * qz + qw * qw;
+    if !norm2.is_finite() || norm2 < 1e-12 {
+        return Err(Error::new("invalid tcp.quat_xyzw"));
+    }
+    Ok(f64::atan2(
+        2.0 * (qw * qz + qx * qy),
+        qw * qw + qx * qx - qy * qy - qz * qz,
+    ))
+}
+
 impl RoomTidy {
     pub(super) fn build(&self, s: &Value, call: Call) -> Result<Plan, Error> {
         use Call::*;
@@ -173,6 +219,29 @@ impl RoomTidy {
                         json!({"yaw_rad":yaw_rad,"pitch_rad":pitch_rad}),
                     )],
                     json!({}),
+                );
+            }
+            MoveEe { arm, pos, yaw } => {
+                return plan_move_ee(workspace, arm.as_str(), pose, pos, yaw);
+            }
+            DeltaEe { arm, dpos, dyaw } => {
+                let arm = arm.as_str();
+                let tcp = &s[arm]["tcp"];
+                let cur = pos(&tcp["pos"])?;
+                let target = std::array::from_fn(|i| cur[i] + dpos[i]);
+                let yaw = match dyaw {
+                    Some(dy) => Some(base::wrap(tcp_yaw(tcp)? + dy)),
+                    None => None,
+                };
+                return plan_move_ee(workspace, arm, pose, target, yaw);
+            }
+            Grip { arm, action } => {
+                let arm = arm.as_str();
+                let action = action.as_str();
+                return Plan::new(
+                    "grip",
+                    vec![step(action, "grip", json!({"arm":arm,"action":action}))],
+                    json!({"arm":arm}),
                 );
             }
             Pick { object_id, arm } => (
@@ -233,17 +302,14 @@ impl RoomTidy {
         ];
         let above = |[x, y, _]: Pos| [x, y, height];
         let travel = |phase, q: Pos| -> Result<Step, Error> {
-            if !reachable(workspace, arm, pose, q) {
-                return Err(Error::new("TCP outside body workspace"));
-            }
-            let mut args = json!({"arm":arm,"pos":q});
-            if phase == "traverse"
-                && let Some(a) = yaw
-            {
-                let (sin, cos) = (a * 0.5).sin_cos();
-                args["quat_xyzw"] = json!([0., 0., sin, cos]);
-            }
-            Ok(step(phase, "move_ee", args))
+            move_ee_step(
+                workspace,
+                arm,
+                pose,
+                phase,
+                q,
+                (phase == "traverse").then_some(yaw).flatten(),
+            )
         };
         let fingers = |action| step(action, "grip", json!({"arm":arm,"action":action}));
         let mut steps = vec![];

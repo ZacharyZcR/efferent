@@ -23,6 +23,7 @@ use efferent::eval::{room_tidy, universal};
 use efferent::ext::ExtRobot;
 use efferent::log::Log;
 use efferent::model::Model;
+use efferent::pack::room_tidy::Control;
 use efferent::pack::universal::Perception;
 use efferent::robot::IsaacLauncher;
 use efferent::session::Listen;
@@ -56,6 +57,9 @@ struct Cli {
         default_value_if("pack", "room_tidy", "vision")
     )]
     perception: Perception,
+    /// Control granularity for room_tidy (`skill` macros or `raw` arm/base/gripper primitives).
+    #[arg(long, value_enum, default_value_t = Control::Skill)]
+    control: Control,
     /// Universal task families by number or name, comma-separated.
     #[arg(long, value_delimiter = ',')]
     family: Vec<String>,
@@ -131,6 +135,12 @@ async fn main() {
 }
 
 async fn run(cli: Cli) -> Result<(), String> {
+    if cli.control == Control::Raw && cli.pack != PackArg::RoomTidy {
+        return Err("--control raw requires --pack room_tidy".into());
+    }
+    if cli.pack == PackArg::RoomTidy && cli.scripted && cli.control == Control::Raw {
+        return Err("unsupported: --scripted with --control raw".into());
+    }
     if matches!(cli.pack, PackArg::RoomTidy | PackArg::Universal)
         && cli.scripted
         && cli.perception == Perception::Vision
@@ -894,22 +904,24 @@ async fn room_suite(cli: &Cli) -> Result<(), String> {
         perception: cli.perception,
     };
     if cli.scripted {
-        room_tidy::eval_suite(
+        room_tidy::eval_suite_with_control(
             template,
             &tasks,
             cli.repeat,
             mode,
+            cli.control,
             room_tidy::Scripted::default(),
             "scripted",
             &out,
         )
         .await
     } else {
-        room_tidy::eval_suite(
+        room_tidy::eval_suite_with_control(
             template,
             &tasks,
             cli.repeat,
             mode,
+            cli.control,
             cli.model.model()?,
             cli.model.provider(),
             &out,
@@ -1350,12 +1362,47 @@ async fn room_tidy_requires_oracle_for_scripted_and_external_robot() {
     ];
     let cli = Cli::parse_from(&args);
     assert_eq!(cli.perception, Perception::Vision);
+    assert_eq!(cli.control, Control::Skill);
     assert!(run(cli).await.unwrap_err().contains("--perception vision"));
     args.extend(["--perception", "oracle"]);
     assert!(
-        run(Cli::parse_from(args))
+        run(Cli::parse_from(&args))
             .await
             .unwrap_err()
             .contains("--robot ext")
     );
+    args.extend(["--control", "raw"]);
+    assert!(
+        run(Cli::parse_from(&args))
+            .await
+            .unwrap_err()
+            .contains("--control raw")
+    );
+}
+
+#[tokio::test]
+async fn raw_control_requires_room_tidy_pack() {
+    for pack in [
+        "g1d",
+        "ur",
+        "tabletop",
+        "strike",
+        "g1-bimanual",
+        "universal",
+    ] {
+        let cli = Cli::parse_from([
+            "efferent-eval",
+            "--pack",
+            pack,
+            "--control",
+            "raw",
+            "--robot",
+            "sim",
+        ]);
+        let err = run(cli).await.unwrap_err();
+        assert!(
+            err.contains("--pack room_tidy"),
+            "pack {pack} unexpected error: {err}"
+        );
+    }
 }

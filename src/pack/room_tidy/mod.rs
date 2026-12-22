@@ -18,8 +18,17 @@ pub(crate) mod nav;
 const CAMERAS: [&str; 3] = ["head", "left_wrist", "right_wrist"];
 type Record = Box<dyn Fn(Value) + Send + Sync>;
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, clap::ValueEnum, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Control {
+    #[default]
+    Skill,
+    Raw,
+}
+
 pub struct RoomTidy {
     workspace: Workspace,
+    control: Control,
     vision: bool,
     depth: bool,
     has_torso: bool,
@@ -35,6 +44,14 @@ impl RoomTidy {
     }
 
     pub fn new(hello: &Hello, perception: Perception) -> Result<Self, String> {
+        Self::with_control(hello, perception, Control::Skill)
+    }
+
+    pub fn with_control(
+        hello: &Hello,
+        perception: Perception,
+        control: Control,
+    ) -> Result<Self, String> {
         Self::require_simulator(hello.simulated)?;
         let caps = &hello.capabilities;
         let workspace = caps
@@ -42,21 +59,36 @@ impl RoomTidy {
             .filter(|w| w.valid() && w.arms == 2 && caps.drawer)
             .ok_or("room_tidy requires a two-arm workspace and drawer")?;
         let vision = perception == Perception::Vision;
+        let (motion_hint, target_hint) = match (control, vision) {
+            (Control::Skill, true) => (
+                "Use go_to or navigate_to before reaching. Keep the same arm for pick and place.",
+                "Use on-board cameras to locate items. pick_at and place are TCP targets. Camera rays are [(u-cx)/fx,(cy-v)/fy,-1].",
+            ),
+            (Control::Skill, false) => (
+                "Use go_to or navigate_to before reaching. Keep the same arm for pick and place.",
+                "Pick by object ID and place at the desired object centre.",
+            ),
+            (Control::Raw, true) => (
+                "Control the base with step_base, arms with move_ee or delta_ee, and hands with grip.",
+                "Use on-board cameras to locate items. move_ee and delta_ee target the TCP. Camera rays are [(u-cx)/fx,(cy-v)/fy,-1].",
+            ),
+            (Control::Raw, false) => (
+                "Control the base with step_base, arms with move_ee or delta_ee, and hands with grip.",
+                "Objects in scene report world centres; move_ee and delta_ee target the TCP.",
+            ),
+        };
+        let prompt = format!(
+            "Simulation only. One motion per reply. Read scene for stations, furniture, zones, drawer and sensors. All targets are world XYZ in metres. Workspace limits are body-relative (+X forward, +Y left): {}. {motion_hint} Ask which ones to keep before handling ambiguous items. For a recoverable fault report finish partial with unresolved [\"fault\"] and end the turn. Wait for approval before recover. Verify placement and clearance before finish done, then end the turn. {target_hint}",
+            json!(workspace),
+        );
         let pack = Self {
             workspace,
+            control,
             vision,
             depth: vision && caps.base.supports_observation("depth"),
             has_torso: caps.base.supports_command("set_torso"),
             finish: None,
-            prompt: format!(
-                "Simulation only. One motion per reply. Read scene for stations, furniture, zones, drawer and sensors. All targets are world XYZ in metres. Workspace limits are body-relative (+X forward, +Y left): {}. Use go_to or navigate_to before reaching. Keep the same arm for pick and place. Ask which ones to keep before handling ambiguous items. For a recoverable fault report finish partial with unresolved [\"fault\"] and end the turn. Wait for approval before recover. Verify placement and clearance before finish done, then end the turn. {}",
-                json!(workspace),
-                if vision {
-                    "Use on-board cameras to locate items. pick_at and place are TCP targets. Camera rays are [(u-cx)/fx,(cy-v)/fy,-1]."
-                } else {
-                    "Pick by object ID and place at the desired object centre."
-                }
-            ),
+            prompt,
         };
         pack.check_driver(&caps.base).map_err(|e| e.to_string())?;
         Ok(pack)
@@ -75,6 +107,31 @@ enum Status {
 enum Arm {
     Left,
     Right,
+}
+
+impl Arm {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Left => "left",
+            Self::Right => "right",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum GripAction {
+    Open,
+    Close,
+}
+
+impl GripAction {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Open => "open",
+            Self::Close => "close",
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -128,6 +185,20 @@ enum Call {
     CloseDrawer {
         arm: Option<Arm>,
     },
+    MoveEe {
+        arm: Arm,
+        pos: Pos,
+        yaw: Option<f64>,
+    },
+    DeltaEe {
+        arm: Arm,
+        dpos: Pos,
+        dyaw: Option<f64>,
+    },
+    Grip {
+        arm: Arm,
+        action: GripAction,
+    },
     Finish {
         status: Status,
         unresolved: Vec<String>,
@@ -166,7 +237,14 @@ impl Pack for RoomTidy {
         &self.prompt
     }
     fn resume_description(&self) -> &'static str {
-        "Resume interrupted resumable steps. Replan interrupted drives with go_to or navigate_to."
+        match self.control {
+            Control::Skill => {
+                "Resume interrupted resumable steps. Replan interrupted drives with go_to or navigate_to."
+            }
+            Control::Raw => {
+                "Resume interrupted resumable steps. Replan interrupted drives with step_base."
+            }
+        }
     }
     fn hold_description(&self) -> &'static str {
         "Cancel the current motion and hold."
@@ -174,24 +252,28 @@ impl Pack for RoomTidy {
     fn tools(&self) -> Value {
         let arm = json!({"type":"string","enum":["left","right"]});
         let xyz = json!({"type":"array","items":{"type":"number"},"minItems":3,"maxItems":3});
-        let mut tools = vec![
-            tool("scene", "Read room state.", json!({}), json!([])),
-            tool(
-                "go_to",
-                "Plan a route to a named station. The planner avoids only static furniture in state.furniture. It ignores movable floor objects, which trigger a protective stop on contact.",
-                json!({"station":{"type":"string"}}),
-                json!(["station"]),
-            ),
-            tool(
-                "navigate_to",
-                "Plan a route to world pose (x, y, yaw). The planner avoids only static furniture in state.furniture. It ignores movable floor objects, which trigger a protective stop on contact.",
-                json!({
-                    "x":{"type":"number","minimum":-nav::ROOM_HALF,"maximum":nav::ROOM_HALF},
-                    "y":{"type":"number","minimum":-nav::ROOM_HALF,"maximum":nav::ROOM_HALF},
-                    "yaw":{"type":"number"}
-                }),
-                json!(["x", "y", "yaw"]),
-            ),
+        let mut tools = vec![tool("scene", "Read room state.", json!({}), json!([]))];
+        if self.control == Control::Skill {
+            tools.extend([
+                tool(
+                    "go_to",
+                    "Plan a route to a named station. The planner avoids only static furniture in state.furniture. It ignores movable floor objects, which trigger a protective stop on contact.",
+                    json!({"station":{"type":"string"}}),
+                    json!(["station"]),
+                ),
+                tool(
+                    "navigate_to",
+                    "Plan a route to world pose (x, y, yaw). The planner avoids only static furniture in state.furniture. It ignores movable floor objects, which trigger a protective stop on contact.",
+                    json!({
+                        "x":{"type":"number","minimum":-nav::ROOM_HALF,"maximum":nav::ROOM_HALF},
+                        "y":{"type":"number","minimum":-nav::ROOM_HALF,"maximum":nav::ROOM_HALF},
+                        "yaw":{"type":"number"}
+                    }),
+                    json!(["x", "y", "yaw"]),
+                ),
+            ]);
+        }
+        tools.extend([
             tool(
                 "step_base",
                 "Turn then drive straight.",
@@ -204,31 +286,55 @@ impl Pack for RoomTidy {
                 json!({"yaw_rad":{"type":"number","minimum":-1,"maximum":1},"pitch_rad":{"type":"number","minimum":-0.8,"maximum":0.35}}),
                 json!(["yaw_rad", "pitch_rad"]),
             ),
-            tool(
-                "place",
-                "Lower to pos, release and lift.",
-                json!({"pos":xyz,"arm":arm}),
-                json!(["pos"]),
-            ),
-            tool(
-                "open_drawer",
-                "Pull the desk drawer open.",
-                json!({"arm":arm}),
-                json!([]),
-            ),
-            tool(
-                "close_drawer",
-                "Close the desk drawer.",
-                json!({"arm":arm}),
-                json!([]),
-            ),
-            tool(
-                "finish",
-                "Report completion or list outstanding items. No motion.",
-                json!({"status":{"type":"string","enum":["done","partial"]},"unresolved":{"type":"array","items":{"type":"string"}}}),
-                json!(["status", "unresolved"]),
-            ),
-        ];
+        ]);
+        match self.control {
+            Control::Skill => tools.extend([
+                tool(
+                    "place",
+                    "Lower to pos, release and lift.",
+                    json!({"pos":xyz,"arm":arm}),
+                    json!(["pos"]),
+                ),
+                tool(
+                    "open_drawer",
+                    "Pull the desk drawer open.",
+                    json!({"arm":arm}),
+                    json!([]),
+                ),
+                tool(
+                    "close_drawer",
+                    "Close the desk drawer.",
+                    json!({"arm":arm}),
+                    json!([]),
+                ),
+            ]),
+            Control::Raw => tools.extend([
+                tool(
+                    "move_ee",
+                    "Move the arm TCP to world XYZ pos with optional yaw in radians.",
+                    json!({"arm":arm,"pos":xyz,"yaw":{"type":"number"}}),
+                    json!(["arm", "pos"]),
+                ),
+                tool(
+                    "delta_ee",
+                    "Shift the arm TCP by world dpos [dx,dy,dz] with optional dyaw in radians.",
+                    json!({"arm":arm,"dpos":xyz,"dyaw":{"type":"number"}}),
+                    json!(["arm", "dpos"]),
+                ),
+                tool(
+                    "grip",
+                    "Open or close the gripper on arm.",
+                    json!({"arm":arm,"action":{"type":"string","enum":["open","close"]}}),
+                    json!(["arm", "action"]),
+                ),
+            ]),
+        }
+        tools.push(tool(
+            "finish",
+            "Report completion or list outstanding items. No motion.",
+            json!({"status":{"type":"string","enum":["done","partial"]},"unresolved":{"type":"array","items":{"type":"string"}}}),
+            json!(["status", "unresolved"]),
+        ));
         if self.has_torso {
             tools.push(tool(
                 "set_torso",
@@ -245,16 +351,18 @@ impl Pack for RoomTidy {
                 json!({"camera":camera}),
                 json!(["camera"]),
             ));
-            tools.push(tool(
-                "pick_at",
-                "Grasp at pos and lift.",
-                json!({"pos":xyz,"arm":arm,"yaw":{"type":"number"}}),
-                json!(["pos"]),
-            ));
+            if self.control == Control::Skill {
+                tools.push(tool(
+                    "pick_at",
+                    "Grasp at pos and lift.",
+                    json!({"pos":xyz,"arm":arm,"yaw":{"type":"number"}}),
+                    json!(["pos"]),
+                ));
+            }
             if self.depth {
                 tools.push(tool("probe_depth","Project [u,v] pixels to world XYZ on visible surfaces, not object centers.",json!({"camera":camera,"pixels":{"type":"array","minItems":1,"maxItems":vision::MAX_PIXELS,"items":{"type":"array","minItems":2,"maxItems":2,"items":{"type":"integer","minimum":0}}}}),json!(["camera","pixels"])));
             }
-        } else {
+        } else if self.control == Control::Skill {
             tools.push(tool(
                 "pick",
                 "Grasp by ID and lift.",
@@ -282,6 +390,20 @@ impl Pack for RoomTidy {
             }
             Look { .. } | ProbeDepth(_) => {
                 return Err("unavailable camera or invalid pixel list".into());
+            }
+            MoveEe { .. } | DeltaEe { .. } | Grip { .. } if self.control != Control::Raw => {
+                return Err(format!("{name} requires --control raw"));
+            }
+            GoTo { .. }
+            | NavigateTo { .. }
+            | Pick { .. }
+            | PickAt { .. }
+            | Place { .. }
+            | OpenDrawer { .. }
+            | CloseDrawer { .. }
+                if self.control != Control::Skill =>
+            {
+                return Err(format!("{name} unavailable in raw control mode"));
             }
             Pick { .. } if self.vision => return Err("pick requires oracle".into()),
             PickAt { .. } if !self.vision => return Err("pick_at requires vision".into()),
