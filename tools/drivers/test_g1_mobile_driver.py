@@ -72,6 +72,44 @@ class ProtocolTest(unittest.TestCase):
                 self.assertIn("error", driver.dispatch("start", dict(command=other, args=params)))
             self.assertEqual(driver.dispatch("cancel", reply)["status"], "canceled")
 
+    def test_cancel_classifies_brake_contact(self):
+        for command, args in (
+            ("drive", dict(forward_m=0.5, turn_rad=0)),
+            ("set_torso", dict(height_m=0)),
+        ):
+            for hit in (None, "contact with obstacle"):
+                with self.subTest(command=command, hit=hit):
+                    arm = Mock(command=command, brake_hit=hit)
+                    arm.hold.return_value = True
+                    d = mobile.Driver(arm)
+                    request = d.handle(dict(op="start", command=command, args=args))
+                    goal = d.active
+                    reply = d.handle(dict(op="cancel", **request))
+                    arm.hold.assert_called_once_with(goal)
+                    self.assertTrue(reply["confirmed"])
+                    if hit:
+                        self.assertEqual(reply["status"], "aborted")
+                        self.assertEqual(d.handle({"op": "alive"})["fault"], "recoverable")
+                    else:
+                        self.assertEqual(reply["status"], "canceled")
+                        self.assertIsNone(d.fault)
+
+    def test_brake_contact_never_downgrades_fatal_stop(self):
+        for confirmed in (False, True):
+            with self.subTest(confirmed=confirmed):
+                arm = Mock(command="drive", brake_hit="contact with obstacle")
+                arm.hold.return_value = confirmed
+                d = mobile.Driver(arm)
+                request = d.dispatch("start", dict(command="drive", args=dict(forward_m=0.5, turn_rad=0)))
+                if confirmed:
+                    d.watchdog(d.last_rx + 0.5)
+                    self.assertEqual(d.fault, ("fatal", "deadman timeout"))
+                else:
+                    self.assertEqual(d.dispatch("cancel", request)["fault"], "fatal")
+                    self.assertEqual(d.fault, ("fatal", "hold not confirmed"))
+                self.assertEqual(d.goals[request["goal_id"]]["confirmed"], confirmed)
+                self.assertEqual(d.recover()["fault"], "fatal")
+
     def test_builtins_only(self):
         self.assertEqual(len(room.TASKS), 6)
         for name in ("r1", "room:default", '{"fault_once":true}', "room:../scene.json"):
@@ -278,6 +316,38 @@ class RoomTest(unittest.TestCase):
             result = self.goal("set_torso", **target)
             self.assertEqual(result, r.torso())
             self.assertAlmostEqual(result["height_m"], target["height_m"], delta=0.001)
+
+    def test_contact_during_cancel_braking(self):
+        for station, command, args in (
+            ("center", "drive", dict(forward_m=0.5, turn_rad=0)),
+            ("desk", "set_torso", dict(height_m=0)),
+        ):
+            with self.subTest(command=command):
+                # Locate first contact on this solver, then replay up to the preceding step.
+                r = self.robot(station=station)
+                start = dict(command=command, args=args)
+                self.driver.dispatch("start", start)
+                for i in range(8000):
+                    r.step(self.driver.active)
+                    if self.driver.active["status"] != "executing":
+                        break
+                self.assertIn("collision reflex", self.driver.active["message"])
+                r = self.robot(station=station)
+                d = self.driver
+                request = d.dispatch("start", start)
+                for _ in range(i):
+                    r.step(d.active)
+                self.assertEqual(d.active["status"], "executing")
+                self.assertIsNone(r.collision())
+                self.assertIsNone(r.brake_hit)
+                reply = d.dispatch("cancel", request)
+                self.assertEqual(r.brake_hit, "contact with obstacle")
+                self.assertTrue(reply["confirmed"] and r.still())
+                self.assertEqual(reply["status"], "aborted")
+                self.assertIn("collision reflex", reply["message"])
+                self.assertEqual(d.handle({"op": "alive"})["fault"], "recoverable")
+                self.assertEqual(d.handle(dict(op="start", **start))["fault"], "recoverable")
+                self.assertTrue(d.handle({"op": "recover"})["ok"])
 
     def test_stalled_drive_aborts(self):
         r = self.robot()
