@@ -482,6 +482,23 @@ class Driver(g1.Driver):
         # Heartbeats queued behind the lock during a post-goal hold are not host silence.
         arm.on_hold = self._refresh_rx
 
+    def stop(self, status, reason, fault_kind=None):
+        goal = self.active
+        confirmed = super().stop(status, reason, fault_kind)
+        # A cancel can first hit an obstacle while braking, after the last step() check.
+        if (
+            confirmed
+            and status == "canceled"
+            and self.fault is None
+            and goal is not None
+            and self.arm.command in ("drive", "set_torso")
+            and self.arm.brake_hit
+        ):
+            message = f"collision reflex: {self.arm.brake_hit}"
+            goal.update(status="aborted", message=message, protective=True)
+            self.fault = ("recoverable", message)
+        return confirmed
+
     def _refresh_rx(self):
         self.last_rx = g1.time.monotonic()
 

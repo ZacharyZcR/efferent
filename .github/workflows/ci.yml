@@ -44,6 +44,9 @@ jobs:
       - name: Test
         run: cargo test
 
+      - name: G1 mobile driver protocol tests
+        run: python3 -S -m unittest tools.drivers.test_g1_mobile_driver.ProtocolTest
+
       - name: Runtime interrupt eval (built-in sim, scripted model)
         timeout-minutes: 5
         run: |
