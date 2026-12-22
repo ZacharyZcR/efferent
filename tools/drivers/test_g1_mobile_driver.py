@@ -124,6 +124,25 @@ class ProtocolTest(unittest.TestCase):
             driver.watchdog(clock[0])
             self.assertEqual(driver.fault, ("fatal", "deadman timeout"))
 
+    def test_scene_depth_attributes_and_no_driver_id_hardcoding(self):
+        from pathlib import Path
+
+        r4 = room.load_scene("room:r4_occluded_and_drawer_access", 0)
+        by_id = {o["id"]: o for o in r4["objects"]}
+        self.assertEqual(by_id["glass_cup"].get("depth"), "transparent")
+        self.assertEqual(by_id["keys"].get("depth"), "specular")
+        self.assertEqual(r4["fixtures"][0].get("depth"), "specular")
+
+        r1 = room.load_scene("default", 0)
+        by_id_r1 = {o["id"]: o for o in r1["objects"]}
+        self.assertEqual(by_id_r1["can_1"].get("depth"), "specular")
+        self.assertNotIn("depth", by_id_r1["book_1"])
+
+        drivers_dir = Path(__file__).resolve().parent
+        for filename in ("g1_mobile_mujoco_driver.py", "isaac_room_driver.py"):
+            src = (drivers_dir / filename).read_text(encoding="utf-8")
+            self.assertNotIn("glass_cup", src)
+
 
 @unittest.skipUnless(os.getenv("G1_MOBILE_LIVE") == "1", "requires MuJoCo and G1 assets")
 class RoomTest(unittest.TestCase):
@@ -136,10 +155,10 @@ class RoomTest(unittest.TestCase):
     def setUp(self):
         self.enterContext(patch("time.sleep", lambda _: None))
 
-    def robot(self, index=1, log=None, profile="nominal", station="center"):
-        scene = room.load_scene("room:" + list(room.TASKS)[index - 1])
+    def robot(self, index=1, log=None, profile="nominal", station="center", seed=0):
+        scene = room.load_scene("room:" + list(room.TASKS)[index - 1], seed)
         scene["start"] = room.STATIONS[station]
-        self.r = mobile.MobileRobot(self.mj, scene, log, perturb=profile)
+        self.r = mobile.MobileRobot(self.mj, scene, log, perturb=profile, seed=seed)
         self.driver = mobile.Driver(self.r)
         return self.r
 
@@ -531,3 +550,198 @@ class RoomTest(unittest.TestCase):
         self.assertAlmostEqual(r.pose[2] - pose[2], 0.3, delta=0.02)
         with self.assertRaisesRegex(ValueError, "body safety box"):
             r.start("move_ee", ("left", [0.3, -0.25, 0.9], None))
+
+    def test_sim2real_unified_odom_transform_and_truth_log(self):
+        log = io.StringIO()
+        r = self.robot(1, log=log, profile="sim2real", station="desk", seed=7)
+        caps = r.hello(mobile.HELLO)["capabilities"]
+        self.assertEqual(caps["perturb"], {"profile": "sim2real", "seed": 7})
+
+        odom = r.effects.odom
+        init_err = math.dist(odom.est_pose[:2], r.pose[:2])
+        self.assertGreater(init_err, 0.0)
+        self.assertLessEqual(abs(odom.est_pose[0] - r.pose[0]), 0.025)
+        self.assertLessEqual(abs(odom.est_pose[1] - r.pose[1]), 0.025)
+
+        # Drive backward and turn; drift should accumulate deterministically.
+        res = self.goal("drive", forward_m=-0.12, turn_rad=0.25)
+        self.assertEqual(res["x"], odom.est_pose[0])
+        for _ in range(5):
+            r.step(None)
+        st = r.state()
+        # sim2real carries the 2-frame state lag from harsh; at rest both match within 1e-9 m.
+        self.assertAlmostEqual(res["x"], odom.est_pose[0], places=9)
+        self.assertAlmostEqual(st["base"]["x"], odom.est_pose[0], places=9)
+        self.assertAlmostEqual(st["base"]["y"], odom.est_pose[1], places=9)
+        self.assertAlmostEqual(st["base"]["yaw"], odom.est_pose[2], places=9)
+        self.assertEqual(r._state()["base"]["x"], odom.est_pose[0])
+        self.assertNotAlmostEqual(st["base"]["x"], float(r.pose[0]), places=4)
+
+        # TCP and objects follow C = T_est * T_true^-1; map priors stay map truth.
+        for side in ("left", "right"):
+            true_tcp = r.tcp(side)
+            r.np.testing.assert_allclose(
+                st[side]["tcp"]["pos"], odom.to_est_pos(true_tcp["pos"]), atol=1e-9
+            )
+            r.np.testing.assert_allclose(
+                st[side]["tcp"]["quat_xyzw"],
+                odom.to_est_quat_xyzw(true_tcp["quat_xyzw"]),
+                atol=1e-9,
+            )
+        for obj in st["objects"]:
+            expected = odom.to_est_pos(r.data.body(obj["id"]).xpos.tolist())
+            # sensor/{seed} adds 1 mm Gaussian noise on top of C * p_true.
+            self.assertLess(math.dist(obj["pos"], expected), 0.01)
+        self.assertEqual(st["stations"], room.STATIONS)
+        self.assertEqual(st["furniture"], room.OBSTACLES)
+        self.assertEqual(st["zones"], room.ZONES)
+        self.assertEqual(st["fixtures"], [r.fixture()])
+
+        # camera_info uses the same C before handeye bias.
+        self.driver.last_rx = mobile.g1.time.monotonic()
+        info = self.driver.handle(
+            dict(op="observe", what="camera_info", args=dict(camera="head"))
+        )["data"]
+        cam = r.data.cam("head")
+        c_pos = odom.to_est_pos(cam.xpos.tolist())
+        c_rot = odom.to_est_rot(cam.xmat.reshape(3, 3).tolist())
+        exp_pos, exp_rot = r.effects.handeye.apply("head", c_pos, c_rot)
+        r.np.testing.assert_allclose(info["extrinsics"]["pos"], exp_pos, atol=1e-12)
+        r.np.testing.assert_allclose(info["extrinsics"]["rot_world_from_cam"], exp_rot, atol=1e-12)
+
+        # move_ee receives estimated world coordinates, converts back to body frame via T_est,
+        # and reaches the corresponding physical world target.
+        true_tcp = r.tcp("left")
+        true_target = [true_tcp["pos"][0] + 0.03, true_tcp["pos"][1] - 0.02, true_tcp["pos"][2] - 0.04]
+        est_target = odom.to_est_pos(true_target)
+        est_quat = odom.to_est_quat_xyzw(true_tcp["quat_xyzw"])
+        self.goal("move_ee", arm="left", pos=est_target, quat_xyzw=est_quat)
+        self.assertLess(math.dist(r.tcp("left")["pos"], true_target), 0.002)
+        self.assertGreater(math.dist(r.tcp("left")["pos"], est_target), 0.005)
+
+        # physics_log records physical truth only.
+        rows = [json.loads(line) for line in log.getvalue().splitlines()]
+        self.assertEqual(rows[0]["perturb"], "sim2real")
+        last = rows[-1]
+        r.np.testing.assert_allclose(last["base"], r.pose.tolist(), atol=1e-12)
+        r.np.testing.assert_allclose(last["left_tcp"], r.tcp("left")["pos"], atol=1e-12)
+        r.np.testing.assert_allclose(last["right_tcp"], r.tcp("right")["pos"], atol=1e-12)
+        for name, entry in last["objects"].items():
+            r.np.testing.assert_allclose(entry["pos"], r.data.body(name).xpos.tolist(), atol=1e-12)
+
+    def test_sim2real_handeye_bias_extrinsics_only(self):
+        r1 = self.robot(4, profile="sim2real", station="desk", seed=13)
+        d1 = self.driver
+        r2 = mobile.MobileRobot(self.mj, r1.scene, perturb="sim2real", seed=13)
+        d2 = mobile.Driver(r2)
+        r3 = mobile.MobileRobot(
+            self.mj,
+            dict(room.load_scene("room:r4_occluded_and_drawer_access", 14), start=room.STATIONS["desk"]),
+            perturb="sim2real",
+            seed=14,
+        )
+        d3 = mobile.Driver(r3)
+
+        with (
+            self.mj.Renderer(r1.model, height=480, width=640) as r1.renderer,
+            self.mj.Renderer(r2.model, height=480, width=640) as r2.renderer,
+        ):
+            for cam in r1.cameras:
+                for drv in (d1, d2, d3):
+                    drv.last_rx = mobile.g1.time.monotonic()
+                info1 = d1.handle(dict(op="observe", what="camera_info", args=dict(camera=cam)))["data"]
+                info2 = d2.handle(dict(op="observe", what="camera_info", args=dict(camera=cam)))["data"]
+                info3 = d3.handle(dict(op="observe", what="camera_info", args=dict(camera=cam)))["data"]
+                self.assertEqual(info1, info2)
+                self.assertNotEqual(info1["extrinsics"], info3["extrinsics"])
+
+                # Handeye bias must not alter rendered RGB pixels.
+                for drv in (d1, d2):
+                    drv.last_rx = mobile.g1.time.monotonic()
+                img_biased = d1.handle(dict(op="observe", what="image", args=dict(camera=cam)))["data"]
+                saved_handeye = r2.effects.handeye
+                r2.effects.handeye = None
+                try:
+                    img_unbiased = d2.handle(
+                        dict(op="observe", what="image", args=dict(camera=cam))
+                    )["data"]
+                finally:
+                    r2.effects.handeye = saved_handeye
+                self.assertEqual(img_biased["image_base64"], img_unbiased["image_base64"])
+
+    def test_sim2real_depth_holes_from_scene_attributes(self):
+        from tools.drivers.depth import decode_png16
+
+        # Desk view looking down at glass_cup (transparent), keys (specular), and drawer handle (specular).
+        r_nom = self.robot(4, profile="nominal", station="desk", seed=3)
+        self.goal("look_head", yaw_rad=0.0, pitch_rad=-0.45)
+        d_nom = self.driver
+
+        r_s2r = self.robot(4, profile="sim2real", station="desk", seed=3)
+        self.goal("look_head", yaw_rad=0.0, pitch_rad=-0.45)
+        d_s2r = self.driver
+
+        with (
+            self.mj.Renderer(r_nom.model, height=480, width=640) as r_nom.renderer,
+            self.mj.Renderer(r_s2r.model, height=480, width=640) as r_s2r.renderer,
+        ):
+            r_s2r.renderer.update_scene(r_s2r.data, camera="head")
+            mask = mobile.g1.base.glass_mask(r_s2r)
+            self.assertIsNotNone(mask)
+            self.assertGreater(int(mask.sum()), 200)
+
+            d_s2r.last_rx = mobile.g1.time.monotonic()
+            z_s2r = decode_png16(
+                base64.b64decode(
+                    d_s2r.handle(dict(op="observe", what="depth", args=dict(camera="head")))[
+                        "data"
+                    ]["depth_png_base64"]
+                )
+            )
+            self.assertTrue((z_s2r[mask] == 0).all())
+
+            r_nom.renderer.update_scene(r_nom.data, camera="head")
+            mask_nom = mobile.g1.base.glass_mask(r_nom)
+            d_nom.last_rx = mobile.g1.time.monotonic()
+            z_nom = decode_png16(
+                base64.b64decode(
+                    d_nom.handle(dict(op="observe", what="depth", args=dict(camera="head")))[
+                        "data"
+                    ]["depth_png_base64"]
+                )
+            )
+            self.assertGreater(float(z_nom[mask_nom].mean()), 0.2)
+
+        # Verify attribute-driven behavior with an arbitrary renamed object ID.
+        custom_scene = room.load_scene("room:r4_occluded_and_drawer_access", 3)
+        custom_scene["start"] = room.STATIONS["desk"]
+        custom_scene["objects"][0] = dict(custom_scene["objects"][0], id="mystery_vase", fragile=False)
+        r_custom = mobile.MobileRobot(self.mj, custom_scene, perturb="sim2real", seed=3)
+        self.r = r_custom
+        self.driver = mobile.Driver(r_custom)
+        self.goal("look_head", yaw_rad=0.0, pitch_rad=-0.45)
+        with self.mj.Renderer(r_custom.model, height=480, width=640) as r_custom.renderer:
+            r_custom.renderer.update_scene(r_custom.data, camera="head")
+            mask_custom = mobile.g1.base.glass_mask(r_custom)
+            self.assertIsNotNone(mask_custom)
+            self.assertGreater(int(mask_custom.sum()), 200)
+            self.driver.last_rx = mobile.g1.time.monotonic()
+            z_custom = decode_png16(
+                base64.b64decode(
+                    self.driver.handle(dict(op="observe", what="depth", args=dict(camera="head")))[
+                        "data"
+                    ]["depth_png_base64"]
+                )
+            )
+            self.assertTrue((z_custom[mask_custom] == 0).all())
+
+    def test_sim2real_preserves_harsh_physics_sampling(self):
+        scene = room.load_scene("default", 9)
+        r_harsh = mobile.MobileRobot(self.mj, scene, perturb="harsh", seed=9)
+        r_s2r = mobile.MobileRobot(self.mj, scene, perturb="sim2real", seed=9)
+        self.assertEqual(r_harsh.model.body_mass.tobytes(), r_s2r.model.body_mass.tobytes())
+        self.assertEqual(r_harsh.model.geom_friction.tobytes(), r_s2r.model.geom_friction.tobytes())
+        self.assertEqual(r_harsh.model.dof_damping.tobytes(), r_s2r.model.dof_damping.tobytes())
+        self.assertEqual(r_harsh.data.qpos.tobytes(), r_s2r.data.qpos.tobytes())
+        self.assertIsNone(r_harsh.effects.odom)
+        self.assertIsNone(r_harsh.effects.handeye)

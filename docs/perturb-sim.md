@@ -4,26 +4,30 @@ MuJoCo simulation only; never tested on or run on physical hardware. All values 
 
 ## Running a profile
 
-All nine MuJoCo drivers accept `--perturb nominal|mild|harsh` and `--seed <int>`. The defaults are `nominal` and `0`.
+All nine MuJoCo drivers accept `--perturb nominal|mild|harsh` and `--seed <int>`, and the mobile room drivers (`g1_mobile_mujoco_driver.py` and `isaac_room_driver.py`) also support `--perturb sim2real`. The defaults are `nominal` and `0`.
 
 ```sh
 python3 tools/drivers/mujoco_driver.py --scene universal:u5_1_wall_demolition \
   --perturb mild --seed 7 --physics-log wall.jsonl
 ```
 
-| Parameter | nominal | mild | harsh |
-|---|---:|---:|---:|
-| Tracking delay at 2 ms per step | 0 | 10 ms (5 steps) | 20 ms (10 steps) |
-| Public state lag in simulation frames | 0 | 1 | 2 |
-| Free body mass and inertia multiplier | 1 | 0.90–1.10 | 0.80–1.20 |
-| Free object sliding friction multiplier | 1 | 0.80–1.15 | 0.65–1.25 |
-| Joint damping multiplier | 1 | 0.90–1.10 | 0.85–1.15 |
-| Initial XY displacement per axis | 0 | ±2 mm | ±4 mm |
-| Object position noise σ per axis | 0 | 0 | 1 mm |
-| Hinge angle noise σ | 0 | 0 | 1.5 mrad |
-| Brick weld break threshold | disabled | 18 N | 22 N |
+| Parameter | nominal | mild | harsh | sim2real |
+|---|---:|---:|---:|---:|
+| Tracking delay at 2 ms per step | 0 | 10 ms (5 steps) | 20 ms (10 steps) | 20 ms (10 steps) |
+| Public state lag in simulation frames | 0 | 1 | 2 | 2 |
+| Free body mass and inertia multiplier | 1 | 0.90–1.10 | 0.80–1.20 | 0.80–1.20 |
+| Free object sliding friction multiplier | 1 | 0.80–1.15 | 0.65–1.25 | 0.65–1.25 |
+| Joint damping multiplier | 1 | 0.90–1.10 | 0.85–1.15 | 0.85–1.15 |
+| Initial XY displacement per axis | 0 | ±2 mm | ±4 mm | ±4 mm |
+| Object position noise σ per axis | 0 | 0 | 1 mm | 1 mm |
+| Hinge angle noise σ | 0 | 0 | 1.5 mrad | 1.5 mrad |
+| Brick weld break threshold | disabled | 18 N | 22 N | 22 N |
+| Mobile base initial odometry offset (`odom/{seed}`) | 0 | 0 | 0 | ±25 mm, ±0.03 rad |
+| Mobile base cumulative travel/turn drift (`odom/{seed}`) | 0 | 0 | 0 | 1.5–2.5% |
+| Per-camera hand-eye extrinsic bias (`handeye/{seed}`) | 0 | 0 | 0 | ±10 mm, ±1° |
+| Transparent and specular surface depth holes | disabled | glass 85% | glass 100% | `transparent` / `specular` 100% |
 
-The nominal profile adds no perturbation metadata, welds or log fields. The other profiles add `capabilities.perturb` to the greeting, for example `{"profile":"mild","seed":7}`. Step 1 of the private physics log includes `"perturb":"mild","seed":7`.
+The nominal profile adds no perturbation metadata, welds or log fields. The other profiles add `capabilities.perturb` to the greeting, for example `{"profile":"mild","seed":7}`. Step 1 of the private physics log includes `"perturb":"mild","seed":7`. The `nominal`, `mild` and `harsh` profiles keep their original RNG streams and outputs unchanged.
 
 The driver draws uniform multipliers once per run, separately per object and per damping coefficient. Zero damping stays zero. The entire free-object layout shares an XY translation to preserve gaps and stack supports. The sampler bounds the shift for centres inside the declared workspace, rejects penetration and keep-out overlap, and retains the original layout if eight draws fail. Objects deliberately staged outside the workspace can stay outside it.
 
@@ -108,19 +112,54 @@ MuJoCo far clip distance as background to allow for readback rounding.
 These parameters are simulation assumptions without hardware system
 identification or physical testing.
 
-| Depth effect | nominal | mild | harsh |
-|---|---:|---:|---:|
-| Zero-mean Gaussian noise σ in metres, z in metres | 0 | 0.002 z² | 0.005 z² |
-| Missing pixels on each side of a depth jump | 0 | 1 | 2 |
-| Probability of infrared failure on glass | 0 | 85% | 100% |
+| Depth effect | nominal | mild | harsh | sim2real |
+|---|---:|---:|---:|---:|
+| Zero-mean Gaussian noise σ in metres, z in metres | 0 | 0.002 z² | 0.005 z² | 0.005 z² |
+| Missing pixels on each side of a depth jump | 0 | 1 | 2 | 2 |
+| Probability of infrared failure on glass / marked surfaces | 0 | 85% (glass) | 100% (glass) | 100% (`transparent` / `specular`) |
 
 A jump is an absolute difference over 20 mm between horizontal or vertical
 neighbours in the clean map. The band extends along that row or column.
-MuJoCo uses segmentation of the same snapshot to mask visible geoms belonging
-to objects marked `fragile` or coloured `glass`, including their visual rims
-and bases. The noise and glass dropout use a local generator seeded by
-`(seed, simulation step)`. Repeated reads of the same frame are deterministic
-and leave state sampling, controls and the private physics log unchanged.
+In `mild` and `harsh`, MuJoCo uses segmentation of the same snapshot to mask
+visible geoms belonging to objects marked `fragile` or coloured `glass`,
+including their visual rims and bases. In `sim2real`, both mobile room drivers
+read the generic `depth` scene attribute (`"transparent"` or `"specular"`) on
+objects and fixtures and zero out every visible pixel on those surfaces via
+segmentation, without hardcoding object or handle IDs. The noise and dropout
+use a local generator seeded by `(seed, simulation step)`. Repeated reads of
+the same frame are deterministic and leave state sampling, controls and the
+private physics log unchanged.
+
+## Mobile sensor degradation (`sim2real`)
+
+The `sim2real` profile combines the `harsh` physical perturbation parameters
+with three additional sensor degradations for the mobile room drivers
+(`g1_mobile_mujoco_driver.py` and `isaac_room_driver.py`). All parameters are
+uncalibrated simulation assumptions for repeatable stress testing, not values
+identified from physical hardware.
+
+1. **Unified odometry drift (`odom/{seed}`)**: An independent RNG stream draws
+   a deterministic initial base offset (±0.025 m per horizontal axis, ±0.03 rad
+   yaw) and deterministic travel/turn drift scales (1.5–2.5%) that accumulate
+   with real chassis motion to maintain one estimated chassis pose `T_est`.
+   Every reported or commanded robot-frame world quantity uses the same rigid
+   transform `C = T_est · T_true⁻¹`: `state.base` (and `drive` result) reports
+   `T_est`; `camera_info` extrinsics derive from `T_est`; `left.tcp`,
+   `right.tcp` and `state.objects` map through `C`; and `move_ee` world targets
+   are converted back to the body frame through `T_est` (`C⁻¹`) before
+   executing on true physics. Static map priors (`stations`, `furniture`,
+   `zones`, `fixtures`) remain map truth. Closed-loop `drive` execution and its
+   `0.02 m` / `0.02 rad` stop tolerance, `hold`, `deadman`, safety reflexes and
+   the private `physics_log` always use physical truth.
+2. **Hand-eye extrinsic bias (`handeye/{seed}`)**: An independent RNG stream
+   draws a fixed per-camera bias (±10 mm per axis, ±1° per axis) for `head`,
+   `left_wrist` and `right_wrist`. The bias is applied only to reported
+   `camera_info` extrinsics; RGB and depth rendering always use the true
+   physical camera pose.
+3. **Attribute-driven depth holes**: Both drivers read `depth: "transparent" |
+   "specular"` from the scene definition and zero out matching segmented
+   surfaces in PNG16 depth output (which downstream `probe_depth` reports as
+   `depth_hole`).
 
 ## Verification
 

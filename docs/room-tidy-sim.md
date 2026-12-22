@@ -47,8 +47,9 @@ G1_MOBILE_LIVE=1 python -m unittest tools.drivers.test_g1_mobile_driver
 
 Use the driver as a [stdio JSONL v1](driver-protocol.md) subprocess. The
 host must keep sending heartbeats. Set `--scene room:<task_id>`, `--seed`
-(default 0), and optionally `--perturb mild` or `--perturb harsh` for
-[seeded perturbations](perturb-sim.md). The default profile is `nominal`.
+(default 0), and optionally `--perturb mild`, `--perturb harsh` or
+`--perturb sim2real` for [seeded perturbations](perturb-sim.md). The default
+profile is `nominal`.
 Only the following built-ins and `default` (the first layout) are accepted.
 The [scene compiler](../tools/drivers/room_scenes.py) varies lateral item
 positions by up to 2 mm. Fixed-step physics and the fault trigger use no
@@ -151,7 +152,15 @@ above the support below its center. Keep this unredacted stream private.
 
 ## Known limits
 
-`base` reports simulator pose. Wheel odometry drift is outside this version.
+Under `nominal`, `mild` and `harsh`, `base` reports simulator pose. Under
+`--perturb sim2real`, the driver adds uncalibrated simulation assumptions (not
+identified from physical hardware): unified odometry drift (`C = T_est ·
+T_true⁻¹` across `state.base`, `camera_info`, TCPs, `state.objects` and
+`move_ee` while keeping static map priors, closed-loop `drive` control, `hold`,
+`deadman` and `physics_log` on physical truth), per-camera hand-eye extrinsic
+bias on `camera_info` only (rendering stays at true camera poses), and
+100% depth holes on surfaces marked `depth: "transparent" | "specular"` in
+[room_scenes.py](../tools/drivers/room_scenes.py).
 The camera mount is prescribed. The floor is flat and the model does not
 simulate walking, suspension travel or a steering fork. Static furniture
 footprints conservatively enclose all parts of each piece. The sliding

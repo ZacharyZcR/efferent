@@ -80,7 +80,16 @@ lighting, wood tint and roughness using the seed. Compare runs at the same
 seed and simulation steps. Changing the seed also changes the layout.
 `--perturb nominal` is the default. The `mild` and `harsh` profiles use
 the shared layout shifts, mass and friction variations, command and state
-delays, and depth degradation. Arm servo dynamics differ across simulators.
+delays, and depth degradation. The `sim2real` profile adds three uncalibrated
+sensor-degradation assumptions (not identified from physical hardware) on top
+of `harsh`: unified odometry drift (`C = T_est · T_true⁻¹` across `state.base`,
+`camera_info`, TCPs, `state.objects` and `move_ee` while keeping static map
+priors, `drive` control, `hold`, `deadman` and `physics_log` on physical
+truth), per-camera hand-eye extrinsic bias on reported `camera_info` only
+(RTX rendering cameras stay at true physical poses), and RTX segmentation
+depth holes on surfaces marked `depth: "transparent" | "specular"` in
+[room_scenes.py](../tools/drivers/room_scenes.py) (see
+[perturb-sim.md](perturb-sim.md)). Arm servo dynamics differ across simulators.
 
 ## Motion and contact
 

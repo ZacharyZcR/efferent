@@ -1090,6 +1090,12 @@ class IsaacFrankaBackend:
         cam.AddRotateXOp().Set(math.degrees(pitch))
         return cam
 
+    def has_depth_holes(self):
+        return bool(self.cups and self.perturb != "nominal")
+
+    def depth_hole_label(self, path):
+        return path.startswith(("/cup_", "/shard_"))
+
     def render(self, camera):
         import omni.replicator.core as rep
 
@@ -1110,7 +1116,7 @@ class IsaacFrankaBackend:
             rgb.attach(product)
             z.attach(product)
             ids = None
-            if self.cups and self.perturb != "nominal":
+            if self.has_depth_holes():
                 ids = rep.AnnotatorRegistry.get_annotator("instance_id_segmentation_fast")
                 ids.attach(product)
             self.cameras[camera] = (product, rgb, z, ids)
@@ -1130,11 +1136,7 @@ class IsaacFrankaBackend:
                 if ids:
                     instances = ids.get_data()
                     labels = instances["info"]["idToLabels"]
-                    glass = [
-                        int(i)
-                        for i, path in labels.items()
-                        if path.startswith(("/cup_", "/shard_"))
-                    ]
+                    glass = [int(i) for i, path in labels.items() if self.depth_hole_label(path)]
                     mask = self.np.isin(instances["data"].reshape(HEIGHT, WIDTH), glass)
                 return pixels, plane.reshape(HEIGHT, WIDTH), mask
             raise RuntimeError("no RTX image")

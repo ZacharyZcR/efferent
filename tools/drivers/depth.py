@@ -9,7 +9,11 @@ from PIL import Image
 SCALE_M = 0.001
 _MAX = np.iinfo(np.uint16).max
 # Noise coefficient (1/m), edge band width per side (px), glass dropout probability.
-_PROFILES = {"mild": (0.002, 1, 0.85), "harsh": (0.005, 2, 1.0)}
+_PROFILES = {
+    "mild": (0.002, 1, 0.85),
+    "harsh": (0.005, 2, 1.0),
+    "sim2real": (0.005, 2, 1.0),
+}
 
 
 def _valid_depth(depth_m, scale_m):

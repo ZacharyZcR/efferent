@@ -8,6 +8,7 @@ import base64
 import importlib.util
 import io
 import json
+import math
 import os
 import sys
 import unittest
@@ -15,6 +16,7 @@ from unittest.mock import patch
 
 from tools.drivers import mujoco_driver as gantry
 from tools.drivers import mujoco_scenes as scenes
+from tools.drivers import perturb
 from tools.drivers import test_universal_scenes as matrix
 from tools.drivers import universal_scenes as universal
 
@@ -38,6 +40,78 @@ class OfflineTest(unittest.TestCase):
         self.assertEqual(len(bonded["_welds"]), 6)
         self.assertNotIn("_welds", scene)
         self.assertNotIn("_welds", gantry.Arm.bonded(scenes.load("b3_unstack"), "harsh"))
+
+    def test_sim2real_profile_and_transforms(self):
+        with patch.object(sys, "argv", ["driver", "--perturb", "sim2real", "--seed", "7"]):
+            args = perturb.parse_args(argparse.ArgumentParser())
+        self.assertEqual((args.perturb, args.seed), ("sim2real", 7))
+
+        mild = perturb.PROFILES["mild"]
+        harsh = perturb.PROFILES["harsh"]
+        s2r = perturb.PROFILES["sim2real"]
+        self.assertFalse(mild.sensor_noise)
+        self.assertTrue(harsh.sensor_noise)
+        self.assertTrue(s2r.sensor_noise)
+        for field in ("delay_s", "frames", "mass", "friction", "damping", "xy_m", "break_n"):
+            self.assertEqual(getattr(s2r, field), getattr(harsh, field))
+        self.assertFalse(mild.has_odom_drift or mild.has_handeye_bias or mild.depth_holes)
+        self.assertFalse(harsh.has_odom_drift or harsh.has_handeye_bias or harsh.depth_holes)
+        self.assertTrue(s2r.has_odom_drift and s2r.has_handeye_bias and s2r.depth_holes)
+        self.assertEqual(perturb.DEPTH_HOLE_KINDS, ("transparent", "specular"))
+
+        init = (-0.1, -0.1, math.pi / 4)
+        odom_a = perturb.OdometryDrift(s2r, 11, init)
+        odom_b = perturb.OdometryDrift(s2r, 11, init)
+        odom_c = perturb.OdometryDrift(s2r, 12, init)
+        self.assertEqual(odom_a.est_pose, odom_b.est_pose)
+        self.assertNotEqual(odom_a.est_pose, odom_c.est_pose)
+        self.assertLessEqual(abs(odom_a.est_pose[0] - init[0]), s2r.odom_init_xy_m)
+        self.assertLessEqual(abs(odom_a.est_pose[1] - init[1]), s2r.odom_init_xy_m)
+        self.assertLessEqual(
+            abs(math.remainder(odom_a.est_pose[2] - init[2], math.tau)), s2r.odom_init_yaw_rad
+        )
+
+        # Updating with unchanged true pose must not drift.
+        before = odom_a.est_pose
+        odom_a.update(init)
+        self.assertEqual(odom_a.est_pose, before)
+
+        # Moving accumulates deterministic drift while C * T_true == T_est and C^-1 * C == I.
+        moved = (0.4, 0.2, math.pi / 4 + 0.5)
+        odom_a.update(moved)
+        self.assertNotEqual(odom_a.est_pose, before)
+        mapped_base = odom_a.to_est_pos([moved[0], moved[1], 0.0])
+        self.assertAlmostEqual(mapped_base[0], odom_a.est_pose[0], places=12)
+        self.assertAlmostEqual(mapped_base[1], odom_a.est_pose[1], places=12)
+
+        pt = [0.65, -0.22, 0.81]
+        self.assertEqual(
+            [round(v, 12) for v in odom_a.to_true_pos(odom_a.to_est_pos(pt))],
+            [round(v, 12) for v in pt],
+        )
+        q_xyzw = [0.1, -0.2, 0.3, math.sqrt(1 - 0.14)]
+        q_est = odom_a.to_est_quat_xyzw(q_xyzw)
+        q_back_wxyz = odom_a.to_true_quat_wxyz([q_est[3], *q_est[:3]])
+        for a, b in zip(q_back_wxyz, [q_xyzw[3], *q_xyzw[:3]]):
+            self.assertAlmostEqual(a, b, places=12)
+
+        cams = ("head", "left_wrist", "right_wrist")
+        he_a = perturb.HandEyeBias(s2r, 11, cams)
+        he_b = perturb.HandEyeBias(s2r, 11, cams)
+        he_c = perturb.HandEyeBias(s2r, 12, cams)
+        self.assertEqual(he_a.biases, he_b.biases)
+        self.assertNotEqual(he_a.biases, he_c.biases)
+        eye = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]
+        for cam in cams:
+            pos, rot = he_a.apply(cam, [0.0, 0.0, 0.0], eye)
+            self.assertTrue(all(abs(v) <= s2r.handeye_pos_m + 1e-12 for v in pos))
+            for i in range(3):
+                for j in range(3):
+                    dot = sum(rot[k][i] * rot[k][j] for k in range(3))
+                    self.assertAlmostEqual(dot, 1.0 if i == j else 0.0, places=12)
+            trace = rot[0][0] + rot[1][1] + rot[2][2]
+            angle = math.acos(max(-1.0, min(1.0, (trace - 1.0) / 2.0)))
+            self.assertLessEqual(angle, math.sqrt(3.0) * s2r.handeye_rot_rad + 1e-9)
 
 
 @unittest.skipUnless(LIVE, "requires MuJoCo and cached driver assets")

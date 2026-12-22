@@ -279,10 +279,7 @@ def camera_info(arm, cameras, args):
     return {"data": {
         "camera": name, "width": width, "height": height,
         "intrinsics": dict(fx=f, fy=f, cx=width / 2, cy=height / 2),
-        "extrinsics": {
-            "pos": arm.data.cam_xpos[idx].tolist(),
-            "rot_world_from_cam": arm.data.cam_xmat[idx].reshape(3, 3).tolist(),
-        },
+        "extrinsics": arm.reported_camera_extrinsics(name),
     }}
 
 
@@ -300,10 +297,24 @@ def glass_mask(arm):
 
     bodies = [arm.model.body(o["id"]).id for o in arm.scene["objects"]
               if o.get("fragile") or o.get("color") == "glass"]
-    if not bodies:
+    geoms = list(np.flatnonzero(np.isin(arm.model.geom_bodyid, bodies))) if bodies else []
+    if arm.effects and arm.effects.profile.depth_holes:
+        for obj in arm.scene.get("objects", ()):
+            if obj.get("depth") in perturbation.DEPTH_HOLE_KINDS:
+                body = arm.model.body(obj["id"])
+                start = int(body.geomadr[0])
+                geoms.extend(range(start, start + int(body.geomnum[0])))
+        for fix in arm.scene.get("fixtures", ()):
+            if fix.get("depth") in perturbation.DEPTH_HOLE_KINDS:
+                if "handle_geom" in fix:
+                    geoms.append(int(arm.model.geom(fix["handle_geom"]).id))
+                else:
+                    body = arm.model.body(fix["id"])
+                    start = int(body.geomadr[0])
+                    geoms.extend(range(start, start + int(body.geomnum[0])))
+    if not geoms:
         return None
     # A single glass body can have separate visual geoms for its base and rim.
-    geoms = np.flatnonzero(np.isin(arm.model.geom_bodyid, bodies))
     arm.renderer.enable_segmentation_rendering()
     try:
         ids = arm.renderer.render()
@@ -334,6 +345,13 @@ def depth_frame(arm, camera, step):
 
 class Simulation(perturbation.Simulation):
     """Shared scene metadata and contact bookkeeping for all MuJoCo drivers."""
+
+    def reported_camera_extrinsics(self, camera):
+        cam = self.data.cam(camera)
+        return {
+            "pos": cam.xpos.tolist(),
+            "rot_world_from_cam": cam.xmat.reshape(3, 3).tolist(),
+        }
 
     def configure(self, profile, seed, hello):
         # Perturb mass and pose once per body, then map every contact back to it.

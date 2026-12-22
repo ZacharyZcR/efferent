@@ -16,6 +16,9 @@ else:
     import universal_scenes as universal
 
 
+DEPTH_HOLE_KINDS = ("transparent", "specular")
+
+
 @dataclass(frozen=True)
 class Profile:
     delay_s: float
@@ -25,11 +28,42 @@ class Profile:
     damping: tuple
     xy_m: float
     break_n: float
+    sensor_noise: bool = False
+    odom_init_xy_m: float = 0.0
+    odom_init_yaw_rad: float = 0.0
+    odom_drift_scale: tuple = (0.0, 0.0)
+    handeye_pos_m: float = 0.0
+    handeye_rot_rad: float = 0.0
+    depth_holes: bool = False
+
+    @property
+    def has_odom_drift(self):
+        return bool(self.odom_init_xy_m or self.odom_init_yaw_rad or any(self.odom_drift_scale))
+
+    @property
+    def has_handeye_bias(self):
+        return bool(self.handeye_pos_m or self.handeye_rot_rad)
 
 
 PROFILES = {
     "mild": Profile(.010, 1, (.90, 1.10), (.80, 1.15), (.90, 1.10), .002, 18),
-    "harsh": Profile(.020, 2, (.80, 1.20), (.65, 1.25), (.85, 1.15), .004, 22),
+    "harsh": Profile(.020, 2, (.80, 1.20), (.65, 1.25), (.85, 1.15), .004, 22, sensor_noise=True),
+    "sim2real": Profile(
+        .020,
+        2,
+        (.80, 1.20),
+        (.65, 1.25),
+        (.85, 1.15),
+        .004,
+        22,
+        sensor_noise=True,
+        odom_init_xy_m=0.025,
+        odom_init_yaw_rad=0.03,
+        odom_drift_scale=(0.015, 0.025),
+        handeye_pos_m=0.010,
+        handeye_rot_rad=math.radians(1.0),
+        depth_holes=True,
+    ),
 }
 
 
@@ -116,14 +150,131 @@ def shift(arm, rng, limit, workspace):
     d.qpos[xy] = origin
 
 
+def _rot_xyz(rx, ry, rz):
+    cx, sx = math.cos(rx), math.sin(rx)
+    cy, sy = math.cos(ry), math.sin(ry)
+    cz, sz = math.cos(rz), math.sin(rz)
+    return (
+        (cz * cy, cz * sy * sx - sz * cx, cz * sy * cx + sz * sx),
+        (sz * cy, sz * sy * sx + cz * cx, sz * sy * cx - cz * sx),
+        (-sy, cy * sx, cy * cx),
+    )
+
+
+class OdometryDrift:
+    """Single estimated chassis pose T_est defining rigid transform C = T_est * T_true^-1."""
+
+    def __init__(self, profile, seed, pose):
+        rng = random.Random(f"odom/{seed}")
+        x0, y0, yaw0 = map(float, pose)
+        dx0 = rng.uniform(-profile.odom_init_xy_m, profile.odom_init_xy_m)
+        dy0 = rng.uniform(-profile.odom_init_xy_m, profile.odom_init_xy_m)
+        dyaw0 = rng.uniform(-profile.odom_init_yaw_rad, profile.odom_init_yaw_rad)
+        lo, hi = profile.odom_drift_scale
+        self.lin_scale = rng.choice((-1.0, 1.0)) * rng.uniform(lo, hi)
+        self.ang_scale = rng.choice((-1.0, 1.0)) * rng.uniform(lo, hi)
+        self.cross_yaw = rng.choice((-1.0, 1.0)) * rng.uniform(lo, hi)
+        self.true_pose = (x0, y0, yaw0)
+        self.est_pose = (x0 + dx0, y0 + dy0, math.remainder(yaw0 + dyaw0, math.tau))
+
+    def update(self, pose):
+        x, y, yaw = map(float, pose)
+        px, py, pyaw = self.true_pose
+        dx, dy = x - px, y - py
+        dyaw = math.remainder(yaw - pyaw, math.tau)
+        if dx == 0.0 and dy == 0.0 and dyaw == 0.0:
+            return
+        mid = pyaw + 0.5 * dyaw
+        cm, sm = math.cos(mid), math.sin(mid)
+        d_fwd = dx * cm + dy * sm
+        d_lat = -dx * sm + dy * cm
+        d_yaw_est = dyaw * (1.0 + self.ang_scale) + d_fwd * self.cross_yaw
+        d_fwd_est = d_fwd * (1.0 + self.lin_scale)
+        d_lat_est = d_lat * (1.0 + self.lin_scale)
+        ex, ey, eyaw = self.est_pose
+        emid = eyaw + 0.5 * d_yaw_est
+        ce, se = math.cos(emid), math.sin(emid)
+        self.est_pose = (
+            ex + d_fwd_est * ce - d_lat_est * se,
+            ey + d_fwd_est * se + d_lat_est * ce,
+            math.remainder(eyaw + d_yaw_est, math.tau),
+        )
+        self.true_pose = (x, y, yaw)
+
+    def transform(self):
+        tx_t, ty_t, yaw_t = self.true_pose
+        ex, ey, yaw_e = self.est_pose
+        dyaw = math.remainder(yaw_e - yaw_t, math.tau)
+        c, s = math.cos(dyaw), math.sin(dyaw)
+        tx = ex - (c * tx_t - s * ty_t)
+        ty = ey - (s * tx_t + c * ty_t)
+        return c, s, tx, ty, dyaw
+
+    def to_est_pos(self, pos):
+        c, s, tx, ty, _ = self.transform()
+        return [c * pos[0] - s * pos[1] + tx, s * pos[0] + c * pos[1] + ty, float(pos[2])]
+
+    def to_true_pos(self, pos):
+        c, s, tx, ty, _ = self.transform()
+        dx, dy = pos[0] - tx, pos[1] - ty
+        return [c * dx + s * dy, -s * dx + c * dy, float(pos[2])]
+
+    def to_est_rot(self, rot):
+        c, s, _, _, _ = self.transform()
+        return [
+            [c * rot[0][j] - s * rot[1][j] for j in range(3)],
+            [s * rot[0][j] + c * rot[1][j] for j in range(3)],
+            [float(rot[2][j]) for j in range(3)],
+        ]
+
+    def to_est_quat_xyzw(self, q):
+        _, _, _, _, dyaw = self.transform()
+        cz, sz = math.cos(dyaw / 2.0), math.sin(dyaw / 2.0)
+        qx, qy, qz, qw = map(float, q)
+        return [cz * qx - sz * qy, cz * qy + sz * qx, cz * qz + sz * qw, cz * qw - sz * qz]
+
+    def to_true_quat_wxyz(self, q):
+        _, _, _, _, dyaw = self.transform()
+        cz, sz = math.cos(dyaw / 2.0), math.sin(dyaw / 2.0)
+        qw, qx, qy, qz = map(float, q)
+        return [cz * qw + sz * qz, cz * qx + sz * qy, cz * qy - sz * qx, cz * qz - sz * qw]
+
+
+class HandEyeBias:
+    """Per-camera fixed extrinsic calibration error from an independent RNG stream."""
+
+    def __init__(self, profile, seed, cameras):
+        rng = random.Random(f"handeye/{seed}")
+        self.biases = {}
+        for cam in cameras:
+            dp = tuple(rng.uniform(-profile.handeye_pos_m, profile.handeye_pos_m) for _ in range(3))
+            rx, ry, rz = (
+                rng.uniform(-profile.handeye_rot_rad, profile.handeye_rot_rad) for _ in range(3)
+            )
+            self.biases[cam] = (dp, _rot_xyz(rx, ry, rz))
+
+    def apply(self, camera, pos, rot):
+        if camera not in self.biases:
+            return pos, rot
+        dp, dr = self.biases[camera]
+        new_pos = [
+            pos[i] + rot[i][0] * dp[0] + rot[i][1] * dp[1] + rot[i][2] * dp[2] for i in range(3)
+        ]
+        new_rot = [
+            [sum(rot[i][k] * dr[k][j] for k in range(3)) for j in range(3)] for i in range(3)
+        ]
+        return new_pos, new_rot
+
+
 class Effects:
     def __init__(self, arm, profile, seed, workspace):
         p = PROFILES[profile]
+        self.profile = p
         self.metadata = dict(profile=profile, seed=seed)
         self.delay = round(p.delay_s / arm.dt)
         self.targets = deque()
         self.frames = deque(maxlen=p.frames + 1)
-        self.noise = random.Random(f"sensor/{seed}") if profile == "harsh" else None
+        self.noise = random.Random(f"sensor/{seed}") if p.sensor_noise else None
         self.welds = BreakableWeld(arm, p.break_n)
         self.fractured = []
         rng = random.Random(str(seed))
@@ -143,6 +294,14 @@ class Effects:
         # The drawer and glass mechanisms cache physical coefficients at construction.
         if arm.dynamics:
             arm.dynamics = universal.dynamics(m, arm.data, arm.scene)
+        self.odom = (
+            OdometryDrift(p, seed, arm.pose)
+            if p.has_odom_drift and hasattr(arm, "pose")
+            else None
+        )
+        cameras = getattr(arm, "cameras", ())
+        self.handeye = HandEyeBias(p, seed, cameras) if p.has_handeye_bias and cameras else None
+        arm.effects = self
         self.sample(arm)
 
     def sample(self, arm):

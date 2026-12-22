@@ -153,11 +153,43 @@ class MobileRobot(g1.G1Robot):
     def update_pose(self):
         m = self.chassis.xmat
         self.pose = self.np.array([*self.chassis.xpos[:2], math.atan2(m[3], m[0])])
+        if self.effects and self.effects.odom:
+            self.effects.odom.update(self.pose)
 
     def odom(self):
-        x, y, yaw = self.pose.tolist()
+        odom = self.effects.odom if self.effects else None
+        x, y, yaw = odom.est_pose if odom is not None else self.pose.tolist()
+        true_yaw = float(self.pose[2])
         vx, vy = self.twist[:2]
-        return dict(x=x, y=y, yaw=yaw, lin=vx * math.cos(yaw) + vy * math.sin(yaw), ang=self.twist[5])
+        return dict(
+            x=x,
+            y=y,
+            yaw=yaw,
+            lin=vx * math.cos(true_yaw) + vy * math.sin(true_yaw),
+            ang=self.twist[5],
+        )
+
+    def reported_camera_extrinsics(self, camera):
+        extr = super().reported_camera_extrinsics(camera)
+        pos, rot = extr["pos"], extr["rot_world_from_cam"]
+        if self.effects:
+            if self.effects.odom:
+                pos = self.effects.odom.to_est_pos(pos)
+                rot = self.effects.odom.to_est_rot(rot)
+            if self.effects.handeye:
+                pos, rot = self.effects.handeye.apply(camera, pos, rot)
+        return dict(pos=pos, rot_world_from_cam=rot)
+
+    def _public_arm_state(self, side):
+        state = self.arm_state(side)
+        odom = self.effects.odom if self.effects else None
+        if odom is not None:
+            tcp = state["tcp"]
+            state["tcp"] = {
+                "pos": odom.to_est_pos(tcp["pos"]),
+                "quat_xyzw": odom.to_est_quat_xyzw(tcp["quat_xyzw"]),
+            }
+        return state
 
     def torso(self):
         h = room.STROKE + float(self.lift.qpos[0])
@@ -183,6 +215,7 @@ class MobileRobot(g1.G1Robot):
         )
 
     def _state(self):
+        odom = self.effects.odom if self.effects else None
         return dict(
             scene=self.scene["name"],
             time_s=self.data.time,
@@ -190,8 +223,8 @@ class MobileRobot(g1.G1Robot):
             head=self.head(),
             torso=self.torso(),
             furniture=room.OBSTACLES,
-            left=self.arm_state("left"),
-            right=self.arm_state("right"),
+            left=self._public_arm_state("left"),
+            right=self._public_arm_state("right"),
             q=self.data.qpos[self.robot_qadr].tolist(),
             qd=self.joint_speeds(),
             stations=room.STATIONS,
@@ -200,7 +233,11 @@ class MobileRobot(g1.G1Robot):
             objects=[
                 {
                     **{k: o[k] for k in ("id", "category", "color", "fragile", "size_m")},
-                    "pos": self.data.body(o["id"]).xpos.tolist(),
+                    "pos": (
+                        odom.to_est_pos(self.data.body(o["id"]).xpos.tolist())
+                        if odom is not None
+                        else self.data.body(o["id"]).xpos.tolist()
+                    ),
                 }
                 for o in self.scene["objects"]
             ],
@@ -226,7 +263,14 @@ class MobileRobot(g1.G1Robot):
 
     def start(self, command, values):
         if command == "move_ee":
-            self.check_box(values[0], values[1])
+            side, pos, quat = values
+            odom = self.effects.odom if self.effects else None
+            if odom is not None:
+                pos = odom.to_true_pos(pos)
+                if quat is not None:
+                    quat = odom.to_true_quat_wxyz(quat)
+                values = (side, pos, quat)
+            self.check_box(side, pos)
         if command not in LIMITS:
             super().start(command, values)
         else:

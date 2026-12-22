@@ -246,14 +246,13 @@ class PhysicsLog(mobile.PhysicsLog):
 
 def camera_info(camera, backend):
     r = backend.arm
-    cam = r.data.cam(camera)
     focal = isaac.HEIGHT / (2 * math.tan(math.radians(r.model.cam(camera).fovy[0]) / 2))
     return dict(
         camera=camera,
         width=isaac.WIDTH,
         height=isaac.HEIGHT,
         intrinsics=dict(fx=focal, fy=focal, cx=isaac.WIDTH / 2, cy=isaac.HEIGHT / 2),
-        extrinsics=dict(pos=cam.xpos.tolist(), rot_world_from_cam=cam.xmat.reshape(3, 3).tolist()),
+        extrinsics=r.reported_camera_extrinsics(camera),
     )
 
 
@@ -330,6 +329,7 @@ class RoomBackend(isaac.IsaacFrankaBackend):
         self.geom_ids = {}
         self.mounts = {}
         self.item_visual_modes = {}
+        self.depth_hole_paths = ()
         self.hit = None
         self.tilt_cos_min = math.cos(math.radians(CHASSIS_TILT_MAX_DEG))
 
@@ -427,11 +427,37 @@ class RoomBackend(isaac.IsaacFrankaBackend):
         return cam
 
     def aim(self, camera):
-        info = camera_info(camera, self)
-        extr = info["extrinsics"]
+        cam = self.arm.data.cam(camera)
         pos, rot = self.mounts[camera]
-        pos.Set(self.F.Vec3d(*extr["pos"]))
-        rot.Set(self.quat(extr["rot_world_from_cam"]))
+        pos.Set(self.F.Vec3d(*cam.xpos.tolist()))
+        rot.Set(self.quat(cam.xmat.reshape(3, 3).tolist()))
+
+    def _depth_hole_paths(self):
+        paths = []
+        for obj in self.spec.get("objects", ()):
+            if obj.get("depth") in perturb.DEPTH_HOLE_KINDS:
+                key = obj["id"]
+                if key in self.cups:
+                    paths.append(str(self.cups[key].GetPath()))
+                paths.append("/" + key)
+        for fix in self.spec.get("fixtures", ()):
+            if fix.get("depth") in perturb.DEPTH_HOLE_KINDS:
+                if "handle_geom" in fix:
+                    paths.append(f"/{fix['id']}/{fix['handle_geom'].replace('-', '_')}")
+                else:
+                    paths.append("/" + fix["id"])
+        return tuple(paths)
+
+    def has_depth_holes(self):
+        if self.arm.effects and self.arm.effects.profile.depth_holes and self.depth_hole_paths:
+            return True
+        return super().has_depth_holes()
+
+    def depth_hole_label(self, path):
+        if self.arm.effects and self.arm.effects.profile.depth_holes:
+            if any(path == p or path.startswith(p + "/") for p in self.depth_hole_paths):
+                return True
+        return super().depth_hole_label(path)
 
     def sync_visuals(self):
         super().sync_visuals()
@@ -609,7 +635,7 @@ class RoomBackend(isaac.IsaacFrankaBackend):
                 if self.perturb != "nominal":
                     self.paint(prim, obj["color"], float(r.model.geom_friction[gid, 0]))
 
-            if key == "glass_cup":
+            if obj.get("depth") == "transparent":
                 for prim in part_prims:
                     self.G.Imageable(prim).MakeInvisible()
                 self.cups[key] = cup = assets.cup(self, key, obj["size_m"])
@@ -620,6 +646,7 @@ class RoomBackend(isaac.IsaacFrankaBackend):
                 self.item_visual_modes[key] = "primitive"
             else:
                 self.item_visual_modes[key] = "mesh"
+        self.depth_hole_paths = self._depth_hole_paths()
 
     def attach_item_mesh(self, obj, part_prims):
         """Attach a verified open-source 3D visual mesh under the object rigid body."""

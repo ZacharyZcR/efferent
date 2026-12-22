@@ -95,6 +95,13 @@ ITEMS = {
 }
 
 
+DEPTH_SURFACES = {
+    "glass_cup": "transparent",
+    "can": "specular",
+    "keys": "specular",
+}
+
+
 def world(station, forward, lateral):
     x, y, yaw = STATIONS[station]
     c, s = math.cos(yaw), math.sin(yaw)
@@ -112,26 +119,27 @@ def load_scene(name="default", seed=0):
         x, y = world(station, u, v + rng.uniform(-0.002, 0.002))
         key = ident if ident in ITEMS else ident.split("_")[0]
         category, color, (size, parts) = ITEMS[key]
-        objects.append(
-            dict(
-                id=ident,
-                category=category,
-                color=color,
-                fragile=ident == "glass_cup",
-                shape=key,
-                size_m=[v / 1000 for v in size],
-                _parts=parts,
-                pos=[x, y, top + size[2] / 2000 + 0.0001],
-                station=station,
-            )
+        obj = dict(
+            id=ident,
+            category=category,
+            color=color,
+            fragile=ident == "glass_cup",
+            shape=key,
+            size_m=[v / 1000 for v in size],
+            _parts=parts,
+            pos=[x, y, top + size[2] / 2000 + 0.0001],
+            station=station,
         )
+        if key in DEPTH_SURFACES:
+            obj["depth"] = DEPTH_SURFACES[key]
+        objects.append(obj)
     return dict(
         name=name,
         objects=objects,
         zones=ZONES,
         fault_once=task.startswith("r5_"),
         drawer_q=0.16 if task.startswith(("r3_", "r6_")) else 0.0,
-        fixtures=[dict(id="desk_drawer", handle_geom="pull")],
+        fixtures=[dict(id="desk_drawer", handle_geom="pull", depth="specular")],
     )
 
 

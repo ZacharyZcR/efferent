@@ -733,3 +733,118 @@ class SceneTest(unittest.TestCase):
         self.assertNotIn("desk_top", hit_static)
         self.assertTrue(r.base_collision)
         self.assertTrue(r.static_collision)
+
+    def test_sim2real_camera_info_vs_true_render_aim(self):
+        s2r = driver.perturb.PROFILES["sim2real"]
+        true_pose = (-0.1, -0.1, math.pi / 4)
+        odom = driver.perturb.OdometryDrift(s2r, 19, true_pose)
+        odom.update((0.2, 0.05, math.pi / 4 + 0.3))
+        handeye = driver.perturb.HandEyeBias(s2r, 19, driver.Planner.cameras)
+
+        true_pos = [0.3, 0.1, 1.4]
+        true_rot = [[0.0, 0.0, -1.0], [-1.0, 0.0, 0.0], [0.0, 1.0, 0.0]]
+
+        class _Mat:
+            def __init__(self, mat):
+                self._mat = mat
+
+            def reshape(self, *_):
+                return self
+
+            def tolist(self):
+                return [list(row) for row in self._mat]
+
+        class _Vec3:
+            def __init__(self, vals):
+                self._vals = vals
+
+            def tolist(self):
+                return list(self._vals)
+
+        cam_obj = SimpleNamespace(xpos=_Vec3(true_pos), xmat=_Mat(true_rot))
+        arm = object.__new__(driver.Planner)
+        arm.data = SimpleNamespace(cam=lambda name: cam_obj)
+        arm.model = SimpleNamespace(cam=lambda name: SimpleNamespace(fovy=[80.0]))
+        arm.effects = SimpleNamespace(profile=s2r, odom=odom, handeye=handeye)
+
+        backend = object.__new__(driver.RoomBackend)
+        backend.arm = arm
+        pos_op, rot_op = Mock(), Mock()
+        backend.mounts = {"head": (pos_op, rot_op)}
+        backend.F = SimpleNamespace(Vec3d=lambda *v: tuple(v))
+        backend.quat = lambda m: m
+
+        # aim() must keep the rendered USD camera on physical truth.
+        backend.aim("head")
+        pos_op.Set.assert_called_once_with(tuple(true_pos))
+        rot_op.Set.assert_called_once_with(true_rot)
+
+        # camera_info() must apply C = T_est * T_true^-1 and then handeye bias.
+        info = driver.camera_info("head", backend)
+        c_pos = odom.to_est_pos(true_pos)
+        c_rot = odom.to_est_rot(true_rot)
+        exp_pos, exp_rot = handeye.apply("head", c_pos, c_rot)
+        self.assertEqual(info["extrinsics"]["pos"], exp_pos)
+        self.assertEqual(info["extrinsics"]["rot_world_from_cam"], exp_rot)
+        self.assertNotEqual(info["extrinsics"]["pos"], true_pos)
+
+    def test_sim2real_depth_hole_hooks_and_base_inheritance(self):
+        s2r = driver.perturb.PROFILES["sim2real"]
+        harsh = driver.perturb.PROFILES["harsh"]
+        self.assertIs(driver.RoomBackend.depth, driver.isaac.IsaacFrankaBackend.depth)
+        self.assertIs(driver.RoomBackend.render, driver.isaac.IsaacFrankaBackend.render)
+
+        backend = object.__new__(driver.RoomBackend)
+        backend.spec = {
+            "objects": [
+                {"id": "custom_crystal", "depth": "transparent"},
+                {"id": "custom_foil", "depth": "specular"},
+                {"id": "plain_block"},
+            ],
+            "fixtures": [
+                {"id": "cabinet", "handle_geom": "metal_bar", "depth": "specular"},
+            ],
+        }
+        backend.cups = {"custom_crystal": SimpleNamespace(GetPath=lambda: "/cup_custom_crystal")}
+        paths = backend._depth_hole_paths()
+        self.assertEqual(
+            paths,
+            ("/cup_custom_crystal", "/custom_crystal", "/custom_foil", "/cabinet/metal_bar"),
+        )
+        backend.depth_hole_paths = paths
+
+        # Under sim2real, specular surfaces trigger segmentation even when no glass cups exist.
+        backend.perturb = "sim2real"
+        backend.arm = SimpleNamespace(effects=SimpleNamespace(profile=s2r))
+        backend.cups = {}
+        self.assertTrue(backend.has_depth_holes())
+        self.assertTrue(backend.depth_hole_label("/cup_custom_crystal"))
+        self.assertTrue(backend.depth_hole_label("/custom_foil/visual_mesh"))
+        self.assertTrue(backend.depth_hole_label("/cabinet/metal_bar"))
+        self.assertFalse(backend.depth_hole_label("/plain_block/part_0"))
+
+        # Under harsh, hooks delegate to base behavior (cups/shards only).
+        backend.perturb = "harsh"
+        backend.arm = SimpleNamespace(effects=SimpleNamespace(profile=harsh))
+        self.assertFalse(backend.has_depth_holes())
+        backend.cups = {"custom_crystal": True}
+        self.assertTrue(backend.has_depth_holes())
+        self.assertTrue(backend.depth_hole_label("/cup_custom_crystal"))
+        self.assertFalse(backend.depth_hole_label("/custom_foil/visual_mesh"))
+        self.assertFalse(backend.depth_hole_label("/cabinet/metal_bar"))
+
+        # Base depth() passes self.perturb directly to depth.payload.
+        backend.seed = 5
+        backend.time = 0.0
+        backend.perturb = "sim2real"
+        backend.arm = SimpleNamespace(effects=SimpleNamespace(profile=s2r))
+        backend.render = Mock(return_value=(None, [[0.5]], [[True]]))
+        payload = Mock(return_value={"ok": True})
+        fake_depth = SimpleNamespace(payload=payload)
+        with (
+            patch.dict(sys.modules, {"tools.drivers.depth": fake_depth}),
+            patch.object(sys.modules["tools.drivers"], "depth", fake_depth, create=True),
+        ):
+            self.assertEqual(backend.depth("head"), {"ok": True})
+        self.assertEqual(payload.call_args.kwargs["profile"], "sim2real")
+        self.assertEqual(payload.call_args.kwargs["seed"], 5)
