@@ -108,6 +108,139 @@ def world(station, forward, lateral):
     return x + c * forward - s * lateral, y + s * forward + c * lateral
 
 
+# Carpet floor zone with beveled <= 10 mm threshold shared by MuJoCo and Isaac room drivers
+# (uncalibrated simulation assumptions; traversable floor surface, not in OBSTACLES / state.furniture).
+CARPET_CENTER = (0.07, 0.13)  # world (x, y) [m]: central living-room rug spanning center/walkway
+CARPET_HALF_EXTENTS = (0.37, 0.45)  # outer half-extents (hx, hy) [m] -> x in [-0.30, 0.44], y in [-0.32, 0.58]
+CARPET_THRESHOLD_HEIGHT_M = 0.004  # 4 mm pile/threshold height (<= 0.010 m)
+CARPET_RAMP_WIDTH_M = 0.040  # 40 mm beveled threshold edge (1:10, ~5.7 deg ramp)
+CARPET_SLAB_HALF_THICKNESS_M = 0.012  # 24 mm solid slab embedded beneath z=0 floor so top sits at z=h
+CARPET_SLIDING_FRICTION = 0.95  # tangential friction (static/dynamic in PhysX; sliding in MuJoCo)
+CARPET_TORSIONAL_FRICTION_M = 0.0015  # MuJoCo condim=6 torsional friction length [m] (15x hard floor)
+CARPET_ROLLING_FRICTION_M = 0.0020  # MuJoCo condim=6 rolling resistance length [m] (~0.027 C_rr on 75 mm wheel)
+CARPET_CASTER_SLIDING_FRICTION = 0.015  # MuJoCo caster-on-carpet equivalent rolling friction (5x hard floor 0.003)
+CARPET_PRIORITY = 1  # match drive-wheel priority=1 so condim=6 friction applies to wheel-carpet contacts
+CARPET_SOLREF = (0.004, 1.0)
+CARPET_COLOR_RGB = (0.44, 0.42, 0.38)  # matte woven neutral rug shading (no external asset)
+
+# Passive spring-damper rigid-axle droop bogie on the mid-mounted drive wheels shared by MuJoCo
+# and Isaac room drivers (uncalibrated simulation assumptions). Both drive wheels share one
+# vertical slide joint ("wheel_susp") so chassis roll remains rigid on flat ground while the axle
+# extends downward up to 8 mm across <= 10 mm thresholds to stay grounded without high-centering.
+WHEEL_SUSP_JOINT_NAMES = ("wheel_susp",)
+WHEEL_SUSP_RANGE_M = (-0.008, 0.0)  # [m] up to 8 mm downward droop, upper stop at level q = 0
+WHEEL_SUSP_STIFFNESS_NM = 20000.0  # N / m total axle spring stiffness
+WHEEL_SUSP_DAMPING_NSM = 600.0  # N s / m total axle vertical damping
+WHEEL_SUSP_SPRINGREF_M = -0.011  # m -> 220 N total axle preload at q = 0 (~180 N at 2 mm droop)
+WHEEL_SUSP_ARMATURE = 0.1  # kg MuJoCo implicit-integrator stability inertia
+
+# Force-limited wheel parking brake parameters shared by MuJoCo and Isaac room drivers
+# (uncalibrated simulation assumptions; wheel actuator torque caps remain unchanged).
+WHEEL_BRAKE_STIFFNESS_NM_RAD = 500.0  # N m / rad parking-brake hold stiffness when stopped
+WHEEL_BRAKE_ENGAGE_SPEED_RAD_S = 0.05  # rad / s max |wheel omega| to latch parking brake
+
+
+def _rect_polygon(center, half_extents):
+    cx, cy = center
+    hx, hy = half_extents
+    return [
+        [round(cx - hx, 6), round(cy - hy, 6)],
+        [round(cx + hx, 6), round(cy - hy, 6)],
+        [round(cx + hx, 6), round(cy + hy, 6)],
+        [round(cx - hx, 6), round(cy + hy, 6)],
+    ]
+
+
+CARPET = {
+    "id": "carpet",
+    "kind": "carpet",
+    "center": CARPET_CENTER,
+    "half_extents": CARPET_HALF_EXTENTS,
+    "polygon": _rect_polygon(CARPET_CENTER, CARPET_HALF_EXTENTS),
+    "top_polygon": _rect_polygon(
+        CARPET_CENTER,
+        (CARPET_HALF_EXTENTS[0] - CARPET_RAMP_WIDTH_M, CARPET_HALF_EXTENTS[1] - CARPET_RAMP_WIDTH_M),
+    ),
+    "threshold_height_m": CARPET_THRESHOLD_HEIGHT_M,
+    "ramp_width_m": CARPET_RAMP_WIDTH_M,
+    "sliding_friction": CARPET_SLIDING_FRICTION,
+    "torsional_friction_m": CARPET_TORSIONAL_FRICTION_M,
+    "rolling_friction_m": CARPET_ROLLING_FRICTION_M,
+    "caster_sliding_friction": CARPET_CASTER_SLIDING_FRICTION,
+    "priority": CARPET_PRIORITY,
+    "solref": CARPET_SOLREF,
+    "color_rgb": CARPET_COLOR_RGB,
+}
+FLOOR_ZONES = (CARPET,)
+
+
+def carpet_parts(zone=CARPET):
+    """Return (name, pos, half_size, quat_wxyz) box primitives for a beveled carpet floor zone."""
+    ident = zone["id"]
+    cx, cy = zone["center"]
+    hx, hy = zone["half_extents"]
+    h = zone["threshold_height_m"]
+    w = zone["ramp_width_m"]
+    tx, ty = hx - w, hy - w
+    alpha = math.atan2(h, w)
+    half_len = 0.5 * math.hypot(w, h)
+    half_t = CARPET_SLAB_HALF_THICKNESS_M
+    ca, sa = math.cos(alpha), math.sin(alpha)
+    c2, s2 = math.cos(0.5 * alpha), math.sin(0.5 * alpha)
+    z_mid = 0.5 * h - half_t * ca
+    return [
+        (ident, (cx, cy, h - half_t), (tx, ty, half_t), (1.0, 0.0, 0.0, 0.0)),
+        (
+            f"{ident}_ramp_xp",
+            (cx + tx + 0.5 * w - half_t * sa, cy, z_mid),
+            (half_len, ty, half_t),
+            (c2, 0.0, s2, 0.0),
+        ),
+        (
+            f"{ident}_ramp_xm",
+            (cx - tx - 0.5 * w + half_t * sa, cy, z_mid),
+            (half_len, ty, half_t),
+            (c2, 0.0, -s2, 0.0),
+        ),
+        (
+            f"{ident}_ramp_yp",
+            (cx, cy + ty + 0.5 * w - half_t * sa, z_mid),
+            (tx, half_len, half_t),
+            (c2, -s2, 0.0, 0.0),
+        ),
+        (
+            f"{ident}_ramp_ym",
+            (cx, cy - ty - 0.5 * w + half_t * sa, z_mid),
+            (tx, half_len, half_t),
+            (c2, s2, 0.0, 0.0),
+        ),
+    ]
+
+
+CARPET_GEOM_NAMES = tuple(
+    name for zone in FLOOR_ZONES for name, *_ in carpet_parts(zone)
+)
+TRAVERSABLE_FLOOR_GEOMS = ("floor",) + CARPET_GEOM_NAMES
+
+
+def floor_z(x, y):
+    """Exact height [m] of traversable floor (hard floor plus beveled carpet zones) at world (x, y)."""
+    height = 0.0
+    for zone in FLOOR_ZONES:
+        cx, cy = zone["center"]
+        hx, hy = zone["half_extents"]
+        w = zone["ramp_width_m"]
+        tx, ty = hx - w, hy - w
+        dx, dy = abs(x - cx), abs(y - cy)
+        if dx <= tx and dy <= ty:
+            height = max(height, zone["threshold_height_m"])
+        elif dx <= hx and dy <= ty:
+            height = max(height, zone["threshold_height_m"] * (1.0 - (dx - tx) / w))
+        elif dx <= tx and dy <= hy:
+            height = max(height, zone["threshold_height_m"] * (1.0 - (dy - ty) / w))
+    return height
+
+
 def load_scene(name="default", seed=0):
     task = next(iter(TASKS)) if name == "default" else name.removeprefix("room:")
     if task not in TASKS or (name != "default" and not name.startswith("room:")):
@@ -117,6 +250,7 @@ def load_scene(name="default", seed=0):
     for slot, ident in TASKS[task].items():
         station, u, v, top = SLOTS[slot]
         x, y = world(station, u, v + rng.uniform(-0.002, 0.002))
+        support = floor_z(x, y) if top == 0.0 else top
         key = ident if ident in ITEMS else ident.split("_")[0]
         category, color, (size, parts) = ITEMS[key]
         obj = dict(
@@ -127,7 +261,7 @@ def load_scene(name="default", seed=0):
             shape=key,
             size_m=[v / 1000 for v in size],
             _parts=parts,
-            pos=[x, y, top + size[2] / 2000 + 0.0001],
+            pos=[x, y, support + size[2] / 2000 + 0.0001],
             station=station,
         )
         if key in DEPTH_SURFACES:
@@ -220,6 +354,21 @@ OBSTACLES = [bounds(name, parts) for name, parts in FURNITURE.items()]
 
 def furniture(worldbody):
     ET.SubElement(worldbody, "geom", name="floor", type="plane", size="2 2 .1", material="floor")
+    for zone in FLOOR_ZONES:
+        friction = g1.numbers(
+            (zone["sliding_friction"], zone["torsional_friction_m"], zone["rolling_friction_m"])
+        )
+        solref = g1.numbers(zone["solref"])
+        for name, pos, half, quat in carpet_parts(zone):
+            attrs = dict(
+                condim="6",
+                priority=str(zone["priority"]),
+                friction=friction,
+                solref=solref,
+            )
+            if quat != (1.0, 0.0, 0.0, 0.0):
+                attrs["quat"] = g1.numbers(quat)
+            box(worldbody, name, pos, half, "carpet", **attrs)
     for sign in (-1, 1):
         box(worldbody, f"x{sign}", (sign * 2.025, 0, 0.8), (0.025, 2, 0.8), "steel")
         box(worldbody, f"y{sign}", (0, sign * 2.025, 0.8), (2, 0.025, 0.8), "steel")
@@ -294,14 +443,40 @@ def mobile_base(robot, start):
     world.remove(pelvis)
     x, y, yaw = start
     base = ET.SubElement(
-        world, "body", name="chassis", pos=g1.numbers((x, y, RADIUS)), euler=f"0 0 {yaw}"
+        world,
+        "body",
+        name="chassis",
+        pos=g1.numbers((x, y, RADIUS + floor_z(x, y))),
+        euler=f"0 0 {yaw}",
     )
     ET.SubElement(base, "freejoint", name="base")
     box(base, "deck", (0, 0, 0), (0.155, 0.115, 0.045), "graphite", mass="22")
     box(base, "mast", (-0.128, 0, 0.38), (0.02, 0.045, 0.35), "steel", mass="3")
+    bogie = ET.SubElement(base, "body", name="wheel_bogie", pos="0 0 0")
+    ET.SubElement(
+        bogie,
+        "inertial",
+        pos="0 0 0",
+        mass="0.2",
+        diaginertia=".005 .0004 .005",
+    )
+    ET.SubElement(
+        bogie,
+        "joint",
+        type="slide",
+        name=WHEEL_SUSP_JOINT_NAMES[0],
+        axis="0 0 1",
+        limited="true",
+        range=g1.numbers(WHEEL_SUSP_RANGE_M),
+        stiffness=str(WHEEL_SUSP_STIFFNESS_NM),
+        damping=str(WHEEL_SUSP_DAMPING_NSM),
+        springref=str(WHEEL_SUSP_SPRINGREF_M),
+        armature=str(WHEEL_SUSP_ARMATURE),
+        solreflimit=".004 1",
+    )
     for side, sign in (("left", 1), ("right", -1)):
         name = side + "_wheel"
-        wheel = ET.SubElement(base, "body", name=name, pos=f"0 {sign * HALF_TRACK} 0")
+        wheel = ET.SubElement(bogie, "body", name=name, pos=f"0 {sign * HALF_TRACK} 0")
         ET.SubElement(wheel, "joint", type="hinge", name=name, axis="0 1 0", armature=".015")
         ET.SubElement(
             wheel,
@@ -311,7 +486,7 @@ def mobile_base(robot, start):
             size=f"{RADIUS} .003",
             quat="1 1 0 0",
             material="rubber",
-            mass="1",
+            mass="0.9",
             priority="1",
             condim="6",
             friction=".9 .0001 .0001",
@@ -366,6 +541,14 @@ def mobile_base(robot, start):
 def mjcf(scene, root=None):
     xml = ET.fromstring(g1.WORLD)
     xml.set("model", "g1_room")
+    ET.SubElement(
+        xml.find("asset"),
+        "material",
+        name="carpet",
+        rgba=g1.numbers((*CARPET["color_rgb"], 1.0)),
+        specular="0.04",
+        shininess="0.05",
+    )
     body = xml.find("worldbody")
     for geom in body.findall("geom"):
         body.remove(geom)
@@ -438,16 +621,36 @@ def mjcf(scene, root=None):
             }:
                 x, y, z = map(float, child.get("pos").split())
                 child.set("pos", g1.numbers((x, y, z - 0.085)))
-        for tag in ("a", "b"):
-            pad = wrist.find(f".//geom[@name='{side}_finger_{tag}']")
-            if pad is not None:
-                pad.set("priority", str(FINGER_PAD_PRIORITY))
-                pad.set("solref", pad_solref)
-                pad.set("solimp", pad_solimp)
         box(wrist, side + "_adapter", (0.065, 0, -0.057), (0.011, 0.013, 0.045), "graphite", mass=".02")
+    for name in FINGER_PAD_GEOM_NAMES:
+        pad = robot.find(f".//geom[@name='{name}']")
+        if pad is not None:
+            pad.set("priority", str(FINGER_PAD_PRIORITY))
+            pad.set("solref", pad_solref)
+            pad.set("solimp", pad_solimp)
     mobile_base(robot, scene.get("start", STATIONS["center"]))
     g1.franka_scene.merge(xml, robot)
     furniture(body)
+    contact = xml.find("contact")
+    if contact is None:
+        contact = ET.SubElement(xml, "contact")
+    for zone in FLOOR_ZONES:
+        c_mu = zone["caster_sliding_friction"]
+        pair_friction = g1.numbers(
+            (c_mu, c_mu, zone["torsional_friction_m"], zone["rolling_friction_m"], zone["rolling_friction_m"])
+        )
+        pair_solref = g1.numbers(zone["solref"])
+        for name, *_ in carpet_parts(zone):
+            for caster in ("left_caster", "right_caster"):
+                ET.SubElement(
+                    contact,
+                    "pair",
+                    geom1=caster,
+                    geom2=name,
+                    condim="6",
+                    friction=pair_friction,
+                    solref=pair_solref,
+                )
     for obj in scene["objects"]:
         clutter.add_body(body, obj)
         node = body[-1][0]

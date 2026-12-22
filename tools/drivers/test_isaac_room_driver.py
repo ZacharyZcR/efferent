@@ -1150,3 +1150,96 @@ class SceneTest(unittest.TestCase):
         # Non-finger geom gets standard friction=1.0 and no compliant material binding.
         self.assertEqual(backend.shape.call_args_list[0].args[-1], 1.6)
         self.assertEqual(backend.shape.call_args_list[1].args[-1], 1.0)
+
+    def test_carpet_shared_data_material_and_collision_whitelist(self):
+        # 1. Both drivers consume the exact same room_scenes carpet definition (<= 10 mm threshold).
+        self.assertIs(driver.room.CARPET, driver.mobile.room.CARPET)
+        self.assertLessEqual(driver.room.CARPET["threshold_height_m"], 0.010)
+        self.assertGreater(driver.room.CARPET["threshold_height_m"], 0.0)
+
+        # 2. Wheel/caster contact with carpet geoms is traversable; arm contact still trips static_collision.
+        backend = object.__new__(driver.RoomBackend)
+        backend.arm = r = SimpleNamespace(
+            robot_geoms={1, 2, 7},
+            supports={7},
+            floor=8,
+            floor_geoms={8, 9, 10},
+            bimanual_geoms={2},
+            finger_geoms={2},
+            palm_geoms=set(),
+            carried=set(),
+            graspable={},
+            handles=set(),
+            driving=True,
+            lifting=False,
+            base_collision=False,
+            static_collision=False,
+        )
+        self.assertIsNone(backend.collision([(7, 9)]))
+        self.assertFalse(r.static_collision)
+        self.assertEqual(backend.collision([(2, 9)]), "contact with obstacle")
+        self.assertTrue(r.static_collision)
+
+        # 3. _paint_carpet binds static/dynamic friction from room_scenes.CARPET with no external assets.
+        mat_attrs = {}
+        bound = []
+
+        class _FakeMat:
+            def __init__(self, path):
+                self._path = path
+
+            def GetPrim(self):
+                return self._path
+
+            def CreateSurfaceOutput(self):
+                return Mock()
+
+        class _FakeShader:
+            def CreateIdAttr(self, *_):
+                pass
+
+            def CreateInput(self, *_):
+                return Mock()
+
+            def ConnectableAPI(self):
+                return Mock()
+
+        class _FakeMaterialAPI:
+            @staticmethod
+            def Apply(prim):
+                api = SimpleNamespace()
+                api.CreateStaticFrictionAttr = lambda v: mat_attrs.setdefault(prim, {}).update(static=v)
+                api.CreateDynamicFrictionAttr = lambda v: mat_attrs.setdefault(prim, {}).update(dynamic=v)
+                api.CreateRestitutionAttr = lambda v: mat_attrs.setdefault(prim, {}).update(rest=v)
+                return api
+
+        backend.stage = object()
+        backend.tint = (1.0, 1.0, 1.0)
+        backend.materials = {}
+        backend.Shade = SimpleNamespace(
+            Material=SimpleNamespace(Define=lambda _s, p: _FakeMat(p)),
+            Shader=SimpleNamespace(Define=lambda _s, _p: _FakeShader()),
+            MaterialBindingAPI=SimpleNamespace(
+                Apply=lambda prim: SimpleNamespace(Bind=lambda mat: bound.append((prim, mat._path)))
+            ),
+        )
+        backend.Sdf = SimpleNamespace(ValueTypeNames=SimpleNamespace(Color3f="c3f", Float="f"))
+        backend.P = SimpleNamespace(MaterialAPI=_FakeMaterialAPI)
+
+        backend._paint_carpet("prim:/Room/carpet", driver.room.CARPET)
+        self.assertEqual(len(bound), 1)
+        mat_path = bound[0][1]
+        expected_mu = float(driver.room.CARPET["sliding_friction"])
+        self.assertEqual(
+            mat_attrs[mat_path], dict(static=expected_mu, dynamic=expected_mu, rest=0.0)
+        )
+
+        # 4. Shared parking-brake stiffness and engage speed match room_scenes, and neither
+        # drive controller nor Isaac setpoint cheats by checking carpet location.
+        self.assertEqual(driver.WHEEL_BRAKE_STIFFNESS, driver.room.WHEEL_BRAKE_STIFFNESS_NM_RAD)
+        self.assertEqual(
+            driver.WHEEL_BRAKE_ENGAGE_SPEED, driver.room.WHEEL_BRAKE_ENGAGE_SPEED_RAD_S
+        )
+        for mod in (driver, driver.mobile):
+            src = Path(mod.__file__).read_text(encoding="utf-8")
+            self.assertNotIn("CARPET_ROLLING_FRICTION", src)

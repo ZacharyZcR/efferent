@@ -102,10 +102,27 @@ with stabilization at 240 Hz:
 
 - **Wheeled base (`kinematic_base: false`)**: the floating chassis rests on
   two revolute drive wheels (`axle_left_wheel`, `axle_right_wheel`, 10 N·m
-  torque cap, velocity-controlled during `drive` and held with a force-limited
-  parking-brake stiffness when stationary) and two passive low-friction
-  spherical casters (`friction = 0.003` with `min` combine mode). Chassis tilt
-  exceeding 5° latches a fatal stop.
+  torque cap, velocity-controlled with `WHEEL_DAMPING = 40 N·m·s/rad` during
+  `drive`, and latched once `max(|wheel_omega|) < 0.05 rad/s` with the shared
+  `500 N·m/rad` parking-brake stiffness and `150 N·m·s/rad` PhysX brake
+  damping when stationary) mounted on a passive spring-damper
+  rigid-axle droop bogie (`wheel_susp`, travel `[-8, 0]` mm, `20000 N/m`,
+  `600 N·s/m`, `-11 mm` preload target shared with MuJoCo in
+  [room_scenes.py](../tools/drivers/room_scenes.py)), plus two passive
+  low-friction spherical casters (`friction = 0.003` with `min` combine
+  mode). Chassis tilt exceeding 5° latches a fatal stop.
+- **Carpet zone and beveled threshold**: the driver reads the exact same
+  `CARPET` / `FLOOR_ZONES` definition from
+  [room_scenes.py](../tools/drivers/room_scenes.py) (`x ∈ [-0.30, 0.44]` m,
+  `y ∈ [-0.32, 0.58]` m, `4 mm` threshold height `<= 10 mm`, `40 mm` beveled
+  ramp edges, flat top `x ∈ [-0.26, 0.40]` m, `y ∈ [-0.28, 0.54]` m;
+  uncalibrated simulation assumptions, excluded from `OBSTACLES` /
+  `state.furniture`) to author the five PhysX carpet collision boxes with a
+  matte procedural fabric shader (no external unhashed assets) and PhysX
+  static/dynamic friction (`0.95`, restitution `0.0`). Wheel and caster
+  contacts with traversable carpet geoms are whitelisted alongside the hard
+  floor, while arm, hand or body contacts with the carpet still trigger
+  `static_collision`.
 - **Torso lift**: a prismatic `lift` joint moves the vertical carriage across
   `height_m` in `[0.0, 0.70]` m at up to 0.05 m/s (`600 N` max force,
   `resumable: true`), reaching floor items at `z = 0`.
@@ -293,6 +310,34 @@ private. Vision sessions must redact object truth and gripper identities.
   between simulators (~10–11 N per pad in MuJoCo vs ~3.2 N per pad in Isaac
   under `FINGER_PINCH_MARGIN = 0.013 m` and `FINGER_STIFFNESS = 250 N/m`);
   harmonizing default pinch force is left to a separate follow-up.
+- **Carpet rolling-resistance engine difference (PhysX vs MuJoCo)**:
+  both room drivers build the same `4 mm` beveled carpet geometry and bind
+  the same sliding friction (`0.95`, uncalibrated simulation assumption) from
+  [room_scenes.py](../tools/drivers/room_scenes.py). In MuJoCo, carpet
+  colliders enable `condim="6"` with torsional (`1.5 mm`) and rolling
+  (`2.0 mm`) friction lengths plus caster–carpet `<contact><pair>` rolling
+  friction (`0.015`), generating real contact-level rolling and turning
+  resistance. PhysX has no native `condim=6` rolling-friction equivalent for
+  rolling wheel contacts; the Isaac room driver intentionally does **not**
+  fake rolling resistance in the `drive` controller (no carpet-zone velocity
+  derating or artificial drag term), so Isaac models the physical `4 mm`
+  beveled threshold geometry and `0.95` static/dynamic carpet friction but
+  not MuJoCo-equivalent rolling resistance on the flat carpet interior.
+- **Parking-brake damping difference (PhysX vs MuJoCo)**: both room drivers
+  share `WHEEL_BRAKE_STIFFNESS_NM_RAD = 500.0 N·m/rad` and the single
+  engage rule `max(|wheel_omega|) < 0.05 rad/s` from
+  [room_scenes.py](../tools/drivers/room_scenes.py). MuJoCo retains its
+  velocity-servo damping `kv = 25.0 N·m·s/rad` during braking, whereas the
+  Isaac driver uses `WHEEL_DAMPING = 40.0 N·m·s/rad` during `drive` and
+  switches to `WHEEL_BRAKE_DAMPING = 150.0 N·m·s/rad` while braked (still
+  capped by `WHEEL_MAX_FORCE = 10.0 N·m`). Under CPU PGS with 32-gon convex
+  hull wheels resting on the flat carpet box collider, leaving brake damping
+  at `40.0 N·m·s/rad` leaves contact micro-jitter on `right_wheel` after
+  in-place turns (`dq/dt = 0.00246 rad/s > HOLD_STILL_TOL = 1e-3`,
+  `wv = [-0.00085, 0.00198] rad/s`), causing false `hold not confirmed`
+  failures; raising stationary brake damping to `150.0 N·m·s/rad` damps the
+  wheel velocity below `1e-3` (`wv = [0.00066, -0.00047] rad/s`) without
+  altering `drive` dynamics or relaxing `hold()` tolerances.
 - Shader compilation and synchronous camera reads can stall the Kit
   main thread. A slow render during motion can trip the watchdog.
 

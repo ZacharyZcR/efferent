@@ -136,8 +136,13 @@ class MobileRobot(g1.G1Robot):
         )
         names = ("left_wheel", "right_wheel", "lift")
         self.wheels = [m.actuator(n).id for n in names[:2]]
+        self.wheel_q = [int(m.joint(n).qposadr[0]) for n in names[:2]]
+        self.wheel_v = [int(m.joint(n).dofadr[0]) for n in names[:2]]
+        self.wheel_brake_gain = room.WHEEL_BRAKE_STIFFNESS_NM_RAD / m.actuator_gainprm[self.wheels, 0]
+        self.wheel_brake_q = None
         self.supports = {m.geom(n).id for n in (*names[:2], "left_caster", "right_caster")}
         self.floor = m.geom("floor").id
+        self.floor_geoms = {m.geom(n).id for n in room.TRAVERSABLE_FLOOR_GEOMS}
         self.robot_qadr.extend([int(m.joint(n).qposadr[0]) for n in names] + self.head_q)
         self.robot_dadr.extend([int(m.joint(n).dofadr[0]) for n in names] + self.head_v)
         self.lift_ctrl = m.actuator("lift").id
@@ -160,6 +165,7 @@ class MobileRobot(g1.G1Robot):
         )
         self.base_collision = self.static_collision = False
         self.driving = self.lifting = self.looking = False
+        self.wheel_brake_q = self.data.qpos[self.wheel_q].copy()
         self.carried = set()
         # Snapshot the unperturbed nominal dynamics model before perturb.Effects alters link masses.
         self.nominal_model = copy.copy(m)
@@ -321,6 +327,7 @@ class MobileRobot(g1.G1Robot):
             self.lifting = command == "set_torso"
             self.looking = command == "look_head"
             if self.driving:
+                self.wheel_brake_q = None
                 forward, turn = values
                 self.heading = self.pose[2] + turn
                 self.axis = self.np.array([math.cos(self.heading), math.sin(self.heading)])
@@ -367,6 +374,14 @@ class MobileRobot(g1.G1Robot):
 
     def integrate(self, braking):
         d = self.data
+        if braking and self.wheel_brake_q is None:
+            if float(self.np.abs(d.qvel[self.wheel_v]).max()) < room.WHEEL_BRAKE_ENGAGE_SPEED_RAD_S:
+                self.wheel_brake_q = d.qpos[self.wheel_q].copy()
+        if self.wheel_brake_q is not None:
+            # Force-limited parking brake derived from shared K / kv, capped by wheel +/-5 N m.
+            d.ctrl[self.wheels] = self.wheel_brake_gain * (
+                self.wheel_brake_q - d.qpos[self.wheel_q]
+            )
         # Apply nominal-model gravity feedforward only at the joint servos. Actual
         # link masses (including non-nominal modeling errors) and payloads remain
         # under real 9.81 m/s^2 gravity and are carried by the floor.
@@ -391,7 +406,7 @@ class MobileRobot(g1.G1Robot):
             a, b = c.geom
             if b in self.robot_geoms:
                 a, b = b, a
-            if b in self.robot_geoms or (a in self.supports and b == self.floor):
+            if b in self.robot_geoms or (a in self.supports and b in self.floor_geoms):
                 continue
             if a not in self.robot_geoms:
                 # During transit a carried item is part of the swept volume.
@@ -567,7 +582,7 @@ class PhysicsLog:
 
 
 def support_z(r, pos):
-    height = 0.0
+    height = room.floor_z(float(pos[0]), float(pos[1]))
     for name in ("desk", "shelf_0", "shelf_1", "coffee_table", "bin", "bottom"):
         g = r.data.geom(name)
         x, y, _ = g.xmat.reshape(3, 3).T @ (pos - g.xpos)

@@ -43,9 +43,12 @@ TORQUE_REFLEX_STEPS = 4
 
 # Wheeled chassis and vertical torso lift PhysX joint drive parameters.
 WHEEL_DAMPING = 40.0  # N m s / rad
-WHEEL_BRAKE_STIFFNESS = 60.0  # N m / rad parking-brake hold when stopped
+WHEEL_BRAKE_STIFFNESS = room.WHEEL_BRAKE_STIFFNESS_NM_RAD  # N m / rad shared with MuJoCo
+WHEEL_BRAKE_ENGAGE_SPEED = room.WHEEL_BRAKE_ENGAGE_SPEED_RAD_S  # rad / s shared with MuJoCo
+WHEEL_BRAKE_DAMPING = 150.0  # N m s / rad PhysX PGS brake damping (capped by WHEEL_MAX_FORCE)
 WHEEL_MAX_FORCE = 10.0  # N m
 WHEEL_ARMATURE = 0.15
+WHEEL_SUSP_PHYSX_ARMATURE = 1.0  # kg PhysX PGS stability inertia (matches LIFT_ARMATURE)
 WHEEL_JOINT_FRICTION = 0.15
 LIFT_STIFFNESS = 120000.0  # N / m
 LIFT_DAMPING = 3000.0  # N s / m
@@ -312,6 +315,8 @@ class RoomBackend(isaac.IsaacFrankaBackend):
         self.lift_dadr = int(r.model.joint("lift").dofadr[0])
         self.wheel_q = [int(r.model.joint(n).qposadr[0]) for n in WHEEL_BODY_NAMES]
         self.wheel_v = [int(r.model.joint(n).dofadr[0]) for n in WHEEL_BODY_NAMES]
+        self.wheel_susp_q = [int(r.model.joint(n).qposadr[0]) for n in room.WHEEL_SUSP_JOINT_NAMES]
+        self.wheel_susp_v = [int(r.model.joint(n).dofadr[0]) for n in room.WHEEL_SUSP_JOINT_NAMES]
 
         self.arm_tau_max = self.np.array(arm_torque_limits(r.model, r.all_arm_act), dtype=float)
         self.arm_stiffness = self.np.array(list(ARM_STIFFNESS) * 2, dtype=float)
@@ -348,6 +353,7 @@ class RoomBackend(isaac.IsaacFrankaBackend):
         self.dof_names = [p.split("/")[-1] for p in self.robot.dof_paths[0]]
         self.dof_map = {name: i for i, name in enumerate(self.dof_names)}
         self.wheel_dof_idx = [self.dof_map[n] for n in WHEEL_JOINT_NAMES]
+        self.wheel_susp_dof_idx = [self.dof_map[n] for n in room.WHEEL_SUSP_JOINT_NAMES]
         self.lift_dof_idx = self.dof_map[LIFT_JOINT_NAME]
         self.arm_dof_idx = [self.dof_map[n] for n in ARM_JOINT_NAMES]
         self.head_dof_idx = [self.dof_map[n] for n in HEAD_JOINT_NAMES]
@@ -356,6 +362,7 @@ class RoomBackend(isaac.IsaacFrankaBackend):
             [1.0 if n.endswith("_a") else -1.0 for n in FINGER_JOINT_NAMES], dtype=float
         )
         self.base_dof_stiff = self.robot.get_dof_stiffnesses()[0].astype("float32")
+        self.base_dof_damp = self.robot.get_dof_dampings()[0].astype("float32")
         self.wheel_hold_q = self.np.zeros(2, dtype=float)
         self.wheel_braked = False
 
@@ -393,10 +400,14 @@ class RoomBackend(isaac.IsaacFrankaBackend):
             self.wheel_hold_q[:] = self.arm.data.qpos[self.wheel_q]
         self.wheel_braked = engaged
         stiff = self.base_dof_stiff.copy()
+        damp = self.base_dof_damp.copy()
         val = WHEEL_BRAKE_STIFFNESS if engaged else 0.0
+        dval = WHEEL_BRAKE_DAMPING if engaged else WHEEL_DAMPING
         for idx in self.wheel_dof_idx:
             stiff[idx] = val
+            damp[idx] = dval
         self.robot.set_dof_stiffnesses(stiff.reshape(1, -1), self.robot_index)
+        self.robot.set_dof_dampings(damp.reshape(1, -1), self.robot_index)
 
     def _compose_initial_dof_positions(self):
         r = self.arm
@@ -404,6 +415,8 @@ class RoomBackend(isaac.IsaacFrankaBackend):
         pos = self.np.zeros(len(self.dof_names), dtype=float)
         for i, q_w in zip(self.wheel_dof_idx, d.qpos[self.wheel_q]):
             pos[i] = float(q_w)
+        for i, q_s in zip(self.wheel_susp_dof_idx, d.qpos[self.wheel_susp_q]):
+            pos[i] = float(q_s)
         pos[self.lift_dof_idx] = float(r.lift.qpos[0])
         for i, q in zip(self.arm_dof_idx, d.qpos[r.all_arm_qadr]):
             pos[i] = float(q)
@@ -426,6 +439,8 @@ class RoomBackend(isaac.IsaacFrankaBackend):
         else:
             for i, w in zip(self.wheel_dof_idx, d.ctrl[r.wheels]):
                 vel[i] = float(w)
+        for i in getattr(self, "wheel_susp_dof_idx", ()):
+            pos[i] = float(room.WHEEL_SUSP_SPRINGREF_M)
         pos[self.lift_dof_idx] = (
             float(d.ctrl[r.lift_ctrl]) + float(tau_ff[self.lift_dadr]) / LIFT_STIFFNESS
         )
@@ -517,7 +532,12 @@ class RoomBackend(isaac.IsaacFrankaBackend):
             api.CreateDisableGravityAttr(bool(disable_gravity))
         api.CreateSolverPositionIterationCountAttr(32 if robot else 16)
         api.CreateSolverVelocityIterationCountAttr(4)
-        if path in ("/G1/chassis", "/G1/left_wheel", "/G1/right_wheel"):
+        if path in (
+            "/G1/chassis",
+            "/G1/wheel_bogie",
+            "/G1/left_wheel",
+            "/G1/right_wheel",
+        ):
             api.CreateMaxDepenetrationVelocityAttr(0.25)
         if path == "/G1/chassis":
             api.CreateAngularDampingAttr(5.0)
@@ -577,6 +597,30 @@ class RoomBackend(isaac.IsaacFrankaBackend):
             self.materials[key] = mat
         S.MaterialBindingAPI.Apply(prim).Bind(self.materials[key])
 
+    def _paint_carpet(self, prim, zone):
+        """Bind shared carpet PhysX friction and matte woven visual shading from room_scenes."""
+        S, T = self.Shade, self.Sdf.ValueTypeNames
+        friction = float(zone["sliding_friction"])
+        color = tuple(
+            float(max(0.0, min(1.0, c * t))) for c, t in zip(zone["color_rgb"], self.tint)
+        )
+        key = ("carpet", zone["id"], friction, color)
+        if key not in self.materials:
+            path = "/Materials/m" + str(len(self.materials))
+            mat = S.Material.Define(self.stage, path)
+            shader = S.Shader.Define(self.stage, path + "/Surface")
+            shader.CreateIdAttr("UsdPreviewSurface")
+            shader.CreateInput("diffuseColor", T.Color3f).Set(color)
+            shader.CreateInput("roughness", T.Float).Set(0.92)
+            shader.CreateInput("metallic", T.Float).Set(0.0)
+            mat.CreateSurfaceOutput().ConnectToSource(shader.ConnectableAPI(), "surface")
+            api = self.P.MaterialAPI.Apply(mat.GetPrim())
+            api.CreateStaticFrictionAttr(friction)
+            api.CreateDynamicFrictionAttr(friction)
+            api.CreateRestitutionAttr(0.0)
+            self.materials[key] = mat
+        S.MaterialBindingAPI.Apply(prim).Bind(self.materials[key])
+
     def build_scene(self):
         r = self.arm
         world = ET.Element("worldbody")
@@ -592,6 +636,9 @@ class RoomBackend(isaac.IsaacFrankaBackend):
         rail.CreateUpperLimitAttr(0.0)
         self.P.DriveAPI.Apply(rail.GetPrim(), "linear").CreateDampingAttr(2.0)
 
+        carpet_zones = {
+            name: zone for zone in room.FLOOR_ZONES for name, *_ in room.carpet_parts(zone)
+        }
         walls = {"x-1", "x1", "y-1", "y1"}
         wall_tint = tuple(min(1.2, c * s) for c, s in zip(self.tint, (1.12, 1.12, 1.10)))
         for parent, path in ((world, "/Room/"), (drawer, "/" + DRAWER + "/")):
@@ -607,10 +654,20 @@ class RoomBackend(isaac.IsaacFrankaBackend):
                     (g.pos, 2 * g.size) if key != "floor" else ((0, 0, -0.025), (4, 4, 0.05))
                 )
                 rot = r.R.from_quat(g.quat[[1, 2, 3, 0]]).as_matrix()
+                carpet_zone = carpet_zones.get(key)
+                friction = float(carpet_zone["sliding_friction"]) if carpet_zone else 1.0
                 prim = self.shape(
-                    usd_path, pos, size, color, collision=key not in ("tray", "floor"), rot=rot
+                    usd_path,
+                    pos,
+                    size,
+                    color,
+                    collision=key not in ("tray", "floor"),
+                    rot=rot,
+                    friction=friction,
                 )
-                if key == "floor":
+                if carpet_zone is not None:
+                    self._paint_carpet(prim, carpet_zone)
+                elif key == "floor":
                     plane = self.G.Plane.Define(self.stage, "/Room/floor_plane")
                     plane.CreateAxisAttr("Z")
                     plane.MakeInvisible()
@@ -840,15 +897,17 @@ class RoomBackend(isaac.IsaacFrankaBackend):
         arm_joint_index = {name: idx for idx, name in enumerate(ARM_JOINT_NAMES)}
         head_joints = set(HEAD_JOINT_NAMES)
         wheel_names = set(WHEEL_BODY_NAMES)
+        wheel_bogie_names = {"wheel_bogie"}
+        wheel_susp_joints = set(room.WHEEL_SUSP_JOINT_NAMES)
         created = set()
 
         for bid in robot_bodies:
             name = m.body(bid).name
             path = "/G1/" + name
-            is_base = name == "chassis" or name in wheel_names
+            is_base = name == "chassis" or name in wheel_names or name in wheel_bogie_names
             if name == "chassis":
                 mass = chassis_mass
-            elif name in wheel_names:
+            elif name in wheel_names or name in wheel_bogie_names:
                 mass = float(m.body_mass[bid])
             else:
                 mass = max(1e-3, float(m.body_mass[bid]))
@@ -897,6 +956,8 @@ class RoomBackend(isaac.IsaacFrankaBackend):
 
             if name in wheel_names:
                 self._add_wheel_joint(name, parent_path, child_path, bpos, bquat)
+            elif jname in wheel_susp_joints:
+                self._add_wheel_susp_joint(jname, jadr, parent_path, child_path, bpos, bquat)
             elif jname == LIFT_JOINT_NAME:
                 self._add_lift_joint(jadr, parent_path, child_path, bpos, bquat)
             elif jname in head_joints:
@@ -933,6 +994,26 @@ class RoomBackend(isaac.IsaacFrankaBackend):
         drive.CreateDampingAttr(math.radians(WHEEL_DAMPING))
         drive.CreateMaxForceAttr(WHEEL_MAX_FORCE)
         drive.CreateTargetVelocityAttr(0.0)
+
+    def _add_wheel_susp_joint(self, jname, jid, parent_path, child_path, bpos, bquat):
+        lo, hi = map(float, self.arm.model.jnt_range[jid])
+        joint = self.P.PrismaticJoint.Define(self.stage, "/G1/" + jname)
+        joint.CreateBody0Rel().SetTargets([parent_path])
+        joint.CreateBody1Rel().SetTargets([child_path])
+        joint.CreateLocalPos0Attr(self.F.Vec3f(*bpos))
+        joint.CreateLocalRot0Attr(self.F.Quatf(*bquat))
+        joint.CreateLocalPos1Attr(self.F.Vec3f(0.0, 0.0, 0.0))
+        joint.CreateLocalRot1Attr(self.F.Quatf(1.0, 0.0, 0.0, 0.0))
+        joint.CreateAxisAttr("Z")
+        joint.CreateLowerLimitAttr(lo)
+        joint.CreateUpperLimitAttr(hi)
+        japi = self.X.PhysxJointAPI.Apply(joint.GetPrim())
+        japi.CreateArmatureAttr(float(WHEEL_SUSP_PHYSX_ARMATURE))
+        drive = self.P.DriveAPI.Apply(joint.GetPrim(), "linear")
+        drive.CreateTypeAttr("force")
+        drive.CreateStiffnessAttr(float(room.WHEEL_SUSP_STIFFNESS_NM))
+        drive.CreateDampingAttr(float(room.WHEEL_SUSP_DAMPING_NSM))
+        drive.CreateTargetPositionAttr(float(room.WHEEL_SUSP_SPRINGREF_M))
 
     def _add_lift_joint(self, jid, parent_path, child_path, bpos, bquat):
         lo, hi = map(float, self.arm.model.jnt_range[jid])
@@ -1152,6 +1233,8 @@ class RoomBackend(isaac.IsaacFrankaBackend):
 
         d.qpos[self.wheel_q] = q_dof[self.wheel_dof_idx]
         d.qvel[self.wheel_v] = qd_dof[self.wheel_dof_idx]
+        d.qpos[self.wheel_susp_q] = q_dof[self.wheel_susp_dof_idx]
+        d.qvel[self.wheel_susp_v] = qd_dof[self.wheel_susp_dof_idx]
 
         r.lift.qpos[0] = q_dof[self.lift_dof_idx]
         d.qvel[self.lift_dadr] = qd_dof[self.lift_dof_idx]
@@ -1198,10 +1281,12 @@ class RoomBackend(isaac.IsaacFrankaBackend):
         r = self.arm
         moving = r.driving or r.lifting
         payload = {g for g, name in r.graspable.items() if name in r.carried} if moving else set()
+        raw_floors = getattr(r, "floor_geoms", None)
+        floor_geoms = raw_floors if isinstance(raw_floors, (set, frozenset)) else {r.floor}
         for a, b in pairs:
             if b in r.robot_geoms or (a not in r.robot_geoms and b in payload):
                 a, b = b, a
-            if b in r.robot_geoms or (a in r.supports and b == r.floor):
+            if b in r.robot_geoms or (a in r.supports and b in floor_geoms):
                 continue
             if a not in r.robot_geoms and a not in payload:
                 continue
@@ -1466,7 +1551,7 @@ class RoomBackend(isaac.IsaacFrankaBackend):
                 latched = float(abs(d.qvel[r.all_arm_dadr]).max()) < 0.005 or (
                     t > brake + HOLD_LATCH_S and holding
                 )
-            if not self.wheel_braked and float(abs(d.qvel[self.wheel_v]).max()) < 0.05:
+            if not self.wheel_braked and float(abs(d.qvel[self.wheel_v]).max()) < WHEEL_BRAKE_ENGAGE_SPEED:
                 self._set_wheel_brake(True)
                 ctrl_changed = True
             before = self._hold_snapshot()

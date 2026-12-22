@@ -20,10 +20,43 @@ The model uses the following engineering estimates for a compact indoor cart.
   without payload is about 61 kg.
 - Two hinge motors drive wheels of radius 75 mm on a 290 mm track. Each
   velocity servo is limited to ±5 N·m, equivalent to about 67 N at the
-  tread. A narrow cylindrical contact strip models the tire crown. The
-  tire contact uses sliding friction 0.9 and rolling and torsional friction
-  lengths of 0.1 mm. Two passive 30 mm radius spheres support the front
-  and rear, with sliding friction 0.003 to approximate ball casters.
+  tread. A narrow cylindrical contact strip models the tire crown. On the
+  hard floor, the tire contact uses sliding friction 0.9 and rolling and
+  torsional friction lengths of 0.1 mm. Both mid-mounted drive wheels share a
+  passive spring-damper rigid-axle droop bogie (`wheel_susp`, travel
+  `[-8, 0]` mm, `20000 N/m`, `600 N·s/m`, `-11 mm` spring reference giving
+  `220 N` total axle preload against the `q = 0` upper stop; uncalibrated
+  simulation assumptions) so chassis roll stays rigid on flat ground while
+  the drive axle stays grounded over `<= 10 mm` thresholds. When stopping
+  once `max(|wheel_omega|) < 0.05 rad/s`, a force-limited parking brake
+  (`WHEEL_BRAKE_STIFFNESS_NM_RAD = 500 N·m/rad` with native velocity-servo
+  damping `kv = 25 N·m·s/rad`, still capped by the ±5 N·m wheel actuator
+  limit, shared with the Isaac room driver in
+  [room_scenes.py](../tools/drivers/room_scenes.py)) holds wheel position on
+  beveled threshold ramps. Two passive 30 mm radius spheres support the front
+  and rear, with sliding friction 0.003 on the hard floor to approximate ball
+  casters.
+- A central traversable carpet zone (`CARPET` / `FLOOR_ZONES` in
+  [room_scenes.py](../tools/drivers/room_scenes.py), excluded from
+  `OBSTACLES` and `state.furniture`, shared verbatim with the Isaac room
+  driver) spans outer rectangle `x ∈ [-0.30, 0.44]` m, `y ∈ [-0.32, 0.58]` m
+  (center `(0.07, 0.13)` m, outer half-extents `(0.37, 0.45)` m) with a
+  `4 mm` (`0.004 m`, `<= 10 mm`) threshold height and `40 mm` (`0.040 m`,
+  `1:10`, `~5.7°`) beveled ramp edges around the flat top `x ∈ [-0.26, 0.40]` m,
+  `y ∈ [-0.28, 0.54]` m. Floor items and robot spawns inside the zone start
+  at the exact surface height `floor_z(x, y)`. In MuJoCo, all five carpet
+  collision boxes enable `condim="6"` with `priority="1"`, sliding friction
+  `0.95`, torsional friction length `1.5 mm` (`0.0015 m`, 15× hard floor),
+  and rolling friction length `2.0 mm` (`0.0020 m`, 20× hard floor,
+  `C_rr ≈ 0.027` on the 75 mm wheel), plus `<contact><pair>` entries giving
+  caster–carpet contacts `condim="6"` with equivalent rolling sliding friction
+  `0.015` (5× the hard-floor `0.003`). The hard `floor` plane remains
+  unchanged (`condim="3"`, default priority `0`). Wheel and caster contacts
+  with traversable carpet geoms do not trip `static_collision`, while arm,
+  hand or body contacts with the carpet follow normal obstacle collision
+  rules. All carpet dimensions, friction coefficients, and wheel suspension
+  parameters are uncalibrated simulation assumptions rather than hardware
+  measurements.
 - A vertical slide carries about 19.6 kg. The position servo has a ±600 N
   limit, about three times the static load. Every robot link (chassis, wheels,
   torso, arms, hands and head) experiences real 9.81 m/s² gravity, and the
@@ -98,9 +131,12 @@ wall-clock input. The stdio worker uses wall time for pacing and the watchdog.
 
 ## Frames and reach
 
-The room spans −2 to 2 m on both horizontal axes. The floor is at z = 0.
-The two walkway slots lie directly on the floor, clear of the paths
-between `center` and each station. The desk and coffee table have separate
+The room spans −2 to 2 m on both horizontal axes. The hard floor is at z = 0,
+with a central `4 mm` beveled carpet zone spanning `x ∈ [-0.42, 0.28]` m,
+`y ∈ [-0.38, 0.46]` m (flat top `x ∈ [-0.38, 0.24]` m,
+`y ∈ [-0.34, 0.42]` m). The two walkway slots rest directly on the carpet
+surface (`z = 0.004 m`), clear of the paths between `center` and each
+station. The desk and coffee table have separate
 tops and legs. The two shelf levels are staggered for overhead access. The bin
 has a shallow insert at 0.686 m and a rim at 0.72 m. Zone `lo[2]` gives the
 support height. The drawer's `lo` and `hi` follow its interior.
@@ -219,8 +255,9 @@ ranges (`±5%` in `mild`, `±10%` in `harsh` and `sim2real`) are uncalibrated
 simulation assumptions rather than hardware system identification. Gravity
 feedforward uses the static nominal model without integral trim or payload
 estimation, so mass mismatch and grasped payloads leave steady-state joint
-deflection. The floor is flat and the model does not
-simulate walking, suspension travel or a steering fork. Static furniture
+deflection. Apart from the central `4 mm` beveled carpet threshold and the
+passive drive-wheel droop suspension (both uncalibrated simulation
+assumptions), the model does not simulate walking or a steering fork. Static furniture
 footprints conservatively enclose all parts of each piece. The sliding
 drawer is reported separately in `fixtures`. With compliant finger pads
 enabled, first-step normal force spikes on initial finger-to-object contact

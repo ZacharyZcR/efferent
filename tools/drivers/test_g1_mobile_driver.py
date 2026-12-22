@@ -276,6 +276,93 @@ class ProtocolTest(unittest.TestCase):
                 self.assertIsNone(g.get("priority"))
                 self.assertIsNone(g.get("solimp"))
 
+    def test_carpet_scene_data_mjcf_and_collision_whitelist(self):
+        from pathlib import Path
+        import tempfile
+        from tools.drivers import g1_scene, isaac_room_driver
+
+        # Shared scene data constraints: <= 10 mm threshold, not in OBSTACLES, clear of FURNITURE.
+        self.assertEqual(room.FLOOR_ZONES, (room.CARPET,))
+        h = room.CARPET["threshold_height_m"]
+        self.assertGreater(h, 0.0)
+        self.assertLessEqual(h, 0.010)
+        self.assertGreater(room.CARPET["rolling_friction_m"], 0.0001)
+        self.assertGreater(room.CARPET["torsional_friction_m"], 0.0001)
+        self.assertNotIn("carpet", {o["id"] for o in room.OBSTACLES})
+        cx, cy = room.CARPET["center"]
+        hx, hy = room.CARPET["half_extents"]
+        for obs in room.OBSTACLES:
+            xs = [p[0] for p in obs["footprint"]]
+            ys = [p[1] for p in obs["footprint"]]
+            separated = (
+                max(xs) < cx - hx or min(xs) > cx + hx or max(ys) < cy - hy or min(ys) > cy + hy
+            )
+            self.assertTrue(separated, f"carpet overlaps furniture {obs['id']}")
+
+        # Floor objects inside the carpet zone spawn on the carpet top surface, not embedded at z=0.
+        r1 = room.load_scene("default", 0)
+        for obj in r1["objects"]:
+            if obj["station"] == "center":
+                expected_bottom = room.floor_z(obj["pos"][0], obj["pos"][1])
+                self.assertAlmostEqual(expected_bottom, h, places=6)
+                self.assertAlmostEqual(
+                    obj["pos"][2] - obj["size_m"][2] / 2.0, expected_bottom + 0.0001, places=6
+                )
+
+        # MJCF carpet geoms have condim=6 & carpet friction while hard floor remains untouched.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            isaac_room_driver.skeleton(root)
+            tree = ET.fromstring(room.mjcf(r1, root))
+            floor_g = tree.find(".//worldbody/geom[@name='floor']")
+            self.assertIsNotNone(floor_g)
+            self.assertIsNone(floor_g.get("condim"))
+            self.assertIsNone(floor_g.get("priority"))
+            self.assertIsNone(floor_g.get("friction"))
+            expected_fric = g1_scene.numbers(
+                (
+                    room.CARPET["sliding_friction"],
+                    room.CARPET["torsional_friction_m"],
+                    room.CARPET["rolling_friction_m"],
+                )
+            )
+            for name in room.CARPET_GEOM_NAMES:
+                cg = tree.find(f".//worldbody/geom[@name='{name}']")
+                self.assertIsNotNone(cg, name)
+                self.assertEqual(cg.get("condim"), "6")
+                self.assertEqual(cg.get("priority"), str(room.CARPET["priority"]))
+                self.assertEqual(cg.get("friction"), expected_fric)
+            # Standing G1 scene has no carpet geoms or wheel suspension joints.
+            standing = ET.fromstring(g1_scene.mjcf(g1_scene.load_scene("default"), root))
+            for name in room.CARPET_GEOM_NAMES:
+                self.assertIsNone(standing.find(f".//geom[@name='{name}']"))
+            for jname in room.WHEEL_SUSP_JOINT_NAMES:
+                self.assertIsNone(standing.find(f".//joint[@name='{jname}']"))
+
+        # Wheel/caster support contact with carpet is allowed, while arm/body contact is static_collision.
+        arm = object.__new__(mobile.MobileRobot)
+        arm.robot_geoms = {1, 2, 7}
+        arm.supports = {7}
+        arm.floor = 8
+        arm.floor_geoms = {8, 9}
+        arm.bimanual_geoms = {2}
+        arm.finger_geoms = {2}
+        arm.palm_geoms = set()
+        arm.handles = set()
+        arm.graspable = {}
+        arm.carried = set()
+        arm.driving = True
+        arm.lifting = False
+        arm.base_collision = False
+        arm.static_collision = False
+        arm.data = Mock(contact=[Mock(geom=(7, 9))])
+        with patch.object(mobile.g1.G1Robot, "collision", return_value=None):
+            self.assertIsNone(arm.collision())
+            self.assertFalse(arm.static_collision)
+            arm.data = Mock(contact=[Mock(geom=(2, 9))])
+            self.assertEqual(arm.collision(), "contact with obstacle")
+            self.assertTrue(arm.static_collision)
+
 
 @unittest.skipUnless(os.getenv("G1_MOBILE_LIVE") == "1", "requires MuJoCo and G1 assets")
 class RoomTest(unittest.TestCase):
@@ -1143,3 +1230,65 @@ class RoomTest(unittest.TestCase):
         ]
         self.assertTrue(pens)
         self.assertGreater(max(pens), 5e-5)
+
+    def test_carpet_threshold_and_rolling_resistance_live(self):
+        # Verify MuJoCo carpet geoms have condim=6, hard floor stays default condim=3,
+        # driving onto the carpet raises no static_collision, and condim=6 rolling
+        # resistance measurably increases steady-state wheel drive torque vs hard floor.
+        scene = room.load_scene("room:r4_occluded_and_drawer_access", 0)
+        scene["start"] = (0.0, -0.54, math.pi / 2)
+        r = mobile.MobileRobot(self.mj, scene, perturb="nominal", seed=0)
+        self.r = r
+        self.driver = mobile.Driver(r)
+        self.assertEqual(int(r.model.geom_condim[r.floor]), 3)
+        r.np.testing.assert_allclose(
+            r.wheel_brake_gain,
+            room.WHEEL_BRAKE_STIFFNESS_NM_RAD / r.model.actuator_gainprm[r.wheels, 0],
+            rtol=1e-9,
+        )
+        for name in room.CARPET_GEOM_NAMES:
+            gid = r.model.geom(name).id
+            self.assertEqual(int(r.model.geom_condim[gid]), 6)
+            self.assertIn(gid, r.floor_geoms)
+
+        # Enter carpet across south threshold, then drive straight on flat carpet top.
+        self.goal("drive", forward_m=0.48, turn_rad=0.0)
+        self.assertFalse(r.static_collision)
+        self.assertAlmostEqual(
+            float(r.chassis.xpos[2]), room.RADIUS + room.CARPET["threshold_height_m"], delta=0.001
+        )
+        r.start("drive", mobile.parse("drive", dict(forward_m=0.34, turn_rad=0.0)))
+        goal = {"status": "executing"}
+        carpet_taus = []
+        for _ in range(int((r.duration + 1.5) / r.dt)):
+            r.step(goal)
+            elapsed = r.data.time - r.started
+            if 0.5 <= elapsed <= r.duration - 1.0:
+                carpet_taus.append(
+                    0.5 * sum(abs(float(r.data.actuator_force[w])) for w in r.wheels)
+                )
+            if goal["status"] != "executing":
+                break
+        self.assertEqual(goal["status"], "succeeded", goal)
+        self.assertFalse(r.static_collision)
+
+        # Compare against same straight drive on hard floor at desk station.
+        scene_floor = room.load_scene("room:r4_occluded_and_drawer_access", 0)
+        scene_floor["start"] = (0.65, -0.26, math.pi / 2)
+        r_f = mobile.MobileRobot(self.mj, scene_floor, perturb="nominal", seed=0)
+        r_f.start("drive", mobile.parse("drive", dict(forward_m=0.30, turn_rad=0.0)))
+        goal_f = {"status": "executing"}
+        floor_taus = []
+        for _ in range(int((r_f.duration + 1.5) / r_f.dt)):
+            r_f.step(goal_f)
+            elapsed = r_f.data.time - r_f.started
+            if 0.5 <= elapsed <= r_f.duration - 1.0:
+                floor_taus.append(
+                    0.5 * sum(abs(float(r_f.data.actuator_force[w])) for w in r_f.wheels)
+                )
+            if goal_f["status"] != "executing":
+                break
+        self.assertEqual(goal_f["status"], "succeeded", goal_f)
+        self.assertGreater(
+            sum(carpet_taus) / len(carpet_taus), (sum(floor_taus) / len(floor_taus)) * 4.0
+        )
