@@ -60,6 +60,12 @@ FINGER_ARMATURE = 1.5
 FINGER_PINCH_MARGIN = 0.013  # 13 mm inward preload -> ~3.25 N controlled pinch per finger
 HOLD_LATCH_S = 0.08
 HOLD_STILL_TOL = 1e-3  # 1e-3 rad/s and 1 mm/s, never relaxed
+HOLD_CONFIRM_STEPS = 5  # consecutive quiet steps required to confirm hold
+# Coarse solver-velocity guard [rad/s or m/s]: ~10x above the ~1.3e-3 steady-state
+# PhysX PGS ghost velocity seen in closed finger-object-table contact loops,
+# catching high-frequency jitter or solver divergence while displacement checks
+# confirm actual rest.
+HOLD_SOLVER_VEL_MAX = 1e-2
 CHASSIS_TILT_MAX_DEG = 5.0
 
 WHEEL_BODY_NAMES = ("left_wheel", "right_wheel")
@@ -184,6 +190,23 @@ def axis_spec(vec):
     flip = [0.0, 0.0, 0.0]
     flip[(ax + 1) % 3] = math.pi
     return token, flip
+
+
+def _quat_angle(a, b):
+    """Geodesic rotation angle [rad] between two wxyz unit quaternions."""
+    aw, ax, ay, az = map(float, a)
+    bw, bx, by, bz = map(float, b)
+    na = math.sqrt(aw * aw + ax * ax + ay * ay + az * az)
+    nb = math.sqrt(bw * bw + bx * bx + by * by + bz * bz)
+    if na == 0.0 or nb == 0.0:
+        return math.pi
+    aw, ax, ay, az = aw / na, ax / na, ay / na, az / na
+    bw, bx, by, bz = bw / nb, bx / nb, by / nb, bz / nb
+    rw = aw * bw + ax * bx + ay * by + az * bz
+    rx = aw * bx - ax * bw - ay * bz + az * by
+    ry = aw * by + ax * bz - ay * bw - az * bx
+    rz = aw * bz - ax * by + ay * bx - az * bw
+    return 2.0 * math.atan2(math.sqrt(rx * rx + ry * ry + rz * rz), abs(rw))
 
 
 class Planner(mobile.MobileRobot):
@@ -1160,6 +1183,37 @@ class RoomBackend(isaac.IsaacFrankaBackend):
             goal["status"] = "succeeded"
         return goal
 
+    def _hold_snapshot(self):
+        r = self.arm
+        d = r.data
+        return (
+            tuple(float(v) for v in self.base_q[:3]),
+            tuple(float(v) for v in self.base_q[3:7]),
+            tuple(float(v) for v in d.qpos[r.robot_qadr]),
+            tuple(tuple(float(v) for v in d.site_xpos[a["site"]]) for a in r.arms.values()),
+        )
+
+    @staticmethod
+    def _motion_still(before, after, elapsed_s):
+        b_pos, b_quat, b_q, b_tcps = before
+        a_pos, a_quat, a_q, a_tcps = after
+        limit = elapsed_s * HOLD_STILL_TOL
+        return (
+            math.dist(b_pos, a_pos) < limit
+            and _quat_angle(b_quat, a_quat) < limit
+            and all(abs(aq - bq) < limit for bq, aq in zip(b_q, a_q))
+            and all(math.dist(bt, at) < limit for bt, at in zip(b_tcps, a_tcps))
+        )
+
+    def _solver_vel_ok(self):
+        r = self.arm
+        d = r.data
+        return (
+            math.hypot(*self.base_v[:3]) < HOLD_SOLVER_VEL_MAX
+            and math.hypot(*self.base_v[3:]) < HOLD_SOLVER_VEL_MAX
+            and all(abs(float(v)) < HOLD_SOLVER_VEL_MAX for v in d.qvel[r.robot_dadr])
+        )
+
     def hold(self, *, completed=False):
         r = self.arm
         d = r.data
@@ -1182,43 +1236,53 @@ class RoomBackend(isaac.IsaacFrankaBackend):
         d.qvel[r.head_v] = 0.0
         r.command = None
         self.torque_over_steps.fill(0)
-        quiet = 0
+        starts = []
         latched = False
         for i in range(240):
             t = (i + 1) * DT
-            before = d.site_xpos.copy()
+            ctrl_changed = False
             if t <= brake:
                 target = isaac.brake_target(q0, v0, t, brake, r.all_arm_lead)
                 d.ctrl[r.all_arm_act] = target
                 self.arm_target_q[:] = target
+                ctrl_changed = True
             elif not latched:
                 q_now = d.qpos[r.all_arm_qadr].copy()
                 d.ctrl[r.all_arm_act] = q_now
                 self.arm_target_q[:] = q_now
+                ctrl_changed = True
                 holding = any(r.measure_grip(side)["holding"] for side in ARMS)
                 latched = float(abs(d.qvel[r.all_arm_dadr]).max()) < 0.005 or (
                     t > brake + HOLD_LATCH_S and holding
                 )
             if not self.wheel_braked and float(abs(d.qvel[self.wheel_v]).max()) < 0.05:
                 self._set_wheel_brake(True)
+                ctrl_changed = True
+            before = self._hold_snapshot()
             self.step()
             if self.hit and r.lifting:
                 d.ctrl[r.lift_ctrl] = float(r.lift.qpos[0])
-            still = (
-                math.hypot(*self.base_v[:3]) < HOLD_STILL_TOL
-                and math.hypot(*self.base_v[3:]) < HOLD_STILL_TOL
-                and abs(d.qvel[r.robot_dadr]).max() < HOLD_STILL_TOL
-                and all(
-                    math.dist(before[a["site"]], d.site_xpos[a["site"]]) < DT * HOLD_STILL_TOL
-                    for a in r.arms.values()
-                )
+                ctrl_changed = True
+            after = self._hold_snapshot()
+            step_still = (
+                latched
+                and not ctrl_changed
+                and self._motion_still(before, after, DT)
+                and self._solver_vel_ok()
             )
-            quiet = quiet + 1 if latched and still else 0
-            if quiet >= 5:
-                r.driving = r.lifting = False
-                for side in ARMS:
-                    r.arms[side]["orient"] = r.tool(side)
-                return True
+            if step_still:
+                starts.append(before)
+                if len(starts) >= HOLD_CONFIRM_STEPS:
+                    if self._motion_still(
+                        starts[-HOLD_CONFIRM_STEPS], after, HOLD_CONFIRM_STEPS * DT
+                    ):
+                        r.driving = r.lifting = False
+                        for side in ARMS:
+                            r.arms[side]["orient"] = r.tool(side)
+                        return True
+                    starts.pop(0)
+            else:
+                starts.clear()
         return False
 
 

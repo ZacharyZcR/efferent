@@ -258,7 +258,236 @@ class ReflexAndSafetyTest(unittest.TestCase):
 
     def test_hold_still_tolerance_and_lift_speed_ceiling(self):
         self.assertEqual(driver.HOLD_STILL_TOL, 1e-3)
+        self.assertEqual(driver.HOLD_CONFIRM_STEPS, 5)
+        self.assertEqual(driver.HOLD_SOLVER_VEL_MAX, 1e-2)
         self.assertLessEqual(driver.LIFT_MAX_SPEED, 0.05)
+
+
+class _Vec(list):
+    """Minimal pure-Python vector supporting numpy-like indexing for site-free hold tests."""
+
+    def copy(self):
+        return _Vec(self)
+
+    def fill(self, value):
+        for i in range(len(self)):
+            self[i] = value
+
+    def max(self):
+        return max(self)
+
+    def mean(self):
+        return sum(self) / len(self)
+
+    def __abs__(self):
+        return _Vec(abs(v) for v in self)
+
+    def __add__(self, other):
+        if isinstance(other, (list, tuple)):
+            return _Vec(a + b for a, b in zip(self, other))
+        return _Vec(a + other for a in self)
+
+    def __radd__(self, other):
+        return self.__add__(other)
+
+    def __sub__(self, other):
+        if isinstance(other, (list, tuple)):
+            return _Vec(a - b for a, b in zip(self, other))
+        return _Vec(a - other for a in self)
+
+    def __mul__(self, other):
+        if isinstance(other, (list, tuple)):
+            return _Vec(a * b for a, b in zip(self, other))
+        return _Vec(a * other for a in self)
+
+    def __rmul__(self, other):
+        return self.__mul__(other)
+
+    def __truediv__(self, other):
+        if isinstance(other, (list, tuple)):
+            return _Vec(a / b for a, b in zip(self, other))
+        return _Vec(a / other for a in self)
+
+    def __getitem__(self, key):
+        if isinstance(key, list):
+            return _Vec(super(_Vec, self).__getitem__(i) for i in key)
+        if isinstance(key, slice):
+            return _Vec(super(_Vec, self).__getitem__(key))
+        return super().__getitem__(key)
+
+    def __setitem__(self, key, value):
+        if isinstance(key, list):
+            vals = [value] * len(key) if isinstance(value, (int, float)) else list(value)
+            for i, v in zip(key, vals):
+                super().__setitem__(i, v)
+        else:
+            super().__setitem__(key, value)
+
+
+class HoldConfirmationTest(unittest.TestCase):
+    def _make_hold_backend(self, step_fn, *, holding=True):
+        # Layout: 14 arm DOFs (0..13), 4 fingers (14..17), 2 wheels (18..19), 1 lift (20), 2 head (21..22)
+        n_dofs = 23
+        qpos = _Vec([0.0] * n_dofs)
+        qvel = _Vec([0.0] * n_dofs)
+        # Controls: 14 arms (0..13), 2 grippers (14..15), 2 wheels (16..17), 1 lift (18)
+        ctrl = _Vec([0.0] * 19)
+        site_xpos = [[0.3, 0.18, 0.9], [0.3, -0.18, 0.9]]
+        data = SimpleNamespace(qpos=qpos, qvel=qvel, ctrl=ctrl, site_xpos=site_xpos)
+        arm = SimpleNamespace(
+            data=data,
+            all_arm_qadr=list(range(14)),
+            all_arm_dadr=list(range(14)),
+            all_arm_act=list(range(14)),
+            all_arm_lead=_Vec([0.05] * 14),
+            all_arm_qdd_stop=_Vec([2.0] * 14),
+            robot_qadr=list(range(n_dofs)),
+            robot_dadr=list(range(n_dofs)),
+            wheels=[16, 17],
+            lift_ctrl=18,
+            lift=SimpleNamespace(qpos=_Vec([0.0])),
+            lifting=False,
+            driving=False,
+            command=None,
+            active_arm=None,
+            target=0.0,
+            head_speed=_Vec([0.0, 0.0]),
+            head_v=[21, 22],
+            arms={
+                "left": {"site": 0, "fqadr": [14, 15], "gact": 14, "orient": None},
+                "right": {"site": 1, "fqadr": [16, 17], "gact": 15, "orient": None},
+            },
+            measure_grip=lambda side: {"holding": holding and side == "right"},
+            tool=lambda side: side,
+        )
+        backend = object.__new__(driver.RoomBackend)
+        backend.arm = arm
+        backend.base_q = _Vec([0.0, 0.0, 0.075, 1.0, 0.0, 0.0, 0.0])
+        backend.base_v = _Vec([0.0] * 6)
+        backend.wheel_q = [18, 19]
+        backend.wheel_v = [18, 19]
+        backend.wheel_hold_q = _Vec([0.0, 0.0])
+        backend.wheel_braked = True
+        backend._set_wheel_brake = Mock()
+        backend.arm_target_q = _Vec([0.0] * 14)
+        backend.torque_over_steps = _Vec([0] * 14)
+        backend.hit = None
+        backend.step_count = 0
+
+        def _step():
+            backend.step_count += 1
+            step_fn(backend, backend.step_count)
+
+        backend.step = _step
+        return backend
+
+    def test_quat_angle_precision_and_double_cover(self):
+        q0 = (1.0, 0.0, 0.0, 0.0)
+        theta = 5e-6
+        q_small = (math.cos(theta / 2.0), 0.0, 0.0, math.sin(theta / 2.0))
+        self.assertAlmostEqual(driver._quat_angle(q0, q_small), theta, places=12)
+        self.assertAlmostEqual(driver._quat_angle(q0, (-1.0, 0.0, 0.0, 0.0)), 0.0, places=12)
+        q_half_turn = (0.0, 0.0, 0.0, 1.0)
+        self.assertAlmostEqual(driver._quat_angle(q0, q_half_turn), math.pi, places=12)
+
+    def test_hold_confirms_with_ghost_solver_vel_and_freezes_ctrl_across_window(self):
+        ctrl_trace = []
+        target_trace = []
+
+        def step_fn(backend, step_idx):
+            # Simulate PhysX PGS closed-contact ghost velocity (> 1e-3, < 1e-2) while truly at rest.
+            backend.arm.data.qvel[10] = 0.00125
+            backend.arm.data.qvel[16] = -0.00130
+            ctrl_trace.append(list(backend.arm.data.ctrl))
+            target_trace.append(list(backend.arm_target_q))
+
+        backend = self._make_hold_backend(step_fn, holding=True)
+        # Start with a slight arm motion so braking + latch occur before the 5-step quiet window.
+        backend.arm.data.qvel[10] = 0.02
+        backend.arm.data.qpos[10] = 0.1
+        self.assertTrue(backend.hold(completed=True))
+        # At least brake + latch + 5 strictly frozen confirmation steps.
+        self.assertGreaterEqual(len(ctrl_trace), driver.HOLD_CONFIRM_STEPS + 2)
+        win_ctrl = ctrl_trace[-driver.HOLD_CONFIRM_STEPS :]
+        win_target = target_trace[-driver.HOLD_CONFIRM_STEPS :]
+        for c_row, t_row in zip(win_ctrl, win_target):
+            self.assertEqual(c_row, win_ctrl[0])
+            self.assertEqual(t_row, win_target[0])
+        # Also verify the step immediately preceding the 5-step window set the frozen values
+        # (latch step did not count as one of the 5 frozen confirmation steps).
+        self.assertEqual(ctrl_trace[-driver.HOLD_CONFIRM_STEPS - 1], win_ctrl[0])
+        self.assertEqual(target_trace[-driver.HOLD_CONFIRM_STEPS - 1], win_target[0])
+
+    def test_hold_rejects_real_slow_creep_per_step_and_across_window(self):
+        drift_step = 1.05 * driver.DT * driver.HOLD_STILL_TOL
+
+        # 1. Joint slow creep (solver qvel artificially zero, position truly creeping).
+        b_joint = self._make_hold_backend(
+            lambda b, _: b.arm.data.qpos.__setitem__(16, b.arm.data.qpos[16] + drift_step)
+        )
+        self.assertFalse(b_joint.hold(completed=True))
+
+        # 2. Chassis linear drift.
+        b_lin = self._make_hold_backend(
+            lambda b, _: b.base_q.__setitem__(0, b.base_q[0] + drift_step)
+        )
+        self.assertFalse(b_lin.hold(completed=True))
+
+        # 3. Chassis yaw drift.
+        def step_yaw(b, k):
+            yaw = k * drift_step
+            b.base_q[3:7] = [math.cos(yaw / 2.0), 0.0, 0.0, math.sin(yaw / 2.0)]
+
+        b_yaw = self._make_hold_backend(step_yaw)
+        self.assertFalse(b_yaw.hold(completed=True))
+
+        # 4. TCP drift.
+        def step_tcp(b, _):
+            b.arm.data.site_xpos[1][2] += drift_step
+
+        b_tcp = self._make_hold_backend(step_tcp)
+        self.assertFalse(b_tcp.hold(completed=True))
+
+        # 5. Whole-window gate: each step below per-step limit, but 5-step span exceeds 5*DT*tol.
+        sub_step = 0.8 * driver.DT * driver.HOLD_STILL_TOL
+        extra_between = 0.3 * driver.DT * driver.HOLD_STILL_TOL
+
+        def step_with_interstep_drift(b, _):
+            b.arm.data.qpos[10] += sub_step
+
+        b_win = self._make_hold_backend(step_with_interstep_drift)
+        orig_snap = b_win._hold_snapshot
+        calls = [0]
+
+        def drifting_snap():
+            calls[0] += 1
+            # Add extra drift right before taking `before` (odd calls after latch) so per-step
+            # displacement (before->after) stays 0.8*DT*tol while 5-step window accumulates 1.1*5*DT*tol.
+            if calls[0] % 2 == 1 and calls[0] > 4:
+                b_win.arm.data.qpos[10] += extra_between
+            return orig_snap()
+
+        b_win._hold_snapshot = drifting_snap
+        self.assertFalse(b_win.hold(completed=True))
+
+    def test_hold_rejects_solver_velocity_over_guard_even_when_stationary(self):
+        # Joint solver velocity at guard ceiling.
+        b_joint = self._make_hold_backend(
+            lambda b, _: b.arm.data.qvel.__setitem__(16, driver.HOLD_SOLVER_VEL_MAX)
+        )
+        self.assertFalse(b_joint.hold(completed=True))
+
+        # Chassis linear solver velocity over guard.
+        b_lin = self._make_hold_backend(
+            lambda b, _: b.base_v.__setitem__(0, driver.HOLD_SOLVER_VEL_MAX * 1.1)
+        )
+        self.assertFalse(b_lin.hold(completed=True))
+
+        # Chassis angular solver velocity over guard.
+        b_ang = self._make_hold_backend(
+            lambda b, _: b.base_v.__setitem__(5, -driver.HOLD_SOLVER_VEL_MAX * 1.1)
+        )
+        self.assertFalse(b_ang.hold(completed=True))
 
     def test_arm_torque_limits_match_menagerie_forcerange(self):
         expected = [float(v) for v in driver.mobile.g1.TAU_MAX] * 2

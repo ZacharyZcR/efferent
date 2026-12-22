@@ -145,9 +145,14 @@ Contact with furniture or an unheld item during travel or torso lift causes a
 recoverable stop. The first nonzero drive or arm carry in R5 injects
 one recoverable stop. Recovery requires host approval. After a goal,
 cancel or stop, the driver brakes the wheels, holds the torso lift and head,
-decelerates the arms and requires five consecutive quiet steps. The limits are
-1e-3 rad/s for rotary joints and 1 mm/s for sliders and TCPs, ten
-times the mobile MuJoCo driver's tolerances. A failed hold, chassis tilt
+decelerates the arms and requires five consecutive strictly frozen quiet steps
+(targets and `ctrl` unchanged across the window). Stillness is checked from
+measured per-step displacement and the full 5-step window span across all
+robot joints, chassis pose and both TCPs against the unchanged `1e-3` limits
+(1e-3 rad/s for rotary joints and chassis rotation, 1 mm/s for sliders,
+chassis translation and TCPs — ten times the mobile MuJoCo driver's
+tolerances), backed by a `1e-2` coarse solver-velocity guard to reject
+high-frequency jitter or divergence. A failed hold, chassis tilt
 exceeding 5°, or 500 ms of host silence latches a fatal stop. The synchronous
 post-goal hold refreshes the receive clock on completion. An idle image or
 depth read also refreshes it on return. A read during motion cannot extend the
@@ -190,6 +195,17 @@ private. Vision sessions must redact object truth and gripper identities.
   A ray along local +X through the left hip roll link hit the hull
   51.29 mm before the visual surface. These samples do not bound the
   whole robot. A ray starting inside a hull has no comparable entry hit.
+- In closed finger–object–tabletop contact loops under CPU PGS with
+  stabilization enabled, PhysX can report steady-state solver velocities
+  (`~1.1–1.3e-3` m/s on fingers and arm joints, `~0.19` rad/s on the held
+  object) that exceed actual integrated step displacement (`<= 2e-5` m/s on
+  fingers, `<= 8e-5` rad/s on arms, `~2e-4` rad/s on the held object) by
+  one to three orders of magnitude. To prevent false `hold not confirmed`
+  lockouts without relaxing `HOLD_STILL_TOL` (`1e-3`), `RoomBackend.hold()`
+  confirms rest from per-step and 5-step-window measured displacements across
+  joints, chassis pose and TCPs while keeping a `1e-2` coarse solver-velocity
+  guard (`HOLD_SOLVER_VEL_MAX`) against jitter or divergence. The MuJoCo
+  drivers are unaffected.
 - Shader compilation and synchronous camera reads can stall the Kit
   main thread. A slow render during motion can trip the watchdog.
 
