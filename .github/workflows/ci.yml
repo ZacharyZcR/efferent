@@ -38,6 +38,9 @@ jobs:
       - name: Check formatting
         run: cargo fmt --check
 
+      - name: Offline benchmark comparison tests
+        run: python3 -m unittest tools.test_compare_universal
+
       - name: Clippy
         run: cargo clippy --all-targets -- -D warnings
 

@@ -55,6 +55,8 @@ def summary(data):
         require(sum(s[field] for s in families.values()) == data[field], f"family {field} mismatch")
     run = {k: data[k] for k in (*LABELS, "arms", *COUNTS)}
     run["perception"] = perception
+    run["listen"] = data.get("listen", "unknown")
+    require(isinstance(run["listen"], str) and run["listen"].strip(), "invalid listen")
     run["families"] = {
         name: {k: families.get(name, {}).get(k, 0) for k in fields} for name in FAMILIES
     }
@@ -70,9 +72,9 @@ def trial_rows(directory):
         return [json.loads(path.read_text(encoding="utf-8")) for path in files]
 
 
-def clutter_tier(data, directory, rows):
+def driver_lanes(data, directory, rows):
     """Rust summaries can omit driver metadata. Read just the first physics sample."""
-    tiers = set()
+    tiers, profiles = set(), set()
 
     def collect(source):
         if "clutter" in source:
@@ -80,6 +82,11 @@ def clutter_tier(data, directory, rows):
             tier = value.get("tier") if isinstance(value, dict) else value
             require(tier in ("none", "light", "dense"), "invalid clutter tier")
             tiers.add(tier)
+        if "perturb" in source:
+            value = source["perturb"]
+            profile = value.get("profile") if isinstance(value, dict) else value
+            require(profile in ("nominal", "mild", "harsh"), "invalid perturb profile")
+            profiles.add(profile)
         for key in ("metadata", "meta", "hello", "capabilities"):
             if isinstance(source.get(key), dict):
                 collect(source[key])
@@ -96,32 +103,45 @@ def clutter_tier(data, directory, rows):
             line = stream.readline()
         if line.strip():
             sample = json.loads(line)
-            collect({"clutter": sample.get("clutter", "none")})
+            collect({"clutter": sample.get("clutter", "none"),
+                     "perturb": sample.get("perturb", "nominal")})
     require(len(tiers) <= 1, "inconsistent clutter tiers within run")
-    return next(iter(tiers), "none")
+    require(len(profiles) <= 1, "inconsistent perturb profiles within run")
+    return next(iter(tiers), "none"), next(iter(profiles), "nominal")
 
 
 def scored_trials(rows, run, skipped):
     if rows is None:
         return None
     seen, scores = set(), {}
+    infra = 0
     for row in rows:
         key = trial_key(row)
         require(key not in seen, f"duplicate trial {key}")
         seen.add(key)
-        if row.get("status") == "skipped_unsupported":
+        is_skip = row.get("status") == "skipped_unsupported"
+        require(sum((is_skip, "infra" in row, "verdict" in row)) == 1,
+                f"missing or conflicting trial outcomes for {key}")
+        if is_skip:
             require(key in skipped, f"unexpected skip {key}")
             continue
         require(key not in skipped, f"expected skip {key}")
         if "infra" in row:
+            infra += 1
             continue
         verdict = row["verdict"]
+        if "task" in verdict:
+            require(verdict["task"].get("id") == row["id"], f"verdict task disagrees with trial {key}")
         require(verdict.get("perception", "oracle") == run["perception"],
                 f"verdict perception disagrees with summary for {key}")
         status = verdict["status"]
         require(status in ("pass", "fail", "missing"), f"invalid verdict {key}")
-        if status != "missing":
+        if status == "missing":
+            infra += 1
+        else:
             scores[key] = status == "pass"
+    # Scored-only exports may omit unscored rows, but cannot contain extra ones.
+    require(infra <= run["infra"], "trial infra count exceeds summary")
     require(len(scores) == run["scored"] and sum(scores.values()) == run["passed"],
             "trial results disagree with summary")
     return scores
@@ -139,7 +159,7 @@ def compare(paths):
             data = json.loads(path.read_text(encoding="utf-8"))
             run, skipped = summary(data)
             rows = trial_rows(path.parent)
-            run["clutter"] = clutter_tier(data, path.parent, rows)
+            run["clutter"], run["perturb"] = driver_lanes(data, path.parent, rows)
             trials.append(scored_trials(rows, run, skipped))
         except (ValueError, KeyError, TypeError, AttributeError, OSError) as exc:
             raise ValueError(f"{path}: {exc}") from exc
@@ -154,6 +174,12 @@ def compare(paths):
     if len({r["clutter"] for r in runs}) > 1:
         warnings.append("Mixed clutter tiers. Common scored intersection disabled. "
                         "Compare each tier separately.")
+    if len({r["perturb"] for r in runs}) > 1:
+        warnings.append("Mixed perturb profiles. Common scored intersection disabled. "
+                        "Compare each profile separately.")
+    if len({r["listen"] for r in runs}) > 1:
+        warnings.append("Mixed listen settings. Common scored intersection disabled. "
+                        "Compare each setting separately.")
     if warnings:
         return dict(suite=SUITE, runs=runs, warnings=warnings)
     available = [set(t) for t in trials if t is not None]
@@ -193,7 +219,8 @@ def table(headers, rows):
 
 def markdown(report):
     runs = report["runs"]
-    fields = (*LABELS, "perception", "clutter", "arms", "scored", "skipped_unsupported", "infra")
+    fields = (*LABELS, "perception", "clutter", "perturb", "listen", "arms",
+              "scored", "skipped_unsupported", "infra")
     headers = ["Run", *fields, "passed / scored (%)", *TIERS, "hard_violations"]
     rows = [[i, *(r[k] for k in fields), rate(r), *(r[k] for k in TIERS), r["hard_violations"]]
             for i, r in enumerate(runs, 1)]
