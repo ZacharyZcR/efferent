@@ -254,6 +254,21 @@ RADIUS = 0.075
 HALF_TRACK = 0.145
 STROKE = 0.70
 
+# Torque-driven head pan/tilt joint parameters shared by MuJoCo and Isaac room drivers.
+HEAD_JOINT_NAMES = ("head_yaw", "head_pitch")
+HEAD_KP = 20.0  # N m / rad
+HEAD_KD = 1.0  # N m s / rad
+HEAD_TAU_MAX = 2.0  # N m
+HEAD_ARMATURE = 0.01  # kg m^2
+HEAD_DAMPING = 0.1  # passive joint damping [N m s / rad]
+HEAD_QD_MAX = 1.5  # rad / s
+HEAD_TOL_RAD = 0.01  # rad settling tolerance for look_head
+HEAD_YAW_RANGE = (-1.05, 1.05)
+HEAD_PITCH_RANGE = (-0.85, 0.40)
+HEAD_YAW_MASS = 0.15  # kg
+HEAD_PITCH_MASS = 0.35  # kg
+HEAD_PITCH_COM = (0.02, 0.0, 0.01)  # m, forward-offset camera module COM
+
 
 def mobile_base(robot, start):
     world = robot.find("worldbody")
@@ -342,19 +357,59 @@ def mjcf(scene, root=None):
     xml.find("visual/quality").set("offsamples", "2")
     robot = g1.robot_xml(root or g1.assets.default_dir())
     torso = robot.find(".//body[@name='torso_link']")
-    head = ET.SubElement(torso, "body", name="camera_mount", pos=".10 0 .41")
-    ET.SubElement(head, "inertial", pos="0 0 0", mass=".001", diaginertia=".001 .001 .001")
-    for name, axis in (("yaw", "0 0 1"), ("pitch", "0 -1 0")):
-        ET.SubElement(
-            head,
-            "joint",
-            name="head_" + name,
-            type="hinge",
-            axis=axis,
-            limited="false",
-            armature=".001",
-        )
+    head_yaw = ET.SubElement(torso, "body", name="head_yaw_link", pos=".10 0 .41")
+    ET.SubElement(
+        head_yaw,
+        "inertial",
+        pos="0 0 0",
+        mass=str(HEAD_YAW_MASS),
+        diaginertia="0.0005 0.0005 0.0005",
+    )
+    ET.SubElement(
+        head_yaw,
+        "joint",
+        name="head_yaw",
+        type="hinge",
+        axis="0 0 1",
+        limited="true",
+        range=g1.numbers(HEAD_YAW_RANGE),
+        armature=str(HEAD_ARMATURE),
+        damping=str(HEAD_DAMPING),
+        frictionloss="0",
+    )
+    head = ET.SubElement(head_yaw, "body", name="camera_mount", pos="0 0 0")
+    ET.SubElement(
+        head,
+        "inertial",
+        pos=g1.numbers(HEAD_PITCH_COM),
+        mass=str(HEAD_PITCH_MASS),
+        diaginertia="0.0012 0.0012 0.0012",
+    )
+    ET.SubElement(
+        head,
+        "joint",
+        name="head_pitch",
+        type="hinge",
+        axis="0 -1 0",
+        limited="true",
+        range=g1.numbers(HEAD_PITCH_RANGE),
+        armature=str(HEAD_ARMATURE),
+        damping=str(HEAD_DAMPING),
+        frictionloss="0",
+    )
     ET.SubElement(head, "camera", name="head", xyaxes="0 -1 0 .8 0 1", fovy="80")
+    act = robot.find("actuator")
+    for jname in HEAD_JOINT_NAMES:
+        ET.SubElement(
+            act,
+            "position",
+            name=jname,
+            joint=jname,
+            kp=str(HEAD_KP),
+            kv=str(HEAD_KD),
+            forcerange=g1.numbers((-HEAD_TAU_MAX, HEAD_TAU_MAX)),
+            forcelimited="true",
+        )
     # Extend the gripper vertically for top-down reaches.
     for side in ("left", "right"):
         wrist = robot.find(f".//body[@name='{side}_wrist_yaw_link']")

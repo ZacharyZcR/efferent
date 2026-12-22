@@ -52,12 +52,24 @@ class OfflineTest(unittest.TestCase):
         self.assertFalse(mild.sensor_noise)
         self.assertTrue(harsh.sensor_noise)
         self.assertTrue(s2r.sensor_noise)
-        for field in ("delay_s", "frames", "mass", "friction", "damping", "xy_m", "break_n"):
+        for field in ("delay_s", "frames", "mass", "friction", "damping", "xy_m", "break_n", "arm_mass"):
             self.assertEqual(getattr(s2r, field), getattr(harsh, field))
+        self.assertEqual(mild.arm_mass, perturb.ARM_MASS_MILD)
+        self.assertEqual(harsh.arm_mass, perturb.ARM_MASS_HARSH)
+        self.assertTrue(mild.has_arm_mass_mismatch and harsh.has_arm_mass_mismatch and s2r.has_arm_mass_mismatch)
         self.assertFalse(mild.has_odom_drift or mild.has_handeye_bias or mild.depth_holes)
         self.assertFalse(harsh.has_odom_drift or harsh.has_handeye_bias or harsh.depth_holes)
         self.assertTrue(s2r.has_odom_drift and s2r.has_handeye_bias and s2r.depth_holes)
         self.assertEqual(perturb.DEPTH_HOLE_KINDS, ("transparent", "specular"))
+
+        arm_bodies = ("left_shoulder_pitch_link", "right_elbow_link")
+        am_a = perturb.ArmMassMismatch(harsh, 11, arm_bodies)
+        am_b = perturb.ArmMassMismatch(s2r, 11, arm_bodies)
+        am_c = perturb.ArmMassMismatch(harsh, 12, arm_bodies)
+        self.assertEqual(am_a.scales, am_b.scales)
+        self.assertNotEqual(am_a.scales, am_c.scales)
+        for v in am_a.scales.values():
+            self.assertTrue(harsh.arm_mass[0] <= v <= harsh.arm_mass[1])
 
         init = (-0.1, -0.1, math.pi / 4)
         odom_a = perturb.OdometryDrift(s2r, 11, init)

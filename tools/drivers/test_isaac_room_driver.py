@@ -401,8 +401,8 @@ class HoldConfirmationTest(unittest.TestCase):
         n_dofs = 23
         qpos = _Vec([0.0] * n_dofs)
         qvel = _Vec([0.0] * n_dofs)
-        # Controls: 14 arms (0..13), 2 grippers (14..15), 2 wheels (16..17), 1 lift (18)
-        ctrl = _Vec([0.0] * 19)
+        # Controls: 14 arms (0..13), 2 grippers (14..15), 2 wheels (16..17), 1 lift (18), 2 head (19..20)
+        ctrl = _Vec([0.0] * 21)
         site_xpos = [[0.3, 0.18, 0.9], [0.3, -0.18, 0.9]]
         data = SimpleNamespace(qpos=qpos, qvel=qvel, ctrl=ctrl, site_xpos=site_xpos)
         arm = SimpleNamespace(
@@ -419,11 +419,13 @@ class HoldConfirmationTest(unittest.TestCase):
             lift=SimpleNamespace(qpos=_Vec([0.0])),
             lifting=False,
             driving=False,
+            looking=False,
             command=None,
             active_arm=None,
             target=0.0,
-            head_speed=_Vec([0.0, 0.0]),
+            head_q=[21, 22],
             head_v=[21, 22],
+            head_act=[19, 20],
             arms={
                 "left": {"site": 0, "fqadr": [14, 15], "gact": 14, "orient": None},
                 "right": {"site": 1, "fqadr": [16, 17], "gact": 15, "orient": None},
@@ -919,3 +921,109 @@ class SceneTest(unittest.TestCase):
             self.assertEqual(backend.depth("head"), {"ok": True})
         self.assertEqual(payload.call_args.kwargs["profile"], "sim2real")
         self.assertEqual(payload.call_args.kwargs["seed"], 5)
+
+    def test_gravity_feedforward_and_torque_head_targets(self):
+        try:
+            import numpy as np
+        except ImportError:
+            self.skipTest("numpy not installed in site-free python")
+        # 23 DOFs: 2 wheel, 1 lift, 14 arm, 2 head, 4 finger
+        dof_names = (
+            list(driver.WHEEL_JOINT_NAMES)
+            + [driver.LIFT_JOINT_NAME]
+            + list(driver.ARM_JOINT_NAMES)
+            + list(driver.HEAD_JOINT_NAMES)
+            + list(driver.FINGER_JOINT_NAMES)
+        )
+        ctrl = np.zeros(21, dtype=float)
+        ctrl[18] = -0.2  # lift
+        ctrl[0] = 0.4  # left shoulder pitch
+        ctrl[19:21] = [0.3, -0.2]  # head_yaw, head_pitch
+        tau_ff = np.zeros(23, dtype=float)
+        tau_ff[20] = 190.0  # lift gravity force [N]
+        tau_ff[0] = -5.0  # left shoulder pitch gravity torque [N m]
+        tau_ff[22] = 0.07  # head_pitch gravity torque [N m]
+
+        backend = object.__new__(driver.RoomBackend)
+        backend.np = np
+        backend.dof_names = dof_names
+        backend.wheel_dof_idx = [0, 1]
+        backend.lift_dof_idx = 2
+        backend.arm_dof_idx = list(range(3, 17))
+        backend.head_dof_idx = [17, 18]
+        backend.finger_dof_idx = [19, 20, 21, 22]
+        backend.finger_signs = np.array([1.0, -1.0, 1.0, -1.0])
+        backend.wheel_braked = True
+        backend.wheel_hold_q = np.zeros(2)
+        backend.lift_dadr = 20
+        backend.arm_stiffness = np.array(list(driver.ARM_STIFFNESS) * 2, dtype=float)
+        backend.arm = SimpleNamespace(
+            data=SimpleNamespace(ctrl=ctrl, qpos=np.zeros(23)),
+            wheels=[16, 17],
+            lift_ctrl=18,
+            all_arm_act=list(range(14)),
+            all_arm_dadr=list(range(14)),
+            head_act=[19, 20],
+            head_v=[21, 22],
+            arms={"left": {"gact": 14}, "right": {"gact": 15}},
+            nominal_gravity_bias=lambda: tau_ff,
+        )
+
+        pos, vel = backend._compose_dof_targets()
+        self.assertAlmostEqual(pos[2], -0.2 + 190.0 / driver.LIFT_STIFFNESS)
+        self.assertAlmostEqual(pos[3], 0.4 + (-5.0) / driver.ARM_STIFFNESS[0])
+        self.assertAlmostEqual(pos[17], 0.3)
+        self.assertAlmostEqual(pos[18], -0.2 + 0.07 / driver.room.HEAD_KP)
+        self.assertTrue((vel == 0.0).all())
+
+        # Verify look_head setpoint drives ctrl without kinematically mutating qpos/qvel.
+        qpos_before = np.array([0.1, -0.1])
+        qvel_before = np.array([0.0, 0.0])
+        arm_sp = SimpleNamespace(
+            command="look_head",
+            wheels=[0, 1],
+            head_q=[0, 1],
+            head_v=[0, 1],
+            data=SimpleNamespace(
+                ctrl=np.zeros(4),
+                qpos=qpos_before.copy(),
+                qvel=qvel_before.copy(),
+            ),
+            _motion=Mock(),
+        )
+        backend.arm = arm_sp
+        backend.setpoint(0.1)
+        arm_sp._motion.assert_called_once_with(0.1)
+        np.testing.assert_array_equal(arm_sp.data.qpos, qpos_before)
+        np.testing.assert_array_equal(arm_sp.data.qvel, qvel_before)
+
+        # Verify no kinematic head overwrite or disable_gravity=not is_base remains in driver source.
+        src = Path(driver.__file__).read_text(encoding="utf-8")
+        self.assertNotIn("disable_gravity=not is_base", src)
+        self.assertNotIn("head_speed", src)
+
+    def test_look_head_outside_tolerance_triggers_protective_stop(self):
+        def _run_head_finish(actual_q):
+            backend = object.__new__(driver.RoomBackend)
+            backend.arm = arm = Mock(
+                command="look_head",
+                inject=False,
+                duration=0.5,
+                target=(0.5, -0.3),
+                head_q=[0, 1],
+                data=SimpleNamespace(qpos=_Vec(actual_q)),
+            )
+            arm.track.return_value = 0.5
+            backend.step = Mock()
+            backend.hit = None
+            backend.check_arm_reflexes = Mock(return_value=None)
+            backend.hold = Mock(return_value=True)
+            return backend.advance()
+
+        # Within HEAD_TOL_RAD succeeds.
+        out = _run_head_finish([0.5 - 0.5 * driver.room.HEAD_TOL_RAD, -0.3])
+        self.assertEqual(out["status"], "succeeded")
+
+        # Beyond HEAD_TOL_RAD (e.g. blocked or stalled joint) raises recoverable ProtectiveStop.
+        with self.assertRaisesRegex(driver.isaac.ProtectiveStop, "look_head outside tolerance"):
+            _run_head_finish([0.5 - 2.0 * driver.room.HEAD_TOL_RAD, -0.3])

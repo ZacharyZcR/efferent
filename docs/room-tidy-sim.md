@@ -24,10 +24,25 @@ The model uses the following engineering estimates for a compact indoor cart.
   tire contact uses sliding friction 0.9 and rolling and torsional friction
   lengths of 0.1 mm. Two passive 30 mm radius spheres support the front
   and rear, with sliding friction 0.003 to approximate ball casters.
-- A vertical slide carries about 19 kg. The position servo has a ±600 N
-  limit, about three times the static load. Joint servos compensate robot
-  weight and inertial bias. The payload adds to the load. The lift has
-  0.70 m usable travel and 2 mm of mechanical clearance at each end.
+- A vertical slide carries about 19.6 kg. The position servo has a ±600 N
+  limit, about three times the static load. Every robot link (chassis, wheels,
+  torso, arms, hands and head) experiences real 9.81 m/s² gravity, and the
+  floor carries the full weight. Joint servos apply gravity feedforward
+  computed from an unperturbed nominal robot dynamics model (`g_nom(q) / kp`).
+  Under `nominal`, physical link masses match the nominal model so gravity is
+  balanced in steady state while grasped payloads remain uncompensated. Under
+  `mild`, `harsh` and `sim2real`, an independent RNG stream (`arm_mass/{seed}`)
+  perturbs physical arm link masses and inertias (±5% in `mild`, ±10% in
+  `harsh` and `sim2real`; uncalibrated simulation assumptions), producing real
+  gravity feedforward residuals and steady-state tracking errors without
+  modifying non-room drivers. The lift has 0.70 m usable travel and 2 mm of
+  mechanical clearance at each end.
+- The head camera assembly uses two serial torque-driven hinge joints
+  (`head_yaw` on `head_yaw_link`, 0.15 kg; `head_pitch` on `camera_mount`,
+  0.35 kg with a forward-offset center of mass) with force-limited PD position
+  actuators (`kp = 20 N·m/rad`, `kd = 1.0 N·m·s/rad`, `±2.0 N·m`, mechanical
+  limits `[-1.05, 1.05]` rad yaw and `[-0.85, 0.40]` rad pitch). Both head
+  joints experience real gravity and receive nominal-model gravity feedforward.
 
 See [Room Tidy in Isaac Sim](isaac-room-sim.md) for the RTX camera and PhysX backend with the same room protocol.
 
@@ -120,10 +135,15 @@ along +x to close. The drawer counts as open at 0.16 m and closed at or below 0.
   the absolute target to resume. Only one goal can run at a time, including
   arm, gripper and head commands.
 - `look_head` accepts absolute `yaw_rad` in [−1, 1] and `pitch_rad` in
-  [−0.8, 0.35] relative to the camera mount. Negative pitch looks down.
-  `head`, `left_wrist` and `right_wrist` expose RGB, optical-axis depth
-  (PNG16, 0.001 m per unit, zero for holes) and live `camera_info` in the
-  world frame. Camera axes are +X right, +Y up and −Z forward.
+  [−0.8, 0.35] relative to the head mount. Negative pitch looks down. It plans
+  a smooth minimum-jerk joint trajectory capped at `1.5 rad/s`, drives the
+  force-limited `head_yaw` and `head_pitch` PD servos, and confirms rest
+  through `hold()` before returning. A final yaw or pitch error exceeding
+  `HEAD_TOL_RAD = 0.01 rad` aborts the goal with a recoverable stop
+  (`look_head outside tolerance`). `head`, `left_wrist` and `right_wrist`
+  expose RGB, optical-axis depth (PNG16, 0.001 m per unit, zero for holes) and
+  live `camera_info` in the world frame. Camera axes are +X right, +Y up and
+  −Z forward.
 - Contact with an obstacle while driving or lifting triggers a recoverable
   protective stop. Cancel, hold and deadman all stop both wheels and the
   lift. Hold requires 20 ms with every driven joint below 1e-4 rad/s or m/s,
@@ -177,7 +197,12 @@ T_true⁻¹` across `state.base`, `camera_info`, TCPs, `state.objects` and
 bias on `camera_info` only (rendering stays at true camera poses), and
 100% depth holes on surfaces marked `depth: "transparent" | "specular"` in
 [room_scenes.py](../tools/drivers/room_scenes.py).
-The camera mount is prescribed. The floor is flat and the model does not
+The head pan/tilt inertias, PD gains and non-nominal arm link mass error
+ranges (`±5%` in `mild`, `±10%` in `harsh` and `sim2real`) are uncalibrated
+simulation assumptions rather than hardware system identification. Gravity
+feedforward uses the static nominal model without integral trim or payload
+estimation, so mass mismatch and grasped payloads leave steady-state joint
+deflection. The floor is flat and the model does not
 simulate walking, suspension travel or a steering fork. Static furniture
 footprints conservatively enclose all parts of each piece. The sliding
 drawer is reported separately in `fixtures`. Under rigid contact modeling,

@@ -2,6 +2,7 @@
 """Mobile G1 room driver. MuJoCo simulation only, never tested on or run on physical hardware."""
 
 import argparse
+import copy
 import json
 import math
 import os
@@ -91,11 +92,14 @@ def parse(command, args):
 
 class MobileRobot(g1.G1Robot):
     cameras = ("head", "left_wrist", "right_wrist")
+    arm_mass_bodies = g1.g1_scene.LEFT_ARM_BODIES + g1.g1_scene.RIGHT_ARM_BODIES
     force_control = True
     on_hold = None
     brake_hit = None
     home = None
     lift = None
+    looking = False
+    gravity_feedforward = True
 
     def load_model(self, mj):
         self.home = self.scene.get("start", room.STATIONS["center"])
@@ -124,9 +128,12 @@ class MobileRobot(g1.G1Robot):
         self.chassis = self.data.body("chassis")
         self.twist = self.data.joint("base").qvel
         self.lift = self.data.joint("lift")
-        self.head_q = [int(m.joint(n).qposadr[0]) for n in ("head_yaw", "head_pitch")]
-        self.head_v = [int(m.joint(n).dofadr[0]) for n in ("head_yaw", "head_pitch")]
-        self.head_speed = self.np.zeros(2)
+        self.head_q = [int(m.joint(n).qposadr[0]) for n in room.HEAD_JOINT_NAMES]
+        self.head_v = [int(m.joint(n).dofadr[0]) for n in room.HEAD_JOINT_NAMES]
+        self.head_act = [m.actuator(n).id for n in room.HEAD_JOINT_NAMES]
+        self.head_lead = self.np.array(
+            [-m.actuator_biasprm[a, 2] / m.actuator_gainprm[a, 0] for a in self.head_act]
+        )
         names = ("left_wheel", "right_wheel", "lift")
         self.wheels = [m.actuator(n).id for n in names[:2]]
         self.supports = {m.geom(n).id for n in (*names[:2], "left_caster", "right_caster")}
@@ -134,9 +141,15 @@ class MobileRobot(g1.G1Robot):
         self.robot_qadr.extend([int(m.joint(n).qposadr[0]) for n in names] + self.head_q)
         self.robot_dadr.extend([int(m.joint(n).dofadr[0]) for n in names] + self.head_v)
         self.lift_ctrl = m.actuator("lift").id
-        self.servo = self.lower_act + self.all_arm_act + [self.lift_ctrl]
-        self.dofs = self.lower_dadr + self.all_arm_dadr + [int(m.joint("lift").dofadr[0])]
+        self.servo = self.lower_act + self.all_arm_act + [self.lift_ctrl] + self.head_act
+        self.dofs = (
+            self.lower_dadr
+            + self.all_arm_dadr
+            + [int(m.joint("lift").dofadr[0])]
+            + self.head_v
+        )
         self.kp = m.actuator_gainprm[self.servo, 0]
+        self.data.ctrl[self.head_act] = 0.0
         self.data.joint("desk_drawer").qpos[0] = self.scene["drawer_q"]
         self.mj.mj_forward(self.model, self.data)
         self.update_pose()
@@ -146,10 +159,26 @@ class MobileRobot(g1.G1Robot):
             self.np.flatnonzero(self.model.body_rootid[self.model.geom_bodyid] == self.chassis.id)
         )
         self.base_collision = self.static_collision = False
-        self.driving = self.lifting = False
+        self.driving = self.lifting = self.looking = False
         self.carried = set()
+        # Snapshot the unperturbed nominal dynamics model before perturb.Effects alters link masses.
+        self.nominal_model = copy.copy(m)
+        self.nominal_data = self.mj.MjData(self.nominal_model)
+        self._nom_tau = self.np.zeros(self.nominal_model.nv)
         # perturb.shift operates in world coordinates, independently of arm reach.
         super().configure(profile, seed, {"capabilities": {"workspace": {"x": [-2, 2], "y": [-2, 2]}}})
+
+    def nominal_gravity_bias(self):
+        """Compute gravity torque vector g(q) using the unperturbed nominal robot model."""
+        if not self.gravity_feedforward:
+            return self.np.zeros(self.nominal_model.nv)
+        nd = self.nominal_data
+        nd.qpos[:] = self.data.qpos[:]
+        nd.qvel[:] = 0.0
+        self.mj.mj_kinematics(self.nominal_model, nd)
+        self.mj.mj_comPos(self.nominal_model, nd)
+        self.mj.mj_rne(self.nominal_model, nd, 0, self._nom_tau)
+        return self._nom_tau
 
     def hello(self, message):
         return perturb.hello(message, self)
@@ -290,6 +319,7 @@ class MobileRobot(g1.G1Robot):
             self.brake_hit = None
             self.driving = command == "drive"
             self.lifting = command == "set_torso"
+            self.looking = command == "look_head"
             if self.driving:
                 forward, turn = values
                 self.heading = self.pose[2] + turn
@@ -302,9 +332,11 @@ class MobileRobot(g1.G1Robot):
                 self.target = values[0] - room.STROKE
                 self.duration = abs(self.target - self.origin) / LIFT_SPEED
             else:
-                self.origin = self.data.qpos[self.head_q]
-                self.delta = self.np.array(values) - self.origin
-                self.duration = max(self.dt, max(abs(self.delta)))
+                self.origin = self.data.qpos[self.head_q].copy()
+                self.target = self.np.array(values, dtype=float)
+                self.delta = self.target - self.origin
+                max_delta = float(self.np.abs(self.delta).max())
+                self.duration = max(g1.PEAK_VEL * max_delta / room.HEAD_QD_MAX, 0.05)
         self.carried = {self.measure_grip(a)["holding_id"] for a in g1.ARMS} - {None}
         self.inject = self.fault_once and (
             (self.driving and self.duration > 0)
@@ -326,23 +358,24 @@ class MobileRobot(g1.G1Robot):
                 min(abs(delta), t * LIFT_SPEED), delta
             )
         else:
-            target = self.origin + self.delta * min(1, t / self.duration)
-            self.head_speed = (target - self.data.qpos[self.head_q]) / self.dt
+            u = min(1.0, t / self.duration)
+            s = g1.minjerk(u)
+            ds_dt = (30.0 * u * u * (1.0 - u) * (1.0 - u)) / self.duration if t < self.duration else 0.0
+            pos = self.origin + self.delta * s
+            vel = self.delta * ds_dt
+            self.data.ctrl[self.head_act] = pos + self.head_lead * vel
 
     def integrate(self, braking):
         d = self.data
-        # Apply gravity/bias compensation only at the joint servos. The floor
-        # carries the full robot weight and the payload is uncompensated.
+        # Apply nominal-model gravity feedforward only at the joint servos. Actual
+        # link masses (including non-nominal modeling errors) and payloads remain
+        # under real 9.81 m/s^2 gravity and are carried by the floor.
         command = d.ctrl[self.servo].copy()
-        d.ctrl[self.servo] = command + d.qfrc_bias[self.dofs] / self.kp
-        head = d.qpos[self.head_q] + self.dt * self.head_speed
-        d.qvel[self.head_v] = self.head_speed
+        d.ctrl[self.servo] = command + self.nominal_gravity_bias()[self.dofs] / self.kp
         super().integrate(braking)
-        d.qpos[self.head_q] = head
-        d.qvel[self.head_v] = self.head_speed
         # Evaluate mj_forward with the active gravity-compensated ctrl so contact
         # and actuator forces reflect the actual step forces, then restore ctrl.
-        d.ctrl[self.servo] = command + d.qfrc_bias[self.dofs] / self.kp
+        d.ctrl[self.servo] = command + self.nominal_gravity_bias()[self.dofs] / self.kp
         self.mj.mj_forward(self.model, d)
         d.ctrl[self.servo] = command
 
@@ -434,6 +467,13 @@ class MobileRobot(g1.G1Robot):
                     goal.update(status="aborted", message="drive outside tolerance", protective=True)
                 elif self.command == "set_torso" and abs(self.target - self.lift.qpos[0]) > 0.001:
                     goal.update(status="aborted", message="lift outside tolerance", protective=True)
+                elif self.command == "look_head" and max(
+                    abs(float(t) - float(q))
+                    for t, q in zip(self.target, self.data.qpos[self.head_q])
+                ) > room.HEAD_TOL_RAD:
+                    goal.update(
+                        status="aborted", message="look_head outside tolerance", protective=True
+                    )
                 else:
                     goal["status"] = "succeeded"
         if goal is not None and self.inject:
@@ -441,12 +481,15 @@ class MobileRobot(g1.G1Robot):
             goal.update(status="aborted", message="injected carry fault", protective=True)
 
     def hold(self, goal):
-        self.head_speed.fill(0.0)
         self.data.ctrl[self.wheels] = 0
         if self.lifting:
             self.data.ctrl[self.lift_ctrl] = self.lift.qpos[0] if goal is not None else self.target
+        if self.looking:
+            self.data.ctrl[self.head_act] = (
+                self.data.qpos[self.head_q] if goal is not None else self.target
+            )
         confirmed = super().hold(goal)
-        self.driving = self.lifting = False
+        self.driving = self.lifting = self.looking = False
         return confirmed
 
 

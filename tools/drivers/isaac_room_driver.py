@@ -72,6 +72,7 @@ CHASSIS_TILT_MAX_DEG = 5.0
 WHEEL_BODY_NAMES = ("left_wheel", "right_wheel")
 WHEEL_JOINT_NAMES = ("axle_left_wheel", "axle_right_wheel")
 LIFT_JOINT_NAME = "lift"
+HEAD_JOINT_NAMES = room.HEAD_JOINT_NAMES
 ARM_JOINT_NAMES = tuple(room.g1.LEFT_ARM_JOINTS) + tuple(room.g1.RIGHT_ARM_JOINTS)
 FINGER_JOINT_NAMES = (
     "slide_left_finger_a",
@@ -313,6 +314,7 @@ class RoomBackend(isaac.IsaacFrankaBackend):
         self.wheel_v = [int(r.model.joint(n).dofadr[0]) for n in WHEEL_BODY_NAMES]
 
         self.arm_tau_max = self.np.array(arm_torque_limits(r.model, r.all_arm_act), dtype=float)
+        self.arm_stiffness = self.np.array(list(ARM_STIFFNESS) * 2, dtype=float)
         self.arm_tau = self.np.zeros(14, dtype=float)
         self.arm_tracking_err = self.np.zeros(14, dtype=float)
         self.arm_target_q = r.data.qpos[r.all_arm_qadr].copy()
@@ -348,6 +350,7 @@ class RoomBackend(isaac.IsaacFrankaBackend):
         self.wheel_dof_idx = [self.dof_map[n] for n in WHEEL_JOINT_NAMES]
         self.lift_dof_idx = self.dof_map[LIFT_JOINT_NAME]
         self.arm_dof_idx = [self.dof_map[n] for n in ARM_JOINT_NAMES]
+        self.head_dof_idx = [self.dof_map[n] for n in HEAD_JOINT_NAMES]
         self.finger_dof_idx = [self.dof_map[n] for n in FINGER_JOINT_NAMES]
         self.finger_signs = self.np.array(
             [1.0 if n.endswith("_a") else -1.0 for n in FINGER_JOINT_NAMES], dtype=float
@@ -356,15 +359,15 @@ class RoomBackend(isaac.IsaacFrankaBackend):
         self.wheel_hold_q = self.np.zeros(2, dtype=float)
         self.wheel_braked = False
 
-        # Place floating chassis at spawn pose and initialize all 21 DOFs.
+        # Place floating chassis at spawn pose and initialize all 23 DOFs.
         init_root = self.np.array(
             [[*self.base_q[:3], self.base_q[4], self.base_q[5], self.base_q[6], self.base_q[3]]],
             dtype="float32",
         )
         self.robot.set_root_transforms(init_root, self.robot_index)
         self.robot.set_root_velocities(self.np.zeros((1, 6), dtype="float32"), self.robot_index)
-        pos_targets, vel_targets = self._compose_dof_targets()
-        self.robot.set_dof_positions(pos_targets.reshape(1, -1).astype("float32"), self.robot_index)
+        init_pos = self._compose_initial_dof_positions()
+        self.robot.set_dof_positions(init_pos.reshape(1, -1).astype("float32"), self.robot_index)
         self.robot.set_dof_velocities(
             self.np.zeros((1, len(self.dof_names)), dtype="float32"), self.robot_index
         )
@@ -395,9 +398,26 @@ class RoomBackend(isaac.IsaacFrankaBackend):
             stiff[idx] = val
         self.robot.set_dof_stiffnesses(stiff.reshape(1, -1), self.robot_index)
 
+    def _compose_initial_dof_positions(self):
+        r = self.arm
+        d = r.data
+        pos = self.np.zeros(len(self.dof_names), dtype=float)
+        for i, q_w in zip(self.wheel_dof_idx, d.qpos[self.wheel_q]):
+            pos[i] = float(q_w)
+        pos[self.lift_dof_idx] = float(r.lift.qpos[0])
+        for i, q in zip(self.arm_dof_idx, d.qpos[r.all_arm_qadr]):
+            pos[i] = float(q)
+        for i, q in zip(self.head_dof_idx, d.qpos[r.head_q]):
+            pos[i] = float(q)
+        f_q = d.qpos[r.arms["left"]["fqadr"] + r.arms["right"]["fqadr"]]
+        for i, sign, val in zip(self.finger_dof_idx, self.finger_signs, f_q):
+            pos[i] = sign * float(val)
+        return pos
+
     def _compose_dof_targets(self):
         r = self.arm
         d = r.data
+        tau_ff = r.nominal_gravity_bias()
         pos = self.np.zeros(len(self.dof_names), dtype=float)
         vel = self.np.zeros(len(self.dof_names), dtype=float)
         if self.wheel_braked:
@@ -406,9 +426,15 @@ class RoomBackend(isaac.IsaacFrankaBackend):
         else:
             for i, w in zip(self.wheel_dof_idx, d.ctrl[r.wheels]):
                 vel[i] = float(w)
-        pos[self.lift_dof_idx] = float(d.ctrl[r.lift_ctrl])
-        for i, q in zip(self.arm_dof_idx, d.ctrl[r.all_arm_act]):
-            pos[i] = float(q)
+        pos[self.lift_dof_idx] = (
+            float(d.ctrl[r.lift_ctrl]) + float(tau_ff[self.lift_dadr]) / LIFT_STIFFNESS
+        )
+        arm_ff = tau_ff[r.all_arm_dadr] / self.arm_stiffness
+        for i, q, q_ff in zip(self.arm_dof_idx, d.ctrl[r.all_arm_act], arm_ff):
+            pos[i] = float(q) + float(q_ff)
+        head_ff = tau_ff[r.head_v] / room.HEAD_KP
+        for i, q, q_ff in zip(self.head_dof_idx, d.ctrl[r.head_act], head_ff):
+            pos[i] = float(q) + float(q_ff)
         f_ctrl = [
             float(d.ctrl[r.arms["left"]["gact"]]),
             float(d.ctrl[r.arms["left"]["gact"]]),
@@ -761,11 +787,18 @@ class RoomBackend(isaac.IsaacFrankaBackend):
         self.G.Xform.Define(self.stage, "/G1")
 
         chassis_id = int(m.body("chassis").id)
-        # Skip internal leg mass bodies (which have no geoms and sit inside chassis) and camera_mount.
-        skip_names = {"camera_mount"}
+        # Skip internal leg mass bodies (which have no geoms and sit inside chassis);
+        # their mass is lumped into the chassis ballast so total base mass matches MuJoCo.
+        skip_names = set()
         for side in ARMS:
             for part in ("hip_pitch", "hip_roll", "hip_yaw", "knee", "ankle_pitch", "ankle_roll"):
                 skip_names.add(f"{side}_{part}_link")
+
+        chassis_mass = sum(
+            float(m.body_mass[b])
+            for b in range(1, m.nbody)
+            if m.body(b).name == "chassis" or m.body(b).name in skip_names
+        )
 
         robot_bodies = [
             b
@@ -774,6 +807,7 @@ class RoomBackend(isaac.IsaacFrankaBackend):
         ]
 
         arm_joint_index = {name: idx for idx, name in enumerate(ARM_JOINT_NAMES)}
+        head_joints = set(HEAD_JOINT_NAMES)
         wheel_names = set(WHEEL_BODY_NAMES)
         created = set()
 
@@ -781,21 +815,21 @@ class RoomBackend(isaac.IsaacFrankaBackend):
             name = m.body(bid).name
             path = "/G1/" + name
             is_base = name == "chassis" or name in wheel_names
-            # Keep low-CG ballast mass on chassis (deck + mast + internal ballast) so the
-            # floating base rolls stably under gravity while upper links are gravity-compensated.
             if name == "chassis":
-                mass = 32.0
+                mass = chassis_mass
             elif name in wheel_names:
-                mass = 1.0
+                mass = float(m.body_mass[bid])
             else:
-                mass = max(0.05, float(m.body_mass[bid]))
+                mass = max(1e-3, float(m.body_mass[bid]))
+            # Every robot link (chassis, wheels, torso, arms, hands and head) experiences
+            # real 9.81 m/s^2 gravity; joint servos apply nominal-model gravity feedforward.
             prim = self.body(
                 path,
                 s.xpos[bid],
                 mass,
                 s.xquat[bid],
                 robot=True,
-                disable_gravity=not is_base,
+                disable_gravity=False,
             )
             if name == "chassis":
                 self.P.MassAPI(prim).CreateCenterOfMassAttr(self.F.Vec3f(0.0, 0.0, 0.02))
@@ -805,6 +839,11 @@ class RoomBackend(isaac.IsaacFrankaBackend):
                 art_api.CreateSolverPositionIterationCountAttr(32)
                 art_api.CreateSolverVelocityIterationCountAttr(4)
                 art_api.CreateStabilizationThresholdAttr(0.05)
+            elif not is_base:
+                mass_api = self.P.MassAPI(prim)
+                mass_api.CreateCenterOfMassAttr(self.F.Vec3f(*map(float, m.body_ipos[bid])))
+                mass_api.CreateDiagonalInertiaAttr(self.F.Vec3f(*map(float, m.body_inertia[bid])))
+                mass_api.CreatePrincipalAxesAttr(self.F.Quatf(*map(float, m.body_iquat[bid])))
             created.add(bid)
             for gid in range(m.body_geomadr[bid], m.body_geomadr[bid] + m.body_geomnum[bid]):
                 self.robot_geom(path + "/g" + str(gid), gid)
@@ -829,6 +868,8 @@ class RoomBackend(isaac.IsaacFrankaBackend):
                 self._add_wheel_joint(name, parent_path, child_path, bpos, bquat)
             elif jname == LIFT_JOINT_NAME:
                 self._add_lift_joint(jadr, parent_path, child_path, bpos, bquat)
+            elif jname in head_joints:
+                self._add_head_joint(jname, jadr, parent_path, child_path, bpos, bquat)
             elif "_finger_" in name:
                 self._add_finger_joint(name, parent_path, child_path, bpos, bquat)
             elif jname in arm_joint_index:
@@ -884,8 +925,22 @@ class RoomBackend(isaac.IsaacFrankaBackend):
         drive.CreateMaxForceAttr(LIFT_MAX_FORCE)
         drive.CreateTargetPositionAttr(0.0)
 
-    def _add_arm_joint(self, jname, jid, full_idx, parent_path, child_path, bpos, bquat):
-        arm_idx = full_idx % 7
+    def _add_revolute_joint(
+        self,
+        jname,
+        jid,
+        parent_path,
+        child_path,
+        bpos,
+        bquat,
+        *,
+        armature,
+        qd_max,
+        stiffness,
+        damping,
+        max_force,
+        target_pos=None,
+    ):
         m = self.arm.model
         jpos = m.jnt_pos[jid]
         jaxis = m.jnt_axis[jid]
@@ -916,14 +971,48 @@ class RoomBackend(isaac.IsaacFrankaBackend):
         joint.CreateUpperLimitAttr(math.degrees(hi))
 
         japi = self.X.PhysxJointAPI.Apply(joint.GetPrim())
-        japi.CreateArmatureAttr(ARM_ARMATURE[arm_idx])
-        japi.CreateMaxJointVelocityAttr(math.degrees(ARM_QD_MAX[arm_idx]))
+        japi.CreateArmatureAttr(armature)
+        japi.CreateMaxJointVelocityAttr(math.degrees(qd_max))
 
         drive = self.P.DriveAPI.Apply(joint.GetPrim(), "angular")
         drive.CreateTypeAttr("force")
-        drive.CreateStiffnessAttr(math.radians(ARM_STIFFNESS[arm_idx]))
-        drive.CreateDampingAttr(math.radians(ARM_DAMPING[arm_idx]))
-        drive.CreateMaxForceAttr(float(self.arm_tau_max[full_idx]))
+        drive.CreateStiffnessAttr(math.radians(stiffness))
+        drive.CreateDampingAttr(math.radians(damping))
+        drive.CreateMaxForceAttr(float(max_force))
+        if target_pos is not None:
+            drive.CreateTargetPositionAttr(float(target_pos))
+
+    def _add_arm_joint(self, jname, jid, full_idx, parent_path, child_path, bpos, bquat):
+        arm_idx = full_idx % 7
+        self._add_revolute_joint(
+            jname,
+            jid,
+            parent_path,
+            child_path,
+            bpos,
+            bquat,
+            armature=ARM_ARMATURE[arm_idx],
+            qd_max=ARM_QD_MAX[arm_idx],
+            stiffness=ARM_STIFFNESS[arm_idx],
+            damping=ARM_DAMPING[arm_idx],
+            max_force=self.arm_tau_max[full_idx],
+        )
+
+    def _add_head_joint(self, jname, jid, parent_path, child_path, bpos, bquat):
+        self._add_revolute_joint(
+            jname,
+            jid,
+            parent_path,
+            child_path,
+            bpos,
+            bquat,
+            armature=room.HEAD_ARMATURE,
+            qd_max=room.HEAD_QD_MAX,
+            stiffness=room.HEAD_KP,
+            damping=room.HEAD_KD,
+            max_force=room.HEAD_TAU_MAX,
+            target_pos=0.0,
+        )
 
     def _add_finger_joint(self, name, parent_path, child_path, bpos, bquat):
         sign = 1.0 if name.endswith("_a") else -1.0
@@ -1022,7 +1111,7 @@ class RoomBackend(isaac.IsaacFrankaBackend):
         self.base_q[3:7] = root_tf[[6, 3, 4, 5]]  # xyzw -> wxyz
         self.base_v[:] = root_vel
 
-        # Articulation 21-DOF joint states
+        # Articulation 23-DOF joint states
         q_dof = self.robot.get_dof_positions()[0].astype(float)
         qd_dof = self.robot.get_dof_velocities()[0].astype(float)
         tau_dof = self.robot.get_dof_projected_joint_forces()[0].astype(float)
@@ -1032,6 +1121,9 @@ class RoomBackend(isaac.IsaacFrankaBackend):
 
         r.lift.qpos[0] = q_dof[self.lift_dof_idx]
         d.qvel[self.lift_dadr] = qd_dof[self.lift_dof_idx]
+
+        d.qpos[r.head_q] = q_dof[self.head_dof_idx]
+        d.qvel[r.head_v] = qd_dof[self.head_dof_idx]
 
         arm_q = q_dof[self.arm_dof_idx]
         arm_qd = qd_dof[self.arm_dof_idx]
@@ -1160,8 +1252,6 @@ class RoomBackend(isaac.IsaacFrankaBackend):
         elif r.command == "look_head":
             d.ctrl[r.wheels] = [0.0, 0.0]
             r._motion(t)
-            d.qpos[r.head_q] += r.head_speed * DT
-            d.qvel[r.head_v] = r.head_speed
         elif r.command == "grip":
             d.ctrl[r.wheels] = [0.0, 0.0]
             r._setpoint(t)
@@ -1253,6 +1343,11 @@ class RoomBackend(isaac.IsaacFrankaBackend):
                 raise isaac.ProtectiveStop("drive outside tolerance")
             if command == "set_torso" and abs(r.target - float(r.lift.qpos[0])) > 0.001:
                 raise isaac.ProtectiveStop("lift outside tolerance")
+            if command == "look_head" and max(
+                abs(float(t_q) - float(q))
+                for t_q, q in zip(r.target, r.data.qpos[r.head_q])
+            ) > room.HEAD_TOL_RAD:
+                raise isaac.ProtectiveStop("look_head outside tolerance")
             if command == "move_ee":
                 goal["result"] = {
                     "stopped_on_contact": False,
@@ -1303,6 +1398,8 @@ class RoomBackend(isaac.IsaacFrankaBackend):
             self.wheel_hold_q[:] = d.qpos[self.wheel_q]
         if r.lifting:
             d.ctrl[r.lift_ctrl] = r.target if completed else float(r.lift.qpos[0])
+        if r.looking:
+            d.ctrl[r.head_act] = r.target if completed else d.qpos[r.head_q]
         if r.command == "grip" and r.active_arm in ARMS:
             arm = r.arms[r.active_arm]
             q_avg = float(d.qpos[arm["fqadr"]].mean())
@@ -1314,8 +1411,6 @@ class RoomBackend(isaac.IsaacFrankaBackend):
                 d.ctrl[arm["gact"]] = max(r.target, q_avg - margin)
             else:
                 d.ctrl[arm["gact"]] = q_avg
-        r.head_speed.fill(0.0)
-        d.qvel[r.head_v] = 0.0
         r.command = None
         self.torque_over_steps.fill(0)
         starts = []
@@ -1358,7 +1453,7 @@ class RoomBackend(isaac.IsaacFrankaBackend):
                     if self._motion_still(
                         starts[-HOLD_CONFIRM_STEPS], after, HOLD_CONFIRM_STEPS * DT
                     ):
-                        r.driving = r.lifting = False
+                        r.driving = r.lifting = r.looking = False
                         for side in ARMS:
                             r.arms[side]["orient"] = r.tool(side)
                         return True

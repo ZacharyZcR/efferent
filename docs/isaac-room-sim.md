@@ -3,9 +3,11 @@
 **Isaac Sim simulation only, never tested on or run on physical hardware.**
 
 The [room driver](../tools/drivers/isaac_room_driver.py) builds the mobile G1
-as a 21-DOF floating-base PhysX Articulation (`kinematic_base: false`) with
+as a 23-DOF floating-base PhysX Articulation (`kinematic_base: false`) with
 real torque-limited drive wheels, passive low-friction casters, a prismatic
-torso lift (`0.0–0.70 m`), and force-limited dual 7-DOF arms. It loads the same
+torso lift (`0.0–0.70 m`), force-limited dual 7-DOF arms, and torque-driven
+2-DOF head pan/tilt joints (`head_yaw`, `head_pitch`). Every robot link
+experiences real `9.81 m/s²` gravity in PhysX. It loads the same
 six seeded [layouts](room-tidy-sim.md) with multi-part furniture
 (`room_scenes.FURNITURE`/`DRAWER`), floor-level walkway items (`z = 0`), PBR
 interior materials and open-source 3D item meshes, and speaks the same stdio
@@ -107,6 +109,30 @@ with stabilization at 240 Hz:
 - **Torso lift**: a prismatic `lift` joint moves the vertical carriage across
   `height_m` in `[0.0, 0.70]` m at up to 0.05 m/s (`600 N` max force,
   `resumable: true`), reaching floor items at `z = 0`.
+- **Real upper-body gravity and nominal-model feedforward**: every robot link
+  (chassis, wheels, pelvis, waist, torso, arms, hands and head) runs with
+  `disable_gravity=False` under real `9.81 m/s²` PhysX gravity, with upper-body
+  link masses, centers of mass and principal inertias copied from the active
+  G1 model and chassis ballast matching MuJoCo's deck + internal leg mass.
+  Every step, the controller computes gravity torques `g_nom(q)` from an
+  unperturbed nominal robot model and applies them as PD position target
+  offsets (`tau_ff / K`) on the lift, arm and head drives. Under `nominal`,
+  physical link masses match the nominal model; under `mild`, `harsh` and
+  `sim2real`, the independent `arm_mass/{seed}` RNG stream perturbs physical
+  arm link masses and inertias (`±5%` in `mild`, `±10%` in `harsh` and
+  `sim2real`; uncalibrated simulation assumptions) while feedforward stays on
+  the nominal model, producing real gravity residuals and steady-state tracking
+  errors.
+- **Torque-driven head joints (`head_yaw`, `head_pitch`)**: the head camera
+  assembly (`head_yaw_link` 0.15 kg, `camera_mount` 0.35 kg with forward-offset
+  COM) is built as two serial PhysX revolute joints with force-limited angular
+  PD drives sharing parameters with the MuJoCo room driver (`20 N·m/rad`,
+  `1.0 N·m·s/rad`, `±2.0 N·m`, `1.5 rad/s` velocity cap, limits
+  `[-1.05, 1.05]` rad yaw and `[-0.85, 0.40]` rad pitch). Joint positions and
+  velocities are read back from PhysX every step (no kinematic overwrite);
+  `look_head` follows a smooth minimum-jerk trajectory and confirms rest via
+  `hold()`, aborting with a recoverable stop (`look_head outside tolerance`) if
+  either joint finishes more than `HEAD_TOL_RAD = 0.01 rad` from target.
 - **Force-limited dual arms**: all 14 arm revolute joints use PhysX PD drives
   capped directly from the Menagerie G1 actuator force ranges shared with the
   MuJoCo driver (`model.actuator_forcerange` indexed by `all_arm_act`,
@@ -202,10 +228,13 @@ private. Vision sessions must redact object truth and gripper identities.
 
 ## Known limits
 
-- Gravity acts on the chassis, drive wheels, free objects and payload, while
-  upper-body robot links run with gravity disabled (matching the gravity-
-  compensated servo model of the mobile MuJoCo driver). Payloads remain
-  uncompensated and produce real arm sag and joint torque loads.
+- All robot links (chassis, wheels, torso, arms, hands and head) simulate
+  under real `9.81 m/s²` PhysX gravity with static nominal-model gravity
+  feedforward (`g_nom(q) / K`) and no integral trim or payload estimation.
+  Head link inertias, head PD gains and non-nominal arm link mass mismatch
+  ranges (`±5%` in `mild`, `±10%` in `harsh` and `sim2real`) are uncalibrated
+  simulation assumptions rather than hardware system identification. Payloads
+  and mass mismatches produce real arm sag and joint torque loads.
 - The primitive fallback approximates the standing body and its clearance when
   the G1 mesh cache is absent, and substitutes simple primitive shapes when
   visual assets are absent. The OmniGlass cup has a hollow visual shell and a

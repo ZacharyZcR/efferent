@@ -91,6 +91,9 @@ class ProtocolTest(unittest.TestCase):
         arm.command = "look_head"
         arm.duration = 0.1
         arm.inject = False
+        arm.target = (0.0, 0.0)
+        arm.head_q = slice(0, 2)
+        arm.data = Mock(qpos=[0.0, 0.0])
         arm.track = lambda _: 0.1
         arm.advance = lambda: None
         arm.feedback = lambda g: None
@@ -569,9 +572,9 @@ class RoomTest(unittest.TestCase):
             return self.driver.handle(dict(op="observe", what=what, args=dict(camera=cam)))["data"]
 
         before = observe("head", "camera_info")
-        self.assertEqual(
-            self.goal("look_head", yaw_rad=0.5, pitch_rad=-0.25), dict(yaw_rad=0.5, pitch_rad=-0.25)
-        )
+        looked = self.goal("look_head", yaw_rad=0.5, pitch_rad=-0.25)
+        self.assertAlmostEqual(looked["yaw_rad"], 0.5, delta=1e-3)
+        self.assertAlmostEqual(looked["pitch_rad"], -0.25, delta=1e-3)
         self.assertNotEqual(before, observe("head", "camera_info"))
         with self.mj.Renderer(r.model, height=480, width=640) as r.renderer:
             for cam in r.cameras:
@@ -665,15 +668,19 @@ class RoomTest(unittest.TestCase):
         self.assertNotAlmostEqual(st["base"]["x"], float(r.pose[0]), places=4)
 
         # TCP and objects follow C = T_est * T_true^-1; map priors stay map truth.
+        live = r._state()
         for side in ("left", "right"):
             true_tcp = r.tcp(side)
             r.np.testing.assert_allclose(
-                st[side]["tcp"]["pos"], odom.to_est_pos(true_tcp["pos"]), atol=1e-9
+                live[side]["tcp"]["pos"], odom.to_est_pos(true_tcp["pos"]), atol=1e-12
+            )
+            r.np.testing.assert_allclose(
+                st[side]["tcp"]["pos"], odom.to_est_pos(true_tcp["pos"]), atol=1e-6
             )
             r.np.testing.assert_allclose(
                 st[side]["tcp"]["quat_xyzw"],
                 odom.to_est_quat_xyzw(true_tcp["quat_xyzw"]),
-                atol=1e-9,
+                atol=1e-6,
             )
         for obj in st["objects"]:
             expected = odom.to_est_pos(r.data.body(obj["id"]).xpos.tolist())
@@ -911,3 +918,149 @@ class RoomTest(unittest.TestCase):
         self.assertTrue(goal.get("protective"), goal)
         self.assertIn("collision reflex", goal.get("message", ""))
         self.assertTrue(r.static_collision)
+
+    def test_torque_driven_head_joint_dynamics(self):
+        r = self.robot(1)
+        m = r.model
+        self.assertFalse(hasattr(r, "head_speed"))
+        for name in room.HEAD_JOINT_NAMES:
+            act = m.actuator(name)
+            self.assertTrue(act.forcelimited[0])
+            self.assertEqual(
+                act.forcerange.tolist(), [-room.HEAD_TAU_MAX, room.HEAD_TAU_MAX]
+            )
+
+        # 1. Gravity acts on head_pitch (forward-offset camera_mount COM):
+        #    disabling feedforward produces measurable droop; nominal feedforward holds level.
+        r.gravity_feedforward = False
+        for _ in range(150):
+            r.step(None)
+        droop_pitch = float(r.data.qpos[r.head_q[1]])
+        self.assertLess(droop_pitch, -0.002)
+
+        r = self.robot(1)
+        for _ in range(150):
+            r.step(None)
+        self.assertLess(abs(float(r.data.qpos[r.head_q[0]])), 1e-4)
+        self.assertLess(abs(float(r.data.qpos[r.head_q[1]])), 1e-4)
+
+        # 2. look_head moves smoothly under limited torque (no teleport) and confirms rest via hold().
+        with patch.object(r, "hold", wraps=r.hold) as hold_spy:
+            r.start("look_head", mobile.parse("look_head", dict(yaw_rad=0.6, pitch_rad=-0.35)))
+            goal = {"status": "executing"}
+            first_step_q = None
+            peak_tau = 0.0
+            for i in range(int((r.duration + 1.5) / r.dt)):
+                r.step(goal)
+                peak_tau = max(
+                    peak_tau, float(r.np.abs(r.data.actuator_force[r.head_act]).max())
+                )
+                if i == 0:
+                    first_step_q = r.data.qpos[r.head_q].copy()
+                if goal["status"] != "executing":
+                    break
+        self.assertEqual(goal["status"], "succeeded", goal)
+        hold_spy.assert_called_once_with(None)
+        self.assertLess(abs(float(first_step_q[0])), 0.05)
+        self.assertLessEqual(peak_tau, room.HEAD_TAU_MAX + 1e-6)
+        self.assertTrue(r.still())
+        self.assertAlmostEqual(goal["result"]["yaw_rad"], 0.6, delta=1e-3)
+        self.assertAlmostEqual(goal["result"]["pitch_rad"], -0.35, delta=1e-3)
+
+        # 3. Torque cap prevents head joints from overpowering an external resisting torque.
+        r = self.robot(1)
+        r.data.ctrl[r.head_act] = [0.8, 0.0]
+        r.data.qfrc_applied[r.head_v[0]] = -5.0  # exceeds HEAD_TAU_MAX = 2.0 N m
+        for _ in range(50):
+            r.advance()
+        self.assertLessEqual(
+            abs(float(r.data.actuator_force[r.head_act[0]])), room.HEAD_TAU_MAX + 1e-6
+        )
+        self.assertLess(float(r.data.qpos[r.head_q[0]]), 0.0)
+
+        # 4. Stalled/blocked head joints abort with recoverable "look_head outside tolerance".
+        r = self.robot(1)
+        r.model.actuator_forcerange[r.head_act] = [-1e-6, 1e-6]
+        r.start("look_head", mobile.parse("look_head", dict(yaw_rad=0.5, pitch_rad=-0.2)))
+        goal = {"status": "executing"}
+        for _ in range(int((r.duration + 1.5) / r.dt)):
+            r.step(goal)
+            if goal["status"] != "executing":
+                break
+        self.assertEqual(goal["status"], "aborted", goal)
+        self.assertTrue(goal.get("protective"), goal)
+        self.assertEqual(goal.get("message"), "look_head outside tolerance")
+
+    def test_real_gravity_and_nominal_feedforward_with_mass_mismatch(self):
+        # 1. Without feedforward, arms sag substantially under real 9.81 m/s^2 gravity.
+        r_noff = self.robot(1, profile="nominal")
+        tcp0 = r_noff.tcp("left")["pos"]
+        q0 = r_noff.data.qpos[r_noff.all_arm_qadr].copy()
+        r_noff.gravity_feedforward = False
+        for _ in range(250):
+            r_noff.step(None)
+        sag_m = tcp0[2] - r_noff.tcp("left")["pos"][2]
+        sag_rad = float(r_noff.np.abs(r_noff.data.qpos[r_noff.all_arm_qadr] - q0).max())
+        self.assertGreater(sag_m, 0.005)
+        self.assertGreater(sag_rad, 0.005)
+
+        # 2. With nominal feedforward under nominal profile, gravity is balanced in steady state.
+        r_nom = self.robot(1, profile="nominal")
+        q_nom0 = r_nom.data.qpos[r_nom.all_arm_qadr].copy()
+        for _ in range(250):
+            r_nom.step(None)
+        nom_err = float(r_nom.np.abs(r_nom.data.qpos[r_nom.all_arm_qadr] - q_nom0).max())
+        nom_tau_res = float(
+            r_nom.np.abs(
+                r_nom.data.qfrc_bias[r_nom.all_arm_dadr]
+                - r_nom.nominal_gravity_bias()[r_nom.all_arm_dadr]
+            ).max()
+        )
+        self.assertLess(nom_err, 2e-4)
+        self.assertLess(nom_tau_res, 1e-5)
+
+        # 3. Under mild/harsh/sim2real, independent arm_mass/{seed} perturbs actual arm link masses
+        #    while nominal_model stays unperturbed, yielding real feedforward residual & sag,
+        #    without shifting any existing physics/odom/handeye RNG draws.
+        for profile in ("mild", "harsh", "sim2real"):
+            with self.subTest(profile=profile):
+                r_p = self.robot(1, profile=profile, seed=5)
+                self.assertIsNotNone(r_p.effects.arm_mass)
+                arm_bids = [r_p.model.body(n).id for n in r_p.arm_mass_bodies]
+                self.assertFalse(
+                    r_p.np.allclose(
+                        r_p.model.body_mass[arm_bids], r_p.nominal_model.body_mass[arm_bids]
+                    )
+                )
+                q_p0 = r_p.data.qpos[r_p.all_arm_qadr].copy()
+                for _ in range(250):
+                    r_p.step(None)
+                p_err = float(r_p.np.abs(r_p.data.qpos[r_p.all_arm_qadr] - q_p0).max())
+                tau_res = float(
+                    r_p.np.abs(
+                        r_p.data.qfrc_bias[r_p.all_arm_dadr]
+                        - r_p.nominal_gravity_bias()[r_p.all_arm_dadr]
+                    ).max()
+                )
+                self.assertGreater(tau_res, 0.01)
+                self.assertGreater(p_err, nom_err * 3.0)
+
+        # Verify independent RNG stream: disabling arm_mass_bodies leaves object mass/friction/
+        # damping/layout and odom/handeye draws bitwise identical.
+        scene = room.load_scene("default", 11)
+        r_with = mobile.MobileRobot(self.mj, scene, perturb="sim2real", seed=11)
+        with patch.object(mobile.MobileRobot, "arm_mass_bodies", ()):
+            r_without = mobile.MobileRobot(self.mj, scene, perturb="sim2real", seed=11)
+        self.assertIsNone(r_without.effects.arm_mass)
+        for gid, name in r_with.graspable.items():
+            self.assertEqual(
+                r_with.model.body(name).mass.tobytes(),
+                r_without.model.body(name).mass.tobytes(),
+            )
+            self.assertEqual(
+                r_with.model.geom_friction[gid].tobytes(),
+                r_without.model.geom_friction[gid].tobytes(),
+            )
+        self.assertEqual(r_with.model.dof_damping.tobytes(), r_without.model.dof_damping.tobytes())
+        self.assertEqual(r_with.effects.odom.est_pose, r_without.effects.odom.est_pose)
+        self.assertEqual(r_with.effects.handeye.biases, r_without.effects.handeye.biases)

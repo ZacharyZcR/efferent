@@ -17,6 +17,9 @@ else:
 
 
 DEPTH_HOLE_KINDS = ("transparent", "specular")
+# Uncalibrated simulation assumptions for mobile-driver arm link mass modeling error.
+ARM_MASS_MILD = (0.95, 1.05)
+ARM_MASS_HARSH = (0.90, 1.10)
 
 
 @dataclass(frozen=True)
@@ -29,12 +32,17 @@ class Profile:
     xy_m: float
     break_n: float
     sensor_noise: bool = False
+    arm_mass: tuple = (1.0, 1.0)
     odom_init_xy_m: float = 0.0
     odom_init_yaw_rad: float = 0.0
     odom_drift_scale: tuple = (0.0, 0.0)
     handeye_pos_m: float = 0.0
     handeye_rot_rad: float = 0.0
     depth_holes: bool = False
+
+    @property
+    def has_arm_mass_mismatch(self):
+        return self.arm_mass != (1.0, 1.0)
 
     @property
     def has_odom_drift(self):
@@ -46,8 +54,18 @@ class Profile:
 
 
 PROFILES = {
-    "mild": Profile(.010, 1, (.90, 1.10), (.80, 1.15), (.90, 1.10), .002, 18),
-    "harsh": Profile(.020, 2, (.80, 1.20), (.65, 1.25), (.85, 1.15), .004, 22, sensor_noise=True),
+    "mild": Profile(.010, 1, (.90, 1.10), (.80, 1.15), (.90, 1.10), .002, 18, arm_mass=ARM_MASS_MILD),
+    "harsh": Profile(
+        .020,
+        2,
+        (.80, 1.20),
+        (.65, 1.25),
+        (.85, 1.15),
+        .004,
+        22,
+        sensor_noise=True,
+        arm_mass=ARM_MASS_HARSH,
+    ),
     "sim2real": Profile(
         .020,
         2,
@@ -57,6 +75,7 @@ PROFILES = {
         .004,
         22,
         sensor_noise=True,
+        arm_mass=ARM_MASS_HARSH,
         odom_init_xy_m=0.025,
         odom_init_yaw_rad=0.03,
         odom_drift_scale=(0.015, 0.025),
@@ -266,6 +285,21 @@ class HandEyeBias:
         return new_pos, new_rot
 
 
+class ArmMassMismatch:
+    """Per-arm-link mass and inertia modeling error from an independent RNG stream."""
+
+    def __init__(self, profile, seed, bodies):
+        rng = random.Random(f"arm_mass/{seed}")
+        lo, hi = profile.arm_mass
+        self.scales = {name: rng.uniform(lo, hi) for name in bodies}
+
+    def apply(self, model):
+        for name, scale in self.scales.items():
+            body = model.body(name)
+            body.mass[:] *= scale
+            body.inertia[:] *= scale
+
+
 class Effects:
     def __init__(self, arm, profile, seed, workspace):
         p = PROFILES[profile]
@@ -289,6 +323,14 @@ class Effects:
         for i in range(m.nv):
             m.dof_damping[i] *= rng.uniform(*p.damping)
         shift(arm, rng, p.xy_m, workspace)
+        arm_bodies = getattr(arm, "arm_mass_bodies", ())
+        self.arm_mass = (
+            ArmMassMismatch(p, seed, arm_bodies)
+            if p.has_arm_mass_mismatch and arm_bodies
+            else None
+        )
+        if self.arm_mass is not None:
+            self.arm_mass.apply(m)
         arm.mj.mj_setConst(m, arm.mj.MjData(m))
         arm.mj.mj_forward(m, arm.data)
         # The drawer and glass mechanisms cache physical coefficients at construction.

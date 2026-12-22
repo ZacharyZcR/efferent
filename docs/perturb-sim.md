@@ -16,6 +16,7 @@ python3 tools/drivers/mujoco_driver.py --scene universal:u5_1_wall_demolition \
 | Tracking delay at 2 ms per step | 0 | 10 ms (5 steps) | 20 ms (10 steps) | 20 ms (10 steps) |
 | Public state lag in simulation frames | 0 | 1 | 2 | 2 |
 | Free body mass and inertia multiplier | 1 | 0.90–1.10 | 0.80–1.20 | 0.80–1.20 |
+| Mobile arm link mass and inertia multiplier (`arm_mass/{seed}`) | 1 | 0.95–1.05 | 0.90–1.10 | 0.90–1.10 |
 | Free object sliding friction multiplier | 1 | 0.80–1.15 | 0.65–1.25 | 0.65–1.25 |
 | Joint damping multiplier | 1 | 0.90–1.10 | 0.85–1.15 | 0.85–1.15 |
 | Initial XY displacement per axis | 0 | ±2 mm | ±4 mm | ±4 mm |
@@ -27,7 +28,7 @@ python3 tools/drivers/mujoco_driver.py --scene universal:u5_1_wall_demolition \
 | Per-camera hand-eye extrinsic bias (`handeye/{seed}`) | 0 | 0 | 0 | ±10 mm, ±1° |
 | Transparent and specular surface depth holes | disabled | glass 85% | glass 100% | `transparent` / `specular` 100% |
 
-The nominal profile adds no perturbation metadata, welds or log fields. The other profiles add `capabilities.perturb` to the greeting, for example `{"profile":"mild","seed":7}`. Step 1 of the private physics log includes `"perturb":"mild","seed":7`. The `nominal`, `mild` and `harsh` profiles keep their original RNG streams and outputs unchanged.
+The nominal profile adds no perturbation metadata, welds or log fields. The other profiles add `capabilities.perturb` to the greeting, for example `{"profile":"mild","seed":7}`. Step 1 of the private physics log includes `"perturb":"mild","seed":7`. For all nine non-room drivers (including the standing G1 driver), `nominal`, `mild` and `harsh` keep their original RNG streams and outputs unchanged. On the two mobile room drivers (`g1_mobile_mujoco_driver.py` and `isaac_room_driver.py`), `mild`, `harsh` and `sim2real` draw per-arm-link mass and inertia multipliers from a separate RNG stream (`arm_mass/{seed}`, uncalibrated simulation assumptions) without shifting any existing physics, sensor, odometry or hand-eye RNG stream. The physical engine uses the perturbed arm link masses while gravity feedforward uses the unperturbed nominal model, producing real gravity compensation residuals and steady-state tracking errors.
 
 The driver draws uniform multipliers once per run, separately per object and per damping coefficient. Zero damping stays zero. The entire free-object layout shares an XY translation to preserve gaps and stack supports. The sampler bounds the shift for centres inside the declared workspace, rejects penetration and keep-out overlap, and retains the original layout if eight draws fail. Objects deliberately staged outside the workspace can stay outside it.
 
