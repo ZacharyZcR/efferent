@@ -146,7 +146,25 @@ with stabilization at 240 Hz:
   desk drawer and free objects simulate in the same PhysX scene. Grasp
   feedback requires opposing finger forces on the same body. Objects can slip
   during transit. PhysX contact impulses projected onto the contact normal and
-  divided by the step duration supply the forces in the log.
+  divided by the step duration supply the forces in the log. The four mobile
+  finger-pad colliders (`i in r.finger_geoms`, friction `1.6`, restitution
+  `0.0`) bind a PhysX compliant contact material (`PhysxSchema.PhysxMaterialAPI`)
+  targeting the shared single-pad total stiffness
+  `FINGER_PAD_STIFFNESS_NM = 4000.0 N/m` and total damping
+  `FINGER_PAD_DAMPING_NSM = 40.0 N·s/m` in
+  [room_scenes.py](../tools/drivers/room_scenes.py). Because PhysX applies
+  compliant spring-damper terms per contact point, the per-contact attributes
+  are split by `FINGER_PAD_BOX_CONTACTS = 4`
+  (`compliantContactStiffness = K_pad / 4 = 1000.0 N/m`,
+  `compliantContactDamping = B_pad / 4 = 10.0 N·s/m`,
+  `compliantContactAccelerationSpring = False` so units stay strictly N/m and
+  N·s/m, unscaled by body mass). Splitting by 4 is a geometry-dependent
+  approximation calibrated on the four-corner box-pad vs box-object (`book_1`)
+  contact patch; curved or edge contacts with fewer contact points yield
+  proportionally lower total pad stiffness. Non-finger robot colliders,
+  objects, furniture and non-room drivers remain unchanged. All finger-pad
+  contact parameters are uncalibrated simulation assumptions rather than
+  hardware measurements.
 - **Force control (`capabilities.force_control: true`)**: shares the room
   driver limits, `GUARDED_EE_SPEED = 0.015 m/s` guarded move speed cap,
   and fail-closed validation (no clamping). `move_ee` accepts optional
@@ -260,12 +278,21 @@ private. Vision sessions must redact object truth and gripper identities.
   joints, chassis pose and TCPs while keeping a `1e-2` coarse solver-velocity
   guard (`HOLD_SOLVER_VEL_MAX`) against jitter or divergence. The MuJoCo
   drivers are unaffected.
-- Under rigid PhysX contact modeling, the first-step normal impulse on
-  initial rigid-on-rigid contact during a guarded `move_ee`
-  (`stop_on_contact_n`) is governed by contact stiffness and the 240 Hz step
-  size rather than the requested threshold (for example, ~4.64 N on a rigid
-  book top for both 1 N and 3 N thresholds at `GUARDED_EE_SPEED = 0.015 m/s`),
-  until compliant finger pads are modeled.
+- With PhysX compliant finger pads enabled (uncalibrated simulation
+  assumptions targeting single-pad `K_pad = 4000 N/m`, `B_pad = 40 N·s/m`,
+  split across 4 box-corner contacts as `1000 N/m` and `10 N·s/m` per contact
+  point with `compliantContactAccelerationSpring = False`), the first-step
+  normal impulse on initial finger-to-object contact during a guarded
+  `move_ee` (`stop_on_contact_n` at `GUARDED_EE_SPEED = 0.015 m/s`) drops
+  substantially on `book_1` (from ~4.77 N rigid to ~1.12 N at a 1 N threshold
+  and ~3.03 N at a 3 N threshold, cleanly separating thresholds).
+  Residual first-step impact remains governed by pad compliance and the 240 Hz
+  step size, and contact between a rigid held object (such as `glass_cup`) and
+  a rigid furniture surface remains rigid-on-rigid at the bottom interface.
+- Default `grip(action="close")` steady-state single-pad pinch force differs
+  between simulators (~10–11 N per pad in MuJoCo vs ~3.2 N per pad in Isaac
+  under `FINGER_PINCH_MARGIN = 0.013 m` and `FINGER_STIFFNESS = 250 N/m`);
+  harmonizing default pinch force is left to a separate follow-up.
 - Shader compilation and synchronous camera reads can stall the Kit
   main thread. A slow render during motion can trip the watchdog.
 

@@ -546,6 +546,37 @@ class RoomBackend(isaac.IsaacFrankaBackend):
             self.materials[key] = mat
         S.MaterialBindingAPI.Apply(prim).Bind(self.materials[key])
 
+    def _paint_compliant_finger_pad(self, prim, color, friction):
+        """Bind a compliant PhysX material split across box-pad corner contacts from room_scenes."""
+        S, T = self.Shade, self.Sdf.ValueTypeNames
+        point_k = float(room.FINGER_PAD_STIFFNESS_NM) / room.FINGER_PAD_BOX_CONTACTS
+        point_b = float(room.FINGER_PAD_DAMPING_NSM) / room.FINGER_PAD_BOX_CONTACTS
+        key = (
+            color,
+            friction,
+            "compliant_pad",
+            point_k,
+            point_b,
+        )
+        if key not in self.materials:
+            path = "/Materials/m" + str(len(self.materials))
+            mat = S.Material.Define(self.stage, path)
+            shader = S.Shader.Define(self.stage, path + "/Surface")
+            shader.CreateIdAttr("UsdPreviewSurface")
+            shader.CreateInput("diffuseColor", T.Color3f).Set(isaac.COLORS[color])
+            shader.CreateInput("roughness", T.Float).Set(0.75)
+            mat.CreateSurfaceOutput().ConnectToSource(shader.ConnectableAPI(), "surface")
+            api = self.P.MaterialAPI.Apply(mat.GetPrim())
+            api.CreateStaticFrictionAttr(friction)
+            api.CreateDynamicFrictionAttr(friction)
+            api.CreateRestitutionAttr(0.0)
+            pm = self.X.PhysxMaterialAPI.Apply(mat.GetPrim())
+            pm.CreateCompliantContactStiffnessAttr(point_k)
+            pm.CreateCompliantContactDampingAttr(point_b)
+            pm.CreateCompliantContactAccelerationSpringAttr(False)
+            self.materials[key] = mat
+        S.MaterialBindingAPI.Apply(prim).Bind(self.materials[key])
+
     def build_scene(self):
         r = self.arm
         world = ET.Element("worldbody")
@@ -1065,9 +1096,10 @@ class RoomBackend(isaac.IsaacFrankaBackend):
             kind, size = "cylinder", size[[0, 0, 1]]
         if g.type[0] == r.mj.mjtGeom.mjGEOM_SPHERE:
             kind, size = "sphere", [size[0]] * 3
+        is_finger = i in r.finger_geoms
         is_wheel = gname in WHEEL_BODY_NAMES
         is_caster = gname.endswith("_caster")
-        friction = 1.6 if i in r.finger_geoms else 1.2 if is_wheel else 0.003 if is_caster else 1.0
+        friction = 1.6 if is_finger else 1.2 if is_wheel else 0.003 if is_caster else 1.0
         prim = self.shape(
             path,
             g.pos,
@@ -1078,7 +1110,9 @@ class RoomBackend(isaac.IsaacFrankaBackend):
             rot,
             friction,
         )
-        if is_wheel:
+        if is_finger:
+            self._paint_compliant_finger_pad(prim, color, friction)
+        elif is_wheel:
             # Native implicit cylinder collider gives ripple-free rolling and clean zero-velocity stop.
             self.X.PhysxCollisionAPI(prim).CreateContactOffsetAttr(0.001)
         elif is_caster:

@@ -269,6 +269,23 @@ HEAD_YAW_MASS = 0.15  # kg
 HEAD_PITCH_MASS = 0.35  # kg
 HEAD_PITCH_COM = (0.02, 0.0, 0.01)  # m, forward-offset camera module COM
 
+# Compliant elastomer finger-pad target parameters shared by MuJoCo and Isaac room drivers
+# (uncalibrated simulation assumptions; applied only to the four mobile room finger-pad geoms).
+FINGER_PAD_STIFFNESS_NM = 4000.0  # target single-pad total stiffness K_pad [N / m]
+FINGER_PAD_DAMPING_NSM = 40.0  # target single-pad total damping B_pad [N s / m]
+FINGER_PAD_BOX_CONTACTS = 4  # box-pad vs box-object corner count used to split PhysX per-point terms
+# MuJoCo solver parameters calibrated on book_1 pinch to align single-pad K_pad across 1/2/4 N
+# with constant impedance (d0 == dwidth) to avoid progressive stiffening.
+FINGER_PAD_MUJOCO_SOLREF = (-4530.0, -287.0)
+FINGER_PAD_MUJOCO_SOLIMP = (0.82, 0.82, 0.001, 0.5, 2.0)
+FINGER_PAD_PRIORITY = 1  # override priority-0 rigid object/furniture contact parameters
+FINGER_PAD_GEOM_NAMES = (
+    "left_finger_a",
+    "left_finger_b",
+    "right_finger_a",
+    "right_finger_b",
+)
+
 
 def mobile_base(robot, start):
     world = robot.find("worldbody")
@@ -410,7 +427,9 @@ def mjcf(scene, root=None):
             forcerange=g1.numbers((-HEAD_TAU_MAX, HEAD_TAU_MAX)),
             forcelimited="true",
         )
-    # Extend the gripper vertically for top-down reaches.
+    # Extend the gripper vertically for top-down reaches and apply compliant finger-pad contact.
+    pad_solref = g1.numbers(FINGER_PAD_MUJOCO_SOLREF)
+    pad_solimp = g1.numbers(FINGER_PAD_MUJOCO_SOLIMP)
     for side in ("left", "right"):
         wrist = robot.find(f".//body[@name='{side}_wrist_yaw_link']")
         for child in wrist:
@@ -419,6 +438,12 @@ def mjcf(scene, root=None):
             }:
                 x, y, z = map(float, child.get("pos").split())
                 child.set("pos", g1.numbers((x, y, z - 0.085)))
+        for tag in ("a", "b"):
+            pad = wrist.find(f".//geom[@name='{side}_finger_{tag}']")
+            if pad is not None:
+                pad.set("priority", str(FINGER_PAD_PRIORITY))
+                pad.set("solref", pad_solref)
+                pad.set("solimp", pad_solimp)
         box(wrist, side + "_adapter", (0.065, 0, -0.057), (0.011, 0.013, 0.045), "graphite", mass=".02")
     mobile_base(robot, scene.get("start", STATIONS["center"]))
     g1.franka_scene.merge(xml, robot)

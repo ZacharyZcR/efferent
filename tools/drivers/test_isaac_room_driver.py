@@ -1027,3 +1027,126 @@ class SceneTest(unittest.TestCase):
         # Beyond HEAD_TOL_RAD (e.g. blocked or stalled joint) raises recoverable ProtectiveStop.
         with self.assertRaisesRegex(driver.isaac.ProtectiveStop, "look_head outside tolerance"):
             _run_head_finish([0.5 - 2.0 * driver.room.HEAD_TOL_RAD, -0.3])
+
+    def test_soft_finger_pad_material_applies_only_to_finger_geoms(self):
+        class _Arr(list):
+            def __getitem__(self, key):
+                if isinstance(key, list):
+                    return _Arr(super(_Arr, self).__getitem__(i) for i in key)
+                return super().__getitem__(key)
+
+            def __rmul__(self, other):
+                return _Arr(other * v for v in self)
+
+        mat_attrs = {}
+        physx_attrs = {}
+        bound_prims = []
+
+        class _FakeMat:
+            def __init__(self, path):
+                self._path = path
+
+            def GetPrim(self):
+                return self._path
+
+            def CreateSurfaceOutput(self):
+                return Mock()
+
+        class _FakeShader:
+            def CreateIdAttr(self, *_):
+                pass
+
+            def CreateInput(self, *_):
+                return Mock()
+
+            def ConnectableAPI(self):
+                return Mock()
+
+        class _FakeMaterialAPI:
+            @staticmethod
+            def Apply(prim):
+                api = SimpleNamespace()
+                api.CreateStaticFrictionAttr = lambda v: mat_attrs.setdefault(prim, {}).update(static=v)
+                api.CreateDynamicFrictionAttr = lambda v: mat_attrs.setdefault(prim, {}).update(dynamic=v)
+                api.CreateRestitutionAttr = lambda v: mat_attrs.setdefault(prim, {}).update(rest=v)
+                return api
+
+        class _FakePhysxMaterialAPI:
+            @staticmethod
+            def Apply(prim):
+                api = SimpleNamespace()
+                api.CreateCompliantContactStiffnessAttr = lambda v: physx_attrs.setdefault(prim, {}).update(
+                    stiffness=v
+                )
+                api.CreateCompliantContactDampingAttr = lambda v: physx_attrs.setdefault(prim, {}).update(
+                    damping=v
+                )
+                api.CreateCompliantContactAccelerationSpringAttr = lambda v: physx_attrs.setdefault(
+                    prim, {}
+                ).update(accel=v)
+                return api
+
+        class _FakeBindingAPI:
+            @staticmethod
+            def Apply(prim):
+                return SimpleNamespace(Bind=lambda mat: bound_prims.append((prim, mat._path)))
+
+        geoms = {
+            10: SimpleNamespace(
+                name="left_finger_a",
+                contype=[1],
+                quat=_Arr([1.0, 0.0, 0.0, 0.0]),
+                type=[6],
+                size=_Arr([0.011, 0.006, 0.024]),
+                pos=[0.0, 0.006, 0.0],
+            ),
+            11: SimpleNamespace(
+                name="left_palm",
+                contype=[1],
+                quat=_Arr([1.0, 0.0, 0.0, 0.0]),
+                type=[6],
+                size=_Arr([0.015, 0.044, 0.012]),
+                pos=[0.065, 0.0, -0.022],
+            ),
+        }
+        backend = object.__new__(driver.RoomBackend)
+        backend.stage = object()
+        backend.materials = {}
+        backend.geom_ids = {}
+        backend.Shade = SimpleNamespace(
+            Material=SimpleNamespace(Define=lambda _s, p: _FakeMat(p)),
+            Shader=SimpleNamespace(Define=lambda _s, _p: _FakeShader()),
+            MaterialBindingAPI=_FakeBindingAPI,
+        )
+        backend.Sdf = SimpleNamespace(ValueTypeNames=SimpleNamespace(Color3f="c3f", Float="f"))
+        backend.P = SimpleNamespace(MaterialAPI=_FakeMaterialAPI)
+        backend.X = SimpleNamespace(PhysxMaterialAPI=_FakePhysxMaterialAPI)
+        backend.shape = Mock(side_effect=lambda path, *_a, **_kw: f"prim:{path}")
+        backend.arm = SimpleNamespace(
+            finger_geoms={10},
+            mj=SimpleNamespace(mjtGeom=SimpleNamespace(mjGEOM_MESH=7, mjGEOM_CYLINDER=5, mjGEOM_SPHERE=2)),
+            R=SimpleNamespace(from_quat=lambda _q: SimpleNamespace(as_matrix=lambda: [[1, 0, 0], [0, 1, 0], [0, 0, 1]])),
+            model=SimpleNamespace(geom=lambda idx: geoms[idx]),
+        )
+
+        backend.robot_geom("/G1/left_finger_a/g10", 10)
+        backend.robot_geom("/G1/left_wrist_yaw_link/g11", 11)
+
+        # Only the finger geom receives the compliant PhysX material derived from room_scenes.
+        self.assertEqual(len(bound_prims), 1)
+        self.assertEqual(bound_prims[0][0], "prim:/G1/left_finger_a/g10")
+        mat_path = bound_prims[0][1]
+        self.assertEqual(mat_attrs[mat_path], dict(static=1.6, dynamic=1.6, rest=0.0))
+        self.assertEqual(
+            physx_attrs[mat_path],
+            dict(
+                stiffness=float(driver.room.FINGER_PAD_STIFFNESS_NM)
+                / driver.room.FINGER_PAD_BOX_CONTACTS,
+                damping=float(driver.room.FINGER_PAD_DAMPING_NSM)
+                / driver.room.FINGER_PAD_BOX_CONTACTS,
+                accel=False,
+            ),
+        )
+        # Non-finger geom gets standard friction=1.0 and no compliant material binding.
+        self.assertEqual(backend.shape.call_args_list[0].args[-1], 1.6)
+        self.assertEqual(backend.shape.call_args_list[1].args[-1], 1.0)

@@ -43,6 +43,23 @@ The model uses the following engineering estimates for a compact indoor cart.
   actuators (`kp = 20 N·m/rad`, `kd = 1.0 N·m·s/rad`, `±2.0 N·m`, mechanical
   limits `[-1.05, 1.05]` rad yaw and `[-0.85, 0.40]` rad pitch). Both head
   joints experience real gravity and receive nominal-model gravity feedforward.
+- The four mobile gripper finger pads (`left_finger_a`, `left_finger_b`,
+  `right_finger_a`, `right_finger_b`) use a compliant elastomer contact model
+  targeting a single-pad total stiffness `FINGER_PAD_STIFFNESS_NM = 4000.0 N/m`
+  and total damping `FINGER_PAD_DAMPING_NSM = 40.0 N·s/m` shared in
+  [room_scenes.py](../tools/drivers/room_scenes.py), with
+  `FINGER_PAD_PRIORITY = 1` so finger-pad compliance overrides default
+  priority-0 rigid objects and furniture without altering non-finger geoms or
+  the standing G1 driver. Because MuJoCo's negative `solref` effective
+  stiffness scales with contact effective mass, MuJoCo uses a constant
+  impedance `FINGER_PAD_MUJOCO_SOLIMP = (0.82, 0.82, 0.001, 0.5, 2.0)` (removing
+  progressive stiffening) and a calibrated direct spring-damper pair
+  `FINGER_PAD_MUJOCO_SOLREF = (-4530.0, -287.0)` empirically matched on
+  `book_1` pinch tests so measured single-pad stiffness `F / δ` sits at
+  ~4000 N/m across 1 N, 2 N and 4 N per-pad loads (effective stiffness varies
+  with contacted body mass on other items). All finger-pad stiffness, damping
+  and impedance values are uncalibrated simulation assumptions rather than
+  hardware measurements.
 
 See [Room Tidy in Isaac Sim](isaac-room-sim.md) for the RTX camera and PhysX backend with the same room protocol.
 
@@ -205,10 +222,13 @@ estimation, so mass mismatch and grasped payloads leave steady-state joint
 deflection. The floor is flat and the model does not
 simulate walking, suspension travel or a steering fork. Static furniture
 footprints conservatively enclose all parts of each piece. The sliding
-drawer is reported separately in `fixtures`. Under rigid contact modeling,
-the first-step normal force spike on initial contact during a guarded
-`move_ee` (`stop_on_contact_n`) is governed by contact stiffness and the
-fixed simulation step size rather than the requested threshold (for
-example, ~3.37 N on a rigid book top and ~5.92 N on a held glass cup for
-both 1 N and 3 N thresholds at `GUARDED_EE_SPEED = 0.015 m/s`), until
-compliant finger pads are modeled.
+drawer is reported separately in `fixtures`. With compliant finger pads
+enabled, first-step normal force spikes on initial finger-to-object contact
+during a guarded `move_ee` (`stop_on_contact_n` at `GUARDED_EE_SPEED = 0.015 m/s`)
+drop substantially (for example, on `book_1` from ~4.33 N rigid to ~2.70 N at a
+1 N threshold and ~3.10 N at a 3 N threshold, cleanly separating thresholds),
+while residual first-step impact remains governed by the uncalibrated pad
+compliance and fixed 2 ms step size; furthermore, placing a rigid held object
+such as `glass_cup` onto a rigid wooden tabletop still involves direct
+rigid-on-rigid bottom contact (trigger force ~5.36 N at 1 N and 3 N thresholds,
+with `other_n` ~1.40 N remaining well below the 6 N fragile limit).

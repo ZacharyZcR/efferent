@@ -233,6 +233,49 @@ class ProtocolTest(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "hold not confirmed"):
             arm.step({"status": "executing"})
 
+    def test_soft_finger_pad_constants_and_mjcf_scoping(self):
+        from pathlib import Path
+        import tempfile
+        from tools.drivers import g1_scene, isaac_room_driver
+
+        self.assertGreater(room.FINGER_PAD_STIFFNESS_NM, 0.0)
+        self.assertGreater(room.FINGER_PAD_DAMPING_NSM, 0.0)
+        self.assertEqual(room.FINGER_PAD_BOX_CONTACTS, 4)
+        self.assertLess(room.FINGER_PAD_MUJOCO_SOLREF[0], 0.0)
+        self.assertLess(room.FINGER_PAD_MUJOCO_SOLREF[1], 0.0)
+        self.assertAlmostEqual(
+            room.FINGER_PAD_MUJOCO_SOLIMP[0], room.FINGER_PAD_MUJOCO_SOLIMP[1], places=6
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            isaac_room_driver.skeleton(root)
+            tree = ET.fromstring(room.mjcf(room.load_scene("default", 0), root))
+            expected_solref = g1_scene.numbers(room.FINGER_PAD_MUJOCO_SOLREF)
+            expected_solimp = g1_scene.numbers(room.FINGER_PAD_MUJOCO_SOLIMP)
+            pad_names = set(room.FINGER_PAD_GEOM_NAMES)
+            found_pads = set()
+            for geom in tree.iter("geom"):
+                name = geom.get("name", "")
+                if name in pad_names:
+                    found_pads.add(name)
+                    self.assertEqual(geom.get("priority"), str(room.FINGER_PAD_PRIORITY))
+                    self.assertEqual(geom.get("solref"), expected_solref)
+                    self.assertEqual(geom.get("solimp"), expected_solimp)
+                else:
+                    self.assertNotEqual(geom.get("solref"), expected_solref)
+                    self.assertIsNone(geom.get("solimp"))
+            self.assertEqual(found_pads, pad_names)
+
+            # Standing G1 scene builder must remain untouched (rigid default finger pads).
+            standing = ET.fromstring(g1_scene.mjcf(g1_scene.load_scene("default"), root))
+            for name in pad_names:
+                g = standing.find(f".//geom[@name='{name}']")
+                self.assertIsNotNone(g)
+                self.assertEqual(g.get("solref"), ".005 1")
+                self.assertIsNone(g.get("priority"))
+                self.assertIsNone(g.get("solimp"))
+
 
 @unittest.skipUnless(os.getenv("G1_MOBILE_LIVE") == "1", "requires MuJoCo and G1 assets")
 class RoomTest(unittest.TestCase):
@@ -1064,3 +1107,39 @@ class RoomTest(unittest.TestCase):
         self.assertEqual(r_with.model.dof_damping.tobytes(), r_without.model.dof_damping.tobytes())
         self.assertEqual(r_with.effects.odom.est_pose, r_without.effects.odom.est_pose)
         self.assertEqual(r_with.effects.handeye.biases, r_without.effects.handeye.biases)
+
+    def test_soft_finger_pad_compliance_live(self):
+        r = self.robot(1, station="desk")
+        m = r.model
+        for gid in r.finger_geoms:
+            self.assertEqual(int(m.geom_priority[gid]), room.FINGER_PAD_PRIORITY)
+            r.np.testing.assert_allclose(m.geom_solref[gid], room.FINGER_PAD_MUJOCO_SOLREF, rtol=1e-6)
+            r.np.testing.assert_allclose(m.geom_solimp[gid], room.FINGER_PAD_MUJOCO_SOLIMP, rtol=1e-6)
+        for gid in r.palm_geoms:
+            self.assertEqual(int(m.geom_priority[gid]), 0)
+            self.assertGreater(float(m.geom_solref[gid, 0]), 0.0)
+        book_gid = m.geom("book_1").id
+        self.assertEqual(int(m.geom_priority[book_gid]), 0)
+        self.assertGreater(float(m.geom_solref[book_gid, 0]), 0.0)
+
+        # Compliant pads reduce first-step impact on book_1 well below the rigid ~4.33 N spike.
+        book = r.data.body("book_1").xpos.tolist()
+        self.move("right", [book[0], book[1], book[2] + 0.14])
+        self.goal("grip", arm="right", action="close")
+        res = self.goal(
+            "move_ee",
+            arm="right",
+            pos=[book[0], book[1], book[2] - 0.01],
+            stop_on_contact_n=1.0,
+        )
+        self.assertTrue(res["stopped_on_contact"])
+        self.assertGreaterEqual(res["contact_n"], 1.0)
+        self.assertLess(res["contact_n"], 3.0)
+        pens = [
+            -float(r.data.contact[i].dist)
+            for i in range(r.data.ncon)
+            if r.data.contact[i].geom1 in r.finger_geoms
+            or r.data.contact[i].geom2 in r.finger_geoms
+        ]
+        self.assertTrue(pens)
+        self.assertGreater(max(pens), 5e-5)
