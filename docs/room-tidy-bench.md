@@ -128,6 +128,10 @@ approve one `recover` for that lock through the runtime approver.
 
 ## Replaying evidence
 
+Use `cargo run --bin efferent-rejudge -- runs/room-tidy --out runs/room-tidy-rejudged`
+to recompute verdicts from a saved run without another model or simulator session.
+The output is separate from the original evidence. See [offline rejudging](benchmark-rejudge.md).
+
 The evaluator writes a session log, a private audit, a physics log and a
 verdict per trial, plus `trials.jsonl` and `summary.json`. Missing or
 malformed required evidence is an infrastructure error. The evaluator

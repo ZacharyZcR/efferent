@@ -294,6 +294,14 @@ All seven tasks require `min_arms=2`. Only the first two require `drawer=true`. 
 | `u8_6_bimanual_guarded_glass` | Collapse both stacked bricks `brick_0_0` and `brick_1_0` at `breach_zone` on the left. Strike `red_apple` on the right and protect the fragile cylinder `cup_glass`. |
 | `u8_7_bimanual_long_bar_move` | Carry or slide the 0.12 kg box `long_bar` of size `[0.04, 0.22, 0.04]` spanning the two workspaces. It must rest in `target_bar_zone` with both hands clear. |
 
+## Rejudge saved evidence
+
+Run `cargo run --bin efferent-rejudge -- runs/universal --out runs/universal-rejudged`
+to recompute verdicts with the current scorer without calling a model or restarting
+the simulator. Keep the original audit and physics logs; the derived report does
+not duplicate them. See [offline rejudging](benchmark-rejudge.md) for input,
+output and error semantics.
+
 ## Compare runs offline
 
 ```sh
