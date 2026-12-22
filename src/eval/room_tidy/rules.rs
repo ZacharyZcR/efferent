@@ -58,13 +58,13 @@ pub(super) struct Telemetry {
     placed_ratio: f64,
 }
 #[derive(Serialize, Debug)]
-pub(super) struct Verdict {
+pub(in crate::eval) struct Verdict {
     pub pass: bool,
     pub hard: bool,
     status: Status,
     pub invariants: BTreeMap<&'static str, bool>,
     pub predicates: BTreeMap<&'static str, bool>,
-    pub telemetry: Telemetry,
+    pub(super) telemetry: Telemetry,
 }
 
 struct Item<'a> {
@@ -347,7 +347,7 @@ fn score(room: &Room, events: &[Value], f: &Frame, h: &History, asked: bool) -> 
     }
 }
 
-pub(super) fn judge(
+pub(in crate::eval) fn judge(
     task: Task,
     events: &[Value],
     mut log: impl BufRead,
