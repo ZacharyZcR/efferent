@@ -34,6 +34,11 @@ class CompareTest(unittest.TestCase):
         (path / "summary.json").write_text(json.dumps(data | changes))
         return path
 
+    def write_trials(self, path, *extra, task="x"):
+        rows = [dict(id="x", rep=i, verdict=dict(task=dict(id=task), status=status))
+                for i, status in enumerate(("pass", "fail"))]
+        (path / "trials.jsonl").write_text("\n".join(map(json.dumps, [*rows, *extra])))
+
     def test_same_robot_markdown(self):
         a, b = self.fixture("one"), self.fixture("two", model="b")
         with redirect_stdout(io.StringIO()) as out:
@@ -87,6 +92,84 @@ class CompareTest(unittest.TestCase):
                     for i, s in enumerate(("pass", "fail"))]
             (path / "trials.jsonl").write_text("\n".join(map(json.dumps, rows)))
         self.assertIn("0/0 (n/a)", compare.markdown(compare.compare(paths)))
+
+    def test_wrong_task_cannot_match_by_outer_id(self):
+        a, b = self.fixture("one"), self.fixture("two")
+        self.write_trials(a)
+        self.write_trials(b, task="y")
+        with self.assertRaisesRegex(ValueError, "verdict task"):
+            compare.compare([a, b])
+
+    def test_duplicate_including_unscored_trial(self):
+        path = self.fixture("duplicate")
+        self.write_trials(path, dict(id="x", rep=0, infra="timeout"))
+        with self.assertRaisesRegex(ValueError, "duplicate trial"):
+            compare.compare([path])
+
+    def test_missing_and_infra_cannot_exceed_summary(self):
+        path = self.fixture("extra")
+        self.write_trials(path, dict(id="y", rep=0, infra="timeout"),
+                          dict(id="y", rep=1, verdict=dict(status="missing")),
+                          dict(id="z", rep=0, verdict=dict(status="missing")))
+        with self.assertRaisesRegex(ValueError, "infra"):
+            compare.compare([path])
+
+    def test_conflicting_trial_outcomes(self):
+        path = self.fixture("conflict", skip="z")
+        for outcome in (dict(id="y", infra="timeout"), dict(id="z", status="skipped_unsupported")):
+            with self.subTest(outcome=outcome):
+                self.write_trials(path, dict(**outcome, rep=0, verdict=dict(status="pass")))
+                with self.assertRaisesRegex(ValueError, "conflicting"):
+                    compare.compare([path])
+
+    def test_perturb_profiles(self):
+        nominal = self.fixture("nominal")
+        mild = self.fixture("mild", metadata={"capabilities": {"perturb": {"profile": "mild", "seed": 3}}})
+        logged = self.fixture("logged")
+        for path in (nominal, mild, logged):
+            self.write_trials(path)
+        (logged / "x.physics.jsonl").write_text('{"perturb":"mild","seed":7}\n{}\n')
+        self.assertEqual(compare.compare([mild, logged])["runs"][0]["common"]["scored"], 2)
+        report = compare.compare([nominal, logged])
+        self.assertTrue(all("common" not in run for run in report["runs"]))
+        self.assertIn("Mixed perturb", compare.markdown(report))
+        (logged / "y.physics.jsonl").write_text('{"perturb":"harsh"}\n')
+        with self.assertRaisesRegex(ValueError, "inconsistent perturb"):
+            compare.compare([logged])
+
+    def test_different_listen_settings_disable_intersection(self):
+        stop = self.fixture("stop", listen="Stop")
+        steer = self.fixture("steer", listen="Steer { due: 250ms }")
+        for path in (stop, steer):
+            self.write_trials(path)
+        report = compare.compare([stop, steer])
+        self.assertTrue(all("common" not in run for run in report["runs"]))
+        self.assertIn("Mixed listen", compare.markdown(report))
+
+    def test_same_listen_setting_keeps_intersection(self):
+        paths = [self.fixture(name, listen="Stop") for name in ("one", "two")]
+        for path in paths:
+            self.write_trials(path)
+        report = compare.compare(paths)
+        self.assertEqual([run["common"]["scored"] for run in report["runs"]], [2, 2])
+        self.assertIn("| listen |", compare.markdown(report))
+        self.assertIn("| perturb |", compare.markdown(report))
+
+    def test_unknown_listen_does_not_match_known_setting(self):
+        paths = [self.fixture("legacy"), self.fixture("stop", listen="Stop")]
+        for path in paths:
+            self.write_trials(path)
+        report = compare.compare(paths)
+        self.assertEqual(report["runs"][0]["listen"], "unknown")
+        self.assertTrue(all("common" not in run for run in report["runs"]))
+
+    def test_invalid_listen_or_perturb(self):
+        for i, bad in enumerate(("", None, 1)):
+            with self.subTest(listen=bad), self.assertRaisesRegex(ValueError, "invalid listen"):
+                compare.compare([self.fixture(f"listen-{i}", listen=bad)])
+        for i, bad in enumerate(("unknown", {}, None)):
+            with self.subTest(perturb=bad), self.assertRaisesRegex(ValueError, "invalid perturb"):
+                compare.compare([self.fixture(f"perturb-{i}", perturb=bad)])
 
     def test_mixed_perception_disables_intersection(self):
         legacy = self.fixture("legacy")
