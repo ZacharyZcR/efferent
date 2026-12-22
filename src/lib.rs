@@ -1,12 +1,14 @@
 //! Efferent: a runtime between AI models and robots where every motion can be
 //! interrupted.
 //!
-//! v0.13 (simulation only; not run on real hardware):
+//! v0.14 (simulation only; not run on real hardware):
 //! - Capability-driven [`driver::Driver`] contract decoupled from robot-specific
 //!   types, with a backend-independent [`conformance`] suite (`efferent
 //!   conformance` CLI plus starter drivers), core-owned `resume`/`hold`/`say`/
 //!   `recover` control tools, faults the driver reports at any time
-//!   ([`driver::Driver::fault`], locking motion even while idle), and a pack
+//!   ([`driver::Driver::fault`], locking motion even while idle), tool turns
+//!   bounded to 16 rounds (`turn_end` reports `exhausted` when no motion
+//!   starts), and a pack
 //!   boundary ([`pack::Pack`], with [`pack::g1d_supermarket`],
 //!   [`pack::ur_arm`], the single-gripper gantry [`pack::tabletop`], the
 //!   G1-D drawer task [`pack::g1d_drawer`] (built-in simulator only), the
@@ -18,9 +20,14 @@
 //!   truth from the model through [`pack::Pack::redact_for_model`] (all
 //!   three for simulated external drivers only) selected via `--pack`).
 //! - Room Tidy ([`pack::room_tidy::RoomTidy`], [`pack::room_tidy::Request`])
-//!   on a two-arm G1 with a planar kinematic base in MuJoCo and Isaac Sim
-//!   6.2 (simulation only, no walking dynamics). `--pack room_tidy` defaults
-//!   to `vision` with head and wrist RGB-D cameras. [`eval::room_tidy`]
+//!   on a two-arm G1 with a wheeled differential-drive base (`kinematic_base:
+//!   false`) and prismatic torso lift (`set_torso`, `state.torso`) in MuJoCo
+//!   and Isaac Sim 6.2 (simulation only, no walking dynamics). The Isaac room
+//!   driver uses force-limited dual arms, a 21-DOF floating-base PhysX
+//!   articulation and 23 SHA-256 verified CC0-1.0 PBR interior and item
+//!   assets. `go_to` and `navigate_to` plan forward-only 2D A* routes around
+//!   static `state.furniture` polygons. `--pack room_tidy` defaults to
+//!   `vision` with head and wrist RGB-D cameras. [`eval::room_tidy`]
 //!   scores six tasks in `room-tidy-v0-dev`, checking each `finish` claim
 //!   of completion against the physics and audit records at that step.
 //!   Scripted evaluation requires `--perception oracle`.
