@@ -306,12 +306,24 @@ Each summary and scored verdict records `perception`. Older files default to
 and disables the common scored intersection. A verdict that disagrees with its
 summary is rejected.
 
+The table also reports clutter tier, perturbation profile and listening mode.
+Different values in any of these columns disable the common scored intersection.
+Driver lanes come from metadata or the first sample of each `*.physics.jsonl`
+file; conflicting lanes within one run are rejected. Without driver metadata,
+clutter defaults to `none` and perturbation to `nominal`. Older summaries without
+`listen` use `unknown` and are not matched against an explicitly recorded mode.
+Retain driver metadata or physics logs alongside the summary when exporting runs.
+
 Pass run directories or summary files in column order. Markdown is the default.
 Read each rate against its own `scored` count. In the eight-family matrix,
 `skip(N)` means zero scored and N unsupported trials. Coverage can differ even
 when totals match. For a like-for-like comparison, keep `trials.jsonl` or the
 individual `*.verdict.json` files beside every summary. The common rate uses
-only task ID and repetition pairs scored in every run.
+only task ID and repetition pairs scored in every run. Duplicate trial keys,
+conflicting outcomes, mismatched inner task IDs and unscored counts exceeding the
+summary are rejected. Scored-only verdict exports remain supported.
+
+Run the offline comparison tests with `python3 -m unittest tools.test_compare_universal`.
 
 ## Workspace profiles
 
