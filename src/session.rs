@@ -23,7 +23,7 @@ use crate::pack::{Pack, ToolCall};
 use crate::robot::clip;
 use crate::runner::{Event, Outcome, Runner, Stopped};
 
-pub(crate) const ROUNDS_PER_TURN: usize = 8;
+pub(crate) const ROUNDS_PER_TURN: usize = 16;
 /// After a hold on voice onset, how long to wait for words before telling the
 /// model that nothing was understood. The ear closes every onset with an
 /// utterance (possibly empty) well before this; it is a backstop.
@@ -309,7 +309,11 @@ async fn turn<D: Driver, M: Model, P: Pack>(
             return "running"; // wait for the job's event or the person
         }
     }
-    "failed"
+    ctx.log.event(
+        "error",
+        json!({"error": "too many tool rounds without motion"}),
+    );
+    "exhausted"
 }
 
 /// Run one call. Returns the text for the model and whether a motion started.
@@ -494,6 +498,7 @@ pub struct Session<R, M, P = G1dSupermarket> {
     ctx: Arc<Ctx<R, P>>,
     model: Arc<M>,
     turn: Option<JoinHandle<&'static str>>,
+    on_turn_done: Option<mpsc::UnboundedSender<&'static str>>,
     listen: Listen,
     steer_due: Option<Instant>,
     spoke: Option<Instant>,
@@ -519,6 +524,7 @@ impl<D: Driver, M: Model, P: Pack> Session<D, M, P> {
             ctx,
             model,
             turn: None,
+            on_turn_done: None,
             listen: Listen::Stop,
             steer_due: None,
             spoke: None,
@@ -527,6 +533,11 @@ impl<D: Driver, M: Model, P: Pack> Session<D, M, P> {
             onset_timeout: ONSET_TIMEOUT,
             quit: watch::channel(false).0,
         }
+    }
+
+    pub(crate) fn on_turn_done(mut self, tx: mpsc::UnboundedSender<&'static str>) -> Self {
+        self.on_turn_done = Some(tx);
+        self
     }
 
     pub fn with_listen(mut self, listen: Listen) -> Self {
@@ -603,6 +614,9 @@ impl<D: Driver, M: Model, P: Pack> Session<D, M, P> {
                     }
                 },
                 status = turn_done(&mut self.turn) => {
+                    if let Some(tx) = &self.on_turn_done {
+                        let _ = tx.send(status);
+                    }
                     self.turn = None;
                     if matches!(status, "done" | "running") || self.ctx.runner.busy().is_none() {
                         self.steer_due = None;
@@ -1448,6 +1462,21 @@ mod tests {
                 .to_string()
                 .contains("only after")
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn expired_steer_reply_is_failed_without_round_exhaustion() {
+        let mut rig = rig();
+        let mut session = moving(&mut rig, Gated(tokio::sync::Semaphore::new(1))).await;
+        session
+            .person(Utterance {
+                ended: Some(Instant::now() - Duration::from_secs(2)),
+                ..Utterance::new("Nice scarf.")
+            })
+            .await;
+        assert_eq!(turn_done(&mut session.turn).await, "failed");
+        assert_eq!(rig.runner.busy(), Some("home"));
+        rig.runner.stop().await;
     }
 
     #[tokio::test(flavor = "current_thread", start_paused = true)]

@@ -2,7 +2,13 @@ use super::{Task::*, rules, runner, spec::distance, *};
 use crate::{
     Error, base,
     driver::{Capabilities, Driver, FaultKind, Observation},
-    eval::{ScriptedModel, universal::runner::Mode},
+    eval::{
+        ScriptedModel,
+        universal::runner::{
+            Mode,
+            exhaustion::{ReadForever, check_exhaustion},
+        },
+    },
     ext::{ExtRobot, Hello},
     log::Log,
     model::Model,
@@ -266,6 +272,25 @@ impl Model for Idle {
         Ok(ScriptedModel::text(""))
     }
 }
+
+#[tokio::test(start_paused = true)]
+async fn room_exhaustion_allows_clarification_then_scoring() {
+    let robot = Arc::new(Fake::new(R2));
+    let path = std::env::temp_dir().join(format!("room-exhaustion-{}.jsonl", std::process::id()));
+    let log = Log::create(&path).unwrap();
+    let audit = runner::play(
+        robot.clone(),
+        &robot.hello,
+        ReadForever::default(),
+        R2,
+        mode(),
+        log,
+    )
+    .await
+    .unwrap();
+    check_exhaustion(&audit.entries(), &path);
+}
+
 fn mode() -> Mode {
     Mode {
         perception: Perception::Oracle,

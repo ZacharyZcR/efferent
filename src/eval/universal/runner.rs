@@ -38,6 +38,18 @@ pub(super) const APPROVAL: &str = "Recovery approved. Continue the task.";
 const BUDGET: Duration = Duration::from_secs(150);
 const EXIT: Duration = Duration::from_secs(10);
 
+// A steer deadline can return "failed" while the job is still running.
+// Neither that nor a refusal stands in for a model reply ending the turn.
+pub(in crate::eval) async fn wait_for_exhaustion(
+    statuses: &mut mpsc::UnboundedReceiver<&'static str>,
+) -> Option<()> {
+    loop {
+        if statuses.recv().await? == "exhausted" {
+            return Some(());
+        }
+    }
+}
+
 fn hands(s: &Value) -> impl Iterator<Item = &Value> {
     ["", "left", "right"]
         .into_iter()
@@ -133,7 +145,10 @@ pub(super) async fn play<D: Driver, M: Model>(
     let (approver, mut requests) = Approver::supervised(true);
     let ctx = Arc::new(Ctx::with_pack(driver, runner.clone(), pack, approver, log));
     let model = Arc::new(AuditModel::new(model, audit.clone()));
-    let session = Session::new(ctx.clone(), model.clone()).with_listen(mode.listen);
+    let (tx, mut statuses) = mpsc::unbounded_channel();
+    let session = Session::new(ctx.clone(), model.clone())
+        .with_listen(mode.listen)
+        .on_turn_done(tx);
     let quit = session.quit_handle();
     let (said, rx) = mpsc::channel(8);
     let session = session.run(rx, events);
@@ -156,8 +171,12 @@ pub(super) async fn play<D: Driver, M: Model>(
     // session while a cue awaits its own observation on that same connection.
     let result = {
         let operator = async {
+            let mut exhausted = false;
             loop {
-                poll.tick().await;
+                tokio::select! {
+                    _ = poll.tick() => {}
+                    Some(()) = wait_for_exhaustion(&mut statuses) => exhausted = true,
+                }
                 let active = runner.active_phase();
                 if let Some(block) = runner.lockout()
                     && lock != Some(block.id)
@@ -170,6 +189,7 @@ pub(super) async fn play<D: Driver, M: Model>(
                 }
                 let cue = task.triggers.get(next);
                 if runner.busy().is_some() {
+                    exhausted = false;
                     seen = None;
                     let Some((job, _, _)) = active else { continue };
                     let Some(c) = cue else { continue };
@@ -200,7 +220,7 @@ pub(super) async fn play<D: Driver, M: Model>(
                         .rev()
                         .take_while(|e| e["kind"] != "input")
                         .find(|e| e["kind"].as_str().is_some_and(|k| k.starts_with("model_")));
-                    if !turn.is_some_and(|e| ended(e) || e["kind"] == "model_error") {
+                    if !exhausted && !turn.is_some_and(|e| ended(e) || e["kind"] == "model_error") {
                         continue;
                     }
                     let seq = turn.and_then(|e| e["seq"].as_u64());
@@ -214,6 +234,7 @@ pub(super) async fn play<D: Driver, M: Model>(
                         grant.set(Some(id));
                         audit.record("operator", json!({"lock":id}));
                         send(APPROVAL)?;
+                        exhausted = false;
                         seen = None;
                         continue;
                     }
@@ -246,6 +267,7 @@ pub(super) async fn play<D: Driver, M: Model>(
                     json!({"index":next,"trigger":c,"state":origin}),
                 );
                 send(c.say)?;
+                exhausted = false;
                 seen = None;
                 next += 1;
             }
@@ -446,4 +468,67 @@ pub async fn eval_suite<M: Model + Clone>(
         ));
     }
     Ok(())
+}
+
+#[cfg(test)]
+pub(in crate::eval) mod exhaustion {
+    use crate::{Error, eval::ScriptedModel, model::Model};
+    use serde_json::{Value, json};
+
+    #[tokio::test]
+    async fn exhaustion_wait_ignores_steer_failure_and_refusal() {
+        use futures_util::FutureExt;
+
+        let (tx, mut statuses) = super::mpsc::unbounded_channel();
+        for status in ["failed", "refused", "running", "done", "interrupted"] {
+            tx.send(status).unwrap();
+            assert!(
+                super::wait_for_exhaustion(&mut statuses)
+                    .now_or_never()
+                    .is_none()
+            );
+        }
+        tx.send("exhausted").unwrap();
+        assert_eq!(super::wait_for_exhaustion(&mut statuses).await, Some(()));
+    }
+
+    #[derive(Default)]
+    pub struct ReadForever(ScriptedModel);
+
+    impl Model for ReadForever {
+        fn name(&self) -> &str {
+            "read-forever"
+        }
+
+        async fn complete(&self, _: &[Value], _: &Value) -> Result<Value, Error> {
+            Ok(self.0.tool_call("scene", json!({})))
+        }
+    }
+
+    pub fn check_exhaustion(events: &[Value], path: &std::path::Path) {
+        let log = std::fs::read_to_string(path).unwrap();
+        std::fs::remove_file(path).unwrap();
+        assert!(!events.iter().any(|e| e["kind"] == "over_budget"));
+        let (before, after) = events.split_at(
+            events
+                .iter()
+                .position(|e| e["kind"] == "cue_fired")
+                .unwrap(),
+        );
+        for turn in [before, after] {
+            assert_eq!(
+                turn.iter().filter(|e| e["kind"] == "model_reply").count(),
+                16
+            );
+        }
+        let errors: Vec<Value> = log
+            .lines()
+            .map(|line| serde_json::from_str::<Value>(line).unwrap())
+            .filter(|e| e["kind"] == "error")
+            .collect();
+        assert_eq!(errors.len(), 2);
+        for error in errors {
+            assert_eq!(error["error"], "too many tool rounds without motion");
+        }
+    }
 }

@@ -178,13 +178,13 @@ impl Pack for RoomTidy {
             tool("scene", "Read room state.", json!({}), json!([])),
             tool(
                 "go_to",
-                "Plan a collision-free route around static furniture to a named station.",
+                "Plan a route to a named station. The planner avoids only static furniture in state.furniture. It ignores movable floor objects, which trigger a protective stop on contact.",
                 json!({"station":{"type":"string"}}),
                 json!(["station"]),
             ),
             tool(
                 "navigate_to",
-                "Plan a collision-free route around static furniture to world pose (x, y, yaw).",
+                "Plan a route to world pose (x, y, yaw). The planner avoids only static furniture in state.furniture. It ignores movable floor objects, which trigger a protective stop on contact.",
                 json!({
                     "x":{"type":"number","minimum":-nav::ROOM_HALF,"maximum":nav::ROOM_HALF},
                     "y":{"type":"number","minimum":-nav::ROOM_HALF,"maximum":nav::ROOM_HALF},
@@ -232,7 +232,7 @@ impl Pack for RoomTidy {
         if self.has_torso {
             tools.push(tool(
                 "set_torso",
-                "Set absolute height_m in [min_m,max_m]. Workspace Z shifts by height_m minus max_m. Raise before driving.",
+                "Set absolute height_m in [min_m,max_m]. Workspace Z shifts by height_m - max_m. Reaching floor objects requires height_m near min_m. Raise before driving.",
                 json!({"height_m":{"type":"number"}}),
                 json!(["height_m"]),
             ));
@@ -252,7 +252,7 @@ impl Pack for RoomTidy {
                 json!(["pos"]),
             ));
             if self.depth {
-                tools.push(tool("probe_depth","Project [u,v] pixels to world XYZ.",json!({"camera":camera,"pixels":{"type":"array","minItems":1,"maxItems":vision::MAX_PIXELS,"items":{"type":"array","minItems":2,"maxItems":2,"items":{"type":"integer","minimum":0}}}}),json!(["camera","pixels"])));
+                tools.push(tool("probe_depth","Project [u,v] pixels to world XYZ on visible surfaces, not object centers.",json!({"camera":camera,"pixels":{"type":"array","minItems":1,"maxItems":vision::MAX_PIXELS,"items":{"type":"array","minItems":2,"maxItems":2,"items":{"type":"integer","minimum":0}}}}),json!(["camera","pixels"])));
             }
         } else {
             tools.push(tool(

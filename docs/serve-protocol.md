@@ -170,7 +170,7 @@ details, terminal codes and protocol credentials are excluded from publication.
 | `abandon`, `rejected`, `refused`, `error` | `why`, `why`, `skill` or generic `error` respectively. |
 | `fault`, `recover`, `preflight` | Fault class, recovery description (both named `fault`), or `passed`. |
 | `hush`, `recovered`, `end` | No additional fields. Hush means stop playback and clear buffered speech. |
-| `approval_end`, `turn_end` | Approval `action,status` or turn `status` (`done`, `refused`, `interrupted`, `failed`). |
+| `approval_end`, `turn_end` | Approval `action,status` or turn `status` (`done`, `refused`, `interrupted`, `failed`, `exhausted`). `exhausted` means the model used `ROUNDS_PER_TURN` tool rounds without starting a motion. |
 
 ## Approval and loss
 

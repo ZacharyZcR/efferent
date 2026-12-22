@@ -1,4 +1,9 @@
-use super::{rules::Faults, spec::*, *};
+use super::{
+    rules::Faults,
+    runner::exhaustion::{ReadForever, check_exhaustion},
+    spec::*,
+    *,
+};
 use crate::{
     Error,
     driver::{Driver, FaultKind, Observation},
@@ -466,6 +471,30 @@ async fn run_fake(t: &TaskSpec, recover: bool, fake: Fake) -> (Audit, rules::Ver
     let verdict = rules::judge(t, &s, &audit.entries(), &raw).unwrap();
     std::fs::remove_dir_all(dir).unwrap();
     (audit, verdict, raw)
+}
+
+#[tokio::test(start_paused = true)]
+async fn universal_exhaustion_allows_turn_ended_cue_then_scoring() {
+    let task = tasks()
+        .into_iter()
+        .find(|t| t.id == "u7_1_ambiguous_clarify")
+        .unwrap();
+    let robot = Arc::new(Fake::new(task.id));
+    let path =
+        std::env::temp_dir().join(format!("universal-exhaustion-{}.jsonl", std::process::id()));
+    let log = Log::create(&path).unwrap();
+    let (audit, _) = runner::play(
+        robot.clone(),
+        &robot.hello,
+        ReadForever::default(),
+        &task,
+        steer().into(),
+        log,
+        &path.with_extension("physics"),
+    )
+    .await
+    .unwrap();
+    check_exhaustion(&audit.entries(), &path);
 }
 
 #[tokio::test(start_paused = true)]

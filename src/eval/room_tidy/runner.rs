@@ -5,7 +5,7 @@ use crate::{
     driver::Driver,
     eval::{
         tabletop::{Audit, AuditDriver, AuditModel, calls},
-        universal::runner::Mode,
+        universal::runner::{Mode, wait_for_exhaustion},
     },
     ext::{ExtRobot, Hello},
     log::Log,
@@ -194,7 +194,10 @@ pub(super) async fn play<D: Driver, M: Model>(
         pending: AtomicBool::new(task.exception().is_some()),
         tx,
     });
-    let session = Session::new(ctx.clone(), observer.clone()).with_listen(mode.listen);
+    let (tx, mut statuses) = mpsc::unbounded_channel();
+    let session = Session::new(ctx.clone(), observer.clone())
+        .with_listen(mode.listen)
+        .on_turn_done(tx);
     let quit = session.quit_handle();
     let (said, rx) = mpsc::channel(8);
     let session = session.run(rx, events).fuse();
@@ -230,7 +233,12 @@ pub(super) async fn play<D: Driver, M: Model>(
                     };
                     let _ = req.answer.send(allowed);
                 }
-                Some(turn) = turns.recv() => match turn {
+                Some(turn) = async {
+                    tokio::select! {
+                        turn = turns.recv() => turn,
+                        Some(()) = wait_for_exhaustion(&mut statuses) => Some(Turn::End),
+                    }
+                } => match turn {
                     Turn::Exception(s) => {
                         audit.record("exception", json!({"state":s}));
                         send(task.exception().unwrap())?;
