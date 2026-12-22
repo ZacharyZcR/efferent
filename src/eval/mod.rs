@@ -4,6 +4,7 @@
 pub mod bimanual_strike;
 pub mod fault;
 pub mod metrics;
+pub mod rejudge;
 pub mod room_tidy;
 pub mod strike;
 pub mod summary;
