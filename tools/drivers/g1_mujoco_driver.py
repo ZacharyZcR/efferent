@@ -742,6 +742,12 @@ class G1Robot(base.Simulation):
         omega = np.zeros(3)
         self.mj.mju_quat2Vel(omega, q_rel, 1.0)
         dist, turn = float(np.linalg.norm(pos - p0)), float(np.linalg.norm(omega))
+        nominal_duration = max(
+            PEAK_VEL * dist / EE_SPEED,
+            math.sqrt(PEAK_ACC * dist / EE_ACCEL),
+            PEAK_VEL * turn / EE_TURN,
+            0.05,
+        )
         speed, accel = EE_SPEED, EE_ACCEL
         if self.speed is not None:
             speed, accel = self.speed, min(EE_ACCEL * self.speed / EE_SPEED, STRIKE_ACCEL)
@@ -755,7 +761,8 @@ class G1Robot(base.Simulation):
             0.05,
         )
         for _ in range(4):
-            path = self._ee_path(side, q0, p0, a, omega, pos, duration)
+            sample_s = nominal_duration if self.stop_on_contact_n is not None else duration
+            path = self._ee_path(side, q0, p0, a, omega, pos, sample_s)
             slow = self._too_fast(path, duration)
             if slow <= 1.0:
                 return path, duration
@@ -768,9 +775,9 @@ class G1Robot(base.Simulation):
                 break
         raise ValueError("move_ee: path requires joint speeds beyond limits")
 
-    def _ee_path(self, side, q0, p0, a, omega, pos, duration):
+    def _ee_path(self, side, q0, p0, a, omega, pos, sample_duration):
         np = self.np
-        steps = max(2, math.ceil(duration / SAMPLE_S) + 1)
+        steps = max(2, math.ceil(sample_duration / SAMPLE_S) + 1)
         q, path = q0, []
         quat, rot = np.zeros(4), np.zeros(9)
         for k in range(steps):

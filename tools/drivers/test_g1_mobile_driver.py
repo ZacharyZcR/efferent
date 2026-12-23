@@ -1432,3 +1432,27 @@ class RoomTest(unittest.TestCase):
             runs.append(shard_snapshot)
 
         self.assertEqual(runs[0], runs[1])
+
+    def test_guarded_move_ee_keeps_nominal_waypoint_count(self):
+        """A 16.2 cm guarded move_ee stretches duration without inflating IK waypoints."""
+        scene = room.load_scene("room:r4_occluded_and_drawer_access", 0)
+        r = mobile.MobileRobot(self.mj, scene)
+        p0 = r.fk("left", r.data.ctrl[r.arms["left"]["act"]])[0]
+        target = (p0 + r.np.array([0.0, 0.0, -0.162])).tolist()
+
+        r.start("move_ee", mobile.parse("move_ee", {"arm": "left", "pos": target, "quat_xyzw": [0, 0, 0, 1]}))
+        normal_waypoints = len(r.plan)
+        normal_duration = r.duration
+        normal_end = r.plan[-1].copy()
+
+        r.start(
+            "move_ee",
+            mobile.parse(
+                "move_ee",
+                {"arm": "left", "pos": target, "quat_xyzw": [0, 0, 0, 1], "stop_on_contact_n": 3.0},
+            ),
+        )
+        self.assertEqual(len(r.plan), normal_waypoints)
+        self.assertGreater(r.duration, normal_duration * 10.0)
+        self.assertAlmostEqual(r.duration, 1.875 * 0.162 / mobile.g1.GUARDED_EE_SPEED, places=3)
+        r.np.testing.assert_allclose(r.plan[-1], normal_end, atol=1e-9)
