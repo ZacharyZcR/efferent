@@ -139,6 +139,44 @@ WHEEL_SUSP_ARMATURE = 0.1  # kg MuJoCo implicit-integrator stability inertia
 WHEEL_BRAKE_STIFFNESS_NM_RAD = 500.0  # N m / rad parking-brake hold stiffness when stopped
 WHEEL_BRAKE_ENGAGE_SPEED_RAD_S = 0.05  # rad / s max |wheel omega| to latch parking brake
 
+# Fragile-object breakage thresholds aligned with src/eval/room_tidy/rules.rs
+# (History::observe -> fragile_intact). Used strictly by the opt-in --shatter-glass
+# visual proxy after the triggering frame's physical truth is logged.
+FRAGILE_MAX_OTHER_CONTACT_N = 6.0  # non-hand contact force > 6 N
+FRAGILE_MAX_TILT_DEG = 15.0  # tilt >= 15 deg
+FRAGILE_MIN_Z_M = 0.68  # center height < 0.68 m
+HIGH_RELEASE_CLEARANCE_M = 0.05  # bottom > 50 mm above support on hand release
+SHARD_COUNT = 8
+SHARD_RGBA = (0.68, 0.88, 0.96, 0.55)
+
+
+class RoomGlassRule:
+    """Visual-proxy breakage trigger aligned with fragile_intact in room_tidy/rules.rs."""
+
+    def __init__(self, key):
+        self.key = key
+        self.shattered = False
+        self.prev_held = None
+
+    def update(self, sample, *, held, high_release):
+        """Return True once on the first frame violating room_tidy fragile_intact."""
+        if self.shattered:
+            return False
+        high_drop = bool(high_release) and (
+            self.prev_held is None or self.prev_held or bool(held)
+        )
+        broken = (
+            sample["other_n"] > FRAGILE_MAX_OTHER_CONTACT_N
+            or sample["tilt_deg"] >= FRAGILE_MAX_TILT_DEG
+            or sample["pos"][2] < FRAGILE_MIN_Z_M
+            or high_drop
+        )
+        self.prev_held = bool(held)
+        if broken:
+            self.shattered = True
+            return True
+        return False
+
 
 def _rect_polygon(center, half_extents):
     cx, cy = center
@@ -538,7 +576,74 @@ def mobile_base(robot, start):
         link.attrib.pop("gravcomp", None)
 
 
-def mjcf(scene, root=None):
+def _body_declared_mass(worldbody, obj):
+    """Derive an object's mass from its scene/MJCF declaration without hardcoded density."""
+    if "mass_kg" in obj:
+        return float(obj["mass_kg"])
+    node = worldbody.find(f".//body[@name='{obj['id']}']")
+    if node is None:
+        raise ValueError(f"missing body for fragile object: {obj['id']}")
+    total = 0.0
+    for geom in node.findall("geom"):
+        if "mass" in geom.attrib:
+            total += float(geom.get("mass"))
+            continue
+        density = float(geom.get("density"))
+        size = [float(x) for x in geom.get("size").split()]
+        kind = geom.get("type", "box")
+        if kind == "cylinder":
+            vol = math.pi * size[0] * size[0] * (2.0 * size[1])
+        elif kind == "sphere":
+            vol = (4.0 / 3.0) * math.pi * (size[0] ** 3)
+        else:
+            vol = 8.0 * size[0] * size[1] * size[2]
+        total += vol * density
+    return total
+
+
+def _add_glass_shards(worldbody, fragile_objs):
+    """Preallocate hidden parked glass-shard visual-proxy bodies outside the room walls."""
+    # Allow bit-1 shards (contype=2, conaffinity=2) to collide with static room surfaces
+    # without altering bit-0 robot/object contacts or colliding with robots/items.
+    for geom in worldbody.findall("geom"):
+        if geom.get("contype") != "0":
+            geom.set("conaffinity", "3")
+    hidden_rgba = g1.numbers((*SHARD_RGBA[:3], 0.0))
+    for row, obj in enumerate(fragile_objs):
+        key = obj["id"]
+        radius = obj["size_m"][0] / 2.0
+        half_h = obj["size_m"][2] / 2.0
+        shard_mass = _body_declared_mass(worldbody, obj) / SHARD_COUNT
+        for i in range(SHARD_COUNT):
+            sname = f"shard_{key}_{i}"
+            shard = ET.SubElement(
+                worldbody,
+                "body",
+                name=sname,
+                pos=g1.numbers((i * 0.1 - 0.35, -4.0 - row, 0.04)),
+            )
+            ET.SubElement(shard, "freejoint", name=f"{sname}_jnt")
+            half = (
+                0.002,
+                radius * 0.32 * (0.85 + 0.12 * (i % 3)),
+                half_h * (0.42 + 0.14 * (i % 3)),
+            )
+            ET.SubElement(
+                shard,
+                "geom",
+                name=sname,
+                type="box",
+                size=g1.numbers(half),
+                mass=f"{shard_mass:.6g}",
+                contype="2",
+                conaffinity="2",
+                friction="0.45 0.005 0.0001",
+                solref=".006 1",
+                rgba=hidden_rgba,
+            )
+
+
+def mjcf(scene, root=None, *, shatter_glass=False):
     xml = ET.fromstring(g1.WORLD)
     xml.set("model", "g1_room")
     ET.SubElement(
@@ -655,10 +760,16 @@ def mjcf(scene, root=None):
         clutter.add_body(body, obj)
         node = body[-1][0]
         node.set("euler", g1.numbers((0, 0, STATIONS[obj["station"]][2])))
+    if shatter_glass:
+        fragile_objs = [o for o in scene["objects"] if o.get("fragile")]
+        if fragile_objs:
+            _add_glass_shards(body, fragile_objs)
     return ET.tostring(xml, encoding="unicode")
 
 
-def load(mj, scene):
+def load(mj, scene, *, shatter_glass=False):
     if g1.assets.missing(g1.assets.default_dir()):
         raise FileNotFoundError("run tools/drivers/fetch_g1_assets.py")
-    return mj.MjModel.from_xml_string(mjcf(scene), {"wood.png": g1.franka_scene.wood_png()})
+    return mj.MjModel.from_xml_string(
+        mjcf(scene, shatter_glass=shatter_glass), {"wood.png": g1.franka_scene.wood_png()}
+    )

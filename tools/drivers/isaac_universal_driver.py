@@ -74,6 +74,7 @@ CAMERAS = {
 
 WIDTH, HEIGHT, FOCAL_PX = 640, 480, 560
 WARMUP_S = 300.0
+SHARD_COUNT = 8
 
 
 def camera_info(camera, backend):
@@ -795,20 +796,23 @@ class IsaacFrankaBackend:
         for finger in ("/Panda/left", "/Panda/right"):
             self.shape(finger + "/pad", [0.006, 0, 0.02], [0.012, 0.022, 0.05], "dark", friction=1.5)
 
-    def build_fragments(self, key, row):
+    def build_fragments(
+        self, key, row, *, park_y=-2.0, park_z=-2.0, mass_kg=None, count=SHARD_COUNT
+    ):
         # Preallocate outside the workspace so activation never rebuilds the tensor views.
         obj = next(o for o in self.spec["objects"] if o["id"] == key)
         radius, _, height = self.np.array(obj["size_m"]) / 2
         parts = []
-        shelf = self.shape(f"/rack_{key}", [0, -2 - row, -2.06], [1, 0.12, 0.04], "dark")
+        shelf = self.shape(f"/rack_{key}", [0, park_y - row, park_z - 0.06], [1, 0.12, 0.04], "dark")
         self.G.Imageable(shelf).MakeInvisible()
         ignored = [
             p.GetPath()
             for p in self.stage.Traverse()
             if p.HasAPI(self.P.RigidBodyAPI) and not p.GetName().startswith("shard_")
         ]
-        for i in range(8):
-            theta = math.tau * i / 8
+        shard_mass = (obj["mass_kg"] if mass_kg is None else mass_kg) / count
+        for i in range(count):
+            theta = math.tau * i / count
             local = self.arm.R.from_euler("z", theta).as_matrix()
             offset = local @ [radius * 0.90, 0, 0]
             path = f"/shard_{key}_{i}"
@@ -821,7 +825,7 @@ class IsaacFrankaBackend:
                 for x in (-0.0013, 0.0013)
             ]
             part = assets.mesh(self, path, points, assets.BOX_FACES)
-            part.AddTranslateOp().Set((i * 0.1 - 0.35, -2 - row, -2))
+            part.AddTranslateOp().Set((i * 0.1 - 0.35, park_y - row, park_z))
             part.AddOrientOp().Set(self.F.Quatf(1))
             part.MakeInvisible()
             prim = part.GetPrim()
@@ -832,7 +836,7 @@ class IsaacFrankaBackend:
             collision.CreateContactOffsetAttr(0.0008)
             collision.CreateRestOffsetAttr(0.00025)
             self.P.FilteredPairsAPI.Apply(prim).CreateFilteredPairsRel().SetTargets(ignored)
-            self.rigid(prim, obj["mass_kg"] / 8)
+            self.rigid(prim, shard_mass)
             parts.append((part, offset, local))
         return parts
 
@@ -840,7 +844,12 @@ class IsaacFrankaBackend:
         self.cups[key].MakeInvisible()
         p, q = self.transform(key)
         rot = self.arm.R.from_quat(q).as_matrix()
-        velocity = self.bodies[key].get_velocities()[0].cpu().numpy()
+        raw_vel = self.bodies[key].get_velocities()[0]
+        velocity = (
+            raw_vel.cpu().numpy()
+            if hasattr(raw_vel, "cpu")
+            else self.np.asarray(raw_vel, dtype=float)
+        )
         for i, (part, offset, local) in enumerate(self.fragments[key]):
             delta = rot @ offset
             axes = rot @ local

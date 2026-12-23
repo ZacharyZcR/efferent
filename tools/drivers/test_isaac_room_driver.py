@@ -1243,3 +1243,55 @@ class SceneTest(unittest.TestCase):
         for mod in (driver, driver.mobile):
             src = Path(mod.__file__).read_text(encoding="utf-8")
             self.assertNotIn("CARPET_ROLLING_FRICTION", src)
+
+    def test_shatter_glass_cli_and_proxy_behavior(self):
+        # 1. CLI defaults shatter_glass=False and forwards True only when explicitly passed.
+        for argv, expected in (
+            (["driver", "--scene", "room:r4_occluded_and_drawer_access"], False),
+            (["driver", "--scene", "room:r4_occluded_and_drawer_access", "--shatter-glass"], True),
+        ):
+            with (
+                patch.object(sys, "argv", argv),
+                patch.object(driver.isaac, "run") as run,
+            ):
+                driver.main()
+            self.assertIs(run.call_args.kwargs["shatter_glass"], expected)
+
+        # 2. _check_glass_shatter triggers shatter() only on rules.rs violation and marks state.
+        backend = object.__new__(driver.RoomBackend)
+        backend.arm = SimpleNamespace(shattered=set(), effects=None)
+        backend.glass_rules = {"glass_cup": driver.room.RoomGlassRule("glass_cup")}
+        shattered_keys = []
+
+        def _fake_shatter(key):
+            shattered_keys.append(key)
+            backend.arm.shattered.add(key)
+
+        backend.shatter = _fake_shatter
+        safe = dict(pos=[1.0, 0.0, 0.77], tilt_deg=0.0, speed=0.0, hand_n=0.0, other_n=1.0)
+        backend._check_glass_shatter(({"glass_cup": safe}, None, None, False))
+        self.assertEqual(shattered_keys, [])
+        self.assertEqual(backend.arm.shattered, set())
+
+        broken = dict(safe, other_n=driver.room.FRAGILE_MAX_OTHER_CONTACT_N + 0.5)
+        backend._check_glass_shatter(({"glass_cup": broken}, None, None, False))
+        self.assertEqual(shattered_keys, ["glass_cup"])
+        self.assertIn("glass_cup", backend.arm.shattered)
+        # Subsequent frames do not re-trigger.
+        backend._check_glass_shatter(({"glass_cup": broken}, None, None, False))
+        self.assertEqual(shattered_keys, ["glass_cup"])
+
+        # 3. Depth holes include /shard_ via inherited label check and contacts() ignores shards.
+        backend.depth_hole_paths = ("/cup_glass_cup", "/glass_cup")
+        self.assertTrue(backend.depth_hole_label("/shard_glass_cup_0"))
+        backend.geom_ids = {"/G1/left_finger_a": 1, "/Room/desk": 2}
+        backend.path = str
+        backend.arm.impulses = []
+        hdr = SimpleNamespace(
+            num_contact_data=1,
+            contact_data_offset=0,
+            collider0="/G1/left_finger_a",
+            collider1="/shard_glass_cup_0",
+        )
+        backend.contacts([hdr], [])
+        self.assertEqual(backend.arm.impulses, [])

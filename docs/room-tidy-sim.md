@@ -114,7 +114,8 @@ Use the driver as a [stdio JSONL v1](driver-protocol.md) subprocess. The
 host must keep sending heartbeats. Set `--scene room:<task_id>`, `--seed`
 (default 0), and optionally `--perturb mild`, `--perturb harsh` or
 `--perturb sim2real` for [seeded perturbations](perturb-sim.md). The default
-profile is `nominal`.
+profile is `nominal`. Pass `--shatter-glass` (off by default) to enable the
+opt-in glass shatter visual proxy on scenes containing fragile objects.
 Only the following built-ins and `default` (the first layout) are accepted.
 The [scene compiler](../tools/drivers/room_scenes.py) varies lateral item
 positions by up to 2 mm. Fixed-step physics and the fault trigger use no
@@ -239,6 +240,31 @@ The collision flags identify base and static contacts. A high release marks
 loss of hand contact with a previously held object's bottom more than 50 mm
 above the support below its center. Keep this unredacted stream private.
 
+## Optional glass shatter visual proxy
+
+`--shatter-glass` is off by default (`False`). When omitted, no shard bodies
+are added to the MJCF and the scene, greeting, state and private physics log
+are byte-for-byte unchanged.
+
+When explicitly enabled on a room scene containing a fragile object, the driver
+preallocates eight hidden, parked visual-proxy glass shards (`shard_<id>_0..7`)
+outside the room walls using an isolated collision group (`contype=2`,
+`conaffinity=2`) that collides with static room surfaces and other shards while
+never colliding with the robot, other graspable items or triggering
+`static_collision` / collision reflexes. The visual proxy is evaluated strictly
+after each step's physical truth is written to `--physics-log`, using the shared
+`RoomGlassRule` thresholds in [room_scenes.py](../tools/drivers/room_scenes.py)
+aligned with `fragile_intact` in [rules.rs](../src/eval/room_tidy/rules.rs):
+non-hand contact force `> 6 N`, tilt `>= 15°`, center height `< 0.68 m`, or a
+high release (`> 50 mm` above support when leaving hand contact). On the first
+violation, the intact object's visual appearance is hidden (`alpha = 0`) while
+its rigid body continues simulating and logging physical truth normally, the
+eight shards (each `original_mass / SHARD_COUNT`) are released from its pose
+and velocity using the shared deterministic separation formula, and
+`state.objects` marks the item with `shattered: true`. This is a visual proxy
+only (not finite-element fracture mechanics, soft bodies, cloth or fluids) and
+never alters `judge` scoring.
+
 ## Known limits
 
 Under `nominal`, `mild` and `harsh`, `base` reports simulator pose. Under
@@ -268,4 +294,8 @@ while residual first-step impact remains governed by the uncalibrated pad
 compliance and fixed 2 ms step size; furthermore, placing a rigid held object
 such as `glass_cup` onto a rigid wooden tabletop still involves direct
 rigid-on-rigid bottom contact (trigger force ~5.36 N at 1 N and 3 N thresholds,
-with `other_n` ~1.40 N remaining well below the 6 N fragile limit).
+with `other_n` ~1.40 N remaining well below the 6 N fragile limit). When
+`--shatter-glass` is enabled, the released glass shards are a visual proxy only
+and do not collide with the robot or other graspable objects; meanwhile the
+visually hidden original cup rigid body remains in the physics simulation so
+the robot can still contact it.

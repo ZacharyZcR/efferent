@@ -78,7 +78,9 @@ For evaluation, pass this command template to `efferent-eval` with the
 
 For an individual session use `default` (R1) or `room:<task_id>`.
 The seed defaults to zero. The optional `--visual-dr` flag varies the
-lighting, wood tint and roughness using the seed. Compare runs at the same
+lighting, wood tint and roughness using the seed. The optional
+`--shatter-glass` flag (off by default) enables the glass shatter visual proxy
+on scenes containing fragile objects. Compare runs at the same
 seed and simulation steps. Changing the seed also changes the layout.
 `--perturb nominal` is the default. The `mild` and `harsh` profiles use
 the shared layout shifts, mass and friction variations, command and state
@@ -261,6 +263,31 @@ drawer travel, per-object motion and peak forces, collisions, high releases,
 per-joint arm torques and tracking errors at every step. Keep these logs
 private. Vision sessions must redact object truth and gripper identities.
 
+## Optional glass shatter visual proxy
+
+`--shatter-glass` is off by default (`False`). When omitted, no shard or rack
+prims are added to the USD stage and the scene, greeting, state and private
+physics log are unchanged.
+
+When explicitly enabled on a room scene containing a fragile object, the driver
+reuses the shared fragment builder and shatter visual proxy from
+[isaac_universal_driver.py](../tools/drivers/isaac_universal_driver.py)
+(eight hidden OmniGlass convex-hull shards parked outside the room walls with
+`FilteredPairsAPI` excluding the robot and all non-shard rigid bodies, and
+omitted from `geom_ids` so shards never trigger robot collision reflexes or
+`static_collision`). Triggering uses the shared `RoomGlassRule` thresholds in
+[room_scenes.py](../tools/drivers/room_scenes.py) aligned with `fragile_intact`
+in [rules.rs](../src/eval/room_tidy/rules.rs) (`other_n > 6 N`,
+`tilt_deg >= 15°`, `pos[2] < 0.68 m`, or high release `> 50 mm` above support),
+evaluated strictly after each step's physical truth is written to
+`--physics-log` so `judge` scoring is unaffected. On the first violation, the
+intact cup's visual mesh (`/cup_<id>`) is hidden while its rigid body continues
+simulating and logging physical truth normally, the eight shards (each
+`original_mass / SHARD_COUNT`) are released at the cup's pose and velocity,
+`state.objects` marks the item with `shattered: true`, and RTX depth holes
+continue to cover `/shard_` paths. This is a visual proxy only (not
+finite-element fracture mechanics, soft bodies, cloth or fluids).
+
 ## Known limits
 
 - All robot links (chassis, wheels, torso, arms, hands and head) simulate
@@ -340,6 +367,10 @@ private. Vision sessions must redact object truth and gripper identities.
   altering `drive` dynamics or relaxing `hold()` tolerances.
 - Shader compilation and synchronous camera reads can stall the Kit
   main thread. A slow render during motion can trip the watchdog.
+- When `--shatter-glass` is enabled, the released glass shards are a visual
+  proxy only and do not collide with the robot or other graspable objects;
+  meanwhile the visually hidden original cup rigid body remains in the PhysX
+  simulation so the robot can still contact it.
 
 Run offline checks without launching Kit.
 

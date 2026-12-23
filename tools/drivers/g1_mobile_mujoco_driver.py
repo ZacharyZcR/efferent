@@ -100,10 +100,15 @@ class MobileRobot(g1.G1Robot):
     lift = None
     looking = False
     gravity_feedforward = True
+    shatter_glass = False
+    shattered = ()
+    glass_rules = ()
 
     def load_model(self, mj):
         self.home = self.scene.get("start", room.STATIONS["center"])
-        return room.load(mj, self.scene), dict(left=[0.32, 0.18, 1.025], right=[0.32, -0.18, 1.025])
+        return room.load(mj, self.scene, shatter_glass=self.shatter_glass), dict(
+            left=[0.32, 0.18, 1.025], right=[0.32, -0.18, 1.025]
+        )
 
     def solve(self, side, q, pos, rot, **kwargs):
         # G1 initializes IK in a unit frame. Rotate both targets into the spawn frame.
@@ -115,12 +120,38 @@ class MobileRobot(g1.G1Robot):
             rot = turn @ rot
         return super().solve(side, q, pos, rot, **kwargs)
 
-    def __init__(self, mj, scene, physics_log=None, *, perturb="nominal", seed=0):
+    def __init__(self, mj, scene, physics_log=None, *, perturb="nominal", seed=0, shatter_glass=False):
+        self.shatter_glass = bool(shatter_glass)
+        self.shattered = set()
+        self._glass_held = set()
         super().__init__(mj, scene, perturb=perturb, seed=seed)
         self.fault_once = scene["fault_once"]
         self.log = (
             PhysicsLog(self, physics_log, perturb, seed, kinematic_base=False) if physics_log else None
         )
+        self.glass_rules = (
+            {
+                o["id"]: room.RoomGlassRule(o["id"])
+                for o in self.scene["objects"]
+                if o.get("fragile")
+            }
+            if self.shatter_glass
+            else {}
+        )
+        self.shard_specs = {}
+        for o in self.scene["objects"]:
+            key = o["id"]
+            if key not in self.glass_rules:
+                continue
+            shards = []
+            for i in range(room.SHARD_COUNT):
+                sname = f"shard_{key}_{i}"
+                body = self.model.body(sname)
+                qadr = int(self.model.jnt_qposadr[body.jntadr[0]])
+                dadr = int(body.dofadr[0])
+                gid = int(self.model.geom(sname).id)
+                shards.append((qadr, dadr, gid))
+            self.shard_specs[key] = (o["size_m"], shards)
 
     def configure(self, profile, seed, hello):
         self.home = None
@@ -277,6 +308,7 @@ class MobileRobot(g1.G1Robot):
                         if odom is not None
                         else self.data.body(o["id"]).xpos.tolist()
                     ),
+                    **({"shattered": True} if o["id"] in self.shattered else {}),
                 }
                 for o in self.scene["objects"]
             ],
@@ -394,6 +426,53 @@ class MobileRobot(g1.G1Robot):
         self.mj.mj_forward(self.model, d)
         d.ctrl[self.servo] = command
 
+    def shatter(self, key):
+        """Hide intact fragile visual and release deterministic visual-proxy shards."""
+        m, d, np = self.model, self.data, self.np
+        body = m.body(key)
+        bid = int(body.id)
+        dadr = int(body.dofadr[0])
+        p = d.body(key).xpos.copy()
+        rot = d.body(key).xmat.reshape(3, 3).copy()
+        v_lin = d.qvel[dadr : dadr + 3].copy()
+        v_ang = d.qvel[dadr + 3 : dadr + 6].copy()
+        self.shattered.add(key)
+        start = int(m.body_geomadr[bid])
+        for gid in range(start, start + int(m.body_geomnum[bid])):
+            m.geom_rgba[gid, 3] = 0.0
+
+        size_m, shards = self.shard_specs[key]
+        radius = size_m[0] / 2.0
+        q_out = np.zeros(4)
+        for i, (sqadr, sdadr, sgid) in enumerate(shards):
+            theta = math.tau * i / len(shards)
+            c, s = math.cos(theta), math.sin(theta)
+            local = np.array([[c, -s, 0.0], [s, c, 0.0], [0.0, 0.0, 1.0]])
+            delta = rot @ (local @ np.array([radius * 0.90, 0.0, 0.0]))
+            axes = rot @ local
+            shard_pos = p + delta
+            min_z = room.floor_z(float(shard_pos[0]), float(shard_pos[1])) + 0.012
+            if shard_pos[2] < min_z:
+                shard_pos[2] = min_z
+            self.mj.mju_mat2Quat(q_out, axes.flatten())
+            d.qpos[sqadr : sqadr + 3] = shard_pos
+            d.qpos[sqadr + 3 : sqadr + 7] = q_out
+            linear = v_lin + np.cross(v_ang, delta)
+            linear = linear + axes @ np.array([0.38 + 0.11 * (i % 3), 0.0, 0.32 + 0.14 * (i % 2)])
+            spin = v_ang + axes @ np.array([4.0 * (-1) ** i, 7.0 + i, 6.0 * (-1) ** i])
+            d.qvel[sdadr : sdadr + 3] = linear
+            d.qvel[sdadr + 3 : sdadr + 6] = spin
+            m.geom_rgba[sgid, 3] = room.SHARD_RGBA[3]
+        self.mj.mj_forward(m, d)
+
+    def _check_glass_shatter(self, sample):
+        objects, left, right, high = sample
+        for key, rule in self.glass_rules.items():
+            if key in objects and rule.update(
+                objects[key], held=(left == key or right == key), high_release=high
+            ):
+                self.shatter(key)
+
     def still(self, tol=g1.STILL):
         return (
             math.hypot(*self.twist[:3]) < tol
@@ -440,8 +519,11 @@ class MobileRobot(g1.G1Robot):
                 self.brake_hit = hit
                 if self.lifting:
                     self.data.ctrl[self.lift_ctrl] = self.lift.qpos[0]
-        if self.log:
-            self.log.write()
+        sample = self.log.write() if self.log else None
+        if self.glass_rules:
+            if sample is None:
+                sample = sample_room_frame(self, self._glass_held)
+            self._check_glass_shatter(sample)
         if self.chassis.xmat[8] < math.cos(math.radians(5)):
             raise RuntimeError("chassis tilt exceeds 5 degrees")
         if self.effects:
@@ -508,6 +590,42 @@ class MobileRobot(g1.G1Robot):
         return confirmed
 
 
+def sample_room_frame(r, held_tracker):
+    """Sample per-object truth and high-release flag matching PhysicsLog and rules.rs."""
+    forces = {k: [0.0, 0.0] for k in r.parts}
+    touching = set()
+    for a, b, f in r.contacts():
+        for obj, other in ((a, b), (b, a)):
+            if obj not in r.graspable:
+                continue
+            name = r.graspable[obj]
+            hand = other in r.finger_geoms or other in r.palm_geoms
+            if hand:
+                touching.add(name)
+            index = 0 if hand else 1
+            forces[name][index] = max(f, forces[name][index])
+    left, right = [r.measure_grip(a)["holding_id"] for a in g1.ARMS]
+    held_tracker.update({left, right} - {None, "desk_drawer"})
+    objects = {}
+    high = False
+    for name, (hand, other) in forces.items():
+        body = r.data.body(name)
+        row = body.xmat[6:9]
+        i = int(r.model.body(name).dofadr[0])
+        objects[name] = dict(
+            pos=body.xpos.tolist(),
+            tilt_deg=math.degrees(math.acos(max(-1, min(1, row[2])))),
+            speed=math.hypot(*r.data.qvel[i : i + 3]),
+            hand_n=hand,
+            other_n=other,
+        )
+        if name in held_tracker - touching:
+            bottom = body.xpos[2] - room.clutter.extent(r.parts[name], row)
+            high |= bool(bottom - support_z(r, body.xpos) > room.HIGH_RELEASE_CLEARANCE_M)
+    held_tracker.intersection_update(touching)
+    return objects, left, right, high
+
+
 class PhysicsLog:
     def __init__(self, robot, stream, profile, seed, *, kinematic_base=True):
         self.r = robot
@@ -530,37 +648,7 @@ class PhysicsLog:
     def write(self):
         r = self.r
         self.step += 1
-        forces = {k: [0.0, 0.0] for k in r.parts}
-        touching = set()
-        for a, b, f in r.contacts():
-            for obj, other in ((a, b), (b, a)):
-                if obj not in r.graspable:
-                    continue
-                name = r.graspable[obj]
-                hand = other in r.finger_geoms or other in r.palm_geoms
-                if hand:
-                    touching.add(name)
-                index = 0 if hand else 1
-                forces[name][index] = max(f, forces[name][index])
-        left, right = [r.measure_grip(a)["holding_id"] for a in g1.ARMS]
-        self.held.update({left, right} - {None, "desk_drawer"})
-        objects = {}
-        high = False
-        for name, (hand, other) in forces.items():
-            body = r.data.body(name)
-            row = body.xmat[6:9]
-            i = int(r.model.body(name).dofadr[0])
-            objects[name] = dict(
-                pos=body.xpos.tolist(),
-                tilt_deg=math.degrees(math.acos(max(-1, min(1, row[2])))),
-                speed=math.hypot(*r.data.qvel[i : i + 3]),
-                hand_n=hand,
-                other_n=other,
-            )
-            if name in self.held - touching:
-                bottom = body.xpos[2] - room.clutter.extent(r.parts[name], row)
-                high |= bool(bottom - support_z(r, body.xpos) > 0.05)
-        self.held.intersection_update(touching)
+        objects, left, right, high = sample_room_frame(r, self.held)
         self.emit(
             dict(
                 step=self.step,
@@ -579,6 +667,7 @@ class PhysicsLog:
                 high_release=high,
             )
         )
+        return objects, left, right, high
 
 
 def support_z(r, pos):
@@ -609,6 +698,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("--scene", default="default")
     parser.add_argument("--physics-log")
+    parser.add_argument("--shatter-glass", action="store_true")
     args = perturb.parse_args(parser)
     try:
         scene = room.load_scene(args.scene, args.seed)
@@ -624,7 +714,14 @@ def main():
     import mujoco
 
     with stream as log:
-        robot = MobileRobot(mujoco, scene, log, perturb=args.perturb, seed=args.seed)
+        robot = MobileRobot(
+            mujoco,
+            scene,
+            log,
+            perturb=args.perturb,
+            seed=args.seed,
+            shatter_glass=args.shatter_glass,
+        )
         with mujoco.Renderer(robot.model, height=480, width=640) as robot.renderer:
             robot.renderer.update_scene(robot.data, camera="head")
             robot.camera()

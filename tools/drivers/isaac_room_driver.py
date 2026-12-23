@@ -288,11 +288,12 @@ class Driver(isaac.Driver):
 
 
 class RoomBackend(isaac.IsaacFrankaBackend):
-    def __init__(self, scene, log, *, visual_dr, seed, perturb):
+    def __init__(self, scene, log, *, visual_dr, seed, perturb, shatter_glass=False):
         self.open_stage(scene, seed, perturb, gpu=False, limit_cpu_threads=4)
         import mujoco
         from scipy.spatial.transform import Rotation
 
+        self.shatter_glass = bool(shatter_glass)
         self.arm = r = Planner(mujoco, scene, perturb=perturb, seed=seed)
         self.np, r.R = r.np, Rotation
         # PD lag compensation matching the PhysX arm gains (kd / kp).
@@ -341,15 +342,36 @@ class RoomBackend(isaac.IsaacFrankaBackend):
         self.depth_hole_paths = ()
         self.hit = None
         self.tilt_cos_min = math.cos(math.radians(CHASSIS_TILT_MAX_DEG))
+        self.glass_rules = {}
+        self.fragments = {}
+        self._glass_held = set()
 
         self.build_scene()
         self.build_robot()
+        if self.shatter_glass:
+            self.glass_rules = {
+                o["id"]: room.RoomGlassRule(o["id"])
+                for o in scene["objects"]
+                if o.get("fragile")
+            }
+            self.fragments = {
+                key: self.build_fragments(
+                    key,
+                    i,
+                    park_y=-4.0,
+                    park_z=0.10,
+                    mass_kg=float(r.model.body(key).mass[0]),
+                    count=room.SHARD_COUNT,
+                )
+                for i, key in enumerate(self.glass_rules)
+            }
         self.attach("numpy")
 
         self.robot = self.view.create_articulation_view("/G1/chassis")
         if self.robot.count != 1:
             raise RuntimeError("missing G1 articulation")
         self.robot_index = self.np.array([0], dtype="int32")
+        self.index = self.robot_index
         self.dof_names = [p.split("/")[-1] for p in self.robot.dof_paths[0]]
         self.dof_map = {name: i for i, name in enumerate(self.dof_names)}
         self.wheel_dof_idx = [self.dof_map[n] for n in WHEEL_JOINT_NAMES]
@@ -506,6 +528,21 @@ class RoomBackend(isaac.IsaacFrankaBackend):
         super().sync_visuals()
         for camera in self.mounts:
             self.aim(camera)
+
+    def tensor(self, values):
+        return self.np.asarray(values, dtype="float32").reshape(1, -1)
+
+    def shatter(self, key):
+        super().shatter(key)
+        self.arm.shattered.add(key)
+
+    def _check_glass_shatter(self, sample):
+        objects, left, right, high = sample
+        for key, rule in self.glass_rules.items():
+            if key in objects and rule.update(
+                objects[key], held=(left == key or right == key), high_release=high
+            ):
+                self.shatter(key)
 
     def transform(self, key):
         row = self.bodies[key].get_transforms()[0]
@@ -1338,8 +1375,11 @@ class RoomBackend(isaac.IsaacFrankaBackend):
             r._contact_peak_n = max(
                 r._contact_peak_n, r.hand_contact_force(r._track_contact_arm)
             )
-        if self.log:
-            self.log.write()
+        sample = self.log.write() if self.log else None
+        if self.glass_rules:
+            if sample is None:
+                sample = mobile.sample_room_frame(r, self._glass_held)
+            self._check_glass_shatter(sample)
         self.check_chassis_tilt()
         if r.effects:
             r.effects.sample(r)
@@ -1588,6 +1628,7 @@ def main():
     mode.add_argument("--scene", default="default")
     mode.add_argument("--warmup", action="store_true")
     parser.add_argument("--visual-dr", action="store_true")
+    parser.add_argument("--shatter-glass", action="store_true")
     parser.add_argument("--physics-log")
     args = perturb.parse_args(parser)
     if args.warmup:
@@ -1606,7 +1647,7 @@ def main():
         )
     except (ValueError, OSError) as exc:
         parser.error(str(exc))
-    isaac.run(args, stream, scene, RoomBackend, Driver)
+    isaac.run(args, stream, scene, RoomBackend, Driver, shatter_glass=args.shatter_glass)
 
 
 if __name__ == "__main__":

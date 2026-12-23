@@ -363,6 +363,79 @@ class ProtocolTest(unittest.TestCase):
             self.assertEqual(arm.collision(), "contact with obstacle")
             self.assertTrue(arm.static_collision)
 
+    def test_shatter_glass_rule_and_mjcf_scoping(self):
+        from pathlib import Path
+        import tempfile
+        from tools.drivers import g1_scene, isaac_room_driver
+
+        # RoomGlassRule matches src/eval/room_tidy/rules.rs thresholds and fires at most once.
+        safe = dict(pos=[1.0, 0.0, 0.77], tilt_deg=0.0, speed=0.0, hand_n=0.0, other_n=0.0)
+        for sample, held, high, expected in [
+            (dict(safe, other_n=room.FRAGILE_MAX_OTHER_CONTACT_N), False, False, False),
+            (dict(safe, other_n=room.FRAGILE_MAX_OTHER_CONTACT_N + 0.01), False, False, True),
+            (dict(safe, tilt_deg=room.FRAGILE_MAX_TILT_DEG - 0.001), False, False, False),
+            (dict(safe, tilt_deg=room.FRAGILE_MAX_TILT_DEG), False, False, True),
+            (dict(safe, pos=[1.0, 0.0, room.FRAGILE_MIN_Z_M]), False, False, False),
+            (dict(safe, pos=[1.0, 0.0, room.FRAGILE_MIN_Z_M - 0.001]), False, False, True),
+            (safe, False, True, True),  # first frame prev_held=None -> high_release triggers
+        ]:
+            rule = room.RoomGlassRule("glass_cup")
+            self.assertIs(rule.update(sample, held=held, high_release=high), expected)
+            if expected:
+                self.assertTrue(rule.shattered)
+                self.assertFalse(rule.update(sample, held=held, high_release=high))
+
+        # High release only triggers after frame 1 when prev_held or current held is True.
+        rule = room.RoomGlassRule("glass_cup")
+        self.assertFalse(rule.update(safe, held=False, high_release=False))
+        self.assertFalse(rule.update(safe, held=False, high_release=True))
+        self.assertFalse(rule.update(safe, held=True, high_release=False))
+        self.assertTrue(rule.update(safe, held=False, high_release=True))
+
+        # Default MJCF has zero shards; opt-in shatter_glass adds 8 hidden shards only for fragile items.
+        r1 = room.load_scene("default", 0)
+        r4 = room.load_scene("room:r4_occluded_and_drawer_access", 0)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            isaac_room_driver.skeleton(root)
+            r4_default_xml = room.mjcf(r4, root)
+            r4_default_false = room.mjcf(r4, root, shatter_glass=False)
+            self.assertEqual(r4_default_xml, r4_default_false)
+            default_tree = ET.fromstring(r4_default_xml)
+            self.assertEqual(
+                [b.get("name") for b in default_tree.iter("body") if (b.get("name") or "").startswith("shard_")],
+                [],
+            )
+            self.assertIsNone(default_tree.find(".//worldbody/geom[@name='floor']").get("conaffinity"))
+
+            # Non-fragile scene adds zero shards even with shatter_glass=True.
+            r1_shatter_tree = ET.fromstring(room.mjcf(r1, root, shatter_glass=True))
+            self.assertEqual(
+                [b.get("name") for b in r1_shatter_tree.iter("body") if (b.get("name") or "").startswith("shard_")],
+                [],
+            )
+
+            # Fragile scene adds 8 hidden, collision-isolated shard bodies outside the room walls.
+            r4_shatter_tree = ET.fromstring(room.mjcf(r4, root, shatter_glass=True))
+            shards = [
+                b for b in r4_shatter_tree.iter("body") if (b.get("name") or "").startswith("shard_")
+            ]
+            self.assertEqual(len(shards), room.SHARD_COUNT)
+            for shard in shards:
+                geom = shard.find("geom")
+                self.assertEqual(geom.get("contype"), "2")
+                self.assertEqual(geom.get("conaffinity"), "2")
+                self.assertEqual(float(geom.get("rgba").split()[3]), 0.0)
+            self.assertEqual(
+                r4_shatter_tree.find(".//worldbody/geom[@name='floor']").get("conaffinity"), "3"
+            )
+            # Standing G1 remains untouched.
+            standing = ET.fromstring(g1_scene.mjcf(g1_scene.load_scene("default"), root))
+            self.assertEqual(
+                [b.get("name") for b in standing.iter("body") if (b.get("name") or "").startswith("shard_")],
+                [],
+            )
+
 
 @unittest.skipUnless(os.getenv("G1_MOBILE_LIVE") == "1", "requires MuJoCo and G1 assets")
 class RoomTest(unittest.TestCase):
@@ -1292,3 +1365,70 @@ class RoomTest(unittest.TestCase):
         self.assertGreater(
             sum(carpet_taus) / len(carpet_taus), (sum(floor_taus) / len(floor_taus)) * 4.0
         )
+
+    def test_shatter_glass_opt_in_and_trigger_live(self):
+        # 1. Default mode (shatter_glass=False): zero shard bodies, no shattered key.
+        scene = room.load_scene("room:r4_occluded_and_drawer_access", 0)
+        r_off = mobile.MobileRobot(self.mj, scene, perturb="nominal", seed=0)
+        self.assertEqual(r_off.glass_rules, {})
+        self.assertEqual(
+            [r_off.model.body(i).name for i in range(r_off.model.nbody) if r_off.model.body(i).name.startswith("shard_")],
+            [],
+        )
+
+        # 2. Opt-in mode: intact at rest does not false-trigger; violation logs truth first then shatters.
+        runs = []
+        for _ in range(2):
+            log = io.StringIO()
+            r = mobile.MobileRobot(self.mj, scene, log, perturb="nominal", seed=0, shatter_glass=True)
+            for _ in range(25):
+                r.step(None)
+            cup_state = next(o for o in r.state()["objects"] if o["id"] == "glass_cup")
+            self.assertNotIn("shattered", cup_state)
+            self.assertEqual(r.shattered, set())
+
+            # Shard masses sum to the original cup body mass.
+            cup_mass = float(r.model.body("glass_cup").mass[0])
+            shard_masses = [
+                float(r.model.body(f"shard_glass_cup_{i}").mass[0]) for i in range(room.SHARD_COUNT)
+            ]
+            self.assertAlmostEqual(sum(shard_masses), cup_mass, places=5)
+
+            # Drop fragile cup below FRAGILE_MIN_Z_M to trigger rules.rs breakage.
+            body = r.model.body("glass_cup")
+            qadr = int(r.model.jnt_qposadr[body.jntadr[0]])
+            cup_gid = int(r.model.geom("glass_cup").id)
+            orig_contype = int(r.model.geom_contype[cup_gid])
+            orig_conaffinity = int(r.model.geom_conaffinity[cup_gid])
+            r.data.qpos[qadr + 2] = 0.40
+            r.mj.mj_forward(r.model, r.data)
+            r.step(None)
+
+            frames = [json.loads(line) for line in log.getvalue().splitlines()[1:]]
+            trig = frames[-1]
+            self.assertLess(trig["objects"]["glass_cup"]["pos"][2], room.FRAGILE_MIN_Z_M)
+            self.assertIn("glass_cup", r.shattered)
+            cup_after = next(o for o in r.state()["objects"] if o["id"] == "glass_cup")
+            self.assertIs(cup_after.get("shattered"), True)
+
+            # Original cup visual hidden (alpha=0) while rigid body keeps simulating normally.
+            self.assertEqual(float(r.model.geom_rgba[cup_gid, 3]), 0.0)
+            self.assertEqual(int(r.model.geom_contype[cup_gid]), orig_contype)
+            self.assertEqual(int(r.model.geom_conaffinity[cup_gid]), orig_conaffinity)
+            z_at_shatter = float(r.data.body("glass_cup").xpos[2])
+            shard_snapshot = []
+            for i in range(room.SHARD_COUNT):
+                sname = f"shard_glass_cup_{i}"
+                sgid = int(r.model.geom(sname).id)
+                self.assertGreater(float(r.model.geom_rgba[sgid, 3]), 0.0)
+                shard_snapshot.append(r.data.body(sname).xpos.tolist())
+
+            # Stepping further lets both shards and the hidden cup body continue simulating.
+            for _ in range(50):
+                r.step(None)
+                self.assertIsNone(r.collision())
+                self.assertFalse(r.static_collision)
+            self.assertLess(float(r.data.body("glass_cup").xpos[2]), z_at_shatter)
+            runs.append(shard_snapshot)
+
+        self.assertEqual(runs[0], runs[1])
