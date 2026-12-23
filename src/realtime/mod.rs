@@ -39,6 +39,7 @@ use std::collections::{HashSet, VecDeque};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use futures_util::stream::FuturesUnordered;
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -57,7 +58,7 @@ use crate::driver::Driver;
 use crate::model::{self, Endpoint};
 use crate::pack::Pack;
 use crate::robot::clip;
-use crate::runner::Event;
+use crate::runner::{Event, Outcome};
 use crate::session::{self, Ctx, Listen};
 
 /// Audio both ways is 16-bit little-endian mono PCM at this rate.
@@ -332,6 +333,8 @@ pub async fn run<D: Driver, P: Pack, W: Wire>(
         gate: (!W::DIALECT.server_vad).then(Gate::default),
         responses: HashSet::new(),
         batch: None,
+        follow_up: None,
+        cancelled: FuturesUnordered::new(),
         rounds: 0,
         last_progress: None,
         listen,
@@ -364,9 +367,13 @@ pub async fn run<D: Driver, P: Pack, W: Wire>(
                 Some(Err(_)) => lost = true,
                 None => break,
             },
-            Some(up) = outbox.recv(), if rt.wire.ready() => {
-                lost = !send_all(&mut socket, rt.wire.encode(up)).await;
+            Some(queued) = outbox.recv(), if rt.wire.ready() => {
+                if let Some(up) = rt.current(queued) {
+                    lost = !send_all(&mut socket, rt.wire.encode(up)).await;
+                }
             }
+            result = follow_up_done(&mut rt.follow_up) => rt.finish_follow_up(result),
+            Some(_) = rt.cancelled.next() => {}
             pcm = mic.recv(), if listening => match pcm {
                 Some(pcm) => rt.hear(pcm).await,
                 None => listening = false,
@@ -390,23 +397,36 @@ pub async fn run<D: Driver, P: Pack, W: Wire>(
             .log
             .event("error", json!({"error": "realtime: connection lost"}));
     }
-    rt.abandon();
-    rt.hush();
-    if let Some(stopped) = rt.ctx.runner.stop().await {
-        rt.ctx
-            .log
-            .event("hold", json!({"by": "session end", "stopped": stopped}));
-    }
-    rt.ctx.runner.drain().await;
+    rt.shutdown().await;
     ctrl_c.abort();
     rt.ctx.log.event("end", json!({}));
+}
+
+/// A follow-up expires with its epoch, even if already queued behind audio.
+type Queued = (Option<u64>, Up);
+
+type Capture = (String, Vec<Value>);
+
+struct FollowUp {
+    epoch: u64,
+    /// Once joined, the epoch still owns the queued frames through their Ask.
+    task: Option<JoinHandle<Capture>>,
+}
+
+impl Drop for FollowUp {
+    fn drop(&mut self) {
+        // The caller can also drop the whole session future without shutdown.
+        if let Some(task) = &self.task {
+            task.abort();
+        }
+    }
 }
 
 struct Realtime<D, P, W> {
     ctx: Arc<Ctx<D, P>>,
     wire: W,
     /// What goes to the server, in order.
-    out: mpsc::UnboundedSender<Up>,
+    out: mpsc::UnboundedSender<Queued>,
     speaker: mpsc::UnboundedSender<Playback>,
     /// Takes the robot's own voice out of the microphone.
     echo: Echo,
@@ -416,6 +436,9 @@ struct Realtime<D, P, W> {
     /// calls of any other response are dropped.
     responses: HashSet<String>,
     batch: Option<Batch>,
+    follow_up: Option<FollowUp>,
+    /// Reap aborted reads without delaying a stop.
+    cancelled: FuturesUnordered<JoinHandle<Capture>>,
     /// Responses asked for since the person or a job last spoke.
     rounds: usize,
     last_progress: Option<(u64, &'static str, String)>,
@@ -435,8 +458,41 @@ struct Batch {
 }
 
 impl<D: Driver, P: Pack, W: Wire> Realtime<D, P, W> {
+    async fn shutdown(&mut self) {
+        self.abandon();
+        self.hush();
+        if let Some(stopped) = self.ctx.runner.stop().await {
+            self.ctx
+                .log
+                .event("hold", json!({"by": "session end", "stopped": stopped}));
+        }
+        self.ctx.runner.drain().await;
+        while self.cancelled.next().await.is_some() {}
+    }
+
     fn send(&self, up: Up) {
-        let _ = self.out.send(up);
+        let _ = self.out.send((None, up));
+    }
+
+    fn current(&mut self, (capture, up): Queued) -> Option<Up> {
+        let runner = &self.ctx.runner;
+        if let Some(epoch) = capture {
+            if self.follow_up.as_ref()?.epoch != epoch {
+                return None;
+            }
+            let stale = epoch != runner.epoch()
+                || self.speaking
+                || runner.job().is_some()
+                || runner.blocked().is_some();
+            if stale || matches!(up, Up::Ask { .. }) {
+                self.follow_up = None;
+            }
+            return (!stale).then_some(up);
+        }
+        if matches!(up, Up::Ask { epoch } if epoch != runner.epoch()) {
+            return None;
+        }
+        Some(up)
     }
 
     async fn down(&mut self, down: Down) {
@@ -486,6 +542,10 @@ impl<D: Driver, P: Pack, W: Wire> Realtime<D, P, W> {
         self.ctx.log.event("person", json!({"item": item}));
         self.rounds = 0;
         self.speaking = false;
+        // A provider can commit an utterance without a separate onset.
+        if self.follow_up.is_some() {
+            self.abandon();
+        }
         if let Listen::Steer { due } = self.listen
             && let Some(kind) = self.ctx.runner.busy()
         {
@@ -592,6 +652,7 @@ impl<D: Driver, P: Pack, W: Wire> Realtime<D, P, W> {
     /// response was still open; it is cancelled.
     fn abandon(&mut self) -> bool {
         self.ctx.runner.next_epoch();
+        self.cancel_follow_up();
         if let Some(batch) = self.batch.take() {
             batch.task.abort();
             self.ctx.log.event("abandon", json!({"why": "newer event"}));
@@ -611,6 +672,12 @@ impl<D: Driver, P: Pack, W: Wire> Realtime<D, P, W> {
 
     /// Ask the model for a response in the current epoch.
     fn ask(&mut self) {
+        if self.follow_up.is_none() {
+            self.request(None);
+        }
+    }
+
+    fn request(&mut self, capture: Option<u64>) {
         if self.rounds >= session::ROUNDS_PER_TURN {
             self.ctx.log.event(
                 "error",
@@ -619,8 +686,8 @@ impl<D: Driver, P: Pack, W: Wire> Realtime<D, P, W> {
             return;
         }
         self.rounds += 1;
-        let epoch = self.ctx.runner.epoch();
-        self.send(Up::Ask { epoch });
+        let epoch = capture.unwrap_or_else(|| self.ctx.runner.epoch());
+        let _ = self.out.send((capture, Up::Ask { epoch }));
     }
 
     /// A response began. One asked for in an older epoch is cancelled at once.
@@ -693,15 +760,76 @@ impl<D: Driver, P: Pack, W: Wire> Realtime<D, P, W> {
         if matches!(event, Event::Ended { .. } | Event::Fault(_)) {
             self.steer_due = None;
         }
+        let runner = &self.ctx.runner;
+        let follow_up = match &event {
+            Event::Started { job, .. } if runner.job() == Some(*job) => {
+                self.cancel_follow_up();
+                None
+            }
+            Event::Ended {
+                job,
+                outcome: Outcome::Done { result },
+            } if runner.job() == Some(*job) => runner
+                .busy()
+                .and_then(|kind| self.ctx.pack.follow_up(kind, result)),
+            _ => None,
+        };
         let Some(note) = session::job_note(&self.ctx, &mut self.last_progress, None, event) else {
             return;
         };
         if self.abandon() {
             self.hush();
         }
+        // The completion belongs in the conversation even if speech cancels the read.
         self.send(Up::Note(note));
         self.rounds = 0;
-        self.ask();
+        let Some(call) = follow_up else {
+            return self.ask();
+        };
+        if self.speaking || self.ctx.runner.blocked().is_some() {
+            return;
+        }
+        let ctx = self.ctx.clone();
+        self.follow_up = Some(FollowUp {
+            epoch: ctx.runner.epoch(),
+            task: Some(tokio::spawn(async move {
+                let mut images = Vec::new();
+                let text = ctx.pack.read(&*ctx.robot, call, &mut images).await;
+                (text, images)
+            })),
+        });
+    }
+
+    fn cancel_follow_up(&mut self) {
+        if let Some(mut read) = self.follow_up.take()
+            && let Some(task) = read.task.take()
+        {
+            task.abort();
+            self.cancelled.push(task);
+        }
+    }
+
+    fn finish_follow_up(&mut self, result: Result<Capture, tokio::task::JoinError>) {
+        let read = self
+            .follow_up
+            .as_mut()
+            .expect("only a pending read can finish");
+        read.task = None;
+        let epoch = Some(read.epoch);
+        let (text, images) =
+            result.unwrap_or_else(|e| (format!("follow-up read failed: {e}"), Vec::new()));
+        let _ = self.out.send((epoch, Up::Note(text)));
+        if !images.is_empty() {
+            let _ = self.out.send((epoch, Up::Images(images)));
+        }
+        self.request(epoch);
+    }
+}
+
+async fn follow_up_done(read: &mut Option<FollowUp>) -> Result<Capture, tokio::task::JoinError> {
+    match read.as_mut().and_then(|r| r.task.as_mut()) {
+        Some(task) => task.await,
+        None => std::future::pending().await,
     }
 }
 
@@ -709,7 +837,7 @@ impl<D: Driver, P: Pack, W: Wire> Realtime<D, P, W> {
 /// whether a motion started.
 async fn run_batch<D: Driver, P: Pack>(
     ctx: Arc<Ctx<D, P>>,
-    out: mpsc::UnboundedSender<Up>,
+    out: mpsc::UnboundedSender<Queued>,
     epoch: u64,
     batch: session::Batch<P::Call>,
     unanswered: Arc<Mutex<Vec<String>>>,
@@ -720,11 +848,17 @@ async fn run_batch<D: Driver, P: Pack>(
         let (said, motion) = session::run_call(&ctx, epoch, tool, &mut images).await;
         started |= motion;
         ctx.log.event("tool", json!({"out": clip(&said, 200)}));
-        unanswered.lock().unwrap().retain(|u| *u != call);
-        let _ = out.send(Up::Output { call, said });
+        // The job may end before this batch tail runs. Either it or abandon
+        // answers the call, never both.
+        let mut pending = unanswered.lock().unwrap();
+        let Some(index) = pending.iter().position(|id| *id == call) else {
+            return started;
+        };
+        pending.remove(index);
+        let _ = out.send((None, Up::Output { call, said }));
     }
     if !images.is_empty() {
-        let _ = out.send(Up::Images(images));
+        let _ = out.send((None, Up::Images(images)));
     }
     started
 }
@@ -970,6 +1104,8 @@ fn start_player(cmd: &str) -> Option<(Child, ChildStdin)> {
     Some((child, stdin))
 }
 
+#[cfg(test)]
+mod follow_up_tests;
 #[cfg(test)]
 mod gemini_tests;
 #[cfg(test)]
