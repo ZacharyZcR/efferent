@@ -1484,3 +1484,28 @@ class SceneTest(unittest.TestCase):
         )
         backend.contacts([hdr], [])
         self.assertEqual(backend.arm.impulses, [])
+
+    def test_under_desk_drawer_shared_geometry_and_rail_limits(self):
+        """Verify Isaac room driver reads drawer housing, mass, and slide limits from room_scenes/MJCF."""
+        world = ET.Element("worldbody")
+        driver.room.furniture(world)
+        housing_names = {name for name, *_ in driver.room.DRAWER_HOUSING}
+        world_geom_names = {g.get("name") for g in world.findall("geom")}
+        self.assertTrue(housing_names.issubset(world_geom_names))
+
+        drawer_body = world.find("body[@name='desk_drawer']")
+        self.assertIsNotNone(drawer_body)
+        jnt = drawer_body.find("joint[@name='desk_drawer']")
+        lo_str, hi_str = jnt.get("range").split()
+        self.assertAlmostEqual(float(lo_str), 0.0, places=9)
+        self.assertAlmostEqual(float(hi_str), driver.room.DRAWER_MAX_Q, places=9)
+        drawer_geom_names = {g.get("name") for g in drawer_body.findall("geom")}
+        self.assertIn("pull", drawer_geom_names)
+        self.assertIn("pull_neck", drawer_geom_names)
+
+        # Ensure isaac_room_driver.py has no hardcoded legacy drawer limit (-0.165) or mass (0.27).
+        src = Path(driver.__file__).read_text(encoding="utf-8")
+        self.assertNotIn("-0.165", src)
+        self.assertNotIn("xpos, 0.27)", src)
+        self.assertIn("r.model.jnt_range[r.model.joint(DRAWER).id]", src)
+        self.assertIn("float(r.model.body(DRAWER).mass[0])", src)

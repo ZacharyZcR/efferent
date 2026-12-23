@@ -149,7 +149,11 @@ identified from physical hardware.
    `right.tcp` and `state.objects` map through `C`; and `move_ee` world targets
    are converted back to the body frame through `T_est` (`C⁻¹`) before
    executing on true physics. Static map priors (`stations`, `furniture`,
-   `zones`, `fixtures`) remain map truth. Closed-loop `drive` execution and its
+   `zones`, `fixtures`) remain map truth. Because the deterministic `scripted`
+   oracle does not use camera feedback to compensate for odometry drift against
+   unshifted map priors, it is not expected to pass `sim2real` trials that rely
+   on precise fixture handle poses (such as `r4_occluded_and_drawer_access`).
+   Closed-loop `drive` execution and its
    `0.02 m` / `0.02 rad` stop tolerance, `hold`, `deadman`, safety reflexes and
    the private `physics_log` always use physical truth.
 2. **Hand-eye extrinsic bias (`handeye/{seed}`)**: An independent RNG stream

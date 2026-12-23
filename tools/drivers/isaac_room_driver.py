@@ -671,13 +671,15 @@ class RoomBackend(isaac.IsaacFrankaBackend):
         room.furniture(world)
         drawer = world.find("body")
         offset = r.model.body(DRAWER).pos
-        self.body("/" + DRAWER, r.data.body(DRAWER).xpos, 0.27)
+        drawer_mass = float(r.model.body(DRAWER).mass[0])
+        drawer_lo, drawer_hi = map(float, r.model.jnt_range[r.model.joint(DRAWER).id])
+        self.body("/" + DRAWER, r.data.body(DRAWER).xpos, drawer_mass)
         rail = self.P.PrismaticJoint.Define(self.stage, "/rail")
         rail.CreateBody1Rel().SetTargets(["/" + DRAWER])
         rail.CreateAxisAttr("X")
         rail.CreateLocalPos0Attr(tuple(offset))
-        rail.CreateLowerLimitAttr(-0.165)
-        rail.CreateUpperLimitAttr(0.0)
+        rail.CreateLowerLimitAttr(-drawer_hi)
+        rail.CreateUpperLimitAttr(-drawer_lo)
         self.P.DriveAPI.Apply(rail.GetPrim(), "linear").CreateDampingAttr(2.0)
 
         carpet_zones = {

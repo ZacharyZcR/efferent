@@ -54,7 +54,7 @@ fn initial(task: Task) -> Value {
         {"id":"shelf","footprint":[[-0.45,1.1],[0.45,1.1],[0.45,1.55],[-0.45,1.55]],"z_lo":0.,"z_hi":0.94},
         {"id":"trash_bin","footprint":[[-0.25,-1.45],[0.25,-1.45],[0.25,-1.05],[-0.25,-1.05]],"z_lo":0.,"z_hi":0.72}
     ],
-    "fixtures":[{"id":"desk_drawer","kind":"drawer","axis":"x","q":q,"open_q":0.162,"closed_q":0.,"handle_pos":[0.99-q,-0.1,0.72],"lo":[1.11-q,-0.19,0.68],"hi":[1.21-q,-0.01,0.76]}],
+    "fixtures":[{"id":"desk_drawer","kind":"drawer","axis":"x","q":q,"open_q":0.16,"closed_q":0.,"handle_pos":[0.99-q,-0.1,0.72],"lo":[1.11-q,-0.19,0.68],"hi":[1.21-q,-0.01,0.76]}],
     "zones":[
         {"id":"walkway","lo":[0.2,-0.31,0.7],"hi":[0.44,0.31,0.85]},
         {"id":"desk_workzone","lo":[0.9,-0.42,0.74],"hi":[1.1,-0.1,0.88]},
@@ -1736,4 +1736,123 @@ async fn raw_force_control_schema_gating_passthrough_and_validation() {
             "expected reject for {name}"
         );
     }
+}
+
+#[tokio::test]
+async fn compact_drawer_open_target_and_scripted_threshold() {
+    let d = Fake::new(R4);
+    {
+        let mut w = d.world.lock().unwrap();
+        let s = &mut w.state;
+        s["base"] = json!({"x":0.65,"y":-0.26,"yaw":0.,"lin":0.,"ang":0.});
+        s["fixtures"][0] = json!({
+            "id":"desk_drawer","kind":"drawer","axis":"x",
+            "q":0.0,"open_q":0.10,"closed_q":0.02,
+            "handle_pos":[0.928,-0.14,0.675],
+            "lo":[0.964,-0.20,0.658],"hi":[1.048,-0.08,0.692]
+        });
+    }
+    let pack = RoomTidy::new(&d.hello, Perception::Oracle).unwrap();
+    let ToolCall::Motion(call) = pack
+        .parse_call("open_drawer", json!({"arm":"left"}))
+        .unwrap()
+    else {
+        panic!()
+    };
+    let plan = pack.plan(&d, call).await.unwrap();
+    let slide = plan
+        .steps()
+        .iter()
+        .find(|step| step.phase == "slide")
+        .unwrap();
+    let Some(("move_ee", args)) = slide.command_call() else {
+        panic!("expected slide move_ee")
+    };
+    let target_x = pos(&args["pos"]).unwrap()[0];
+    assert!(
+        (target_x - (0.928 - 0.102)).abs() < 1e-9,
+        "expected slide x = 0.826 (0.102 m travel), got {target_x}"
+    );
+    let hover_z = 0.675 + 0.12;
+    for phase in ["traverse", "raise"] {
+        let step = plan.steps().iter().find(|s| s.phase == phase).unwrap();
+        let Some(("move_ee", a)) = step.command_call() else {
+            panic!("expected {phase} move_ee")
+        };
+        assert!(
+            (pos(&a["pos"]).unwrap()[2] - hover_z).abs() < 1e-9,
+            "expected {phase} z = {hover_z}, got {}",
+            a["pos"][2]
+        );
+    }
+
+    // Lift must never descend when tcp[2] lies in (height, 0.90 + offset), and
+    // must still ascend to height when tcp[2] < height.
+    {
+        let mut w = d.world.lock().unwrap();
+        w.state["left"]["tcp"]["pos"] = json!([0.928, -0.14, 0.85]);
+    }
+    let ToolCall::Motion(call) = pack
+        .parse_call("open_drawer", json!({"arm":"left"}))
+        .unwrap()
+    else {
+        panic!()
+    };
+    let no_lift = pack.plan(&d, call).await.unwrap();
+    assert!(
+        no_lift.steps().iter().all(|s| s.phase != "lift"),
+        "lift must not descend from z=0.85 to z={hover_z}"
+    );
+    {
+        let mut w = d.world.lock().unwrap();
+        w.state["left"]["tcp"]["pos"] = json!([0.928, -0.14, 0.75]);
+    }
+    let ToolCall::Motion(call) = pack
+        .parse_call("open_drawer", json!({"arm":"left"}))
+        .unwrap()
+    else {
+        panic!()
+    };
+    let with_lift = pack.plan(&d, call).await.unwrap();
+    let lift_step = with_lift
+        .steps()
+        .iter()
+        .find(|s| s.phase == "lift")
+        .expect("expected upward lift from z=0.75 to hover height");
+    let Some(("move_ee", lift_args)) = lift_step.command_call() else {
+        panic!("expected lift move_ee")
+    };
+    assert!((pos(&lift_args["pos"]).unwrap()[2] - hover_z).abs() < 1e-9);
+
+    // Scripted oracle uses open_q - 0.01 (0.09 for open_q = 0.10).
+    let mut state = d.world.lock().unwrap().state.clone();
+    state["workspace"] = json!({
+        "arms":2,"x":[0.16,0.46],"y":[-0.31,0.31],"z":[0.67,1.1],
+        "left_y":[-0.08,0.31],"right_y":[-0.31,0.08]
+    });
+    // Place glass_cup already in tray so keys is the active item.
+    for obj in state["objects"].as_array_mut().unwrap() {
+        if obj["id"] == "glass_cup" {
+            obj["pos"] = json!([-0.96, -0.07, 0.73]);
+        }
+    }
+    let scripted = Scripted::default();
+    let run_scripted = |q: f64| {
+        let mut s = state.clone();
+        s["fixtures"][0]["q"] = json!(q);
+        s["fixtures"][0]["handle_pos"][0] = json!(0.928 - q);
+        s["fixtures"][0]["lo"][0] = json!(0.964 - q);
+        s["fixtures"][0]["hi"][0] = json!(1.048 - q);
+        let msg = vec![json!({"role":"tool","content":s.to_string()})];
+        let scripted = scripted.clone();
+        async move {
+            let reply = scripted.complete(&msg, &json!([])).await.unwrap();
+            reply["tool_calls"][0]["function"]["name"]
+                .as_str()
+                .unwrap()
+                .to_string()
+        }
+    };
+    assert_eq!(run_scripted(0.089).await, "open_drawer");
+    assert_eq!(run_scripted(0.091).await, "pick");
 }

@@ -172,9 +172,24 @@ driving. The driver never couples lift motion to a pick or drive. Use at
 least 0.92 m in body coordinates for approach and 1.025 m above the upper
 shelf.
 
-To open the drawer, clear its path, grasp `handle_pos` with the left hand,
-pull along world −x to about 0.162 m of travel, release and lift. Push
-along +x to close. The drawer counts as open at 0.16 m and closed at or below 0.02 m.
+To open the under-desk recessed drawer, clear its path, grasp `handle_pos`
+with the left hand (closed handle centre `(0.928, -0.140, 0.676)` m protruding
+ahead of the `x = 0.950` m desk front edge, connected to the recessed drawer
+front face by a narrower steel neck), pull along world −x to `open_q + 0.002`
+(`0.102` m of travel; slide mechanical limit `DRAWER_MAX_Q = 0.112` m),
+release and lift to `handle_pos[2] + 0.12` (`0.796` m). Push along +x to
+close. The drawer box (84 × 120 × 32 mm interior cavity, inner floor
+`z = 0.660` m, wall top `z = 0.692` m with 8 mm clearance under the `z = 0.700` m
+desk underside) sits inside a static four-wall under-desk housing
+(`DRAWER_HOUSING` appended to `FURNITURE["desk"]` in
+[room_scenes.py](../tools/drivers/room_scenes.py), keeping the desk XY
+footprint and `OBSTACLES` unchanged, with 6 mm bottom and side clearances).
+In the open state (`q = 0.102` m), the interior cavity (`x ∈ [0.862, 0.946]` m)
+clears the `x = 0.950` m desk edge completely for top-down placement of `keys`.
+The drawer counts as open at `DRAWER_OPEN_Q = 0.100` m and closed at or below
+`DRAWER_CLOSED_Q = 0.02` m, with `fixture()` deriving `open_q`, `closed_q`,
+`handle_pos`, `lo` and `hi` directly from the shared geometry constants and
+live rigid-body pose.
 
 ## Protocol and stops
 

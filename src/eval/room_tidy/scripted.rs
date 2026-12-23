@@ -90,7 +90,9 @@ impl Scripted {
             self.0.tool_call("go_to", json!({"station": name}))
         };
         let drawer = |cmd: &str| self.0.tool_call(cmd, json!({"arm":"left"}));
-        let q = named(s, "fixtures", "desk_drawer").ok()?["q"].as_f64()?;
+        let desk_drawer = named(s, "fixtures", "desk_drawer").ok()?;
+        let q = desk_drawer["q"].as_f64()?;
+        let drawer_open_q = desk_drawer["open_q"].as_f64()?;
         let held = ["left", "right"]
             .into_iter()
             .find(|a| s[a]["gripper"]["holding"] == true);
@@ -129,7 +131,7 @@ impl Scripted {
             {
                 continue;
             }
-            if task == Task::R4 && id == "keys" && q < 0.15 {
+            if task == Task::R4 && id == "keys" && q < drawer_open_q - 0.01 {
                 return Some(if at(s, "desk")? {
                     drawer("open_drawer")
                 } else {

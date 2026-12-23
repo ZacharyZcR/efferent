@@ -310,7 +310,7 @@ def load_scene(name="default", seed=0):
         objects=objects,
         zones=ZONES,
         fault_once=task.startswith("r5_"),
-        drawer_q=0.16 if task.startswith(("r3_", "r6_")) else 0.0,
+        drawer_q=DRAWER_OPEN_Q if task.startswith(("r3_", "r6_")) else 0.0,
         fixtures=[dict(id="desk_drawer", handle_geom="pull", depth="specular")],
     )
 
@@ -364,18 +364,170 @@ for sign in (-1, 1):
         ]
     )
 
-DRAWER_ORIGIN = (1.065, -0.14, 0.75)
+# Under-desk recessed drawer geometry shared by MuJoCo and Isaac room drivers.
+# Desk tabletop spans x in [0.950, 1.550], y in [-0.550, 0.550], z in [0.700, 0.740].
+DRAWER_OPEN_Q = 0.100  # acceptance threshold [m]
+DRAWER_CLOSED_Q = 0.02  # acceptance threshold [m], aligned with rules.rs
+DRAWER_MAX_Q = 0.112  # slide joint mechanical limit [m]
+
+_DESK_UNDERSIDE_Z = 0.700
+_DRAWER_BOX_LEN = 0.100
+_DRAWER_BOTTOM_THICK = 0.008
+_DRAWER_WALL_HEIGHT = 0.032
+_DRAWER_END_THICK = 0.008
+_DRAWER_RAIL_THICK = 0.006
+_DRAWER_INNER_HALF_Y = 0.060
+_DRAWER_OUTER_HALF_Y = _DRAWER_INNER_HALF_Y + _DRAWER_RAIL_THICK
+_DRAWER_WALL_CENTER_Z = _DRAWER_BOTTOM_THICK / 2 + _DRAWER_WALL_HEIGHT / 2
+
+# Closed-state drawer body origin (bottom slab center z = 0.656 -> inner floor z = 0.660,
+# wall top z = 0.692 < 0.700 with 8 mm top clearance).
+DRAWER_ORIGIN = (0.956, -0.140, 0.656)
+
+# Interior bounding box in desk_drawer body local coordinates:
+# 84 x 120 x 32 mm cavity (world z in [0.660, 0.692]), accommodating 40 x 30 x 26 mm keys
+# with 5 mm z margin above WORKSPACE["z"][0] = 0.670 under harsh observation noise.
+DRAWER_INTERIOR_LOCAL_LO = (
+    _DRAWER_END_THICK,
+    -_DRAWER_INNER_HALF_Y,
+    _DRAWER_BOTTOM_THICK / 2,
+)
+DRAWER_INTERIOR_LOCAL_HI = (
+    _DRAWER_BOX_LEN - _DRAWER_END_THICK,
+    _DRAWER_INNER_HALF_Y,
+    _DRAWER_BOTTOM_THICK / 2 + _DRAWER_WALL_HEIGHT,
+)
+
+# Pull handle protrudes ahead of the x = 0.950 desk front edge for vertical grasp
+# (closed handle center x = 0.928 -> palm +15 mm at 0.943 < 0.950; z = 0.676 >= 0.670),
+# joined to the front face by a recessed steel neck narrower than the grip width.
+_PULL_CENTER_X = -0.028
+_PULL_HALF_X = 0.012
+_PULL_HALF_Y = 0.018
+_PULL_HALF_Z = 0.015
+_PULL_NECK_LEN = -(_PULL_CENTER_X + _PULL_HALF_X)
+
 DRAWER = [
-    ("bottom", (0.094, 0, 0), (0.094, 0.06, 0.006), "wood"),
-    ("pull", (-0.025, 0, 0.045), (0.015, 0.018, 0.026), "steel"),
+    (
+        "bottom",
+        (_DRAWER_BOX_LEN / 2, 0.0, 0.0),
+        (_DRAWER_BOX_LEN / 2, _DRAWER_OUTER_HALF_Y, _DRAWER_BOTTOM_THICK / 2),
+        "wood",
+    ),
+    (
+        "pull",
+        (_PULL_CENTER_X, 0.0, _DRAWER_WALL_CENTER_Z),
+        (_PULL_HALF_X, _PULL_HALF_Y, _PULL_HALF_Z),
+        "steel",
+    ),
+    (
+        "pull_neck",
+        (-_PULL_NECK_LEN / 2, 0.0, _DRAWER_WALL_CENTER_Z),
+        (_PULL_NECK_LEN / 2, 0.010, 0.008),
+        "steel",
+    ),
 ]
 for sign in (-1, 1):
     DRAWER.extend(
         [
-            (f"rail{sign}", (0.094, sign * 0.057, 0.028), (0.094, 0.003, 0.022), "wood"),
-            (f"end{sign}", (0.094 + sign * 0.09, 0, 0.028), (0.004, 0.054, 0.022), "wood"),
+            (
+                f"rail{sign}",
+                (
+                    _DRAWER_BOX_LEN / 2,
+                    sign * (_DRAWER_INNER_HALF_Y + _DRAWER_RAIL_THICK / 2),
+                    _DRAWER_WALL_CENTER_Z,
+                ),
+                (_DRAWER_BOX_LEN / 2, _DRAWER_RAIL_THICK / 2, _DRAWER_WALL_HEIGHT / 2),
+                "wood",
+            ),
+            (
+                f"end{sign}",
+                (
+                    _DRAWER_BOX_LEN / 2 + sign * (_DRAWER_BOX_LEN / 2 - _DRAWER_END_THICK / 2),
+                    0.0,
+                    _DRAWER_WALL_CENTER_Z,
+                ),
+                (_DRAWER_END_THICK / 2, _DRAWER_INNER_HALF_Y, _DRAWER_WALL_HEIGHT / 2),
+                "wood",
+            ),
         ]
     )
+
+# Static under-desk drawer housing attached to FURNITURE["desk"] (x >= 0.956, z <= 0.700,
+# open toward -X; strictly inside desk XY footprint and height so OBSTACLES is unchanged).
+_HOUSING_GAP = 0.006
+_HOUSING_SIDE_THICK = 0.008
+_HOUSING_BOTTOM_THICK = 0.010
+_HOUSING_BACK_THICK = 0.008
+_HOUSING_X_FRONT = DRAWER_ORIGIN[0]
+_HOUSING_X_BACK_INNER = _HOUSING_X_FRONT + _DRAWER_BOX_LEN + _HOUSING_GAP
+_HOUSING_X_BACK_OUTER = _HOUSING_X_BACK_INNER + _HOUSING_BACK_THICK
+_HOUSING_INNER_HALF_Y = _DRAWER_OUTER_HALF_Y + _HOUSING_GAP
+_HOUSING_OUTER_HALF_Y = _HOUSING_INNER_HALF_Y + _HOUSING_SIDE_THICK
+_HOUSING_BOTTOM_TOP_Z = DRAWER_ORIGIN[2] - _DRAWER_BOTTOM_THICK / 2 - _HOUSING_GAP
+_HOUSING_BOTTOM_CENTER_Z = _HOUSING_BOTTOM_TOP_Z - _HOUSING_BOTTOM_THICK / 2
+_HOUSING_SIDE_HALF_Z = (_DESK_UNDERSIDE_Z - _HOUSING_BOTTOM_TOP_Z) / 2
+_HOUSING_SIDE_CENTER_Z = _HOUSING_BOTTOM_TOP_Z + _HOUSING_SIDE_HALF_Z
+
+DRAWER_HOUSING = [
+    (
+        "desk_drawer_housing_bottom",
+        (
+            (_HOUSING_X_FRONT + _HOUSING_X_BACK_OUTER) / 2,
+            DRAWER_ORIGIN[1],
+            _HOUSING_BOTTOM_CENTER_Z,
+        ),
+        (
+            (_HOUSING_X_BACK_OUTER - _HOUSING_X_FRONT) / 2,
+            _HOUSING_OUTER_HALF_Y,
+            _HOUSING_BOTTOM_THICK / 2,
+        ),
+        "wood",
+    ),
+    (
+        "desk_drawer_housing_left",
+        (
+            (_HOUSING_X_FRONT + _HOUSING_X_BACK_INNER) / 2,
+            DRAWER_ORIGIN[1] + _HOUSING_INNER_HALF_Y + _HOUSING_SIDE_THICK / 2,
+            _HOUSING_SIDE_CENTER_Z,
+        ),
+        (
+            (_HOUSING_X_BACK_INNER - _HOUSING_X_FRONT) / 2,
+            _HOUSING_SIDE_THICK / 2,
+            _HOUSING_SIDE_HALF_Z,
+        ),
+        "wood",
+    ),
+    (
+        "desk_drawer_housing_right",
+        (
+            (_HOUSING_X_FRONT + _HOUSING_X_BACK_INNER) / 2,
+            DRAWER_ORIGIN[1] - (_HOUSING_INNER_HALF_Y + _HOUSING_SIDE_THICK / 2),
+            _HOUSING_SIDE_CENTER_Z,
+        ),
+        (
+            (_HOUSING_X_BACK_INNER - _HOUSING_X_FRONT) / 2,
+            _HOUSING_SIDE_THICK / 2,
+            _HOUSING_SIDE_HALF_Z,
+        ),
+        "wood",
+    ),
+    (
+        "desk_drawer_housing_back",
+        (
+            _HOUSING_X_BACK_INNER + _HOUSING_BACK_THICK / 2,
+            DRAWER_ORIGIN[1],
+            _HOUSING_SIDE_CENTER_Z,
+        ),
+        (
+            _HOUSING_BACK_THICK / 2,
+            _HOUSING_OUTER_HALF_Y,
+            _HOUSING_SIDE_HALF_Z,
+        ),
+        "wood",
+    ),
+]
+FURNITURE["desk"].extend(DRAWER_HOUSING)
 
 
 def bounds(name, parts):
@@ -429,7 +581,7 @@ def furniture(worldbody):
         name="desk_drawer",
         type="slide",
         axis="-1 0 0",
-        range="0 .165",
+        range=g1.numbers((0.0, DRAWER_MAX_Q)),
         damping="2",
         frictionloss=".15",
     )

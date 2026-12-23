@@ -83,7 +83,7 @@ class ProtocolTest(unittest.TestCase):
             self.assertEqual(scene, room.load_scene("room:" + name, 42))
             self.assertNotEqual(scene, room.load_scene("room:" + name, 43))
             self.assertEqual(scene["fault_once"], i == 5)
-            self.assertEqual(scene["drawer_q"] >= 0.16, i in (3, 6))
+            self.assertEqual(scene["drawer_q"] >= room.DRAWER_OPEN_Q, i in (3, 6))
             self.assertEqual(len(scene["objects"]), [5, 4, 4, 2, 3, 10][i - 1])
 
     def _run_slow_post_goal_hold(self, clock, hold_s):
@@ -436,6 +436,121 @@ class ProtocolTest(unittest.TestCase):
                 [],
             )
 
+    def test_desk_slots_c3_invariance(self):
+        """Pin desk-station slot world XYZ coordinates unchanged from 52cfea3 (C3)."""
+        expected = {
+            "book": (1.005, -0.370, 0.74),
+            "middle": (1.005, -0.260, 0.74),
+            "front": (0.990, -0.140, 0.74),
+            "side": (0.976, -0.010, 0.74),
+            "far": (1.030, -0.010, 0.74),
+        }
+        for slot, (ex, ey, ez) in expected.items():
+            station, u, v, z = room.SLOTS[slot]
+            self.assertEqual(station, "desk")
+            wx, wy = room.world(station, u, v)
+            self.assertAlmostEqual(wx, ex, places=9, msg=slot)
+            self.assertAlmostEqual(wy, ey, places=9, msg=slot)
+            self.assertAlmostEqual(z, ez, places=9, msg=slot)
+
+    def test_under_desk_drawer_geometry_invariants(self):
+        """Verify recessed under-desk drawer clearances, housing footprint, and workspace reach."""
+        desk_x_front = 0.950
+        desk_underside_z = 0.700
+
+        # 1. Under-desk housing sits inside FURNITURE["desk"] without changing OBSTACLES.
+        self.assertEqual(len(room.DRAWER_HOUSING), 4)
+        for name, pos, half, _ in room.DRAWER_HOUSING:
+            self.assertGreaterEqual(pos[0] - half[0], 0.955, msg=name)
+            self.assertLessEqual(pos[2] + half[2], desk_underside_z + 1e-9, msg=name)
+        desk_obs = next(o for o in room.OBSTACLES if o["id"] == "desk")
+        self.assertEqual(
+            desk_obs["footprint"],
+            [[0.95, -0.55], [1.55, -0.55], [1.55, 0.55], [0.95, 0.55]],
+        )
+        self.assertAlmostEqual(desk_obs["z_lo"], 0.0, places=9)
+        self.assertAlmostEqual(desk_obs["z_hi"], 0.74, places=9)
+        self.assertEqual({o["id"] for o in room.OBSTACLES}, {"desk", "coffee_table", "shelf", "trash_bin"})
+
+        # 2. Closed drawer box sits fully under the desk with >= 8 mm top and >= 4 mm bottom gap.
+        ox, oy, oz = room.DRAWER_ORIGIN
+        parts = {name: (pos, half) for name, pos, half, _ in room.DRAWER}
+        for name in ("bottom", "rail-1", "rail1", "end-1", "end1"):
+            pos, half = parts[name]
+            self.assertGreaterEqual(ox + pos[0] - half[0], 0.955, msg=name)
+            self.assertLessEqual(oz + pos[2] + half[2], desk_underside_z - 0.008 + 1e-9, msg=name)
+        housing_bottom_pos, housing_bottom_half = next(
+            (p, h) for n, p, h, _ in room.DRAWER_HOUSING if n == "desk_drawer_housing_bottom"
+        )
+        drawer_bottom_z = oz + parts["bottom"][0][2] - parts["bottom"][1][2]
+        housing_floor_top_z = housing_bottom_pos[2] + housing_bottom_half[2]
+        self.assertGreaterEqual(drawer_bottom_z - housing_floor_top_z, 0.004 - 1e-9)
+
+        # 3. Handle protrudes cleanly ahead of desk edge; palm (+15 mm X) clears desk front.
+        pull_pos, pull_half = parts["pull"]
+        handle_closed = (ox + pull_pos[0], oy + pull_pos[1], oz + pull_pos[2])
+        self.assertLessEqual(handle_closed[0] + 0.015, desk_x_front - 0.005)
+        self.assertLess(handle_closed[2] + pull_half[2], desk_underside_z)
+        self.assertGreaterEqual(handle_closed[2], mobile.WORKSPACE["z"][0])
+
+        # 4. Open state (q = open_q + 0.002): cavity 100% clear of x = 0.950; handle & keys place in WORKSPACE.
+        q_open = room.DRAWER_OPEN_Q + 0.002
+        self.assertLess(q_open, room.DRAWER_MAX_Q)
+        lo_open = [o + d - (q_open if i == 0 else 0.0) for i, (o, d) in enumerate(zip(room.DRAWER_ORIGIN, room.DRAWER_INTERIOR_LOCAL_LO))]
+        hi_open = [o + d - (q_open if i == 0 else 0.0) for i, (o, d) in enumerate(zip(room.DRAWER_ORIGIN, room.DRAWER_INTERIOR_LOCAL_HI))]
+        self.assertLess(hi_open[0], desk_x_front)
+        cavity_center_open = (
+            (lo_open[0] + hi_open[0]) / 2,
+            (lo_open[1] + hi_open[1]) / 2,
+            lo_open[2] + 0.026 / 2 + 0.002,  # scripted.rs keys place target z
+        )
+        # Keys (40 mm X -> +/-20 mm) and palm (+/-15 mm) clear x = 0.950 by >= 25 mm.
+        self.assertGreaterEqual(desk_x_front - (cavity_center_open[0] + 0.020), 0.025 - 1e-9)
+        self.assertGreaterEqual(desk_x_front - (cavity_center_open[0] + 0.015), 0.025 - 1e-9)
+        # Interior wall height >= 32 mm (above 26 mm keys) and floor >= 0.658 m.
+        self.assertGreaterEqual(hi_open[2] - lo_open[2], 0.032 - 1e-9)
+        self.assertGreaterEqual(cavity_center_open[2], mobile.WORKSPACE["z"][0])
+
+        desk_x, desk_y, _ = room.STATIONS["desk"]
+        handle_open = (handle_closed[0] - q_open, handle_closed[1], handle_closed[2])
+        for label, pt in (
+            ("closed_handle", handle_closed),
+            ("open_handle", handle_open),
+            ("open_cavity_keys_target", cavity_center_open),
+        ):
+            bx, by, bz = pt[0] - desk_x, pt[1] - desk_y, pt[2]
+            self.assertGreaterEqual(bx, mobile.WORKSPACE["x"][0], msg=label)
+            self.assertLessEqual(bx, mobile.WORKSPACE["x"][1], msg=label)
+            self.assertGreaterEqual(by, mobile.WORKSPACE["left_y"][0], msg=label)
+            self.assertLessEqual(by, mobile.WORKSPACE["left_y"][1], msg=label)
+            self.assertGreaterEqual(bz, mobile.WORKSPACE["z"][0], msg=label)
+            self.assertLessEqual(bz, mobile.WORKSPACE["z"][1], msg=label)
+
+        # 5. MobileRobot.fixture() derives open_q, closed_q, lo, hi, and handle_pos from room_scenes.
+        arm = object.__new__(mobile.MobileRobot)
+        fake_origin = [0.956 - 0.05, -0.140, 0.656]
+        fake_pull = [0.928 - 0.05, -0.140, 0.676]
+
+        class _Arr:
+            def __init__(self, vals):
+                self._vals = list(vals)
+
+            def tolist(self):
+                return list(self._vals)
+
+        arm.data = Mock()
+        arm.data.body.return_value = Mock(xpos=_Arr(fake_origin))
+        arm.data.geom.return_value = Mock(xpos=_Arr(fake_pull))
+        arm.data.joint.return_value = Mock(qpos=[0.05])
+        fix = arm.fixture()
+        self.assertEqual(fix["open_q"], room.DRAWER_OPEN_Q)
+        self.assertEqual(fix["closed_q"], room.DRAWER_CLOSED_Q)
+        self.assertEqual(fix["handle_pos"], fake_pull)
+        for a, b in zip(fix["lo"], [o + d for o, d in zip(fake_origin, room.DRAWER_INTERIOR_LOCAL_LO)]):
+            self.assertAlmostEqual(a, b, places=12)
+        for a, b in zip(fix["hi"], [o + d for o, d in zip(fake_origin, room.DRAWER_INTERIOR_LOCAL_HI)]):
+            self.assertAlmostEqual(a, b, places=12)
+
 
 @unittest.skipUnless(os.getenv("G1_MOBILE_LIVE") == "1", "requires MuJoCo and G1 assets")
 class RoomTest(unittest.TestCase):
@@ -737,16 +852,17 @@ class RoomTest(unittest.TestCase):
 
     def test_drawer_and_storage_targets(self):
         r = self.robot(3, station="desk")
-        for target in (0, 0.162, 0):
+        for target in (0, room.DRAWER_OPEN_Q + 0.002, 0):
             f = r.fixture()
             p = f["handle_pos"]
-            self.move("left", [*p[:2], 0.90])
+            hover_z = p[2] + 0.12
+            self.move("left", [*p[:2], hover_z])
             self.move("left", p)
             self.assertEqual(self.grip("left", "close"), "desk_drawer")
             p[0] += f["q"] - target
             self.move("left", p)
             self.grip("left", "open")
-            self.move("left", [*p[:2], 0.90])
+            self.move("left", [*p[:2], hover_z])
             self.assertAlmostEqual(r.fixture()["q"], target, delta=0.002)
         for name, arm, pos in [
             ("trash_bin", "left", [0.12, -1.105, 0.715]),

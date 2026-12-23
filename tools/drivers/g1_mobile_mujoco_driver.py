@@ -271,17 +271,17 @@ class MobileRobot(g1.G1Robot):
 
     def fixture(self):
         d = self.data
-        x, y, z = d.body("desk_drawer").xpos.tolist()
+        origin = d.body("desk_drawer").xpos.tolist()
         return dict(
             id="desk_drawer",
             kind="drawer",
             axis="x",
             q=float(d.joint("desk_drawer").qpos[0]),
-            open_q=0.16,
-            closed_q=0.02,
+            open_q=room.DRAWER_OPEN_Q,
+            closed_q=room.DRAWER_CLOSED_Q,
             handle_pos=d.geom("pull").xpos.tolist(),
-            lo=[x + 0.008, y - 0.054, z + 0.006],
-            hi=[x + 0.18, y + 0.054, z + 0.05],
+            lo=[o + delta for o, delta in zip(origin, room.DRAWER_INTERIOR_LOCAL_LO)],
+            hi=[o + delta for o, delta in zip(origin, room.DRAWER_INTERIOR_LOCAL_HI)],
         )
 
     def _state(self):

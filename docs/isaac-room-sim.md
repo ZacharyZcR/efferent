@@ -65,7 +65,7 @@ Warm up once after changing the GPU, Kit cache or asset settings.
 R6 scene, renders all three RGB and depth products and exits before starting
 the protocol or watchdog. Keep `ISAAC_KIT_ROOT` consistent across launches if
 using a portable Kit cache. After warmup, three fresh processes in
-`menagerie_mesh` + `pbr_mesh_cache` mode took 12.09 s, 12.53 s and 11.93 s from
+`menagerie_mesh` + `pbr_mesh_cache` mode took 12.32 s, 11.33 s and 12.59 s from
 launch to the first complete hello line for `default` with nominal physics. The
 host startup deadline remains 15 s.
 
@@ -172,8 +172,11 @@ with stabilization at 240 Hz:
   joint torque cap for 4 consecutive steps triggers a recoverable torque
   reflex; exceeding `0.12 rad` tracking lag during `move_ee` or `move_j`
   triggers a recoverable blocked-joint reflex.
-- **Grippers and contacts**: the four prismatic fingers (`40 N` cap), sliding
-  desk drawer and free objects simulate in the same PhysX scene. Grasp
+- **Grippers and contacts**: the four prismatic fingers (`40 N` cap), under-desk
+  recessed desk drawer (built directly from the shared `room_scenes.FURNITURE`
+  housing, `DRAWER` box/pull/neck geometry, MJCF drawer mass, and MJCF
+  `desk_drawer` prismatic slide limits `[0, DRAWER_MAX_Q]` = `[0, 0.112]` m)
+  and free objects simulate in the same PhysX scene. Grasp
   feedback requires opposing finger forces on the same body. Objects can slip
   during transit. PhysX contact impulses projected onto the contact normal and
   divided by the step duration supply the forces in the log. The four mobile

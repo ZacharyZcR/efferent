@@ -8,6 +8,12 @@ use crate::{
 };
 use serde_json::{Value, json};
 
+// Settle margin above the drawer fixture's open_q acceptance threshold so
+// measured travel settles cleanly inside the open state.
+const DRAWER_OPEN_SETTLE_MARGIN: f64 = 0.002;
+// Vertical hover clearance above the drawer handle for approach and retract.
+const DRAWER_HOVER_M: f64 = 0.12;
+
 fn check_stop_on_contact(
     has_force_control: bool,
     limit: Option<f64>,
@@ -381,7 +387,7 @@ impl RoomTidy {
         }
         let drawer = kind.ends_with("_drawer");
         let height = if drawer {
-            0.90 + offset
+            p[2] + DRAWER_HOVER_M
         } else {
             (p[2] + 0.08).max(0.92 + offset)
         };
@@ -406,7 +412,7 @@ impl RoomTidy {
         };
         let fingers = |action| step(action, "grip", json!({"arm":arm,"action":action}));
         let mut steps = vec![];
-        if tcp[2] < 0.90 + offset {
+        if tcp[2] < height.min(0.90 + offset) {
             steps.push(travel("lift", above(tcp))?);
         }
         if !place && grip["open"] != true {
@@ -426,7 +432,7 @@ impl RoomTidy {
             // open_q and closed_q are acceptance thresholds. Leave room
             // for the measured travel to settle inside those thresholds.
             let goal = if kind == "open_drawer" {
-                number(&d["open_q"])?.max(0.162)
+                number(&d["open_q"])? + DRAWER_OPEN_SETTLE_MARGIN
             } else {
                 0.
             };
