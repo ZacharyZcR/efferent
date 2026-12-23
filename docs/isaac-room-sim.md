@@ -65,7 +65,7 @@ Warm up once after changing the GPU, Kit cache or asset settings.
 R6 scene, renders all three RGB and depth products and exits before starting
 the protocol or watchdog. Keep `ISAAC_KIT_ROOT` consistent across launches if
 using a portable Kit cache. After warmup, three fresh processes in
-`menagerie_mesh` + `pbr_mesh_cache` mode took 11.72 s, 12.09 s and 11.58 s from
+`menagerie_mesh` + `pbr_mesh_cache` mode took 12.09 s, 12.53 s and 11.93 s from
 launch to the first complete hello line for `default` with nominal physics. The
 host startup deadline remains 15 s.
 
@@ -112,7 +112,18 @@ with stabilization at 240 Hz:
   `600 N·s/m`, `-11 mm` preload target shared with MuJoCo in
   [room_scenes.py](../tools/drivers/room_scenes.py)), plus two passive
   low-friction spherical casters (`friction = 0.003` with `min` combine
-  mode). Chassis tilt exceeding 5° latches a fatal stop.
+  mode). Both drive-wheel colliders (`left_wheel`, `right_wheel`, friction
+  `1.2`, restitution `0.0`, `contactOffset = 0.001 m`) share the same PhysX
+  compliant-material helper (`_paint_compliant_material`) as the finger pads
+  with `WHEEL_TIRE_CONTACT_STIFFNESS = 200_000.0 N/m` and
+  `WHEEL_TIRE_CONTACT_DAMPING = 1_600.0 N·s/m` per contact point
+  (`compliantContactAccelerationSpring = False`, uncalibrated assumption).
+  Because PhysX applies compliant spring-damper terms per contact point,
+  effective single-wheel radial stiffness scales with active contact count
+  (`n ≈ 2.0` on hard floor → `400.2 kN/m`, `0.292 mm` static penetration
+  under `116.9 N`; `n ≈ 2.9–3.0` on flat carpet → `596.5 kN/m`, `0.198 mm`
+  static penetration under `117.8 N`). Chassis tilt exceeding 5° latches a
+  fatal stop.
 - **Carpet zone and beveled threshold**: the driver reads the exact same
   `CARPET` / `FLOOR_ZONES` definition from
   [room_scenes.py](../tools/drivers/room_scenes.py) (`x ∈ [-0.30, 0.44]` m,
@@ -337,6 +348,30 @@ finite-element fracture mechanics, soft bodies, cloth or fluids).
   between simulators (~10–11 N per pad in MuJoCo vs ~3.2 N per pad in Isaac
   under `FINGER_PINCH_MARGIN = 0.013 m` and `FINGER_STIFFNESS = 250 N/m`);
   harmonizing default pinch force is left to a separate follow-up.
+- **Wheel–floor contact compliance difference (PhysX vs MuJoCo)**:
+  drive-wheel radial contact stiffness differs between the two room engines
+  (uncalibrated assumptions). The MuJoCo room driver keeps its default
+  `solref=(0.004, 1)` solver contact stiffness, giving approximately
+  `5.85–12.56 MN/m` per wheel and `10–20 µm` static penetration
+  (near-rigid: `0.0204 mm` / `5.85 MN/m` on hard floor with `n = 2`,
+  `0.0095 mm` / `12.56 MN/m` on flat carpet with `n = 4–5`). The Isaac room
+  driver uses a compliant drive-wheel tire material
+  (`WHEEL_TIRE_CONTACT_STIFFNESS = 200_000.0 N/m`,
+  `WHEEL_TIRE_CONTACT_DAMPING = 1_600.0 N·s/m` per contact point,
+  `compliantContactAccelerationSpring = False`, friction `1.2`), giving
+  approximately `0.40–0.60 MN/m` per wheel and `0.20–0.29 mm` static
+  penetration (`0.292 mm` / `400.2 kN/m` on hard floor with `n = 2.0`,
+  `0.198 mm` / `596.5 kN/m` on flat carpet with `n = 2.9–3.0`). This
+  asymmetry reflects solver-specific stability boundaries under unchanged
+  `hold()` criteria (which also differ between engines: `1e-4` in MuJoCo vs
+  `1e-3` in Isaac): in PhysX CPU PGS, rigid or near-rigid (`~5–14 MN/m`)
+  multi-point wheel contacts along the `4 mm` carpet bevel intersection
+  excite chassis roll micro-chatter (`~1.2–2.0e-3 rad/s > 1e-3`) and cause
+  `hold not confirmed` failures when straddling the edge; conversely,
+  softening MuJoCo's wheel contacts into the `400–600 kN/m` range under
+  either negative or positive `solref` leaves `~1.5–6e-4 rad/s` limit-cycle
+  oscillations on `condim=6` carpet contacts and loaded torso lifts,
+  preventing MuJoCo from confirming its `1e-4` `hold()` window.
 - **Carpet rolling-resistance engine difference (PhysX vs MuJoCo)**:
   both room drivers build the same `4 mm` beveled carpet geometry and bind
   the same sliding friction (`0.95`, uncalibrated simulation assumption) from
@@ -344,12 +379,21 @@ finite-element fracture mechanics, soft bodies, cloth or fluids).
   colliders enable `condim="6"` with torsional (`1.5 mm`) and rolling
   (`2.0 mm`) friction lengths plus caster–carpet `<contact><pair>` rolling
   friction (`0.015`), generating real contact-level rolling and turning
-  resistance. PhysX has no native `condim=6` rolling-friction equivalent for
+  resistance (~`8.3×` steady-state drive torque on flat carpet vs hard
+  floor). PhysX has no native `condim=6` rolling-friction equivalent for
   rolling wheel contacts; the Isaac room driver intentionally does **not**
   fake rolling resistance in the `drive` controller (no carpet-zone velocity
   derating or artificial drag term), so Isaac models the physical `4 mm`
   beveled threshold geometry and `0.95` static/dynamic carpet friction but
   not MuJoCo-equivalent rolling resistance on the flat carpet interior.
+  With compliant drive-wheel tires enabled, Isaac steady-state flat-carpet
+  vs hard-floor drive torque ratio drops from ~`1.9×` (rigid) to ~`1.06×`
+  (`0.0440 N·m` on flat carpet vs `0.0415 N·m` on hard floor), while
+  beveled `4 mm` threshold traversal stays clean across all four edges
+  (peak chassis tilt `0.764°` south entry, `1.458°` north exit, `0.764°`
+  west entry, `0.831°` west reverse exit; final XY error `<= 0.12 mm`,
+  heading error `<= 0.11 mrad`, and `0.05 mm` XY error on a 90° in-place
+  carpet turn with zero `static_collision`).
 - **Parking-brake damping difference (PhysX vs MuJoCo)**: both room drivers
   share `WHEEL_BRAKE_STIFFNESS_NM_RAD = 500.0 N·m/rad` and the single
   engage rule `max(|wheel_omega|) < 0.05 rad/s` from
@@ -357,14 +401,13 @@ finite-element fracture mechanics, soft bodies, cloth or fluids).
   velocity-servo damping `kv = 25.0 N·m·s/rad` during braking, whereas the
   Isaac driver uses `WHEEL_DAMPING = 40.0 N·m·s/rad` during `drive` and
   switches to `WHEEL_BRAKE_DAMPING = 150.0 N·m·s/rad` while braked (still
-  capped by `WHEEL_MAX_FORCE = 10.0 N·m`). Under CPU PGS with 32-gon convex
-  hull wheels resting on the flat carpet box collider, leaving brake damping
-  at `40.0 N·m·s/rad` leaves contact micro-jitter on `right_wheel` after
-  in-place turns (`dq/dt = 0.00246 rad/s > HOLD_STILL_TOL = 1e-3`,
-  `wv = [-0.00085, 0.00198] rad/s`), causing false `hold not confirmed`
-  failures; raising stationary brake damping to `150.0 N·m·s/rad` damps the
-  wheel velocity below `1e-3` (`wv = [0.00066, -0.00047] rad/s`) without
-  altering `drive` dynamics or relaxing `hold()` tolerances.
+  capped by `WHEEL_MAX_FORCE = 10.0 N·m`). Leaving brake damping at
+  `40.0 N·m·s/rad` still triggers `hold not confirmed` on carpet-edge
+  straddle stops (as well as wheel micro-jitter after in-place carpet
+  turns); keeping stationary brake damping at `150.0 N·m·s/rad` damps wheel
+  velocity cleanly below `1e-3` (`wv = [0.00046, -0.00039] rad/s` after a
+  90° in-place carpet turn with compliant tires) without altering `drive`
+  dynamics or relaxing `hold()` tolerances.
 - Shader compilation and synchronous camera reads can stall the Kit
   main thread. A slow render during motion can trip the watchdog.
 - When `--shatter-glass` is enabled, the released glass shards are a visual

@@ -1151,6 +1151,195 @@ class SceneTest(unittest.TestCase):
         self.assertEqual(backend.shape.call_args_list[0].args[-1], 1.6)
         self.assertEqual(backend.shape.call_args_list[1].args[-1], 1.0)
 
+    def test_compliant_wheel_and_finger_share_material_helper(self):
+        class _Arr(list):
+            def __getitem__(self, key):
+                if isinstance(key, list):
+                    return _Arr(super(_Arr, self).__getitem__(i) for i in key)
+                return super().__getitem__(key)
+
+            def __rmul__(self, other):
+                return _Arr(other * v for v in self)
+
+        mat_attrs = {}
+        physx_attrs = {}
+        contact_offsets = {}
+        bound_prims = []
+
+        class _FakeMat:
+            def __init__(self, path):
+                self._path = path
+
+            def GetPrim(self):
+                return self._path
+
+            def CreateSurfaceOutput(self):
+                return Mock()
+
+        class _FakeShader:
+            def CreateIdAttr(self, *_):
+                pass
+
+            def CreateInput(self, *_):
+                return Mock()
+
+            def ConnectableAPI(self):
+                return Mock()
+
+        class _FakeMaterialAPI:
+            @staticmethod
+            def Apply(prim):
+                api = SimpleNamespace()
+                api.CreateStaticFrictionAttr = lambda v: mat_attrs.setdefault(prim, {}).update(static=v)
+                api.CreateDynamicFrictionAttr = lambda v: mat_attrs.setdefault(prim, {}).update(dynamic=v)
+                api.CreateRestitutionAttr = lambda v: mat_attrs.setdefault(prim, {}).update(rest=v)
+                return api
+
+        class _FakePhysxMaterialAPI:
+            @staticmethod
+            def Apply(prim):
+                api = SimpleNamespace()
+                api.CreateCompliantContactStiffnessAttr = lambda v: physx_attrs.setdefault(prim, {}).update(
+                    stiffness=v
+                )
+                api.CreateCompliantContactDampingAttr = lambda v: physx_attrs.setdefault(prim, {}).update(
+                    damping=v
+                )
+                api.CreateCompliantContactAccelerationSpringAttr = lambda v: physx_attrs.setdefault(
+                    prim, {}
+                ).update(accel=v)
+                return api
+
+        class _FakeBindingAPI:
+            @staticmethod
+            def Apply(prim):
+                return SimpleNamespace(Bind=lambda mat: bound_prims.append((prim, mat._path)))
+
+        geoms = {
+            10: SimpleNamespace(
+                name="left_finger_a",
+                contype=[1],
+                quat=_Arr([1.0, 0.0, 0.0, 0.0]),
+                type=[6],
+                size=_Arr([0.011, 0.006, 0.024]),
+                pos=[0.0, 0.006, 0.0],
+            ),
+            11: SimpleNamespace(
+                name="left_wheel",
+                contype=[1],
+                quat=_Arr([1.0, 0.0, 0.0, 0.0]),
+                type=[5],
+                size=_Arr([0.075, 0.003, 0.0]),
+                pos=[0.0, 0.0, 0.0],
+            ),
+            12: SimpleNamespace(
+                name="right_wheel",
+                contype=[1],
+                quat=_Arr([1.0, 0.0, 0.0, 0.0]),
+                type=[5],
+                size=_Arr([0.075, 0.003, 0.0]),
+                pos=[0.0, 0.0, 0.0],
+            ),
+            13: SimpleNamespace(
+                name="left_palm",
+                contype=[1],
+                quat=_Arr([1.0, 0.0, 0.0, 0.0]),
+                type=[6],
+                size=_Arr([0.015, 0.044, 0.012]),
+                pos=[0.065, 0.0, -0.022],
+            ),
+        }
+        backend = object.__new__(driver.RoomBackend)
+        backend.stage = object()
+        backend.materials = {}
+        backend.geom_ids = {}
+        backend.Shade = SimpleNamespace(
+            Material=SimpleNamespace(Define=lambda _s, p: _FakeMat(p)),
+            Shader=SimpleNamespace(Define=lambda _s, _p: _FakeShader()),
+            MaterialBindingAPI=_FakeBindingAPI,
+        )
+        backend.Sdf = SimpleNamespace(ValueTypeNames=SimpleNamespace(Color3f="c3f", Float="f"))
+        backend.P = SimpleNamespace(MaterialAPI=_FakeMaterialAPI)
+        backend.X = SimpleNamespace(
+            PhysxMaterialAPI=_FakePhysxMaterialAPI,
+            PhysxCollisionAPI=lambda prim: SimpleNamespace(
+                CreateContactOffsetAttr=lambda v: contact_offsets.__setitem__(prim, v)
+            ),
+        )
+        backend.shape = Mock(side_effect=lambda path, *_a, **_kw: f"prim:{path}")
+        backend.arm = SimpleNamespace(
+            finger_geoms={10},
+            mj=SimpleNamespace(mjtGeom=SimpleNamespace(mjGEOM_MESH=7, mjGEOM_CYLINDER=5, mjGEOM_SPHERE=2)),
+            R=SimpleNamespace(from_quat=lambda _q: SimpleNamespace(as_matrix=lambda: [[1, 0, 0], [0, 1, 0], [0, 0, 1]])),
+            model=SimpleNamespace(geom=lambda idx: geoms[idx]),
+        )
+
+        # Both finger pads and drive wheels dispatch through the shared _paint_compliant_material helper.
+        self.assertFalse(hasattr(driver.RoomBackend, "_paint_compliant_finger_pad"))
+        calls = []
+        orig_helper = backend._paint_compliant_material
+
+        def _spy(prim, color, friction, stiffness, damping):
+            calls.append((prim, color, friction, stiffness, damping))
+            return orig_helper(prim, color, friction, stiffness, damping)
+
+        backend._paint_compliant_material = _spy
+
+        backend.robot_geom("/G1/left_finger_a/g10", 10)
+        backend.robot_geom("/G1/left_wheel/g11", 11)
+        backend.robot_geom("/G1/right_wheel/g12", 12)
+        backend.robot_geom("/G1/left_wrist_yaw_link/g13", 13)
+
+        self.assertEqual(len(calls), 3)
+        self.assertEqual(calls[0], ("prim:/G1/left_finger_a/g10", "dark", 1.6, 1000.0, 10.0))
+        self.assertEqual(
+            calls[1],
+            (
+                "prim:/G1/left_wheel/g11",
+                "dark",
+                1.2,
+                driver.WHEEL_TIRE_CONTACT_STIFFNESS,
+                driver.WHEEL_TIRE_CONTACT_DAMPING,
+            ),
+        )
+        self.assertEqual(
+            calls[2],
+            (
+                "prim:/G1/right_wheel/g12",
+                "dark",
+                1.2,
+                driver.WHEEL_TIRE_CONTACT_STIFFNESS,
+                driver.WHEEL_TIRE_CONTACT_DAMPING,
+            ),
+        )
+
+        # Finger pad preserves exact friction=1.6, stiffness=1000.0, damping=10.0, accel=False.
+        self.assertEqual(len(bound_prims), 3)
+        finger_mat = bound_prims[0][1]
+        self.assertEqual(mat_attrs[finger_mat], dict(static=1.6, dynamic=1.6, rest=0.0))
+        self.assertEqual(physx_attrs[finger_mat], dict(stiffness=1000.0, damping=10.0, accel=False))
+
+        # Both drive wheels share one cached compliant tire material with friction=1.2 and contactOffset=0.001.
+        left_wheel_mat = bound_prims[1][1]
+        right_wheel_mat = bound_prims[2][1]
+        self.assertEqual(left_wheel_mat, right_wheel_mat)
+        self.assertNotEqual(left_wheel_mat, finger_mat)
+        self.assertEqual(mat_attrs[left_wheel_mat], dict(static=1.2, dynamic=1.2, rest=0.0))
+        self.assertEqual(
+            physx_attrs[left_wheel_mat],
+            dict(
+                stiffness=driver.WHEEL_TIRE_CONTACT_STIFFNESS,
+                damping=driver.WHEEL_TIRE_CONTACT_DAMPING,
+                accel=False,
+            ),
+        )
+        self.assertEqual(
+            contact_offsets,
+            {"prim:/G1/left_wheel/g11": 0.001, "prim:/G1/right_wheel/g12": 0.001},
+        )
+        # Palm geom keeps standard friction=1.0 and receives no compliant material.
+        self.assertEqual(backend.shape.call_args_list[3].args[-1], 1.0)
+
     def test_carpet_shared_data_material_and_collision_whitelist(self):
         # 1. Both drivers consume the exact same room_scenes carpet definition (<= 10 mm threshold).
         self.assertIs(driver.room.CARPET, driver.mobile.room.CARPET)

@@ -50,6 +50,13 @@ WHEEL_MAX_FORCE = 10.0  # N m
 WHEEL_ARMATURE = 0.15
 WHEEL_SUSP_PHYSX_ARMATURE = 1.0  # kg PhysX PGS stability inertia (matches LIFT_ARMATURE)
 WHEEL_JOINT_FRICTION = 0.15
+# Per-contact-point PhysX compliant drive-wheel tire parameters (uncalibrated assumption;
+# with compliantContactAccelerationSpring=False and friction=1.2, yields ~400.2 kN/m
+# single-wheel effective radial stiffness / ~0.292 mm static penetration on hard floor
+# [n ~ 2.0 contacts] and ~596.5 kN/m / ~0.198 mm on flat carpet [n ~ 2.9-3.0 contacts]
+# under ~117 N wheel load).
+WHEEL_TIRE_CONTACT_STIFFNESS = 200_000.0  # N / m per contact point
+WHEEL_TIRE_CONTACT_DAMPING = 1_600.0  # N s / m per contact point
 LIFT_STIFFNESS = 120000.0  # N / m
 LIFT_DAMPING = 3000.0  # N s / m
 LIFT_MAX_FORCE = 600.0  # N
@@ -603,15 +610,15 @@ class RoomBackend(isaac.IsaacFrankaBackend):
             self.materials[key] = mat
         S.MaterialBindingAPI.Apply(prim).Bind(self.materials[key])
 
-    def _paint_compliant_finger_pad(self, prim, color, friction):
-        """Bind a compliant PhysX material split across box-pad corner contacts from room_scenes."""
+    def _paint_compliant_material(self, prim, color, friction, stiffness, damping):
+        """Bind a compliant PhysX material with per-contact-point spring-damper terms."""
         S, T = self.Shade, self.Sdf.ValueTypeNames
-        point_k = float(room.FINGER_PAD_STIFFNESS_NM) / room.FINGER_PAD_BOX_CONTACTS
-        point_b = float(room.FINGER_PAD_DAMPING_NSM) / room.FINGER_PAD_BOX_CONTACTS
+        point_k = float(stiffness)
+        point_b = float(damping)
         key = (
             color,
             friction,
-            "compliant_pad",
+            "compliant",
             point_k,
             point_b,
         )
@@ -1229,9 +1236,23 @@ class RoomBackend(isaac.IsaacFrankaBackend):
             friction,
         )
         if is_finger:
-            self._paint_compliant_finger_pad(prim, color, friction)
+            self._paint_compliant_material(
+                prim,
+                color,
+                friction,
+                float(room.FINGER_PAD_STIFFNESS_NM) / room.FINGER_PAD_BOX_CONTACTS,
+                float(room.FINGER_PAD_DAMPING_NSM) / room.FINGER_PAD_BOX_CONTACTS,
+            )
         elif is_wheel:
-            # Native implicit cylinder collider gives ripple-free rolling and clean zero-velocity stop.
+            # Native implicit cylinder collider with compliant tire contact resolves
+            # rigid multi-contact straddle jitter along the 4 mm carpet bevel.
+            self._paint_compliant_material(
+                prim,
+                "dark",
+                friction,
+                WHEEL_TIRE_CONTACT_STIFFNESS,
+                WHEEL_TIRE_CONTACT_DAMPING,
+            )
             self.X.PhysxCollisionAPI(prim).CreateContactOffsetAttr(0.001)
         elif is_caster:
             self._paint_low_friction(prim, "slate", 0.003)
