@@ -147,15 +147,37 @@ of `capabilities.force_control`.
 
 In `--perception vision --control raw`, when a `move_ee` (including
 `delta_ee`, which finishes as a `move_ee` job) or `grip` job finishes
-cleanly (`Outcome::Done`) in the standard `Session` loop, the runtime
+cleanly (`Outcome::Done`), the runtime
 automatically reads the active arm's wrist camera (`left_wrist` or
 `right_wrist`) through the same `look` observation and redaction path,
 appending its `camera_info` text (or read error text if capture fails)
 and the JPEG image before waking the model for the next turn. Non-arm
 motions (`step_base`, `set_torso`, `look_head`),
 aborted/failed/cancelled jobs, `skill` mode and `oracle` mode do not
-trigger automatic wrist reads. The `realtime` session loop does not yet
-wire this automatic wrist-image follow-up.
+trigger automatic wrist reads. This applies to chat sessions, `efferent serve`,
+and the OpenAI Realtime / Gemini Live voice loops. In realtime sessions,
+capture runs without blocking the microphone or socket. Its calibration
+(or error) and image are delivered before the next model response is requested.
+If the person interrupts, a newer job starts, or a fault arrives, the pending
+capture is cancelled and its late image cannot trigger another response.
+The completed motion is still reported; camera failure does not change its outcome.
+
+`--control skill|raw` is available on `efferent run`, `efferent serve` and
+`efferent-eval`. The default remains `skill`; `raw` requires `--pack room_tidy`
+and does not relax the simulated external-driver requirements. Interactive
+session logs record the selected room control mode. For a voice session:
+
+```sh
+efferent run --pack room_tidy --control raw --perception vision --robot ext \
+  --driver-cmd 'python3 tools/drivers/g1_mobile_mujoco_driver.py --scene room:r1_desk_and_floor_tidy' \
+  --provider openai-realtime \
+  --mic-cmd 'arecord -q -f S16_LE -r 24000 -c 1 -t raw' \
+  --speaker-cmd 'aplay -q -f S16_LE -r 24000 -c 1 -t raw'
+```
+
+Use `--provider gemini-live` with its matching model configuration for the
+same feedback loop. Both voice-provider paths are verified against loopback
+WebSocket servers, not live provider APIs or physical hardware.
 
 Each target is checked against `workspace` in body coordinates using the
 live base pose and `set_torso` lift height before planning, and each

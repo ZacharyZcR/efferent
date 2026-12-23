@@ -43,6 +43,27 @@ efferent run --robot sim --provider gemini-live \
 
 A valid batch runs through `session::run_call`, the same code a chat session uses: motions need `/dev/tty` approval (unless `--no-approval`), `Runner::confirm` must pass, the job starts only in the epoch it was asked in, and `recover` always needs the terminal. Each result goes back to the model. If no motion started, the model is asked again (at most 8 responses before the person or a job speaks again); after a motion starts it waits, as a chat session does. When a job ends, the outcome is added as a `[runtime]` note and the model is asked again. Images from `look` go to the model as image input.
 
+## Room Tidy raw visual feedback
+
+With `--pack room_tidy --control raw --perception vision`, successful
+`move_ee`, `delta_ee` and `grip` jobs automatically read the moving arm's
+wrist camera using `Pack::follow_up`, just like a chat session. Completion,
+camera calibration (or a capture error), and any JPEG are sent to the
+provider before requesting the next response. There is no extra model turn
+just to call `look` after every arm action.
+
+Camera I/O runs separately from the voice loop: microphone forwarding,
+barge-in and socket events keep being processed while it waits. A newer
+epoch/job, a fault or shutdown cancels the pending read; a stale image must
+not be attached to the person's next utterance or cause another response.
+`skill` and `oracle` modes, non-arm motions and unsuccessful jobs keep their
+existing behavior. This does not change the robot's controller or add
+continuous video streaming. See [Room Tidy](room-tidy-bench.md#perception-and-tools).
+
+The provider tests cover wire-format JPEG/calibration delivery and synthetic
+voice interruption during a delayed read. These are loopback tests, not
+claims about live API compatibility, network latency or hardware performance.
+
 ## Echo cancellation
 
 Before the microphone goes to the server or the loudness gate, the loop takes the robot's own voice out of it with the sparse block NLMS echo canceller the offline ear uses (`src/aec.rs`, pure Rust, no `sherpa-onnx`), run at 24 kHz in 20 ms blocks. Its reference is the response audio the loop sends to `--speaker-cmd`, aligned to the microphone by sample count from the first chunk after the audio arrives; the canceller learns the remaining delay (player start, device buffers, room) per tap, up to 128 ms, and freezes while the person talks over the robot (double talk), so their voice passes through. A hush drops the voice not yet played and resets the canceller, as a new player can have another delay. While nothing has played for 128 ms the microphone passes through untouched.

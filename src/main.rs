@@ -16,7 +16,7 @@ use efferent::pack::Pack;
 use efferent::pack::g1_bimanual::G1Bimanual;
 use efferent::pack::g1d_drawer::G1dDrawer;
 use efferent::pack::g1d_supermarket::G1dSupermarket;
-use efferent::pack::room_tidy::RoomTidy;
+use efferent::pack::room_tidy::{Control, RoomTidy};
 use efferent::pack::strike::Strike;
 use efferent::pack::tabletop::Tabletop;
 use efferent::pack::universal::{Perception, Universal};
@@ -117,6 +117,9 @@ struct Common {
         default_value_if("pack", "room_tidy", "vision")
     )]
     perception: Perception,
+    /// Room Tidy control: skill macros (default) or raw arm/base/gripper primitives.
+    #[arg(long, value_enum, default_value_t = Control::Skill)]
+    control: Control,
     /// JSON scene for --robot sim. Defaults to the selected pack's built-in scene.
     #[arg(long, value_name = "PATH")]
     sim_scene: Option<PathBuf>,
@@ -324,6 +327,7 @@ async fn main() {
         launcher,
         pack,
         perception,
+        control,
         sim_scene,
         robot,
         vision: see,
@@ -342,6 +346,7 @@ async fn main() {
         &launcher,
         pack,
         perception,
+        control,
         sim_scene,
         *robot,
         see,
@@ -408,6 +413,7 @@ async fn run(
     launcher: &str,
     pack: PackKind,
     perception: Perception,
+    control: Control,
     sim_scene: Option<PathBuf>,
     robot: RobotArgs,
     see: VisionArgs,
@@ -416,6 +422,9 @@ async fn run(
 ) -> Result<(), String> {
     if sim_scene.is_some() && robot.robot != RobotKind::Sim {
         return Err("--sim-scene needs --robot sim".into());
+    }
+    if control == Control::Raw && pack != PackKind::RoomTidy {
+        return Err("--control raw requires --pack room_tidy".into());
     }
     check_pack_robot(pack, robot.robot)?;
     if perception == Perception::Vision && !matches!(pack, PackKind::Universal | PackKind::RoomTidy)
@@ -463,19 +472,20 @@ async fn run(
         Ok(log)
     };
     let log = create_log(&log_path)?;
-    log.event(
-        "session",
-        serde_json::json!({
-            "launcher": launcher, "model": brain.name(), "approval": !no_approval,
-            "hardware": hardware.is_some(),
-            "script": script.as_ref().map(|p| p.display().to_string()),
-            "robot": robot.name(),
-            "pack": pack.name(),
-            "camera": teleimager.as_ref().map_or("launcher".into(), |h| format!("teleimager:{h}")),
-            "objects": if see.objects == Objects::Vision { "vision" } else { "truth" },
-            "unix_ms": SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis()),
-        }),
-    );
+    let mut session_info = serde_json::json!({
+        "launcher": launcher, "model": brain.name(), "approval": !no_approval,
+        "hardware": hardware.is_some(),
+        "script": script.as_ref().map(|p| p.display().to_string()),
+        "robot": robot.name(),
+        "pack": pack.name(),
+        "camera": teleimager.as_ref().map_or("launcher".into(), |h| format!("teleimager:{h}")),
+        "objects": if see.objects == Objects::Vision { "vision" } else { "truth" },
+        "unix_ms": SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis()),
+    });
+    if pack == PackKind::RoomTidy {
+        session_info["control"] = serde_json::json!(control);
+    }
+    log.event("session", session_info);
     let mut vision = match see.objects {
         Objects::Truth => None,
         Objects::Vision => {
@@ -556,7 +566,7 @@ async fn run(
             let r = robot.open_ext().await?;
             check_pack_driver(pack, r.hello().simulated)?;
             let room = (pack == PackKind::RoomTidy)
-                .then(|| RoomTidy::new(r.hello(), perception))
+                .then(|| RoomTidy::with_control(r.hello(), perception, control))
                 .transpose()?;
             let universal = (pack == PackKind::Universal)
                 .then(|| Universal::with_perception(r.hello(), true, perception))
@@ -1050,6 +1060,40 @@ fn room_tidy_defaults_to_vision_and_requires_simulated_ext() {
                 robot == "ext"
             );
             assert!(check_pack_driver(common.pack, false).is_err());
+        }
+    }
+}
+
+#[test]
+fn run_and_serve_select_room_control_without_changing_the_default() {
+    for command in ["run", "serve"] {
+        for control in [None, Some("skill"), Some("raw")] {
+            let mut args = vec![
+                "efferent",
+                command,
+                "--pack",
+                "room_tidy",
+                "--robot",
+                "ext",
+                "--driver-cmd",
+                "true",
+            ];
+            if let Some(mode) = control {
+                args.extend(["--control", mode]);
+            }
+            let common = match Cli::try_parse_from(args).unwrap().command {
+                Command::Run { common, .. } | Command::Serve { common, .. } => common,
+                _ => unreachable!(),
+            };
+            assert_eq!(
+                common.control,
+                if control == Some("raw") {
+                    Control::Raw
+                } else {
+                    Control::Skill
+                }
+            );
+            assert_eq!(common.perception, Perception::Vision);
         }
     }
 }
