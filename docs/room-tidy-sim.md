@@ -245,8 +245,8 @@ live rigid-body pose.
 
 `--physics-log PATH` creates a new JSONL file. The first line records scene,
 seed, perturbation profile and `mobile_base: true`. The required boolean
-`kinematic_base` is `false` for the wheel-driven chassis and `true` for
-the Isaac room before Track 2 lands. Each 2 ms step records the planar
+`kinematic_base` is `false` for both wheel-driven room drivers (MuJoCo and
+Isaac Sim 6.2). Each 2 ms step records the planar
 `base` array, the full six-degree-of-freedom chassis pose in
 `chassis.{pos,quat_wxyz}`, torso state, simulation time, TCP positions,
 held IDs, drawer travel, object positions, tilts, speeds and peak hand
