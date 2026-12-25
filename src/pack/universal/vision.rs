@@ -4,6 +4,8 @@ use crate::{driver::Driver, session::base64};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+pub(crate) mod triangulation;
+
 // Keep diagnostics intact. Only TCP and calibration carry public positions.
 pub(crate) fn redact(payload: &mut Value) {
     fn visit(v: &mut Value, public_pose: bool) {
@@ -162,13 +164,17 @@ pub(crate) async fn look<D: Driver>(driver: &D, camera: &str, images: &mut Vec<V
     result.to_string()
 }
 
-async fn camera_info<D: Driver>(driver: &D, camera: &str) -> Result<Calibration, crate::Error> {
+async fn camera_payload<D: Driver>(driver: &D, camera: &str) -> Result<Value, crate::Error> {
     let mut data = driver
         .observe("camera_info", json!({"camera":camera}))
         .await?
         .into_json()?;
     redact(&mut data);
-    Some(data)
+    Ok(data)
+}
+
+async fn camera_info<D: Driver>(driver: &D, camera: &str) -> Result<Calibration, crate::Error> {
+    Some(camera_payload(driver, camera).await?)
         .filter(|v| v.get("camera").is_none_or(|c| c == camera))
         .and_then(calibration)
         .filter(|c| c.intrinsics.fx > 0. && c.intrinsics.fy > 0.)

@@ -78,6 +78,41 @@ diagnostics remain verbatim. Keep the audit and physics files private.
   `probe_depth({"camera":"head","pixels":[[320,240]]})` unprojects 1–32
   integer pixels. Depth holes have no position. Projection never snaps to
   objects. Keep the base, head and wrists still between reads.
+* `triangulate({"views":[{"camera":"head","pixel":[251.5,224.5]},
+  {"camera":"left_wrist","pixel":[252.5,351]}]})` estimates the world
+  position of the **same static surface feature** in two distinct on-board
+  cameras. It is available in both skill and raw vision modes, even without
+  depth support. The pixel values here illustrate the input shape, not
+  reusable task coordinates. Select matching zero-based pixel coordinates from
+  the actual `look` images; subpixel coordinates are preserved, with no rounding
+  or implicit half-pixel offset. Integer inputs remain valid. In contrast,
+  `probe_depth` uses integer pixel indices. An RGB-visible feature can still be
+  measured when `probe_depth` returns `depth_hole`.
+
+  Keep the scene, base, torso, head and both wrists still from the first
+  `look` until triangulation completes. The tool reads current `camera_info`
+  independently; it does not synchronize the views or bind calibration to
+  earlier images. After any motion or object movement, repeat **both** looks.
+  The caller is responsible for matching the same physical feature.
+
+  Successful replies contain `status: "ok"`, `kind: "surface_feature"`,
+  `pos` (metres), `ray_gap_m`, `angle_deg`, `baseline_m` and
+  `pixel_sensitivity`. Its `max_axis_gain_m_per_px` is the largest local 3D
+  derivative norm over the four input coordinates (u1, v1, u2, v2), estimated
+  using +/-`step_px` (0.25 px) central differences. The pinhole model is
+  mathematically extended beyond the image at boundaries, without clamping.
+  A null gain with a `reason` means the derivative estimate is unavailable.
+  This is pixel-noise sensitivity, **not** measured position error, a joint
+  four-coordinate error bound, or calibration uncertainty.
+
+  The point is not an object centre, grasp pose or automatic motion command: choose an
+  approach and tool clearance separately. Missing/mismatched calibration,
+  out-of-frame pixels, non-rigid camera frames and intersections behind a
+  camera produce an error without a position. Geometric rejection requires
+  at least a 0.02 m baseline, an intersection angle between 5° and 175°,
+  and a ray gap no larger than 0.005 m. These are engineering heuristics,
+  not calibrated accuracy guarantees. In particular, small ray gap does not
+  establish correct matching or remove `sim2real` hand-eye/odometry bias.
 * `look_head({"yaw_rad":0.0,"pitch_rad":-0.4})` changes the head pose.
   `go_to({"station":"desk"})` and `navigate_to({"x":0.4,"y":0.3,"yaw":0.0})`
   plan deterministic forward-only 2D A* routes around static
@@ -114,7 +149,8 @@ In `raw` mode, the hardcoded navigation and manipulation skills (`go_to`,
 `navigate_to`, `pick`, `pick_at`, `place`, `open_drawer`, `close_drawer`)
 are removed from the tool list and rejected by the parser. `scene`,
 `step_base`, `set_torso` (when supported), `look_head`, `look` (in
-`vision`), `probe_depth` (in `vision` with depth), `finish`, and core
+`vision`), `probe_depth` (in `vision` with depth), `triangulate` (in
+`vision`, independent of depth), `finish`, and core
 control tools remain available alongside three atomic tools backed by the
 existing `move_ee` and `grip` driver commands:
 
