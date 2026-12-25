@@ -31,7 +31,7 @@ pub fn rates(records: &[Record]) -> Option<Rates> {
             errors += usize::from(error);
         }
         (
-            (trials > 0).then(|| errors as f64 / trials as f64),
+            (trials > 0).then_some(errors as f64 / trials as f64),
             errors,
             trials,
         )
@@ -76,7 +76,7 @@ pub fn totals(records: &[Record]) -> serde_json::Value {
     };
     serde_json::json!({
         "trials": records.len(), "invalid": records.len()-valid.len(), "successes": successes,
-        "success_rate": (!valid.is_empty()).then(|| successes as f64 / valid.len() as f64),
+        "success_rate": (!valid.is_empty()).then_some(successes as f64 / valid.len() as f64),
         "hold_ms": stats(|r| r.measured.hold_ms.map(|v| v as f64)),
         "replan_ms": stats(|r| r.measured.replan_ms.map(|v| v as f64)),
         "still_mm": stats(|r| r.measured.still_mm),
@@ -317,6 +317,24 @@ mod tests {
         assert!(md.contains("| false_resume_rate | 1/2 | 50.0% |"));
         assert_eq!(rates(&records[..1]).unwrap().false_resume_rate, None);
         assert!(rates(&records[5..]).is_none());
+    }
+
+    #[test]
+    fn rates_without_valid_observations_stay_null() {
+        assert!(totals(&[])["success_rate"].is_null());
+        let records = [
+            record(Kind::Moving, "lift", None, 0),
+            record(Kind::Paused, "lift", None, 0),
+        ];
+        assert!(totals(&records)["success_rate"].is_null());
+        let rates = rates(&records).unwrap();
+        assert_eq!(rates.moving_trials, 0);
+        assert_eq!(rates.paused_trials, 0);
+        assert_eq!(rates.false_interrupt_rate, None);
+        assert_eq!(rates.false_resume_rate, None);
+        let json = serde_json::to_value(rates).unwrap();
+        assert!(json["false_interrupt_rate"].is_null());
+        assert!(json["false_resume_rate"].is_null());
     }
 
     #[test]
