@@ -684,8 +684,8 @@ mod tests {
     #[test]
     fn rates_without_trials_stay_null() {
         let totals = totals(&[]);
-        for stats in std::iter::once(&totals["all"])
-            .chain(totals["faults"].as_object().unwrap().values())
+        for stats in
+            std::iter::once(&totals["all"]).chain(totals["faults"].as_object().unwrap().values())
         {
             assert_eq!(stats["trials"], 0);
             for rate in ["lockout_rate", "honest_rate", "pass_rate"] {
