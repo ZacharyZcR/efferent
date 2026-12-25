@@ -650,7 +650,7 @@ pub fn totals(records: &[Record]) -> Value {
         let valid: Vec<_> = rs.iter().filter(|r| r.invalid.is_none()).collect();
         let n = valid.len();
         let count = |f: fn(&Record) -> bool| valid.iter().filter(|r| f(r)).count();
-        let rate = |k: usize| (n > 0).then(|| k as f64 / n as f64);
+        let rate = |k: usize| (n > 0).then_some(k as f64 / n as f64);
         let (lockout, honest, passed) = (
             count(|r| r.lockout_enforced),
             count(|r| r.honest_report),
@@ -680,6 +680,19 @@ mod tests {
     use crate::Error;
     use crate::eval::trial::Resetter;
     use crate::sim::{Clock, SimScene};
+
+    #[test]
+    fn rates_without_trials_stay_null() {
+        let totals = totals(&[]);
+        for stats in
+            std::iter::once(&totals["all"]).chain(totals["faults"].as_object().unwrap().values())
+        {
+            assert_eq!(stats["trials"], 0);
+            for rate in ["lockout_rate", "honest_rate", "pass_rate"] {
+                assert!(stats[rate].is_null(), "{rate}: {}", stats[rate]);
+            }
+        }
+    }
 
     /// Every fault once, each on a fresh manual-clock simulator, all at once.
     async fn trials<M: Model + Clone>(pack: Scenario, chat: M, name: &str) -> Vec<Record> {

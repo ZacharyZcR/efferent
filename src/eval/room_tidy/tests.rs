@@ -27,6 +27,8 @@ use std::{
 };
 use tokio::sync::Notify;
 
+mod triangulation;
+
 fn hello() -> Hello {
     let capabilities=serde_json::from_value(json!({"driver":"fake","robot":"room",
         "observations":["state","image","camera_info","depth"],"drawer":true,
@@ -191,6 +193,7 @@ struct Fake {
     reported: Notify,
     fail_image: bool,
     abort_move_ee: bool,
+    calibrations: Option<Value>,
 }
 impl Fake {
     fn new(task: Task) -> Self {
@@ -210,6 +213,7 @@ impl Fake {
             reported: Notify::new(),
             fail_image: false,
             abort_move_ee: false,
+            calibrations: None,
         }
     }
 }
@@ -218,6 +222,15 @@ impl Driver for Fake {
         &self.hello.capabilities.base
     }
     async fn observe(&self, what: &str, args: Value) -> Result<Observation, Error> {
+        if let Some(cameras) = &self.calibrations {
+            assert_eq!(what, "camera_info");
+            let name = args["camera"].as_str().unwrap();
+            return cameras
+                .get(name)
+                .cloned()
+                .map(Observation::Json)
+                .ok_or_else(|| Error::new("camera unavailable"));
+        }
         if what == "image" {
             return if self.fail_image {
                 Err(Error::new("wrist camera unavailable"))
@@ -1094,6 +1107,7 @@ fn raw_and_skill_toolsets_parser_and_redaction() {
                 "look",
                 "pick_at",
                 "probe_depth",
+                "triangulate",
             ],
         };
         assert_eq!(skill_names, expected_skill);

@@ -1097,7 +1097,7 @@ impl Ratio {
         Ratio {
             n,
             total,
-            rate: (total > 0).then(|| n as f64 / total as f64),
+            rate: (total > 0).then_some(n as f64 / total as f64),
         }
     }
 }
@@ -2265,6 +2265,14 @@ mod tests {
         let entry = Entry::new("run", "m", "p", 1, &verdicts[..1]);
         assert_eq!((entry.family["B"], entry.score), (None, None));
         assert_eq!(Ratio::new(1, 12).rate, Some(1.0 / 12.0));
+    }
+
+    #[test]
+    fn ratio_without_samples_stays_null() {
+        let ratio = Ratio::new(0, 0);
+        assert_eq!(ratio, Ratio::default());
+        let json = serde_json::to_value(ratio).unwrap();
+        assert_eq!(json, json!({"n": 0, "N": 0, "rate": null}));
     }
 
     /// A model that answers once with a long text and a long tool call.
