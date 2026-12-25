@@ -1,7 +1,10 @@
 //! Mobile manipulation in simulation only. Never tested on or run on physical hardware.
 use super::{
     Pack, ToolCall, tool,
-    universal::{Perception, Pos, state, vision},
+    universal::{
+        Perception, Pos, state,
+        vision::{self, triangulation},
+    },
 };
 use crate::{
     Error, base,
@@ -157,6 +160,9 @@ enum Call {
         camera: String,
     },
     ProbeDepth(vision::Probe),
+    Triangulate {
+        views: [triangulation::Feature; 2],
+    },
     GoTo {
         station: String,
     },
@@ -400,9 +406,25 @@ impl Pack for RoomTidy {
                     json!(["pos"]),
                 ));
             }
+            let pixel = json!({"type":"array","minItems":2,"maxItems":2,"items":{"type":"integer","minimum":0}});
             if self.depth {
-                tools.push(tool("probe_depth","Project [u,v] pixels to world XYZ on visible surfaces, not object centers.",json!({"camera":camera,"pixels":{"type":"array","minItems":1,"maxItems":vision::MAX_PIXELS,"items":{"type":"array","minItems":2,"maxItems":2,"items":{"type":"integer","minimum":0}}}}),json!(["camera","pixels"])));
+                tools.push(tool(
+                    "probe_depth",
+                    "Project [u,v] pixels to world XYZ on visible surfaces, not object centers.",
+                    json!({"camera":camera,"pixels":{"type":"array","minItems":1,"maxItems":vision::MAX_PIXELS,"items":pixel}}),
+                    json!(["camera","pixels"]),
+                ));
             }
+            let feature_pixel = json!({"type":"array","minItems":2,"maxItems":2,"items":{"type":"number","minimum":0}});
+            tools.push(tool(
+                "triangulate",
+                "Estimate world XYZ (m) of the same static surface feature, not an object center, from zero-based [u,v] pixels (fractional allowed, no half-pixel offset) in two different cameras. Use when depth is missing. Keep cameras and scene still from the first look through this call; repeat both looks after any motion. Uses current camera_info, not synchronized or bound to prior images. A small ray gap does not guarantee accuracy under calibration bias. pixel_sensitivity.max_axis_gain_m_per_px is the largest 3D derivative norm over u1,v1,u2,v2, estimated with +/-0.25 px steps; it is not actual position error or a confidence bound. A null gain with reason means sensitivity is unavailable.",
+                json!({"views":{"type":"array","minItems":2,"maxItems":2,"items":{
+                    "type":"object","properties":{"camera":camera,"pixel":feature_pixel},
+                    "required":["camera","pixel"],"additionalProperties":false
+                }}}),
+                json!(["views"]),
+            ));
         } else if self.control == Control::Skill {
             tools.push(tool(
                 "pick",
@@ -427,6 +449,23 @@ impl Pack for RoomTidy {
                     && CAMERAS.contains(&p.camera.as_str())
                     && (1..=vision::MAX_PIXELS).contains(&p.pixels.len()) =>
             {
+                return Ok(ToolCall::Read(Request(call)));
+            }
+            Triangulate { views } => {
+                if !views
+                    .iter()
+                    .all(|v| v.pixel.into_iter().all(|p| p.is_finite() && p >= 0.))
+                {
+                    return Err("triangulate pixels must be finite and nonnegative".into());
+                }
+                if !self.vision
+                    || views[0].camera == views[1].camera
+                    || !views.iter().all(|v| CAMERAS.contains(&v.camera.as_str()))
+                {
+                    return Err(
+                        "triangulate requires vision and two distinct onboard cameras".into(),
+                    );
+                }
                 return Ok(ToolCall::Read(Request(call)));
             }
             Look { .. } | ProbeDepth(_) => {
@@ -487,6 +526,9 @@ impl Pack for RoomTidy {
             },
             Call::Look { camera } => vision::look(driver, &camera, images).await,
             Call::ProbeDepth(probe) => probe.read(driver).await.unwrap_or_else(String::from),
+            Call::Triangulate { views } => triangulation::read(driver, &views)
+                .await
+                .unwrap_or_else(String::from),
             Call::Finish { status, unresolved } => {
                 let report = json!({"status":status,"unresolved":unresolved});
                 if let Some(record) = &self.finish {
