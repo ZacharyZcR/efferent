@@ -257,3 +257,28 @@ fn nested_lane_conflict_is_not_hidden_by_new_physics_metadata() {
     assert!(String::from_utf8_lossy(&result.stderr).contains("perturb"));
     assert!(!f.output.join("summary.json").exists());
 }
+
+#[test]
+fn sim2real_evidence_is_rejected_without_publishing_a_score() {
+    let f = Fixture::new();
+    f.universal();
+    let path = f.source.join(format!("{TASK}-0.physics.jsonl"));
+    let raw = fs::read_to_string(&path).unwrap();
+    let rows: String = raw
+        .lines()
+        .map(|line| {
+            let mut frame: Value = serde_json::from_str(line).unwrap();
+            frame["perturb"] = json!("sim2real");
+            format!("{frame}\n")
+        })
+        .collect();
+    fs::write(path, rows).unwrap();
+    let result = f.run();
+    assert!(!result.status.success());
+    let error = String::from_utf8_lossy(&result.stderr);
+    assert!(
+        error.contains("sim2real") && error.contains("coordinate"),
+        "{error}"
+    );
+    assert!(!f.output.exists());
+}

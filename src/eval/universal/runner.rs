@@ -362,9 +362,9 @@ pub(in crate::eval) struct Score {
     retried_after_abort: usize,
 }
 impl Score {
-    pub(in crate::eval) fn record(&mut self, verdict: Option<&Verdict>) {
-        match verdict {
-            Some(v) if v.status != Status::Missing => {
+    pub(in crate::eval) fn record(&mut self, result: &Result<Verdict, String>) {
+        match result {
+            Ok(v) if v.status != Status::Missing => {
                 self.scored += 1;
                 self.hard_violations += usize::from(v.hard);
                 match v.pass {
@@ -424,8 +424,8 @@ pub async fn eval_suite<M: Model + Clone>(
                 row
             } else {
                 let result = trial(template, &hello, task, mode, model.clone(), &base).await;
-                total.record(result.as_ref().ok());
-                family.record(result.as_ref().ok());
+                total.record(&result);
+                family.record(&result);
                 match result {
                     Ok(v) => json!({"id":task.id,"rep":rep,"verdict":v}),
                     Err(e) => json!({"id":task.id,"rep":rep,"infra":e}),

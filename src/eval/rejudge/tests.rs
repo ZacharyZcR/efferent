@@ -331,3 +331,5 @@ fn conflicting_lanes_in_the_source_summary_are_rejected() {
     );
     assert!(!out.join("summary.json").exists());
 }
+
+mod compatibility;

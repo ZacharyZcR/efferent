@@ -17,6 +17,26 @@ trial. The suite is inferred from `summary.json`; currently only
 with different scorer revisions to review scoring changes without paying for
 another model run or replaying every robot motion.
 
+## Recorded evidence compatibility
+
+Admission is structural, not based on a package version or the unchanged `v0-dev`
+suite name. It does not migrate a log, substitute current scene geometry, or
+infer a missing transform. The original judge rules and frame order are unchanged.
+
+| Evidence | Accepted inputs |
+| --- | --- |
+| Universal, including pre-v0.15 | Complete audit and physics records understood by the current task's existing scorer, with matching scene/perception and consistent lane metadata. Missing legacy perception means `oracle`; missing legacy profile metadata is accepted. |
+| Room Tidy | Complete records with an explicit `nominal`, `mild`, or `harsh` profile. Every recorded audit state must contain one `desk_drawer` with its recorded axis, finite `q`, dynamic `open_q`/`closed_q`, handle position, and ordered interior bounds. Both kinematic and dynamic base logs are supported. |
+| Older Room Tidy without those drawer fields, unlabeled Room Tidy, unknown profiles | Rejected before any output directory is created. Regenerate evidence; do not add today's constants to a historical log. A pre-v0.15 run is not accepted merely because its suite name matches. |
+| `sim2real`, either suite | Rejected for rescoring: audit observations can use odometry-estimate coordinates while physics uses simulator truth. These logs do not supply the aligned judge input contract needed here. No transform is guessed and no threshold is relaxed. |
+
+A changed drawer travel limit is not itself an error: admission reads the recorded
+limits and geometry rather than comparing them to current simulator constants.
+A matching profile label alone is not a proof of coordinate-frame alignment.
+These restrictions apply to rescored trials; original infrastructure/missing/skip
+rows remain unscored and retain their reasons, without opening their evidence.
+Other malformed or incomplete evidence is still rejected by the existing scorer.
+
 ## Output and interpretation
 
 `--out` must name a new directory. The original run is never modified, and an

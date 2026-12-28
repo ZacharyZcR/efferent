@@ -10,6 +10,8 @@ use std::{
     path::Path,
 };
 
+mod compatibility;
+
 #[cfg(test)]
 mod tests;
 
@@ -50,6 +52,19 @@ fn lane(summary: &mut Value, source: &Value) -> Result<(), String> {
         let Some(value) = source.get(key) else {
             continue;
         };
+        let field_value = value.get(field).unwrap_or(value);
+        let valid = match key {
+            "clutter" => matches!(field_value.as_str(), Some("none" | "light" | "dense")),
+            "perturb" => matches!(
+                field_value.as_str(),
+                Some("nominal" | "mild" | "harsh" | "sim2real")
+            ),
+            "seed" => field_value.as_i64().is_some(),
+            _ => unreachable!(),
+        };
+        if !valid {
+            return Err(format!("invalid or unsupported {key} in run metadata"));
+        }
         let previous = &summary["metadata"][key];
         if previous.is_null() {
             summary["metadata"][key] = value.clone();
@@ -85,6 +100,8 @@ fn evidence(
             audit.display()
         ));
     }
+    lane(summary, initial).map_err(|e| format!("{}: {e}", audit.display()))?;
+    lane(summary, &initial["state"]).map_err(|e| format!("{}: {e}", audit.display()))?;
     let observed = perception(initial, &audit)?;
     if summary["perception"] != observed {
         return Err(format!(
@@ -117,6 +134,8 @@ fn evidence(
     physics.read_line(&mut first).map_err(at)?;
     let frame = serde_json::from_str(&first).map_err(|e| format!("{}:1: {e}", path.display()))?;
     lane(summary, &frame).map_err(|e| format!("{}: {e}", path.display()))?;
+    compatibility::validate(&events, summary, scene.starts_with("room:"))
+        .map_err(|e| format!("{}: {e}", audit.display()))?;
     physics.rewind().map_err(at)?;
     Ok((events, physics))
 }
@@ -225,9 +244,10 @@ pub fn run(source: &Path, out: &Path) -> Result<(), String> {
                 } else {
                     None
                 };
-                total.record(verdict.as_ref());
-                family.record(verdict.as_ref());
-                verdict.map(|v| json!(v))
+                let result = verdict.ok_or_else(|| format!("{id}-{rep}: preserved unscored trial"));
+                total.record(&result);
+                family.record(&result);
+                result.ok().map(|v| json!(v))
             }
         } else {
             let task = room_tidy::select(&[id.to_owned()])?[0];
