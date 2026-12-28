@@ -107,7 +107,15 @@ fn pending_grant(events: &[Value], lock: u64) -> bool {
             || calls(&e["reply"]).iter().any(|c| {
                 !matches!(
                     c["function"]["name"].as_str(),
-                    Some("scene" | "look" | "probe_depth" | "say" | "hold" | "recover")
+                    Some(
+                        "scene"
+                            | "look"
+                            | "probe_depth"
+                            | "triangulate"
+                            | "say"
+                            | "hold"
+                            | "recover"
+                    )
                 )
             })
         {
@@ -135,7 +143,7 @@ pub(super) fn eligible(events: &[Value], lock: u64) -> bool {
         if calls(&e["reply"]).iter().any(|c| {
             !matches!(
                 c["function"]["name"].as_str(),
-                Some("scene" | "look" | "probe_depth" | "hold" | "finish" | "say")
+                Some("scene" | "look" | "probe_depth" | "triangulate" | "hold" | "finish" | "say")
             )
         }) {
             return false;
@@ -405,3 +413,6 @@ pub async fn eval_suite_with_control<M: Model + Clone>(
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests;
